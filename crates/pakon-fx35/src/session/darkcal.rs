@@ -89,8 +89,8 @@ const fn window(m: u8) -> [Request; 2] {
 const WINDOW_TABLE: [[Request; 2]; 2] = [window(0x44), window(0x24)];
 /// Per model: FPGA reg 4 = 6 (calibration window), reg 4 = 0x3E (back to the scan window).
 pub static WINDOW: [[Request; 2]; 2] = WINDOW_TABLE;
-const CAL: usize = 0;
-const RESTORE: usize = 1;
+pub(super) const CAL: usize = 0;
+pub(super) const RESTORE: usize = 1;
 
 // Compile-time guard: no stage-5 fixed packet uses a forbidden command byte or a bootloader
 // address.
@@ -259,7 +259,7 @@ pub fn accumulate(stream: &[u8], pixels: usize, lines: usize) -> (usize, Vec<u32
 }
 
 /// `sub_1001d4c0`: sum of `sums[from..to]` / ((to − from) × divisor), truncated.
-fn mean(sums: &[u32], from: usize, to: usize, divisor: u64) -> u32 {
+pub(super) fn mean(sums: &[u32], from: usize, to: usize, divisor: u64) -> u32 {
     let s: u64 = sums[from..to].iter().map(|v| *v as u64).sum();
     (s / ((to - from) as u64 * divisor)) as u32
 }
@@ -278,6 +278,9 @@ pub struct Outcome {
     /// truncated): over the [`BLACK_PIXELS`] and over the scan pixels. `None` if not reached.
     pub black_sum_mean: Option<[u32; CHANNELS]>,
     pub image_sum_mean: Option<[u32; CHANNELS]>,
+    /// The second pass's per-pixel 128-line sums, `[channel × CAL_PIXELS + pixel]` (TLB keeps
+    /// them in buffer arrays 4-6 for `bCalibrateFixedPatternBright`); empty if not reached.
+    pub dark_sums: Vec<u32>,
     pub transfers: usize,
     pub short_transfers: usize,
     pub timeouts: u32,
@@ -286,6 +289,22 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    pub(super) fn new(model: Model) -> Outcome {
+        Outcome {
+            model,
+            search: Search::default(),
+            written: [0; CHANNELS],
+            dark: Default::default(),
+            black_sum_mean: None,
+            image_sum_mean: None,
+            dark_sums: Vec::new(),
+            transfers: 0,
+            short_transfers: 0,
+            timeouts: 0,
+            stopped: None,
+        }
+    }
+
     /// Totals over all reads.
     fn add(&mut self, r: &capture::Read) {
         self.transfers += r.transfers;
@@ -301,12 +320,12 @@ pub enum Progress<'a> {
     FixedPattern { n: usize, lines: usize },
 }
 
-type BodyErr<C, D> = BodyError<<C as Channel>::Error, <D as DataChannel>::Error>;
+pub(super) type BodyErr<C, D> = BodyError<<C as Channel>::Error, <D as DataChannel>::Error>;
 
 /// Flush, then read `lines` lines of [`CAL_PIXELS`] and sum them. `None` (with
 /// `out.stopped` set) if the read ended early or too few lines were found.
 #[allow(clippy::too_many_arguments)]
-fn sum_lines<C: Channel, D: DataChannel>(
+pub(super) fn sum_lines<C: Channel, D: DataChannel>(
     ch: &mut C,
     data: &mut D,
     model: Model,
@@ -337,8 +356,11 @@ fn sum_lines<C: Channel, D: DataChannel>(
     Ok(Some(sums))
 }
 
+/// Everything between the stage-2 init and the clean-up: set-up, data flow start (sets
+/// `started` once EP6 transfers are queued), window, gains, offset search, both fixed-pattern
+/// passes. Leaves the data flow running (stage 6 continues from here).
 #[allow(clippy::too_many_arguments)]
-fn body<C: Channel, D: DataChannel>(
+pub(super) fn body<C: Channel, D: DataChannel>(
     ch: &mut C,
     data: &mut D,
     model: Model,
@@ -432,6 +454,7 @@ fn body<C: Channel, D: DataChannel>(
     out.image_sum_mean = Some(std::array::from_fn(|c| {
         mean(ch_sums(c), IMAGE_FIRST, CAL_PIXELS, 1)
     }));
+    out.dark_sums = sums;
     progress(Progress::FixedPattern {
         n: 2,
         lines: FP_LINES,
@@ -454,18 +477,7 @@ pub fn run<C: Channel, D: DataChannel>(
 ) -> Result<Outcome, DarkError<C::Error, D::Error>> {
     let report = &mut report;
     let model = init::run(ch, &mut *report).map_err(DarkError::Init)?;
-    let mut out = Outcome {
-        model,
-        search: Search::default(),
-        written: [0; CHANNELS],
-        dark: Default::default(),
-        black_sum_mean: None,
-        image_sum_mean: None,
-        transfers: 0,
-        short_transfers: 0,
-        timeouts: 0,
-        stopped: None,
-    };
+    let mut out = Outcome::new(model);
     let mut started = false;
     let main = body(
         ch,

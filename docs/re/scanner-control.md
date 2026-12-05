@@ -199,11 +199,13 @@ Lamp (`bDrvLampOn` `1002c5f0`, `bDrvLampOff` `1000c4d0`) **[C]**:
 | Node | Cmd | Payload | Meaning |
 |---|---|---|---|
 | PicL | `0x81` | 5 bytes `{B, IR, R, 0, G}` | LED drive currents. Host clamps: Plus R<=4, G<=20, B<=20, IR 0 (no IR) or 8/24/24/8 with IR; F-135 6/8/8/0 or 8/8/8/8 |
-| PicL | `0x82` | 12 bytes, six LE u16 `{B, IR, R, 0, G, period}` | LED on-times; `period = int(integration x 0.6)`; each on-time = `min(int(period x duty), period-2)` |
+| PicL | `0x82` | 12 bytes, six LE u16 `{B, IR, R, 0, G, period}` | LED on-times; `period = int(integration x 0.6)`; each on-time = `min(int(period x duty), period-2)`. **[Corrected]** rounded up: `min(ceil(p x duty), period-2)` with the unrounded p = integration x 1e6 / (2 x 833333.3) (`FUN_100490b0` = ceil before `_ftol2`, 1002cd06; session.md §7.2, §10.2) |
 | PicL | `0x80` | 1 byte: bit0 visible, bit1 IR | LED enable. LampOff writes 0, only if the host believes the lamp is on |
 
 LampOn order is `0x81`, `0x82`, then `0x80` **[C]** (current and timing are set before the
-LEDs are enabled). Lamp status is read with PicL `0x83` (bits in host-stack §3.3), temperatures
+LEDs are enabled). **[Corrected]** The order in `bDrvLampOn` 1002c5f0 is `0x80` (only when the enable value changes),
+`0x81` (only when a current changes), `0x82` (always): the pushes are at 1002c697, 1002cc26, 1002cdf0 [C]; so the
+enable comes first (session.md §10.4). Lamp status is read with PicL `0x83` (bits in host-stack §3.3), temperatures
 with `0x88`, setpoint with `0x84`.
 
 ### 5.4 Before scan, scan, stop, after scan

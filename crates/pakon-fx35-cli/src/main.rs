@@ -79,6 +79,28 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Emergency lamp off of a loaded scanner (0F05:F135): PicM ping for the model, then PicL
+    /// 0x81 currents 0, 0x82 on-times 0, 0x80 = 0, and 0x83 reads until bit 4 (all currents
+    /// zero) is set (at most 10, 100 ms apart). Fails with a power-cycle message if it never
+    /// sets (docs/design/session.md §7.9).
+    LampOff {
+        /// Print the planned sequence and exit; no USB access at all.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Hardware check for the lamp-off (docs/design/session.md §7.9): stage-2 init, then
+    /// exactly TLB's first current-search packets (0x80 = 1, 0x81 currents 1/1/1, 0x82
+    /// on-times), one lamp status read, and EXIT WITHOUT SWITCHING OFF. THE LIGHT STAYS ON
+    /// until you run `lamp-off` or power-cycle the scanner.
+    LampCheckOn {
+        /// LED currents R,G,B, each 1 or 2 (TLB starts at 1,1,1; 2,2,1 is what TLB's current
+        /// search reached on hardware and gave visible light).
+        #[arg(long, value_delimiter = ',', default_values_t = [1u32, 1, 1])]
+        current: Vec<u32>,
+        /// Print the planned sequence and exit; no USB access at all.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Stage-4 dark read of a loaded scanner (0F05:F135): the stage-2 init, the stage-3 set-up
     /// without the lamp (LEDs stay off), then TLB's dark data flow: FPGA acquire on, AFE dark
     /// gains/offsets, CCD lines read from EP 0x86, acquire off, FIFO reset, a poll tick and the
@@ -110,6 +132,21 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Stage-6 LED calibration of a loaded scanner (0F05:F135), no film motion, nothing in the
+    /// film path: the stage-2 init, TLB's lamp-ready wait, the stage-5 dark calibration, then
+    /// TLB's LED current search, duty-cycle search with its current/gain bumps and the bright
+    /// fixed-pattern pass; LEDs off on every path, then the clean-up and the probe
+    /// (docs/design/session.md §10). Prints every pass.
+    LedCal {
+        /// Directory for light.txt, bright_r/g/b.u32 (2000 LE u32 each, 16.16 gains),
+        /// dark_r/g/b.u16 and summary.txt; created if missing, existing files are never
+        /// overwritten.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Print the planned sequence and exit; no USB access at all.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Print our stage-1 loader as Intel HEX (for the emulator and review).
     #[command(hide = true)]
     Stage1Hex,
@@ -128,12 +165,15 @@ fn main() -> Result<()> {
         Command::Probe { dry_run } => probe(dry_run),
         Command::Init { dry_run } => init(dry_run),
         Command::LampTest { seconds, dry_run } => lamp_test(seconds, dry_run),
+        Command::LampOff { dry_run } => lamp_off_cmd(dry_run),
+        Command::LampCheckOn { current, dry_run } => lamp_check_on_cmd(&current, dry_run),
         Command::DarkRead {
             lines,
             out,
             dry_run,
         } => dark_read(lines as usize, out.as_deref(), dry_run),
         Command::DarkCal { out, dry_run } => dark_cal(out.as_deref(), dry_run),
+        Command::LedCal { out, dry_run } => led_cal(out.as_deref(), dry_run),
         Command::Stage1Hex => {
             print!("{}", pakon_fx35::stage1::to_hex());
             Ok(())
@@ -525,6 +565,120 @@ fn init(dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+fn print_off_check(prefix: &str, r: &session::Request) {
+    print_request(prefix, r);
+    println!(
+        "      {:<26} read until byte 0 bit 4 (all LED currents zero) is set: at most {} reads, {} ms apart; if it never sets: error, power-cycle the scanner",
+        "",
+        session::lamp::OFF_READS,
+        session::lamp::OFF_READ_GAP_MS
+    );
+}
+
+/// `lamp-off` and `lamp-check-on` dry run: the packets, no USB access.
+fn lamp_cmd_dry_run(check_on: Option<[u32; 3]>) {
+    use session::{init, lamp};
+    println!(
+        "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each.",
+        session::EP_OUT,
+        session::EP_IN,
+        session::TIMEOUT.as_millis()
+    );
+    for model in session::Model::ALL {
+        println!("\nIf PicM answers as {model}:");
+        let m = usize::from(model != session::Model::Plus);
+        let mut i = 0;
+        let mut item = |r: &session::Request| {
+            print_request(&i.to_string(), r);
+            if r.packet.addr() != session::FX2 {
+                println!(
+                    "      {:<26} then STATUS polls until bit0 clears",
+                    format!("03 01 {:02X} (repeated)", r.packet.addr())
+                );
+            }
+            i += 1;
+        };
+        if let Some(currents) = check_on {
+            println!(
+                "  the stage-2 init for {model} first (see `pakon-fx35 init --dry-run`); it now includes the zero-currents write. Then exactly:"
+            );
+            for r in &lamp::check_on_requests(model, currents) {
+                item(r);
+            }
+            println!(
+                "  {i:2}  {:<26} one lamp status read, printed; NO lamp off follows",
+                session::PIC_READS[m][4].packet.to_string()
+            );
+            println!(
+                "\nTHE LIGHT STAYS ON after this command exits, until you run `pakon-fx35 lamp-off` or power-cycle the scanner."
+            );
+        } else {
+            println!("  the PicM ping only (as init: 0x44, 0x24 only if 0x44 gave NoAck), then:");
+            for r in &lamp::LAMP_OFF[m] {
+                item(r);
+            }
+            print_off_check(&i.to_string(), &session::PIC_READS[m][4]);
+        }
+    }
+    println!(
+        "\nNo WRITE/COMMAND uses {}; no bootloader address is ever addressed. Init's zero-currents write: {}",
+        init::FORBIDDEN_CMDS
+            .iter()
+            .map(|c| format!("{c:#04x}"))
+            .collect::<Vec<_>>()
+            .join("/"),
+        init::ZERO_CURRENTS[0].packet
+    );
+}
+
+fn lamp_off_cmd(dry_run: bool) -> Result<()> {
+    if dry_run {
+        lamp_cmd_dry_run(None);
+        return Ok(());
+    }
+    let (device, interface, mut ch) = open_command_channel()?;
+    let result = session::lamp::off_only(&mut ch, print_step);
+    drop(ch);
+    drop(interface);
+    drop(device);
+    let (model, reads) = result?;
+    println!("lamp off: {model}, all LED currents zero (status bit 4 set at read {reads})");
+    Ok(())
+}
+
+fn lamp_check_on_cmd(current: &[u32], dry_run: bool) -> Result<()> {
+    let max = session::lamp::CHECK_MAX_CURRENT;
+    let currents: [u32; 3] = match current {
+        [r, g, b] if [r, g, b].iter().all(|c| (1..=max).contains(*c)) => [*r, *g, *b],
+        _ => bail!("--current takes three values R,G,B, each 1..={max}"),
+    };
+    if dry_run {
+        lamp_cmd_dry_run(Some(currents));
+        return Ok(());
+    }
+    println!(
+        "lamp-check-on: the LEDs will be switched on dimly and LEFT ON when this command exits. Run `pakon-fx35 lamp-off` afterwards (or power-cycle the scanner)."
+    );
+    let (device, interface, mut ch) = open_command_channel()?;
+    let result = session::lamp::check_on(&mut ch, currents, print_step);
+    drop(ch);
+    drop(interface);
+    drop(device);
+    let (model, status) = result?;
+    println!(
+        "lamp status (0x83) byte 0 = {status:#04x} ({model}); bit 4 (all currents zero) is {}",
+        if status & session::lamp::LAMP_STATUS_CURRENTS_ZERO != 0 {
+            "SET: unexpected after switching the LEDs on"
+        } else {
+            "clear: the currents are on"
+        }
+    );
+    println!(
+        "THE LIGHT IS STILL ON and stays on until you run `pakon-fx35 lamp-off` or power-cycle the scanner."
+    );
+    Ok(())
+}
+
 fn print_step(s: &session::Step) {
     if s.raw.is_empty() {
         println!("{:<44}    (nothing sent) {}", s.request.name, s.answer);
@@ -568,6 +722,7 @@ fn lamp_test(seconds: u64, dry_run: bool) -> Result<()> {
                             );
                         }
                     }
+                    Planned::OffCheck(r) => print_off_check(&i.to_string(), r),
                     Planned::Loop(n) => {
                         println!(
                             "  {i:2}  poll loop: {n} ticks, {} ms apart; each tick:",
@@ -1132,6 +1287,398 @@ fn dark_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
             "the offset search did not converge in {} passes",
             dc::MAX_PASSES
         );
+    }
+    Ok(())
+}
+
+fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
+    use session::capture as cap;
+    use session::darkcal as dc;
+    use session::ledcal::{self as lc, Planned, Progress};
+    const RGB: [&str; 3] = ["R", "G", "B"];
+    let print_write = |i: &str, r: &session::Request| {
+        print_request(i, r);
+        if r.packet.addr() != session::FX2 {
+            println!(
+                "      {:<26} then STATUS polls until bit0 clears",
+                format!("03 01 {:02X} (repeated)", r.packet.addr())
+            );
+        }
+    };
+    let read_text = |lines: usize| {
+        format!(
+            "ResetFifos (FX2 0x84, PicL 0x8A), drop {} transfers, keep {} lines + 1 = {} bytes (at most {} transfers; a poll tick every {} transfers, stop on a fault)",
+            cap::DISCARD,
+            lines,
+            (lines + 1) * dc::CAL_LINE_BYTES,
+            cap::DISCARD + ((lines + 1) * dc::CAL_LINE_BYTES).div_ceil(cap::TRANSFER_BYTES),
+            cap::POLL_EVERY
+        )
+    };
+    if dry_run {
+        println!(
+            "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each.",
+            session::EP_OUT,
+            session::EP_IN,
+            session::TIMEOUT.as_millis()
+        );
+        println!(
+            "Writes as in `init`: 07 02 addr 00 required, then STATUS polls for a PIC (at most {}). Once stage 2 has completed, the LEDs are switched off (0x80 = 0) first thing after the calibration on every path (error, fault tick, stop request), then the stage-5 clean-up runs.",
+            session::init::READY_POLLS
+        );
+        println!(
+            "Calibration lines: {} px x 3 channels x 16 bit = {} bytes; measured: scan pixels {}..{} (brightest 32-line average per channel).",
+            dc::CAL_PIXELS,
+            dc::CAL_LINE_BYTES,
+            dc::IMAGE_FIRST,
+            dc::CAL_PIXELS
+        );
+        let caps = lc::caps();
+        for model in session::Model::ALL {
+            let m = match model {
+                session::Model::Plus => 0,
+                session::Model::F135 => 1,
+            };
+            let max = lc::max_currents(model);
+            println!("\nIf PicM answers as {model}:");
+            for (i, p) in lc::plan(model).iter().enumerate() {
+                match p {
+                    Planned::Init(m) => println!(
+                        "  {i:2}  the stage-2 init for {m} (see `pakon-fx35 init --dry-run`), including its probe"
+                    ),
+                    Planned::Ready => println!(
+                        "  {i:2}  lamp-ready wait (bLampTemperatureStable 1002cf10): a poll tick every {} ms until lamp status bit1 or PicL flag 0x02 has been seen and one more tick followed; at most {} ticks (300 s, then EC_LampWarmUpFailure); a fault stops",
+                        lc::READY_INTERVAL_MS,
+                        lc::READY_TICKS
+                    ),
+                    Planned::Dark(d) => match d {
+                        dc::Planned::Write(r) => print_write(&i.to_string(), r),
+                        dc::Planned::StartData => println!(
+                            "  {i:2}  {:<26} queue {} bulk IN transfers of {:#x} bytes (bCalibrateStartDataFlow 1001fe10)",
+                            format!("EP {:#04x} IN", cap::EP_DATA),
+                            cap::QUEUE_DEPTH,
+                            cap::TRANSFER_BYTES
+                        ),
+                        dc::Planned::Search => println!(
+                            "  {i:2}  dark-offset search exactly as `dark-cal --dry-run` (AFE offsets PicM 0x84 regs 5-7 from {:+}, at most {} passes of {} lines, accept 268..=332)",
+                            dc::OFFSET_START,
+                            dc::MAX_PASSES,
+                            dc::OFFSET_LINES
+                        ),
+                        dc::Planned::FixedPattern(n) => println!(
+                            "  {i:2}  fixed-pattern dark pass {n} as `dark-cal --dry-run`: {}",
+                            read_text(dc::FP_LINES)
+                        ),
+                        _ => println!("  {i:2}  (stage-5 step)"),
+                    },
+                    Planned::CurrentSearch => {
+                        println!(
+                            "  {i:2}  LED current search (bCalibrateFindLedCurrent 1001e7b0): currents R/G/B 1, open-gate duties = caps 10^-D (D = {:?}) = {:.4?}; lamp on:",
+                            lc::DENSITY,
+                            caps
+                        );
+                        print_write("", &session::lamp::LAMP_ON[m][0]);
+                        print_write("", &lc::currents_request(model, [1, 1, 1]));
+                        print_write("", &lc::timings_request(model, caps.map(lc::on_time)));
+                        println!(
+                            "      then up to {} passes (TLB: no bound; at most max current + 1 needed): {}; per channel the brightest scan pixel; > {:#x} (R, G) / {:#x} (B) = saturated, stop; else current + 1 up to {:?} (R/G/B), at the limit stop; then 0x81 (only if a current changed) and 0x82 again",
+                            lc::MAX_CURRENT_PASSES,
+                            read_text(dc::OFFSET_LINES),
+                            lc::SATURATION[0],
+                            lc::SATURATION[2],
+                            max
+                        );
+                        println!(
+                            "      when all three stopped: duty = cap x (c - 1)/c (cap/2 below current 3), 0x82 sent. Highest currents possible: {}; on-times always <= {} (period {})",
+                            lc::currents_request(model, max).packet,
+                            lc::MAX_ON_TIME,
+                            session::lamp::LAMP_PERIOD
+                        );
+                    }
+                    Planned::DutyRounds => {
+                        println!(
+                            "  {i:2}  duty-cycle rounds (bCalibrateFindLedDutyCycle 1001ec90 + bCalibrateLEDs bumps), at most {} rounds of at most {} passes: measure as above; a channel is done when its brightest pixel is in {:#x}..={:#x}, its duty > 1, or its on-time repeats one of the last two; else duty x {} / brightest (x 2 if 0); duty above its cap = done and short of light",
+                            lc::MAX_ROUNDS,
+                            lc::DUTY_PASSES,
+                            lc::ACCEPT.start(),
+                            lc::ACCEPT.end(),
+                            lc::TARGET
+                        );
+                        println!(
+                            "      all done and none short: once more after {} ms, then the round ends converged; else per short channel: current + 1 (gain back to {}) or, at the current limit, gain + 1 (error 0xDA above {:#x}); gains written, e.g.:",
+                            lc::CONFIRM_WAIT_MS,
+                            lc::GAIN_START,
+                            lc::GAIN_FAIL_ABOVE
+                        );
+                        print_write("", &lc::gain_request(model, 0, lc::GAIN_START + 1));
+                        println!(
+                            "      LED packets in every pass: 0x82 (on-times = min(ceil({:.4} x duty), {})), 0x81 when a current changed; nothing else",
+                            lc::exact_period(),
+                            lc::MAX_ON_TIME
+                        );
+                    }
+                    Planned::Bright => println!(
+                        "  {i:2}  bright fixed-pattern pass (bCalibrateFixedPatternBright 1001f550): {}; per scan pixel gain = (125 << 32) / (bright sum - dark sum - bright black + dark black), <= {:#x}",
+                        read_text(dc::FP_LINES),
+                        lc::BRIGHT_LIMIT
+                    ),
+                    Planned::Write(r) => print_write(&i.to_string(), r),
+                    Planned::OffCheck(r) => print_off_check(&i.to_string(), r),
+                    Planned::StopData => println!(
+                        "  {i:2}  {:<26} cancel every queued transfer and wait for them (bCalibrateEndDataFlow 1001d8e0)",
+                        format!("EP {:#04x} IN", cap::EP_DATA)
+                    ),
+                    Planned::Tick => println!("  {i:2}  one poll tick"),
+                    Planned::Probe(m) => {
+                        println!("  {i:2}  then the stage-1 probe:");
+                        for (j, r) in session::plan(*m).into_iter().enumerate() {
+                            print_request(&format!("{}", (b'a' + j as u8) as char), r);
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "\nRun-time packets: AFE offsets (as dark-cal), AFE gains (regs 2-4, <= 63), PicL 0x81 currents (R/G/B <= the model's limits, IR and byte 3 zero) and 0x82 on-times (<= {}, IR and word 3 zero, period {}), each checked before sending. No WRITE/COMMAND uses {}; no bootloader address is ever addressed.",
+            lc::MAX_ON_TIME,
+            session::lamp::LAMP_PERIOD,
+            session::init::FORBIDDEN_CMDS
+                .iter()
+                .map(|c| format!("{c:#04x}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        return Ok(());
+    }
+
+    // Output files are created before any USB access and never overwritten.
+    const NAMES: [&str; 8] = [
+        "light.txt",
+        "bright_r.u32",
+        "bright_g.u32",
+        "bright_b.u32",
+        "dark_r.u16",
+        "dark_g.u16",
+        "dark_b.u16",
+        "summary.txt",
+    ];
+    let mut files = match out {
+        Some(dir) => {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+            let mut v = Vec::new();
+            for n in NAMES {
+                let p = dir.join(n);
+                v.push(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&p)
+                        .with_context(|| {
+                            format!(
+                                "creating {} (existing files are never overwritten)",
+                                p.display()
+                            )
+                        })?,
+                );
+            }
+            Some(v)
+        }
+        None => None,
+    };
+    // Enter on stdin stops cleanly (LEDs off). Ctrl-C would end the process with the LEDs lit
+    // until the next command's init (0x87 = 0) or power-off.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            if matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+    }
+    println!(
+        "LED calibration, no motion, nothing in the film path; press Enter to stop early (do not use Ctrl-C: it would skip the LED off)"
+    );
+    let (device, interface, mut ch) = open_command_channel()?;
+    let mut data = NusbData {
+        ep: interface
+            .endpoint::<Bulk, In>(cap::EP_DATA)
+            .context("opening EP 0x86 IN")?,
+        len: 0,
+    };
+    let per = |v: [u32; 3]| format!("{}/{}/{}", v[0], v[1], v[2]);
+    let progress = |p: Progress| match p {
+        Progress::Ready(n) => println!("lamp temperature ready after {n} ticks"),
+        Progress::Dark(dc::Progress::Pass(p)) => println!("{}", pass_line(p)),
+        Progress::Dark(dc::Progress::FixedPattern { n, lines }) => {
+            println!("fixed-pattern dark pass {n}: {lines} lines read")
+        }
+        Progress::Current(p) => println!(
+            "current pass {:2}: currents R/G/B {}  on-times {:?}  brightest {}  states {:?}",
+            p.n,
+            per(p.currents),
+            p.on_times,
+            per(p.maxima),
+            p.states
+        ),
+        Progress::Duty(p) => println!(
+            "duty round {} pass {:2}: currents {}  gains {}  duties {:.4?}  on-times {:?}  brightest {}  done {:?}  next {:.4?}",
+            p.round,
+            p.n,
+            per(p.currents),
+            per(p.gains),
+            p.duties,
+            p.on_times,
+            per(p.maxima),
+            p.done,
+            p.next
+        ),
+        Progress::Bump {
+            flags,
+            currents,
+            gains,
+        } => println!(
+            "round ended short of light on {}: currents now {}, gains {}",
+            (0..3)
+                .filter(|c| flags & (1 << c) != 0)
+                .map(|c| RGB[c])
+                .collect::<Vec<_>>()
+                .join(","),
+            per(currents),
+            per(gains)
+        ),
+        Progress::Bright => println!("bright fixed-pattern pass: 128 lines read"),
+    };
+    let result = lc::run(&mut ch, &mut data, print_step, print_tick, progress, || {
+        stop.load(std::sync::atomic::Ordering::Relaxed)
+    });
+    drop(data);
+    drop(ch);
+    drop(interface);
+    drop(device);
+    let o = result?;
+
+    let mut summary = String::new();
+    let mut line = |s: String| {
+        println!("{s}");
+        summary.push_str(&s);
+        summary.push('\n');
+    };
+    line(format!("model {}", o.model()));
+    line(format!(
+        "transfers {} ({} short), timeouts {}; lamp ready after {} ticks",
+        o.dark.transfers, o.dark.short_transfers, o.dark.timeouts, o.ready_ticks
+    ));
+    for p in &o.dark.search.passes {
+        line(pass_line(p));
+    }
+    line(format!(
+        "dark offsets R/G/B {:?} ({})",
+        o.dark.search.offsets,
+        if o.dark.search.converged() {
+            "converged"
+        } else {
+            "NOT converged"
+        }
+    ));
+    for p in &o.current_passes {
+        line(format!(
+            "current pass {:2}: currents {} on-times {:?} brightest {} states {:?}",
+            p.n,
+            per(p.currents),
+            p.on_times,
+            per(p.maxima),
+            p.states
+        ));
+    }
+    for p in &o.duty_passes {
+        line(format!(
+            "duty round {} pass {:2}: currents {} gains {} duties {:.4?} on-times {:?} brightest {} done {:?}",
+            p.round,
+            p.n,
+            per(p.currents),
+            per(p.gains),
+            p.duties,
+            p.on_times,
+            per(p.maxima),
+            p.done
+        ));
+    }
+    line(format!(
+        "LED calibration: {}; Current_R/G/B {}, Gain_R/G/B {}, DutyCycleOpenGate_R/G/B {:.5?}, DutyCycle_R/G/B {}{}",
+        if o.converged {
+            "converged"
+        } else {
+            "NOT converged"
+        },
+        per(o.currents),
+        per(o.gains),
+        o.open_gate,
+        o.film
+            .map(|f| format!("{f:.5?}"))
+            .unwrap_or_else(|| "not set".into()),
+        if o.high_gain { " (a gain >= 0x33)" } else { "" }
+    ));
+    for (c, t) in o.bright.iter().enumerate() {
+        if t.is_empty() {
+            line(format!("bright table {}: not measured", RGB[c]));
+            continue;
+        }
+        let sum: u64 = t.iter().map(|v| *v as u64).sum();
+        line(format!(
+            "bright table {}: {} px, 16.16 gain min {:.4}, mean {:.4}, max {:.4}; black leak {}",
+            RGB[c],
+            t.len(),
+            *t.iter().min().unwrap() as f64 / 65536.0,
+            sum as f64 / t.len() as f64 / 65536.0,
+            *t.iter().max().unwrap() as f64 / 65536.0,
+            o.leak[c]
+        ));
+    }
+    if let Some(why) = &o.failed {
+        line(format!("failed: {why}"));
+    }
+    if let Some(why) = &o.dark.stopped {
+        line(format!("stopped early: {why}"));
+    }
+    if let Some(f) = files.as_mut() {
+        use std::io::Write;
+        let light = format!(
+            "Offset_R/G/B {:?}\nGain_R/G/B {}\nCurrent_R/G/B {}\nDutyCycleOpenGate_R/G/B {:?}\nDutyCycle_R/G/B {:?}\n",
+            o.dark.search.offsets,
+            per(o.gains),
+            per(o.currents),
+            o.open_gate,
+            o.film
+        );
+        f[0].write_all(light.as_bytes())
+            .context("writing light.txt")?;
+        for c in 0..3 {
+            let b: Vec<u8> = o.bright[c].iter().flat_map(|v| v.to_le_bytes()).collect();
+            f[1 + c]
+                .write_all(&b)
+                .with_context(|| format!("writing {}", NAMES[1 + c]))?;
+            let d: Vec<u8> = o.dark.dark[c]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            f[4 + c]
+                .write_all(&d)
+                .with_context(|| format!("writing {}", NAMES[4 + c]))?;
+        }
+        f[7].write_all(summary.as_bytes())
+            .context("writing summary.txt")?;
+        println!("written: {}", NAMES.join(", "));
+    }
+    if let Some(why) = o.dark.stopped {
+        bail!("stopped early: {why}");
+    }
+    if let Some(why) = o.failed {
+        bail!("LED calibration failed: {why}");
+    }
+    if !o.converged {
+        bail!("the LED calibration did not converge");
     }
     Ok(())
 }

@@ -17,7 +17,7 @@
 use super::init::{self, ack_request, all_safe, write};
 use super::{
     Channel, Decode, FX2, FX2_STATUS, Model, PIC_READS, Packet, ProbeError, Reply, Request, Step,
-    run_with, step,
+    find_picm, run_with, step,
 };
 
 /// TLB's idle poll interval: `uiDriverPollPPB` 1002eb70 waits 200 ms on its event between polls
@@ -95,13 +95,29 @@ const fn lamp_on(l: u8) -> [Request; 2] {
     ]
 }
 
-const fn lamp_off(l: u8) -> Request {
+const fn enable_off(l: u8) -> Request {
     Request {
         name: "PicL LED enable off (0x80 = 0)",
         packet: Packet::write(l, 0x80, &[0x00]),
         source: "CiCmdComm::bDrvLampOff 1000c4d0 (bDrvPutRegisterByte)",
         decode: Decode::Ack,
     }
+}
+
+/// The lamp-off writes in send order: currents 0 (the step that removes the light), on-times 0
+/// with the period, enables off (docs/design/session.md §7.9; the lit-state writes of
+/// `bDrvInitCcd`). `0x80 = 0` alone does not switch lit LEDs off.
+const fn lamp_off(l: u8) -> [Request; 3] {
+    [
+        init::ZERO_CURRENTS_TABLE[if l == 0x40 { 0 } else { 1 }],
+        Request {
+            name: "PicL LED on-times = 0 (0x82, period 2455)",
+            packet: Packet::write(l, 0x82, &TIMINGS_82),
+            source: "CiScanner::bDrvInitCcd 1002d5c0 (bDrvLampOn 1002c5f0, bDrvPutRegister 0x82, 12 bytes)",
+            decode: Decode::Ack,
+        },
+        enable_off(l),
+    ]
 }
 
 /// Number of stage-3 set-up requests per model.
@@ -124,7 +140,7 @@ const fn setup(l: u8, m: u8) -> [Request; SETUP_LEN] {
         },
         on[0],
         on[1],
-        lamp_off(l),
+        enable_off(l),
         Request {
             name: "PicL control word bit (0x89 = 0)",
             packet: Packet::write(l, 0x89, &[0x00]),
@@ -175,7 +191,7 @@ const fn setup(l: u8, m: u8) -> [Request; SETUP_LEN] {
 
 const SETUP_TABLE: [[Request; SETUP_LEN]; 2] = [setup(0x40, 0x44), setup(0x20, 0x24)];
 const LAMP_ON_TABLE: [[Request; 2]; 2] = [lamp_on(0x40), lamp_on(0x20)];
-const LAMP_OFF_TABLE: [Request; 2] = [lamp_off(0x40), lamp_off(0x20)];
+const LAMP_OFF_TABLE: [[Request; 3]; 2] = [lamp_off(0x40), lamp_off(0x20)];
 const DX_TABLE: [Request; 2] = [dx(0x40), dx(0x20)];
 
 const fn dx(l: u8) -> Request {
@@ -191,8 +207,9 @@ const fn dx(l: u8) -> Request {
 pub static SETUP: [[Request; SETUP_LEN]; 2] = SETUP_TABLE;
 /// Lamp on per model: 0x80 = 1, then the 0x82 timings.
 pub static LAMP_ON: [[Request; 2]; 2] = LAMP_ON_TABLE;
-/// Lamp off per model: 0x80 = 0.
-pub static LAMP_OFF: [Request; 2] = LAMP_OFF_TABLE;
+/// Lamp off per model: 0x81 currents 0, 0x82 on-times 0 (period 2455), 0x80 = 0. Use
+/// [`switch_off`], which also confirms with the 0x83 read.
+pub static LAMP_OFF: [[Request; 3]; 2] = LAMP_OFF_TABLE;
 /// PicL 0x90 read per model.
 pub static DX_READ: [Request; 2] = DX_TABLE;
 
@@ -202,7 +219,8 @@ const _: () = assert!(
         && all_safe(&SETUP_TABLE[1])
         && all_safe(&LAMP_ON_TABLE[0])
         && all_safe(&LAMP_ON_TABLE[1])
-        && all_safe(&LAMP_OFF_TABLE)
+        && all_safe(&LAMP_OFF_TABLE[0])
+        && all_safe(&LAMP_OFF_TABLE[1])
         && all_safe(&DX_TABLE)
 );
 
@@ -219,8 +237,138 @@ pub fn allowed() -> impl Iterator<Item = &'static Request> {
     init::allowed()
         .chain(SETUP.iter().flatten())
         .chain(LAMP_ON.iter().flatten())
-        .chain(LAMP_OFF.iter())
+        .chain(LAMP_OFF.iter().flatten())
         .chain(DX_READ.iter())
+}
+
+/// Lamp status (0x83) bit 4: every LED current is zero (pic-firmware.md §8.1).
+pub const LAMP_STATUS_CURRENTS_ZERO: u8 = 0x10;
+/// Most 0x83 reads [`switch_off`] makes while waiting for [`LAMP_STATUS_CURRENTS_ZERO`].
+pub const OFF_READS: u32 = 10;
+/// Wait between those reads.
+pub const OFF_READ_GAP_MS: u64 = 100;
+
+/// Failure of [`switch_off`].
+#[derive(Debug, thiserror::Error)]
+pub enum OffError<E: std::error::Error + 'static> {
+    /// A lamp-off write or the confirming read failed.
+    #[error("{0}")]
+    Write(ProbeError<E>),
+    /// The writes were acknowledged but the PicL never reported all currents zero.
+    #[error(
+        "lamp status bit 4 (all LED currents zero) not set after {reads} reads (last status {last:#04x}); the LEDs may still be lit: power-cycle the scanner"
+    )]
+    NotZero { reads: u32, last: u8 },
+}
+
+/// The one lamp-off routine: PicL 0x81 currents 0, 0x82 on-times 0 with period 2455, 0x80 = 0
+/// (each followed by its STATUS polls), then 0x83 reads, [`OFF_READ_GAP_MS`] apart and at most
+/// [`OFF_READS`], until bit 4 (all currents zero) is set. All three writes are attempted even
+/// if one fails. Returns the number of 0x83 reads made.
+pub fn switch_off<C: Channel>(
+    ch: &mut C,
+    model: Model,
+    report: &mut impl FnMut(&Step),
+) -> Result<u32, OffError<C::Error>> {
+    let mut first = None;
+    for r in &LAMP_OFF[idx(model)] {
+        if let Err(e) = write(ch, model, r, report) {
+            first.get_or_insert(e);
+        }
+    }
+    if let Some(e) = first {
+        return Err(OffError::Write(e));
+    }
+    let status = &PIC_READS[idx(model)][4];
+    let mut last = 0;
+    for n in 1..=OFF_READS {
+        let (_, d) = data(step(ch, status, report).map_err(OffError::Write)?);
+        last = d[0];
+        if last & LAMP_STATUS_CURRENTS_ZERO != 0 {
+            return Ok(n);
+        }
+        if n < OFF_READS {
+            ch.delay(OFF_READ_GAP_MS);
+        }
+    }
+    Err(OffError::NotZero {
+        reads: OFF_READS,
+        last,
+    })
+}
+
+/// Failure of [`off_only`] and [`check_on`].
+#[derive(Debug, thiserror::Error)]
+pub enum CmdError<E: std::error::Error + 'static> {
+    #[error("{0}")]
+    Probe(ProbeError<E>),
+    #[error("{0}")]
+    Off(OffError<E>),
+    /// The check-on writes failed; the lamp-off sequence ran afterwards.
+    #[error("{what}: {err} (the lamp-off sequence was run afterwards: {off})")]
+    OnFailed {
+        what: String,
+        err: ProbeError<E>,
+        off: String,
+    },
+}
+
+/// `lamp-off`: find PicM (the model), then [`switch_off`]. Nothing else is sent.
+pub fn off_only<C: Channel>(
+    ch: &mut C,
+    mut report: impl FnMut(&Step),
+) -> Result<(Model, u32), CmdError<C::Error>> {
+    let report = &mut report;
+    let model = find_picm(ch, report).map_err(CmdError::Probe)?;
+    let reads = switch_off(ch, model, report).map_err(CmdError::Off)?;
+    Ok((model, reads))
+}
+
+/// Highest current `lamp-check-on` accepts per channel: the check only needs a visible light,
+/// and 2/2/1 (R/G/B) is the setting TLB's current search reached on hardware (session.md §10).
+pub const CHECK_MAX_CURRENT: u32 = 2;
+
+/// TLB's first current-search packets (session.md §7.9 step 2): `80 01`, `81` with `currents`
+/// (R/G/B; TLB starts at 1/1/1), `82 DA 01 00 00 E3 06 00 00 D2 03 97 09` (on-times B 474,
+/// R 1763, G 978). Panics if a current is outside 1..=[`CHECK_MAX_CURRENT`]; callers check first.
+pub fn check_on_requests(model: Model, currents: [u32; 3]) -> [Request; 3] {
+    assert!(
+        currents.iter().all(|c| (1..=CHECK_MAX_CURRENT).contains(c)),
+        "check currents {currents:?}"
+    );
+    let l = model.pic_l();
+    [
+        lamp_on(l)[0],
+        super::ledcal::currents_request(model, currents),
+        super::ledcal::timings_request(model, [1763, 978, 474]),
+    ]
+}
+
+/// `lamp-check-on`: stage-2 init, then exactly [`check_on_requests`], one 0x83 read, and NO
+/// lamp off: the LEDs stay lit until `lamp-off` or a power cycle. If a write fails, the
+/// lamp-off sequence is run before returning. Returns the model and the 0x83 status byte.
+pub fn check_on<C: Channel>(
+    ch: &mut C,
+    currents: [u32; 3],
+    mut report: impl FnMut(&Step),
+) -> Result<(Model, u8), CmdError<C::Error>> {
+    let report = &mut report;
+    let model = init::run(ch, &mut *report).map_err(CmdError::Probe)?;
+    for r in &check_on_requests(model, currents) {
+        if let Err(err) = write(ch, model, r, report) {
+            let off = match switch_off(ch, model, report) {
+                Ok(_) => "confirmed".to_string(),
+                Err(e) => e.to_string(),
+            };
+            return Err(CmdError::OnFailed {
+                what: r.name.to_string(),
+                err,
+                off,
+            });
+        }
+    }
+    let (_, d) = data(step(ch, &PIC_READS[idx(model)][4], report).map_err(CmdError::Probe)?);
+    Ok((model, d[0]))
 }
 
 /// One lamp reading (PicL 0x83, 0x84, 0x88), temperatures in 1/16 degC.
@@ -311,12 +459,14 @@ pub enum LampError<E: std::error::Error + 'static> {
     /// The stage-2 init failed; the lamp was never touched.
     #[error("stage-2 init: {0}")]
     Init(ProbeError<E>),
-    /// Stage 3 failed; the lamp-off packet was sent and acknowledged afterwards.
-    #[error("{0} (the lamp was switched off afterwards: 0x80 = 0 acknowledged)")]
+    /// Stage 3 failed; the lamp-off sequence was run and confirmed (status bit 4) afterwards.
+    #[error(
+        "{0} (the lamp was switched off afterwards: currents 0, on-times 0, 0x80 = 0, confirmed)"
+    )]
     Stage3(ProbeError<E>),
-    /// The lamp-off packet itself failed.
-    #[error("LAMP OFF FAILED: {off}{main}; power the scanner off")]
-    LampOff { main: String, off: ProbeError<E> },
+    /// The lamp-off sequence failed or was not confirmed.
+    #[error("LAMP OFF FAILED: {off}{main}; power-cycle the scanner")]
+    LampOff { main: String, off: OffError<E> },
     /// Everything ran and the lamp is off, but the final probe failed.
     #[error("final probe after lamp off: {0}")]
     Probe(ProbeError<E>),
@@ -490,8 +640,8 @@ pub fn run<C: Channel>(
         &mut on_tick,
         &mut out,
     );
-    // Always: the lamp off (bDrvLampOff), whatever happened above.
-    if let Err(off) = write(ch, model, &LAMP_OFF[idx(model)], report) {
+    // Always: the lamp off (currents, on-times, enables, confirmed), whatever happened above.
+    if let Err(off) = switch_off(ch, model, report) {
         let main = match &main {
             Ok(()) => String::new(),
             Err(e) => format!(" (after: {e})"),
@@ -510,6 +660,9 @@ pub enum Planned {
     Init(Model),
     /// A fixed write, followed for a PIC by STATUS polls (as in stage 2).
     Write(&'static Request),
+    /// The 0x83 reads that confirm the lamp-off: at most [`OFF_READS`], [`OFF_READ_GAP_MS`]
+    /// apart, until bit 4 is set.
+    OffCheck(&'static Request),
     /// The poll loop: this many ticks, [`POLL_INTERVAL_MS`] apart.
     Loop(u64),
     /// The stage-1 probe.
@@ -522,7 +675,8 @@ pub fn plan(model: Model, seconds: u64) -> Vec<Planned> {
     v.extend(SETUP[idx(model)].iter().map(Planned::Write));
     v.extend(LAMP_ON[idx(model)].iter().map(Planned::Write));
     v.push(Planned::Loop(ticks_for(seconds)));
-    v.push(Planned::Write(&LAMP_OFF[idx(model)]));
+    v.extend(LAMP_OFF[idx(model)].iter().map(Planned::Write));
+    v.push(Planned::OffCheck(&PIC_READS[idx(model)][4]));
     v.push(Planned::Probe(model));
     v
 }
@@ -585,6 +739,10 @@ mod tests {
         fault_status: u8,
         nak_cmd: u8,
         delays: u64,
+        /// Status bit 4: every LED current is zero (cleared by a non-zero 0x81).
+        currents_zero: bool,
+        /// A broken light board: 0x81 is acknowledged but the currents do not change.
+        ignore_81: bool,
     }
 
     impl Scanner {
@@ -602,6 +760,8 @@ mod tests {
                 fault_status: 0,
                 nak_cmd: 0,
                 delays: 0,
+                currents_zero: true,
+                ignore_81: false,
             }
         }
     }
@@ -619,6 +779,9 @@ mod tests {
                     }
                     if a == 0x40 && b[0] == 2 && b[4] == 0x80 {
                         self.lamp = Some(b[5]);
+                    }
+                    if a == 0x40 && b[0] == 2 && b[4] == 0x81 && !self.ignore_81 {
+                        self.currents_zero = b[5..].iter().all(|&c| c == 0);
                     }
                     let code = u8::from(a == 0x40 && b[4] == self.nak_cmd);
                     vec![7, 2, a, code]
@@ -646,7 +809,7 @@ mod tests {
                             d[0] = if self.status_reads >= self.fault_at {
                                 self.fault_status
                             } else {
-                                0x12
+                                0x02 | if self.currents_zero { 0x10 } else { 0 }
                             };
                         }
                         (0x40, 0x84) => d.copy_from_slice(&[0x80, 0x02]),
@@ -754,8 +917,15 @@ mod tests {
             .collect();
         assert_eq!(tail, probe);
         let k = n - probe.len();
-        assert_eq!(s.sent[k - 2], vec![2, 4, 0x40, 1, 0x80, 0]);
-        assert_eq!(s.sent[k - 1], vec![3, 1, 0x40]);
+        // lamp off: 0x81 zeros, 0x82 zeros, 0x80 = 0 (each followed by its STATUS poll), 0x83
+        let mut zero82 = vec![2, 15, 0x40, 12, 0x82];
+        zero82.extend([0; 10]);
+        zero82.extend([0x97, 0x09]);
+        assert_eq!(s.sent[k - 7], vec![2, 8, 0x40, 5, 0x81, 0, 0, 0, 0, 0]);
+        assert_eq!(s.sent[k - 5], zero82);
+        assert_eq!(s.sent[k - 3], vec![2, 4, 0x40, 1, 0x80, 0]);
+        assert_eq!(s.sent[k - 2], vec![3, 1, 0x40]);
+        assert_eq!(s.sent[k - 1], vec![1, 3, 0x40, 1, 0x83]);
         for p in &s.sent {
             assert!(allow_listed(p), "not allow-listed: {p:02X?}");
         }
@@ -766,15 +936,16 @@ mod tests {
     #[test]
     fn lamp_off_on_error_and_fault() {
         let mut s = Scanner::new();
-        s.nak_cmd = 0x82;
+        s.nak_cmd = 0x8A;
         let err = run(&mut s, 5, || false, |_| {}, |_| {}).unwrap_err();
         assert!(matches!(err, LampError::Stage3(_)), "{err}");
         assert_eq!(s.lamp, Some(0));
         assert_eq!(
             s.sent.last().unwrap(),
-            &vec![3, 1, 0x40],
-            "lamp-off polls last"
+            &vec![1, 3, 0x40, 1, 0x83],
+            "the lamp-off confirmation read is last"
         );
+        assert!(s.currents_zero);
 
         let mut s = Scanner::new();
         // read 1 is the stage-2 probe's, so the fault shows on tick 2
@@ -784,6 +955,54 @@ mod tests {
         assert_eq!(out.ticks, 2);
         assert!(out.stopped.unwrap().contains("bit6"));
         assert_eq!(s.lamp, Some(0));
+    }
+
+    /// A light board that ignores the currents write never reports bit 4: `switch_off` makes at
+    /// most 10 reads 100 ms apart and fails with the power-cycle message; a working board is
+    /// confirmed at the first read.
+    #[test]
+    fn switch_off_confirms_or_fails() {
+        let mut s = Scanner::new();
+        s.currents_zero = false;
+        let mut n = 0;
+        assert_eq!(
+            switch_off(&mut s, Model::Plus, &mut |_: &Step| n += 1).unwrap(),
+            1
+        );
+        assert!(s.currents_zero);
+
+        let mut s = Scanner::new();
+        s.currents_zero = false;
+        s.ignore_81 = true;
+        let err = switch_off(&mut s, Model::Plus, &mut |_: &Step| {}).unwrap_err();
+        assert!(matches!(err, OffError::NotZero { reads: 10, .. }), "{err}");
+        assert!(err.to_string().contains("power-cycle"));
+        assert_eq!(s.delays, 9 * OFF_READ_GAP_MS);
+        let reads = s
+            .sent
+            .iter()
+            .filter(|p| p[..] == [1, 3, 0x40, 1, 0x83])
+            .count();
+        assert_eq!(reads, 10);
+    }
+
+    /// `lamp-check-on` sends the report's three packets and then no lamp-off.
+    #[test]
+    fn check_on_leaves_the_lamp_on() {
+        let mut s = Scanner::new();
+        let (model, status) = check_on(&mut s, [1, 1, 1], |_| {}).unwrap();
+        assert_eq!(model, Model::Plus);
+        assert_eq!(status & LAMP_STATUS_CURRENTS_ZERO, 0, "currents are on");
+        let h: Vec<String> = s.sent.iter().map(|p| crate::session::hex(p)).collect();
+        let on = h.iter().position(|x| x == "02 04 40 01 80 01").unwrap();
+        assert_eq!(h[on + 2], "02 08 40 05 81 01 00 01 00 01");
+        assert_eq!(
+            h[on + 4],
+            "02 0F 40 0C 82 DA 01 00 00 E3 06 00 00 D2 03 97 09"
+        );
+        assert_eq!(h.last().unwrap(), "01 03 40 01 83");
+        assert_eq!(s.lamp, Some(1));
+        assert!(!s.currents_zero);
     }
 
     /// No stage-3 WRITE/COMMAND uses a forbidden command byte or a bootloader address, and the

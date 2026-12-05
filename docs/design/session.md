@@ -446,7 +446,7 @@ is verified on hardware.**
 `0x81`; none of `0x80`, `0x82`, `0x87`, `0x89`, `0x8A` changes it, and the lamp status read 0x00 = "currents non-zero"
 throughout.)
 
-### 7.9 Lamp off, corrected (analysis 2026-12-05; hardware check pending)
+### 7.9 Lamp off, corrected (analysis 2026-12-05; verified on hardware, see the end of this section)
 
 **The model in §7.1 (rows 5, 21), §7.5, §10.4-§10.6 was wrong**: `0x80 = 0` clears the enable bits of the light-board
 control word, but the LED current is a separate latch that only `0x81`/`0x85` load (pic-firmware.md §8.1-8.2). The
@@ -498,6 +498,12 @@ until the currents are gone (it only runs while the enables are on; pic-firmware
 
 Expected [I, strong]: dark after step 3. (Optional, only if wanted: between 2 and 3 send `80 00` alone and watch, to
 re-confirm on purpose that the enables do not darken it; leaves the light on at the lowest setting.)
+
+**Hardware check done (2026-12-05) [C]:** after a fresh firmware load, `init` (now with the zero-currents write) read
+lamp status 0x10 (bit 4: currents zero), dark. `lamp-check-on` (currents 1/1/1, TLB's start) set the currents (status
+0x00) but gave **no light visible from outside**. `lamp-check-on --current 2,2,1` gave a **dim red** light. `lamp-off`
+(`81` zeros, `82` zeros, `80 00`) read status 0x10 on the first read and the user saw the light go out. The off
+sequence in this section is confirmed; `lamp-off` is the emergency command.
 
 ## 8. Stage 4: dark read
 

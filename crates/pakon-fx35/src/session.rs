@@ -11,7 +11,9 @@
 //! and the presence ping (type 4, command 0x00 to PicM's application address). The stage-2
 //! writes live in [`init`], the stage-3 lamp set-up and poll loop in [`lamp`] and the stage-4
 //! dark read (FPGA acquire, AFE dark gains/offsets, EP6 data) in [`capture`], the stage-5 dark
-//! calibration (offset search, fixed-pattern dark table) in [`darkcal`], child modules (the
+//! calibration (offset search, fixed-pattern dark table) in [`darkcal`], the stage-6 LED
+//! calibration (PicL 0x80/0x81/0x82 with range-checked currents and on-times, AFE gains) in
+//! [`ledcal`], child modules (the
 //! only other places that can build a `Packet`); no table has a packet to a PIC bootloader
 //! address.
 
@@ -19,6 +21,7 @@ pub mod capture;
 pub mod darkcal;
 pub mod init;
 pub mod lamp;
+pub mod ledcal;
 
 use std::fmt;
 use std::time::Duration;

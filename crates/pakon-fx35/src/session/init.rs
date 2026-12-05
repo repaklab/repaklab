@@ -92,7 +92,24 @@ const FX2_CLEAR_REQ: Request = Request {
 pub static FX2_CLEAR: Request = FX2_CLEAR_REQ;
 
 /// Number of fixed stage-2 requests per model (after the ping).
-pub const STAGE2_LEN: usize = 10;
+pub const STAGE2_LEN: usize = 11;
+
+/// PicL 0x81 with every LED current 0, a fixed allow-list entry: the step that actually removes
+/// the light (pic-firmware.md §8). Sent by stage 2 (so a fresh process never starts with
+/// currents left over from an earlier one) and by the lamp-off sequence.
+const fn zero_currents(l: u8) -> Request {
+    Request {
+        name: "PicL LED currents = 0 (0x81 {0, 0, 0, 0, 0})",
+        packet: Packet::write(l, 0x81, &[0x00; 5]),
+        source: "CiScanner::bDrvInitCcd 1002d5c0 (bDrvLampOn 1002c5f0, bDrvPutRegister 0x81, 5 bytes)",
+        decode: Decode::Ack,
+    }
+}
+
+pub(super) const ZERO_CURRENTS_TABLE: [Request; 2] = [zero_currents(0x40), zero_currents(0x20)];
+
+/// The zero-currents write per model ([`Model::Plus`], [`Model::F135`]).
+pub static ZERO_CURRENTS: [Request; 2] = ZERO_CURRENTS_TABLE;
 
 const fn stage2(l: u8, m: u8) -> [Request; STAGE2_LEN] {
     const DEVINFO_W: &str = "CiCmdComm::bDrvGetDevInfo 1000a370 (bDrvWritePacketNL 100095a0), from CiFirmware::bUpdate 1001c3e0 in CiCmdComm::bInit2";
@@ -155,6 +172,7 @@ const fn stage2(l: u8, m: u8) -> [Request; STAGE2_LEN] {
             source: "CiScanner::bDrvInitCcd 1002d5c0 (bDrvPutRegisterWord 10009d40), from CiScanner::bInit3 1002e910",
             decode: Decode::Ack,
         },
+        zero_currents(l),
         Request {
             name: "PicM motor stop (command 0xA2)",
             packet: Packet::command(m, 0xA2),
@@ -204,6 +222,7 @@ pub(super) const fn all_safe(reqs: &[Request]) -> bool {
 const _: () = assert!(
     all_safe(&STAGE2_TABLE[0])
         && all_safe(&STAGE2_TABLE[1])
+        && all_safe(&ZERO_CURRENTS_TABLE)
         && safe(&FX2_CLEAR_REQ.packet)
         && !contains(&FORBIDDEN_CMDS, ACK_CMD)
 );
@@ -491,6 +510,8 @@ mod tests {
             vec![2, 7, 0x40, 4, 0x8D, 0xA0, 0x00, 0x70, 0x03],
             vec![3, 1, 0x40],
             vec![2, 5, 0x40, 2, 0x87, 0, 0],
+            vec![3, 1, 0x40],
+            vec![2, 8, 0x40, 5, 0x81, 0, 0, 0, 0, 0], // LED currents 0
             vec![3, 1, 0x40],
             vec![4, 3, 0x44, 0, 0xA2],
             vec![3, 1, 0x44],

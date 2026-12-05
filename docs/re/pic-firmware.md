@@ -164,7 +164,7 @@ Count is the number of data bytes. Reply bytes are written to the reply buffer.
 | 0x82 | `{reg, value16}` **FPGA register write** through the serial writer at 0x8E4 (PORTC bit-banged), register number <= 0x0B [C]. The window/exposure setup of session.md §3 item 12 | HW |
 | 0x83 | FPGA register read `{reg}` -> 2 bytes [C] | R |
 | 0x80 / 0x81 | FPGA register bit set / clear: read the register, OR/AND, write back [C] | HW |
-| 0x84 | `{reg, value16}` **AFE register write** (bit-banged on PORTB RB2/RB4, PORTC RC0) [C] | HW |
+| 0x84 | `{reg, value16}` **AFE register write** (bit-banged on PORTB RB2/RB4, PORTC RC0) [C]. **[Added]** NM 0xD7C keeps `reg & 7` and value bit 8 only, and shifts the 16-bit word `0, reg(3), 000, value(9)` out MSB first: the AD9826 serial format, so values above 0x1FF are truncated by the PIC [C] | HW |
 | 0x85 | AFE register read `{reg}` -> 2 bytes [C] | R |
 | 0x97, 0x98, 0x99, 0x9A | build and write FPGA register 9 (a bit-field of drive/enable controls in RAM 0xC5/0xC6): 0x97 sets the enable (flag 0x2B.3), 0x98 modifies bit groups by the top two bits of `data[0]`, 0x99 sets the whole word, 0x9A sets flag 0x2B.4 plus bit 5 [C] | HW |
 | 0xAA / 0xAB | PORTD bit 6 low / high (a control line) [C] | HW |

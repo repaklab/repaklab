@@ -1,0 +1,807 @@
+//! Stage 5 of the command session: TLB.dll's dark calibration with the LEDs off and no motion.
+//! First the dark-offset search (`CiScanner::bCalibrateFindDarkOffset` 1001e1c0), then the
+//! fixed-pattern dark table (`CiScanner::bCalibrateFixedPatternDark` 1001e4a0), both inside
+//! `bCalibrateLEDs` 10020dc0 between `bCalibrateStartDataFlow` 1001fe10 and
+//! `bCalibrateEndDataFlow` 1001d8e0. The table with bytes, sources and evidence is
+//! docs/design/session.md §9.
+//!
+//! Safety: the fixed packets are the stage-4 ones plus FPGA reg 4 = 6 (TLB's calibration
+//! window, `bCalibrateLEDs` → `bDrvPutCcdFpgaSettings` 1002c340) and reg 4 = 0x3E (the stage-3
+//! window, restored at the end). The only packets built at run time are AFE offset writes
+//! (PicM 0x84, regs 5-7), made only by [`offset_request`], which clamps the value to TLB's
+//! range ±255 and checks the encoding with [`is_offset_packet`]. A compile-time check refuses
+//! forbidden command bytes and bootloader addresses in the fixed table. The LEDs are never
+//! switched on. Every loop is bounded: at most [`MAX_PASSES`] offset passes and three
+//! fixed-length reads after them, each bounded as in stage 4. Once the stage-2 init has
+//! completed, the clean-up (cancel the EP6 transfers, acquire off, window back to 0x3E, FIFO
+//! reset) runs whatever happened before it.
+
+use super::capture::{
+    self, ACQUIRE_OFF, ACQUIRE_ON, BodyError, CAPTURE, CHANNELS, DarkError, DataChannel, GAINS,
+    QUEUE_DEPTH, TRANSFER_BYTES, ack, dark_setup, idx, read_flushed, reset_fifos, word,
+};
+use super::init::{self, all_safe, safe, write};
+use super::lamp::{Tick, tick};
+use super::{Channel, Decode, Model, Packet, Request, Step, WRITE, run_with};
+
+/// FPGA reg 4 (first CCD pixel) during the calibration: `bCalibrateLEDs` passes offset 6 to
+/// `bDrvPutCcdFpgaSettings`, whose minimum is 6 ("uiCcdPixelOffset < uiCalibrationOffset",
+/// 1002c3c0; 3 when binned).
+pub const CAL_FIRST_PIXEL: u16 = 6;
+/// FPGA reg 4 of the stage-3 window (`bDrvInitCcd`), written back at the end.
+pub const SCAN_FIRST_PIXEL: u16 = 0x3E;
+/// Pixels per calibration line: `P + O − 6` = 2000 + 0x3E − 6 (`bCalibrateLEDs`, base-16
+/// `CiConfigScan` entry). FPGA reg 5 stays 2062, so the line ends where the scan line ends.
+pub const CAL_PIXELS: usize = 2056;
+/// Bytes per calibration line (16-bit R, G, B per pixel).
+pub const CAL_LINE_BYTES: usize = CAL_PIXELS * CHANNELS * 2;
+/// Pixels whose mean the offset search measures: the first 6 of the calibration line, CCD
+/// pixels 6-11 (`bCalibrateLEDs` local 6, 3 when binned).
+pub const BLACK_PIXELS: usize = 6;
+/// First pixel of the scan window inside the calibration line (`O − 6` = 0x38): the dark table
+/// covers pixels `IMAGE_FIRST..CAL_PIXELS`, i.e. CCD pixels 0x3E..2062.
+pub const IMAGE_FIRST: usize = 0x3E - CAL_FIRST_PIXEL as usize;
+/// Entries per dark table (one per scan pixel).
+pub const IMAGE_PIXELS: usize = CAL_PIXELS - IMAGE_FIRST;
+/// Offset every channel starts with (1001e1e4).
+pub const OFFSET_START: i32 = 10;
+/// Target dark level and its window, `sub_1001ce50(mean, 300, 32, 32)`: 268..=332.
+pub const TARGET: u32 = 300;
+pub const TOLERANCE: u32 = 32;
+/// Passes of the offset search at most (1001e26d).
+pub const MAX_PASSES: usize = 8;
+/// Lines summed per offset pass (1001e2e3).
+pub const OFFSET_LINES: usize = 0x20;
+/// Lines averaged per fixed-pattern pass (1001e56a, 1001e68e).
+pub const FP_LINES: usize = 0x80;
+/// TLB's step factor (double at 10065c80): step = trunc((mean − 300) × 2 × this).
+pub const STEP_FACTOR: f64 = -0.013392857142857142;
+/// Largest offset magnitude `bDrvPutCcdAtoDOffsets` 100299c0 sends (it clamps to ±255).
+pub const OFFSET_LIMIT: i32 = 255;
+/// AFE register of the R offset (G, B follow).
+pub const OFFSET_REG: u8 = 5;
+
+const SRC_WINDOW: &str = "CiScanner::bDrvPutCcdFpgaSettings 1002c340 (height 2056, offset 6), from bCalibrateLEDs 10020dc0";
+const SRC_RESTORE: &str = "stage-3 window (bDrvInitCcd 1002d5c0 → bDrvPutCcdFpgaSettings); TLB rewrites it at the next scan";
+const SRC_OFFSET: &str =
+    "CiScanner::bDrvPutCcdAtoDOffsets 100299c0, from bCalibrateFindDarkOffset 1001e1c0";
+const OFFSET_NAMES: [&str; CHANNELS] = [
+    "PicM AFE reg 5 (offset R)",
+    "PicM AFE reg 6 (offset G)",
+    "PicM AFE reg 7 (offset B)",
+];
+
+const fn window(m: u8) -> [Request; 2] {
+    [
+        ack(
+            "PicM FPGA reg 4 first pixel = 6 (calibration window)",
+            word(m, 0x82, 4, CAL_FIRST_PIXEL),
+            SRC_WINDOW,
+        ),
+        ack(
+            "PicM FPGA reg 4 first pixel = 0x3E (scan window)",
+            word(m, 0x82, 4, SCAN_FIRST_PIXEL),
+            SRC_RESTORE,
+        ),
+    ]
+}
+
+const WINDOW_TABLE: [[Request; 2]; 2] = [window(0x44), window(0x24)];
+/// Per model: FPGA reg 4 = 6 (calibration window), reg 4 = 0x3E (back to the scan window).
+pub static WINDOW: [[Request; 2]; 2] = WINDOW_TABLE;
+const CAL: usize = 0;
+const RESTORE: usize = 1;
+
+// Compile-time guard: no stage-5 fixed packet uses a forbidden command byte or a bootloader
+// address.
+const _: () = assert!(all_safe(&WINDOW_TABLE[0]) && all_safe(&WINDOW_TABLE[1]));
+
+/// Every fixed packet the dark calibration can send (stages 1-4 and [`WINDOW`]). The others
+/// are the reg-6 acknowledge ([`init::ack_request`]) and the offsets ([`offset_request`]).
+pub fn allowed() -> impl Iterator<Item = &'static Request> {
+    capture::allowed().chain(WINDOW.iter().flatten())
+}
+
+/// AFE offset register value for `v`: sign-magnitude, 9 bits, bit 8 = negative, as
+/// `bDrvPutCcdAtoDOffsets` 100299c0 builds it. `None` outside ±[`OFFSET_LIMIT`].
+pub fn encode_offset(v: i32) -> Option<u16> {
+    if !(-OFFSET_LIMIT..=OFFSET_LIMIT).contains(&v) {
+        return None;
+    }
+    let mag = v.unsigned_abs() as u16;
+    Some(if v < 0 { mag | 0x100 } else { mag })
+}
+
+/// The value-range check of the allow-list for run-time packets: a PicM WRITE 0x84 to AFE reg
+/// 5, 6 or 7 whose value is a sign-magnitude offset TLB can produce (0..=0xFF, 0x101..=0x1FF).
+pub fn is_offset_packet(model: Model, p: &Packet) -> bool {
+    let b = p.bytes();
+    let v = b.get(6..8).map(|w| u16::from_le_bytes([w[0], w[1]]));
+    b.len() == 8
+        && b[0] == WRITE
+        && b[1] == 6
+        && b[2] == model.pic_m()
+        && b[3] == 3
+        && b[4] == 0x84
+        && (OFFSET_REG..OFFSET_REG + CHANNELS as u8).contains(&b[5])
+        && matches!(v, Some(v) if v <= 0x1FF && v != 0x100)
+        && safe(p)
+}
+
+/// The AFE offset write for `channel` (0 = R, 1 = G, 2 = B) and search value `v`, clamped to
+/// ±255 as `bDrvPutCcdAtoDOffsets` does. Panics (before anything is sent) if the result were
+/// not an allow-listed offset packet.
+pub fn offset_request(model: Model, channel: usize, v: i32) -> Request {
+    let reg = OFFSET_REG + channel as u8;
+    let value = encode_offset(v.clamp(-OFFSET_LIMIT, OFFSET_LIMIT)).expect("clamped");
+    let packet = word(model.pic_m(), 0x84, reg, value);
+    assert!(is_offset_packet(model, &packet), "offset packet {packet}");
+    Request {
+        name: OFFSET_NAMES[channel],
+        packet,
+        source: SRC_OFFSET,
+        decode: Decode::Ack,
+    }
+}
+
+/// `sub_1001ce50(mean, 300, 32, 32)`: inside 268..=332.
+pub fn accepted(mean: u32) -> bool {
+    (TARGET - TOLERANCE..=TARGET + TOLERANCE).contains(&mean)
+}
+
+/// TLB's offset step for a channel outside the window (1001e334-1001e359): the mean as an
+/// unsigned double, minus 300, doubled, times [`STEP_FACTOR`], truncated (`_ftol2`). A mean
+/// below target raises the offset; |mean − 300| < 37.3 gives 0.
+pub fn step(mean: u32) -> i32 {
+    let d = mean as f64 - TARGET as f64;
+    ((d + d) * STEP_FACTOR) as i32
+}
+
+/// One pass of the offset search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pass {
+    /// 1-based pass number.
+    pub n: usize,
+    /// Search values the pass measured (written values are these clamped to ±255).
+    pub offsets: [i32; CHANNELS],
+    /// Which channels were measured this pass (not yet accepted before it).
+    pub measured: [bool; CHANNELS],
+    /// Mean of the first [`BLACK_PIXELS`] pixels over [`OFFSET_LINES`] lines, truncated.
+    pub means: [u32; CHANNELS],
+    /// Accepted after this pass.
+    pub accepted: [bool; CHANNELS],
+}
+
+/// The offset search as `bCalibrateFindDarkOffset` keeps it: three search values starting at
+/// +10, a done flag per channel, at most [`MAX_PASSES`] passes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Search {
+    pub offsets: [i32; CHANNELS],
+    pub done: [bool; CHANNELS],
+    pub passes: Vec<Pass>,
+}
+
+impl Default for Search {
+    fn default() -> Self {
+        Search {
+            offsets: [OFFSET_START; CHANNELS],
+            done: [false; CHANNELS],
+            passes: Vec::new(),
+        }
+    }
+}
+
+impl Search {
+    /// TLB's loop condition: stop when all three are accepted or after [`MAX_PASSES`].
+    pub fn finished(&self) -> bool {
+        self.converged() || self.passes.len() >= MAX_PASSES
+    }
+    pub fn converged(&self) -> bool {
+        self.done.iter().all(|d| *d)
+    }
+    /// Record the means measured at the current offsets: a channel inside the window is done,
+    /// any other gets its step (even on the last pass, as TLB does; that value is stored but
+    /// never written or measured).
+    pub fn record(&mut self, means: [u32; CHANNELS]) {
+        let mut pass = Pass {
+            n: self.passes.len() + 1,
+            offsets: self.offsets,
+            measured: self.done.map(|d| !d),
+            means,
+            accepted: self.done,
+        };
+        for c in 0..CHANNELS {
+            if self.done[c] {
+                continue;
+            }
+            if accepted(means[c]) {
+                self.done[c] = true;
+            } else {
+                self.offsets[c] += step(means[c]);
+            }
+        }
+        pass.accepted = self.done;
+        self.passes.push(pass);
+    }
+}
+
+/// Per-pixel sums of up to `lines` lines cut from `stream` as `bGetScanLines` 1001d170 does
+/// (skip to a sample with bit 0 set, take `pixels × 3` samples, continue after them; the
+/// marker sample is summed as it is). Returns the lines found and the sums, laid out
+/// `[channel × pixels + pixel]`.
+pub fn accumulate(stream: &[u8], pixels: usize, lines: usize) -> (usize, Vec<u32>) {
+    let samples: Vec<u16> = stream
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    let len = pixels * CHANNELS;
+    let mut sums = vec![0u32; len];
+    let mut found = 0;
+    let mut pos = 0;
+    while found < lines && pixels > 0 {
+        let Some(off) = samples[pos.min(samples.len())..]
+            .iter()
+            .position(|s| s & 1 != 0)
+        else {
+            break;
+        };
+        let start = pos + off;
+        if start + len > samples.len() {
+            break;
+        }
+        for (i, s) in samples[start..start + len].iter().enumerate() {
+            sums[(i % CHANNELS) * pixels + i / CHANNELS] += *s as u32;
+        }
+        found += 1;
+        pos = start + len;
+    }
+    (found, sums)
+}
+
+/// `sub_1001d4c0`: sum of `sums[from..to]` / ((to − from) × divisor), truncated.
+fn mean(sums: &[u32], from: usize, to: usize, divisor: u64) -> u32 {
+    let s: u64 = sums[from..to].iter().map(|v| *v as u64).sum();
+    (s / ((to - from) as u64 * divisor)) as u32
+}
+
+/// Result of a dark calibration whose clean-up and final probe succeeded.
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub model: Model,
+    pub search: Search,
+    /// Offsets last written to the AFE (clamped), R, G, B.
+    pub written: [i32; CHANNELS],
+    /// Per-pixel 128-line averages (truncated) of the scan pixels, R, G, B; empty if the run
+    /// stopped before the first fixed-pattern pass completed.
+    pub dark: [Vec<u16>; CHANNELS],
+    /// Second fixed-pattern pass, as TLB computes it (sum of 128 lines, averaged over pixels,
+    /// truncated): over the [`BLACK_PIXELS`] and over the scan pixels. `None` if not reached.
+    pub black_sum_mean: Option<[u32; CHANNELS]>,
+    pub image_sum_mean: Option<[u32; CHANNELS]>,
+    pub transfers: usize,
+    pub short_transfers: usize,
+    pub timeouts: u32,
+    /// Why the run ended early (data timeouts, a fault tick, too few lines).
+    pub stopped: Option<String>,
+}
+
+impl Outcome {
+    /// Totals over all reads.
+    fn add(&mut self, r: &capture::Read) {
+        self.transfers += r.transfers;
+        self.short_transfers += r.short_transfers;
+        self.timeouts += r.timeouts;
+    }
+}
+
+/// What the run reports besides the packets: one offset pass, or a fixed-pattern pass done.
+#[derive(Debug, Clone)]
+pub enum Progress<'a> {
+    Pass(&'a Pass),
+    FixedPattern { n: usize, lines: usize },
+}
+
+type BodyErr<C, D> = BodyError<<C as Channel>::Error, <D as DataChannel>::Error>;
+
+/// Flush, then read `lines` lines of [`CAL_PIXELS`] and sum them. `None` (with
+/// `out.stopped` set) if the read ended early or too few lines were found.
+#[allow(clippy::too_many_arguments)]
+fn sum_lines<C: Channel, D: DataChannel>(
+    ch: &mut C,
+    data: &mut D,
+    model: Model,
+    lines: usize,
+    n_tick: &mut u64,
+    report: &mut impl FnMut(&Step),
+    on_tick: &mut impl FnMut(&Tick),
+    out: &mut Outcome,
+) -> Result<Option<Vec<u32>>, BodyErr<C, D>> {
+    // bGetScanLines → bCalibrateFlush 1001d0d0: ResetFifos and a discard, on every read.
+    for r in reset_fifos(model) {
+        write(ch, model, r, report).map_err(BodyError::Cmd)?;
+    }
+    let needed = (lines + 1) * CAL_LINE_BYTES;
+    let r = read_flushed(ch, data, model, needed, n_tick, report, on_tick)?;
+    out.add(&r);
+    if let Some(why) = r.stopped {
+        out.stopped = Some(why);
+        return Ok(None);
+    }
+    let (found, sums) = accumulate(&r.raw, CAL_PIXELS, lines);
+    if found < lines {
+        out.stopped = Some(format!(
+            "only {found} of {lines} lines of {CAL_PIXELS} px found (TLB: EC_ScanLineAcquisition)"
+        ));
+        return Ok(None);
+    }
+    Ok(Some(sums))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn body<C: Channel, D: DataChannel>(
+    ch: &mut C,
+    data: &mut D,
+    model: Model,
+    started: &mut bool,
+    report: &mut impl FnMut(&Step),
+    on_tick: &mut impl FnMut(&Tick),
+    progress: &mut impl FnMut(Progress),
+    out: &mut Outcome,
+) -> Result<(), BodyErr<C, D>> {
+    let cap = &CAPTURE[idx(model)];
+    // Stage-3 set-up without the lamp, then bCalibrateStartDataFlow: ResetFifos, the ring
+    // ReadFile, acquire on.
+    let before: Vec<&Request> = dark_setup(model).chain(reset_fifos(model)).collect();
+    for r in before {
+        write(ch, model, r, report).map_err(BodyError::Cmd)?;
+    }
+    data.start(TRANSFER_BYTES, QUEUE_DEPTH)
+        .map_err(BodyError::Data)?;
+    *started = true;
+    // Acquire on; bCalibrateLEDs: window offset 6; bCalibrateFindDarkOffset: gains 13.
+    let setup = std::iter::once(&cap[ACQUIRE_ON])
+        .chain(std::iter::once(&WINDOW[idx(model)][CAL]))
+        .chain(&cap[GAINS]);
+    for r in setup {
+        write(ch, model, r, report).map_err(BodyError::Cmd)?;
+    }
+    let mut n_tick = 0u64;
+    let mut last: [Option<i32>; CHANNELS] = [None; CHANNELS];
+    while !out.search.finished() {
+        // bDrvPutCcdAtoDOffsets writes a channel only when it differs from its shadow.
+        for c in 0..CHANNELS {
+            let v = out.search.offsets[c].clamp(-OFFSET_LIMIT, OFFSET_LIMIT);
+            if last[c] != Some(v) {
+                let r = offset_request(model, c, v);
+                write(ch, model, &r, report).map_err(BodyError::Cmd)?;
+                last[c] = Some(v);
+                out.written[c] = v;
+            }
+        }
+        let n = CAL_PIXELS;
+        let Some(sums) = sum_lines(
+            ch,
+            data,
+            model,
+            OFFSET_LINES,
+            &mut n_tick,
+            report,
+            on_tick,
+            out,
+        )?
+        else {
+            return Ok(());
+        };
+        let means = std::array::from_fn(|c| {
+            mean(
+                &sums[c * n..(c + 1) * n],
+                0,
+                BLACK_PIXELS,
+                OFFSET_LINES as u64,
+            )
+        });
+        out.search.record(means);
+        progress(Progress::Pass(out.search.passes.last().expect("recorded")));
+    }
+    // bCalibrateFixedPatternDark, first pass: 128 lines averaged per pixel; the scan pixels
+    // become the dark tables (low 16 bits of each average).
+    let Some(sums) = sum_lines(ch, data, model, FP_LINES, &mut n_tick, report, on_tick, out)?
+    else {
+        return Ok(());
+    };
+    out.dark = std::array::from_fn(|c| {
+        sums[c * CAL_PIXELS + IMAGE_FIRST..(c + 1) * CAL_PIXELS]
+            .iter()
+            .map(|s| (s / FP_LINES as u32) as u16)
+            .collect()
+    });
+    progress(Progress::FixedPattern {
+        n: 1,
+        lines: FP_LINES,
+    });
+    // Second pass: 128 lines summed; means over the black pixels and over the scan pixels
+    // with divisor 1 (1001e6c9-1001e769).
+    let Some(sums) = sum_lines(ch, data, model, FP_LINES, &mut n_tick, report, on_tick, out)?
+    else {
+        return Ok(());
+    };
+    let ch_sums = |c: usize| &sums[c * CAL_PIXELS..(c + 1) * CAL_PIXELS];
+    out.black_sum_mean = Some(std::array::from_fn(|c| {
+        mean(ch_sums(c), 0, BLACK_PIXELS, 1)
+    }));
+    out.image_sum_mean = Some(std::array::from_fn(|c| {
+        mean(ch_sums(c), IMAGE_FIRST, CAL_PIXELS, 1)
+    }));
+    progress(Progress::FixedPattern {
+        n: 2,
+        lines: FP_LINES,
+    });
+    Ok(())
+}
+
+/// The dark calibration: stage-2 init (with its probe), the stage-3 set-up without the lamp,
+/// TLB's data flow start (ResetFifos, EP6 transfers queued, acquire on), the calibration window
+/// (FPGA reg 4 = 6), AFE gains 13, the offset search (at most [`MAX_PASSES`] passes of
+/// [`OFFSET_LINES`] lines), then two fixed-pattern passes of [`FP_LINES`] lines. Then, always:
+/// EP6 transfers cancelled, acquire off, FPGA reg 4 = 0x3E, ResetFifos; then one poll tick and
+/// the stage-1 probe.
+pub fn run<C: Channel, D: DataChannel>(
+    ch: &mut C,
+    data: &mut D,
+    mut report: impl FnMut(&Step),
+    mut on_tick: impl FnMut(&Tick),
+    mut progress: impl FnMut(Progress),
+) -> Result<Outcome, DarkError<C::Error, D::Error>> {
+    let report = &mut report;
+    let model = init::run(ch, &mut *report).map_err(DarkError::Init)?;
+    let mut out = Outcome {
+        model,
+        search: Search::default(),
+        written: [0; CHANNELS],
+        dark: Default::default(),
+        black_sum_mean: None,
+        image_sum_mean: None,
+        transfers: 0,
+        short_transfers: 0,
+        timeouts: 0,
+        stopped: None,
+    };
+    let mut started = false;
+    let main = body(
+        ch,
+        data,
+        model,
+        &mut started,
+        report,
+        &mut on_tick,
+        &mut progress,
+        &mut out,
+    );
+    // Always: bCalibrateEndDataFlow (cancel the read, acquire off), the scan window back, then
+    // ResetFifos so no partial packet stays in the EP6 FIFO.
+    let mut clean = Vec::new();
+    if started {
+        if let Err(e) = data.stop() {
+            clean.push(format!("EP 0x86 cancel: {e}"));
+        }
+    }
+    let tail = [
+        &CAPTURE[idx(model)][ACQUIRE_OFF],
+        &WINDOW[idx(model)][RESTORE],
+    ]
+    .into_iter()
+    .chain(reset_fifos(model));
+    for r in tail {
+        if let Err(e) = write(ch, model, r, report) {
+            clean.push(e.to_string());
+            break;
+        }
+    }
+    if !clean.is_empty() {
+        let main = match &main {
+            Ok(()) => String::new(),
+            Err(BodyError::Cmd(e)) => format!(" (after: {e})"),
+            Err(BodyError::Data(e)) => format!(" (after: EP 0x86: {e})"),
+        };
+        return Err(DarkError::Cleanup {
+            main,
+            err: clean.join("; "),
+        });
+    }
+    match main {
+        Err(BodyError::Cmd(e)) => return Err(DarkError::Command(e)),
+        Err(BodyError::Data(e)) => return Err(DarkError::Data(e)),
+        Ok(()) => {}
+    }
+    let t = tick(ch, model, 0, report).map_err(DarkError::Probe)?;
+    on_tick(&t);
+    run_with(ch, report).map_err(DarkError::Probe)?;
+    Ok(out)
+}
+
+/// One line of the planned sequence (for the dry run).
+#[derive(Debug, Clone, Copy)]
+pub enum Planned {
+    /// The stage-2 init ([`init::plan`]) for this model.
+    Init(Model),
+    /// A fixed write, followed for a PIC by STATUS polls.
+    Write(&'static Request),
+    /// Queue [`QUEUE_DEPTH`] bulk IN transfers of [`TRANSFER_BYTES`].
+    StartData,
+    /// The offset search loop (at most [`MAX_PASSES`] passes).
+    Search,
+    /// Fixed-pattern pass 1 or 2: ResetFifos, discard, [`FP_LINES`] lines.
+    FixedPattern(usize),
+    /// Cancel the queued EP6 transfers and wait for them.
+    StopData,
+    /// One poll tick.
+    Tick,
+    /// The stage-1 probe.
+    Probe(Model),
+}
+
+/// The sequence for one model, as the dry run prints it.
+pub fn plan(model: Model) -> Vec<Planned> {
+    let cap = &CAPTURE[idx(model)];
+    let win = &WINDOW[idx(model)];
+    let mut v = vec![Planned::Init(model)];
+    v.extend(dark_setup(model).map(Planned::Write));
+    v.extend(reset_fifos(model).iter().map(Planned::Write));
+    v.push(Planned::StartData);
+    v.push(Planned::Write(&cap[ACQUIRE_ON]));
+    v.push(Planned::Write(&win[CAL]));
+    v.extend(cap[GAINS].iter().map(Planned::Write));
+    v.push(Planned::Search);
+    v.push(Planned::FixedPattern(1));
+    v.push(Planned::FixedPattern(2));
+    v.push(Planned::StopData);
+    v.push(Planned::Write(&cap[ACQUIRE_OFF]));
+    v.push(Planned::Write(&win[RESTORE]));
+    v.extend(reset_fifos(model).iter().map(Planned::Write));
+    v.push(Planned::Tick);
+    v.push(Planned::Probe(model));
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::init::{BOOTLOADER_ADDRS, FORBIDDEN_CMDS, ack_request};
+    use crate::session::lamp::SETUP;
+    use crate::session::{FX2, hex};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("model")]
+    struct ModelErr;
+
+    /// AFE offsets as last written (sign-magnitude decoded), shared with the data side.
+    type Afe = Rc<RefCell<[i32; CHANNELS]>>;
+
+    /// An F-135 Plus command side: every write OK, a warm idle lamp; records AFE offset writes.
+    struct Scanner {
+        afe: Afe,
+        next: Vec<u8>,
+        sent: Vec<Vec<u8>>,
+    }
+
+    impl Channel for Scanner {
+        type Error = ModelErr;
+        fn send(&mut self, p: &Packet) -> Result<(), ModelErr> {
+            let b = p.bytes().to_vec();
+            let a = b[2];
+            if b[0] == 2 && a == 0x44 && b[4] == 0x84 && (5..=7).contains(&b[5]) {
+                let v = u16::from_le_bytes([b[6], b[7]]);
+                let m = (v & 0xFF) as i32;
+                self.afe.borrow_mut()[(b[5] - 5) as usize] = if v & 0x100 != 0 { -m } else { m };
+            }
+            self.next = match b[0] {
+                2 | 4 => vec![7, 2, a, 0],
+                3 => vec![3, 2, a, 0],
+                1 => {
+                    let n = b[3] as usize;
+                    let mut d = vec![0u8; n];
+                    match (a, b[4]) {
+                        (0x40, 0x07) => d.copy_from_slice(b"\x0F\x0A\x05\x00\x0012345\x00\x00"),
+                        (0x44, 0x07) => d.copy_from_slice(b"\x10\x06\x05\x00\x0012345\x00\x00"),
+                        (FX2, 0x03) => d.copy_from_slice(&[0x0F, 0x03]),
+                        (0x40, 0x83) => d[0] = 0x12,
+                        (0x40, 0x84) => d.copy_from_slice(&[0x80, 0x02]),
+                        (0x40, 0x88) => d.copy_from_slice(&[0x82, 0x02, 0x09, 0x02]),
+                        _ => {}
+                    }
+                    let mut v = vec![1, n as u8 + 2, a, 0x08];
+                    v.extend(d);
+                    v
+                }
+                _ => unreachable!(),
+            };
+            self.sent.push(b);
+            Ok(())
+        }
+        fn receive(&mut self) -> Result<Vec<u8>, ModelErr> {
+            Ok(std::mem::take(&mut self.next))
+        }
+        fn delay(&mut self, _ms: u64) {}
+    }
+
+    /// Simulated AFE output: level = base + 40 × offset, clipped at 0 (as on hardware with
+    /// +10), plus a per-pixel pattern of 0/2/4/6 on the scan pixels; LSB clear except the
+    /// line marker on R0. Lines are generated endlessly from the offsets current at the time.
+    struct Data {
+        afe: Afe,
+        base: [i32; CHANNELS],
+        sample: usize,
+    }
+
+    impl Data {
+        fn level(&self, c: usize, p: usize) -> u16 {
+            let o = self.afe.borrow()[c];
+            let pattern = if p >= IMAGE_FIRST {
+                2 * (p % 4) as i32
+            } else {
+                0
+            };
+            ((self.base[c] + 40 * o).max(0) + pattern).min(0xFFFE) as u16 & !1
+        }
+    }
+
+    impl DataChannel for Data {
+        type Error = ModelErr;
+        fn start(&mut self, _len: usize, _depth: usize) -> Result<(), ModelErr> {
+            Ok(())
+        }
+        fn next(&mut self, _t: Duration) -> Result<Option<Vec<u8>>, ModelErr> {
+            let per_line = CAL_PIXELS * CHANNELS;
+            let mut v = Vec::with_capacity(TRANSFER_BYTES);
+            for _ in 0..TRANSFER_BYTES / 2 {
+                let i = self.sample % per_line;
+                let s = self.level(i % CHANNELS, i / CHANNELS) | (i == 0) as u16;
+                v.extend(s.to_le_bytes());
+                self.sample += 1;
+            }
+            Ok(Some(v))
+        }
+        fn stop(&mut self) -> Result<(), ModelErr> {
+            Ok(())
+        }
+    }
+
+    /// A WRITE packet with the given bytes (`02 len addr n cmd data…`).
+    fn packet(b: &[u8]) -> Packet {
+        Packet::write(b[2], b[4], &b[5..])
+    }
+
+    fn allow_listed(p: &[u8]) -> bool {
+        let ack = |a, m| ack_request(Model::Plus, a, m, m).map(|r| r.packet);
+        allowed().any(|r| r.packet.bytes() == p)
+            || [ack(0x40, 0x22)].iter().flatten().any(|k| k.bytes() == p)
+            || p == [3, 1, 0x40]
+            || p == [3, 1, 0x44]
+    }
+
+    /// The search against a simulated AFE that reads 0 at TLB's start value (as the hardware
+    /// did): R climbs by +8 per pass from the floor, B starts too high and steps down; all
+    /// three converge, the dark tables carry the per-pixel pattern, every packet is
+    /// allow-listed, the LEDs stay off and the clean-up restores the window.
+    #[test]
+    fn search_converges() {
+        let afe: Afe = Rc::default();
+        let mut s = Scanner {
+            afe: afe.clone(),
+            next: vec![],
+            sent: vec![],
+        };
+        let mut d = Data {
+            afe: afe.clone(),
+            base: [-700, -100, 600],
+            sample: 0,
+        };
+        let mut passes = 0;
+        let out = run(
+            &mut s,
+            &mut d,
+            |_| {},
+            |_| {},
+            |p| passes += matches!(p, Progress::Pass(_)) as usize,
+        )
+        .unwrap();
+        assert_eq!(out.stopped, None);
+        assert!(out.search.converged());
+        assert_eq!(passes, out.search.passes.len());
+        // R: +10 reads 0 (floor) → step +8; 18 reads 20 → step +7; 25 reads 300.
+        let r: Vec<_> = out.search.passes.iter().map(|p| p.offsets[0]).collect();
+        assert_eq!(r, [10, 18, 25]);
+        assert_eq!(out.search.passes[0].means[0], 0);
+        assert_eq!(out.search.passes[1].means[0], 20);
+        // G is accepted at once and not measured again; B: 1000 → step −18 → −8 reads 280.
+        assert_eq!(out.search.passes[1].measured, [true, false, true]);
+        assert_eq!(out.written, [25, 10, -8]);
+        assert!(
+            out.search
+                .offsets
+                .iter()
+                .zip(&out.written)
+                .all(|(a, b)| a == b)
+        );
+        for (c, &o) in out.written.iter().enumerate() {
+            assert!(accepted((d.base[c] + 40 * o).max(0) as u32), "channel {c}");
+        }
+        for c in 0..CHANNELS {
+            let t = &out.dark[c];
+            assert_eq!(t.len(), IMAGE_PIXELS);
+            let base = (d.base[c] + 40 * out.written[c]) as u16 & !1;
+            assert_eq!(t[0], base + 2 * (IMAGE_FIRST % 4) as u16);
+            assert_eq!(t[1] - t[0], 2);
+        }
+        assert!(out.black_sum_mean.unwrap()[1] / FP_LINES as u32 >= 268);
+        for p in &s.sent {
+            let offset = p[0] == WRITE && is_offset_packet(Model::Plus, &packet(p));
+            assert!(allow_listed(p) || offset, "not allow-listed: {p:02X?}");
+            assert_ne!(p.as_slice(), [2, 4, 0x40, 1, 0x80, 1], "LED enable set");
+        }
+        let hexes: Vec<String> = s.sent.iter().map(|p| hex(p)).collect();
+        let win = hexes
+            .iter()
+            .position(|h| h == "02 06 44 03 82 04 06 00")
+            .unwrap();
+        let restore = hexes
+            .iter()
+            .rposition(|h| h == "02 06 44 03 82 04 3E 00")
+            .unwrap();
+        let off = hexes
+            .iter()
+            .rposition(|h| h == "02 06 44 03 82 00 60 00")
+            .unwrap();
+        assert!(win < off && off < restore);
+    }
+
+    /// The allow-list: offsets only inside ±255 with TLB's encoding, the fixed tables free of
+    /// forbidden command bytes and bootloader addresses; TLB's step and window arithmetic.
+    #[test]
+    fn allow_list_and_encoding() {
+        for r in allowed() {
+            let p = r.packet.bytes();
+            assert!(!BOOTLOADER_ADDRS.contains(&p[2]), "{p:02X?}");
+            if matches!(p[0], 2 | 4) {
+                assert!(!FORBIDDEN_CMDS.contains(&p[4]), "{p:02X?}");
+            }
+        }
+        for m in Model::ALL {
+            assert!(
+                SETUP[idx(m)]
+                    .iter()
+                    .any(|r| r.packet == WINDOW[idx(m)][RESTORE].packet)
+            );
+            for c in 0..CHANNELS {
+                for v in [-1000, -255, -1, 0, 1, 10, 255, 1000] {
+                    assert!(is_offset_packet(m, &offset_request(m, c, v).packet));
+                }
+            }
+        }
+        assert_eq!(encode_offset(-10), Some(0x10A));
+        assert_eq!(encode_offset(256), None);
+        assert_eq!(
+            offset_request(Model::Plus, 2, -300).packet.bytes(),
+            [2, 6, 0x44, 3, 0x84, 7, 0xFF, 1]
+        );
+        let bad = |b: &[u8]| !is_offset_packet(Model::Plus, &packet(b));
+        assert!(bad(&[2, 6, 0x44, 3, 0x84, 7, 0x00, 1]), "-0");
+        assert!(bad(&[2, 6, 0x44, 3, 0x84, 7, 0x00, 2]), "bit 9");
+        assert!(bad(&[2, 6, 0x44, 3, 0x84, 4, 0x0A, 0]), "gain reg");
+        assert!(bad(&[2, 6, 0x44, 3, 0x82, 5, 0x0A, 0]), "FPGA");
+        assert!(bad(&[2, 6, 0x40, 3, 0x84, 5, 0x0A, 0]), "PicL");
+        assert!(bad(&[2, 6, 0x44, 3, 0x92, 5, 0x0A, 0]), "forbidden");
+        assert_eq!(
+            (step(0), step(262), step(263), step(337), step(338)),
+            (8, 1, 0, 0, -1)
+        );
+        assert!(accepted(268) && accepted(332) && !accepted(267) && !accepted(333));
+        assert_eq!(
+            (CAL_LINE_BYTES, IMAGE_FIRST, IMAGE_PIXELS),
+            (12336, 56, 2000)
+        );
+    }
+}

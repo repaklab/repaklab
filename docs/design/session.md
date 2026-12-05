@@ -1,4 +1,4 @@
-# Command session: stage 1 read-only probe, stage 2 minimal init (§6), stage 3 lamp and poll loop (§7), stage 4 dark read (§8)
+# Command session: stage 1 read-only probe, stage 2 minimal init (§6), stage 3 lamp and poll loop (§7), stage 4 dark read (§8), stage 5 dark calibration (§9)
 
 Scope: the first traffic our driver sends to a scanner whose FX2 runs Pakon7 (`0F05:F135`):
 how one command ("PPB") transaction travels from TLB.dll through `F135usb2.sys` to the FX2
@@ -533,7 +533,10 @@ stage-2 init has completed; if it fails, the tool says to power-cycle.
 - Then `bCalibrateLEDs` switches the LEDs on with the light config and continues with the bright/LED-current part.
 
 Our tool only reads and reports; it does not search the offset. The expected dark level with TLB's starting values is
-near 300 counts only after the search; the first pass can be anywhere [I].
+near 300 counts only after the search; the first pass can be anywhere [I]. **[Corrected, §9]**: the window TLB
+calibrates with starts at CCD pixel 6 (FPGA reg 4 = 6) and ends at 2062 as ours, so its line is 2056 pixels, not the
+stage-4 2000; the 6 measured pixels are CCD pixels 6-11 and are not in the stage-4 line. The step and the failure
+behaviour are in §9.2.
 
 ### 8.7 Deliberately different from TLB, and what is left out
 
@@ -565,3 +568,169 @@ near 300 counts only after the search; the first pass can be anywhere [I].
 `capture::allowed()` = the stage-3 list + `CAPTURE` (acquire on, AFE 2-7, acquire off) per model; the reg-6 acknowledge
 is still only built by `init::ack_request`. A `const` assertion covers the new tables (forbidden command bytes,
 bootloader addresses). EP 0x86 is only ever read.
+
+---
+
+## 9. Stage 5: dark calibration
+
+Implementation: `crates/pakon-fx35/src/session/darkcal.rs`, command `pakon-fx35 dark-cal [--out <dir>] [--dry-run]`.
+It runs the stage-2 init, the stage-4 dark set-up and data flow start, then TLB's dark-offset search and its
+fixed-pattern dark passes, cleans up, polls once and runs the stage-1 probe. LEDs never enabled, nothing moves. The
+read loop is stage 4's (`capture::read_flushed`, §8.3). Not yet run on hardware.
+
+Sources: `CiScanner::bCalibrateLEDs` 10020dc0 (window, order), `bCalibrateFindDarkOffset` 1001e1c0,
+`bCalibrateFixedPatternDark` 1001e4a0, `bCalibrateAcquireAndAverageLines` 1001d590, `bGetScanLines` 1001d170, the mean
+helper `sub_1001d4c0`, the window test `sub_1001ce50`, `bDrvPutCcdAtoDOffsets` 100299c0, `bDrvPutCcdFpgaSettings`
+1002c340. Ghidra lost the floating-point step of 1001e1c0 (it shows a bare `_ftol2` call); the step below is from the
+disassembly (1001e334-1001e359) and the doubles at 10065c88/10065c80 [C].
+
+### 9.1 The AFE (PicM 0x84) [C for the encoding, I for the part]
+
+- **PIC side** (NM0506 function_013 at 0xD7C, reached from the 0x84 handler): `reg &= 7`, `value_hi &= 1`, then a
+  16-bit frame `0 | reg(3) | 000 | value(9)` is shifted out MSB first on RB4 with RB2 as clock and RC0 as load. So only
+  the low 9 bits of the value reach the chip; registers 0-7. This is exactly the AD9826 serial word (R/W̄, A2-A0, three
+  don't-care bits, D8-D0), which with the register use below makes the AD9826 identification firm [I, no part marking
+  seen].
+- **Registers**: 0 configuration (`bDrvInitCcd` 0x78), 1 MUX (0x80), 2/3/4 R/G/B PGA gain (6 bit; `bDrvPutCcdAtoDGains`
+  100298b0 clamps to 0x3F), 5/6/7 R/G/B offset.
+- **Offset encoding** (`bDrvPutCcdAtoDOffsets` 100299c0): the int is clamped to −255..+255, then sign-magnitude: low 8
+  bits = |v|, bit 8 = 1 for v < 0. Legal register values are therefore 0x000-0x0FF and 0x101-0x1FF (TLB never sends
+  0x100, "−0"). Each register is written only when the value differs from its shadow (`+0x34C/+0x350/+0x354`).
+- **Direction**: TLB raises the offset value when the dark mean is below 300 (§9.2), so a larger signed offset gives a
+  larger output code [C for TLB's assumption]. This agrees with the AD9826 data sheet, where the offset DAC
+  (±300 mV, added before the PGA) is positive for D8 = 0 [I, from the data sheet, not checked against hardware].
+- **Gain**: `sub_100201d0(g)` = ceil((1 − 1/g) × 75.6) is the inverse of the AD9826 PGA law
+  gain = 6 / (1 + 5 × (63 − code)/63) (75.6 = 63 × 6/5), so code 13 = gain 1.21 for TLB's 1.2 [C for the formula; the
+  match to the data sheet is I].
+- **Config 0x78** decodes, with the AD9826 data sheet layout, to: 2 V input range, internal reference, 3-channel mode,
+  CDS on, 4 V clamp bias, not powered down [I].
+
+### 9.2 `bCalibrateFindDarkOffset` 1001e1c0, exactly
+
+Arguments from `bCalibrateLEDs`: measured pixels n = 6 (3 when binned), line length = the calibration line (§9.4),
+buffer of 3 × line u32 sums.
+
+1. Gains R/G/B = `sub_100201d0(1.2)` = 13 (AFE 2-4, shadowed).
+2. Search values R = G = B = **+10** (1001e1e4); done flags clear; pass counter **8** (1001e26d).
+3. Each pass: if the client aborted, return success without storing; if all three are done, leave the loop. Write
+   the offsets (only changed registers), then `bCalibrateAcquireAndAverageLines(channels 3, first pixel 0, line
+   pixels, **0x20 lines**, no division)` = `bGetScanLines` (flush, then sum each pixel over 32 lines into u32).
+4. For each channel not yet done: mean = `sub_1001d4c0(sums, 0, 6, 0x20)` = trunc(Σ sums[0..6] / (6 × 32)), i.e. the
+   mean of **pixels 0-5 of the calibration line** over 32 lines (the start-of-line marker bit in R0 is summed too).
+   Accept when `sub_1001ce50(mean, 300, 32, 32)`: **268 ≤ mean ≤ 332**. Otherwise
+   `offset += _ftol2((mean − 300.0) × 2 × −0.013392857142857142)`, i.e. step = trunc(−(mean − 300) × 3/112): about
+   one offset unit per 37.3 counts, upward when too dark. Mean 0 gives +8; |mean − 300| ≤ 37 gives **0** (so a
+   channel at 263-267 or 333-337 never moves and is not accepted: TLB just spends the remaining passes).
+5. After at most **8 passes** the three search values go to the light config (+0x4C/+0x50/+0x54 = `Offset_R/G/B`).
+   **There is no failure path**: when a channel never converged, the value stored is the last measured one plus its
+   last step, which was never written or measured; the function still returns success. Only a transfer error
+   (EC_PreviousError) fails it.
+
+### 9.3 `bCalibrateFixedPatternDark` 1001e4a0
+
+Called right after (gains 13 again, no packet because of the shadow; IR mode only with the IR option). With
+`UseFixedPatternCorrection` off (g_pConfig +0x15DC; the `CiConfigTest` default at +0x3C is 1 [C], that the two are the
+same field is [I]) it only zeroes the tables. Otherwise:
+
+1. `bCalibrateAcquireAndAverageLines(channels, 0, line pixels, **0x80 lines**, divide)`: per pixel, sum of 128 lines /
+   128 (integer division).
+2. The **dark tables** (`CiConfigFixedPatternCorrection` +0x20/+0x24/+0x28 = R/G/B, IR +0x2C) get the low 16 bits of
+   the averages of line pixels **56..2056** (`O − 6` .. line end, 2000 entries) = CCD pixels 0x3E..2061, exactly the
+   scan window. They are subtracted per pixel in the scan-line path (scanner-control.md §9.4).
+3. Unless aborted, a second 0x80-line read without division; then `sub_1001d4c0(.., divisor 1)` gives, per channel,
+   the mean over pixels 0-5 and over pixels 56..2056 of the **128-line sums** (128 × the per-line mean) into
+   `bCalibrateLEDs` locals. Their later use was not traced [open].
+4. `bCalibrateLEDs` then switches the LEDs on for the bright part (not done here).
+
+### 9.4 Calibration window: switched to TLB's
+
+`bCalibrateLEDs` calls `bDrvPutCcdFpgaSettings(height = H + O − 6, offset = 6, integration = light +0x28, IR 0,
+binned +0x8C, four-line +0x90)` with the per-resolution `CiConfigScan` values. For the base-16 entry
+(`CiConfigScan::sub_10011a60`, resolution argument 2: H (+0x64) = P (+0x68) = 2000, O (+0x20) = 0x3E, colour/BnW light configs at +0xB8/+0x258/+0x3F8
+whose +0x28 integration is 0xFFD, +0x8C/+0x90 not set) [C]:
+
+| Register | Stage 3 (`bDrvInitCcd`) | Calibration | Sent? |
+|---|---|---|---|
+| reg 4 first pixel | 0x3E | **6** | yes (shadow differs) |
+| reg 5 last pixel | 2062 | 6 + 2056 = 2062 | no (offset + height unchanged) |
+| reg 6 integration | 0xFFD | 0xFFD | no (shadow equal) |
+| reg 0 bit 2 (binned), IR bit, PicL 0x89 | 0 | 0 | no |
+
+So the only window packet is **`02 06 44 03 82 04 06 00`**; lines become **2056 px = 12336 bytes**. The offset
+search measures CCD pixels 6-11, the first pixels the FPGA allows (6 is `bDrvPutCcdFpgaSettings`' minimum,
+"uiCcdPixelOffset < uiCalibrationOffset"), 50 pixels before the image window, which TLB treats as the optical-black
+reference [I that they are masked; C that TLB measures them]. With our stage-4 window these pixels are not in the line
+at all, and the dark table would start at line pixel 0 instead of 56; using TLB's window makes both measurements the
+same as TLB's. At the end we write reg 4 = 0x3E back (the stage-3 packet); TLB leaves 6 there until its next scan
+set-up rewrites it.
+
+### 9.5 Sequence (F-135 Plus addresses; the F-135 uses 0x20/0x24)
+
+| # | Bytes / action | TLB source |
+|---|---|---|
+| 1 | stage-2 init (§6) | — |
+| 2-18 | §8.2 steps 2-19: dark set-up (no LED enable), ResetFifos, EP 0x86 4 × 0x5000 queued | `bInit2`/`bDrvInitCcd`, `bCalibrateStartDataFlow` 1001fe10 |
+| 19 | `02 06 44 03 82 00 61 00` acquire on | `bDrvCcdAcquireControl(1)` |
+| 20 | `02 06 44 03 82 04 06 00` FPGA reg 4 = 6 | `bCalibrateLEDs` → `bDrvPutCcdFpgaSettings` |
+| 21-23 | `02 06 44 03 84 0r 0D 00`, r = 2, 3, 4 | `bCalibrateFindDarkOffset` → gains |
+| 24 | ≤ 8 passes: offset writes `02 06 44 03 84 0r lo hi` (r = 5-7, changed channels only, first pass `0A 00` ×3), ResetFifos, drop 6 transfers, 33 lines (407 088 bytes, ≤ 26 transfers), means of px 0-5, accept/step | 1001e1c0 |
+| 25 | ResetFifos, drop 6, 129 lines (1 591 344 bytes, ≤ 84 transfers): dark tables | 1001e4a0, first read |
+| 26 | ResetFifos, drop 6, 129 lines: black/scan sums | 1001e4a0, second read |
+| 27 | EP 0x86 cancel, wait | `bCalibrateEndDataFlow` |
+| 28 | `02 06 44 03 82 00 60 00` acquire off | same |
+| 29 | `02 06 44 03 82 04 3E 00` window back | ours (stage-3 packet) |
+| 30-31 | ResetFifos | as §8.2 |
+| 32-33 | one poll tick, stage-1 probe | — |
+
+Data per run: at most 8 × 26 + 2 × 84 = 376 transfers (7.7 MB). Steps 27-31 run on every path once step 1 completed
+(error, data timeout, a fault tick, too few lines). Poll ticks during the reads as stage 4 (faults stop, warnings
+shown).
+
+### 9.6 Output (`--out <dir>`)
+
+Created before any USB access with create-new (an existing file stops the command): `offsets.txt` (TLB's stored
+values R G B, signed), `dark_r.u16` / `dark_g.u16` / `dark_b.u16` (2000 LE u16 each, scan pixels 0x3E..2061, empty if
+the run stopped before), `summary.txt` (per-pass offsets/means, converged or not, table min/mean/max, second-pass sums,
+stop reason). The command fails (after writing) if it stopped early or did not converge.
+
+### 9.7 Deliberately different from TLB, and left out
+
+- Window reg 4 is restored to 0x3E at the end (TLB: at the next scan).
+- The three means are computed every pass (TLB computes only those not yet done); only TLB's decisions use them.
+- No LED part of `bCalibrateLEDs` (lamp on, `bCalibrateFindLedCurrent`, duty cycle), no IR fixed pattern, no
+  `Corrections_*.txt` log (only with logging level > 1), no binned/four-line variants. Results are not stored in the
+  scanner (TLB keeps them in memory/registry only, too).
+- Same data-path differences as §8.7 (4 transfers in flight, 6 dropped per flush, no PicL 0x91/0x92).
+
+### 9.8 What to expect on hardware [I]
+
+Pass 1 reads 0 on all channels (as §8.9 at +10), so the offsets step +8 per pass until the dark level leaves the floor;
+by TLB's own scale (37.3 counts per unit) the 300 target is about 8 units above the floor, so convergence in 3-5 passes
+is likely if the floor lies between +10 and +66 (the most 8 passes can reach). If the means stay 0 after 8 passes the
+search reports "NOT converged" with offsets near +66: then the AFE direction or the zero data need another look
+(read the AFE back with PicM 0x85, a pure read) before anything else. The dark tables should be flat around 300 with
+small per-pixel structure.
+
+### 9.9 Allow-list
+
+`darkcal::allowed()` = stage 4's list + `WINDOW` (reg 4 = 6, reg 4 = 0x3E; the latter is the stage-3 packet). The
+only run-time packets are the offsets from `offset_request`, which clamps to ±255 and checks the result with
+`is_offset_packet` (PicM address, 0x84, reg 5-7, value ≤ 0x1FF and ≠ 0x100, and the forbidden-byte/bootloader check);
+the reg-6 acknowledge stays with `init::ack_request`. A `const` assertion covers `WINDOW`.
+
+### 9.10 Hardware result (2026-12-05, F-135 Plus, LEDs off, no motion)
+
+350 transfers on EP 0x86, none short, no timeouts; every write acked; clean-up and final probe clean.
+
+| Pass | Offsets R/G/B | Means (first 6 px, 32 lines) R/G/B |
+|---|---|---|
+| 1-4 | +10 / +18 / +26 / +34 (all channels) | 0 / 0 / 0 |
+| 5 | +42 / +42 / +42 | 71 / 199 / 116 |
+| 6 | +48 / +44 / +46 | 354 / 290 ok / 294 ok |
+| 7 | +47 / +44 / +46 | 286 ok / 292 / 294 |
+
+- **Converged after 7 passes**, offsets R/G/B = **+47 / +44 / +46**. Positive offsets raise the output [C now: the
+  §9.1 polarity is confirmed on hardware]. About 25-30 counts per offset step near the threshold.
+- Fixed-pattern dark (128 lines, scan pixels 56..2055): R mean 271.4 (263-299), G 284.0 (277-311), B 286.4 (280-325).
+  The scan pixels read slightly below CCD pixels 6-11 (second pass: black 286/291/293, scan 271/284/287 per line).
+- Output: `work/captures/darkcal1/` (offsets, per-channel u16 dark tables, summary), log `work/captures/darkcal1.log`.

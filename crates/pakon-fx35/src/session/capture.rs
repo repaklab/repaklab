@@ -70,11 +70,12 @@ pub const CONTROL_IDLE: u16 = 0x0060;
 /// FPGA reg 0 with the acquire bit (bit 0) set: `bDrvCcdAcquireControl(1)` 10029810.
 pub const CONTROL_ACQUIRE: u16 = CONTROL_IDLE | 0x0001;
 
-const fn word(m: u8, cmd: u8, reg: u8, v: u16) -> Packet {
+/// PicM WRITE `{reg, u16 LE}` (FPGA 0x82, AFE 0x84).
+pub(super) const fn word(m: u8, cmd: u8, reg: u8, v: u16) -> Packet {
     Packet::write(m, cmd, &[reg, v as u8, (v >> 8) as u8])
 }
 
-const fn ack(name: &'static str, packet: Packet, source: &'static str) -> Request {
+pub(super) const fn ack(name: &'static str, packet: Packet, source: &'static str) -> Request {
     Request {
         name,
         packet,
@@ -90,9 +91,11 @@ const SRC_OFFSET: &str = "CiScanner::bDrvPutCcdAtoDOffsets 100299c0, from bCalib
 /// Number of stage-4 requests per model.
 pub const CAPTURE_LEN: usize = 8;
 /// Indices into [`CAPTURE`].
-const ACQUIRE_ON: usize = 0;
+pub(super) const ACQUIRE_ON: usize = 0;
 const AFE: std::ops::Range<usize> = 1..7;
-const ACQUIRE_OFF: usize = 7;
+/// The three gain writes (AFE regs 2-4 = 13) within [`CAPTURE`].
+pub(super) const GAINS: std::ops::Range<usize> = 1..4;
+pub(super) const ACQUIRE_OFF: usize = 7;
 
 const fn capture(m: u8) -> [Request; CAPTURE_LEN] {
     [
@@ -148,7 +151,7 @@ pub static CAPTURE: [[Request; CAPTURE_LEN]; 2] = CAPTURE_TABLE;
 // Compile-time guard: no stage-4 packet uses a forbidden command byte or a bootloader address.
 const _: () = assert!(all_safe(&CAPTURE_TABLE[0]) && all_safe(&CAPTURE_TABLE[1]));
 
-fn idx(model: Model) -> usize {
+pub(super) fn idx(model: Model) -> usize {
     match model {
         Model::Plus => 0,
         Model::F135 => 1,
@@ -303,7 +306,7 @@ pub enum DarkError<E: std::error::Error + 'static, D: std::error::Error + 'stati
     Probe(ProbeError<E>),
 }
 
-enum BodyError<E: std::error::Error + 'static, D> {
+pub(super) enum BodyError<E: std::error::Error + 'static, D> {
     Cmd(ProbeError<E>),
     Data(D),
 }
@@ -319,7 +322,7 @@ impl<E: std::error::Error + 'static, D: std::fmt::Display> std::fmt::Display for
 
 /// A tick that must end the read: PicL fault flag 0x01, or any condition in TLB's fault mask.
 /// Warnings are only reported (the LEDs are off).
-fn fault(model: Model, t: &Tick) -> Option<String> {
+pub(super) fn fault(model: Model, t: &Tick) -> Option<String> {
     if t.interrupts
         .iter()
         .any(|&(a, f)| a == model.pic_l() && f & PICL_FLAG_FAULT != 0)
@@ -360,9 +363,54 @@ fn body<C: Channel, D: DataChannel>(
     for r in after {
         write(ch, model, r, report).map_err(BodyError::Cmd)?;
     }
-    let needed = (lines + 1) * LINE_BYTES;
     let mut n_tick = 0u64;
-    while out.transfers < max_transfers(lines) && out.raw.len() < needed {
+    let r = read_flushed(
+        ch,
+        data,
+        model,
+        (lines + 1) * LINE_BYTES,
+        &mut n_tick,
+        report,
+        on_tick,
+    )?;
+    out.transfers = r.transfers;
+    out.short_transfers = r.short_transfers;
+    out.timeouts = r.timeouts;
+    out.discarded_bytes = r.discarded_bytes;
+    out.raw = r.raw;
+    out.stopped = r.stopped;
+    Ok(())
+}
+
+/// One read after a FIFO flush: its counters and the kept stream.
+#[derive(Debug, Default)]
+pub(super) struct Read {
+    pub transfers: usize,
+    pub short_transfers: usize,
+    pub timeouts: u32,
+    pub discarded_bytes: usize,
+    pub raw: Vec<u8>,
+    /// Why the read ended before `needed` bytes (data timeouts, a fault tick).
+    pub stopped: Option<String>,
+}
+
+/// The read loop after a flush (transfers already queued): drop the first [`DISCARD`]
+/// transfers, then keep data until `needed` bytes have arrived, at most [`DISCARD`] +
+/// ⌈needed / [`TRANSFER_BYTES`]⌉ transfers and [`MAX_TIMEOUTS`] timeouts. A poll tick every
+/// [`POLL_EVERY`] transfers and after each timeout (numbered on from `n_tick`); a fault tick
+/// ends the read.
+pub(super) fn read_flushed<C: Channel, D: DataChannel>(
+    ch: &mut C,
+    data: &mut D,
+    model: Model,
+    needed: usize,
+    n_tick: &mut u64,
+    report: &mut impl FnMut(&Step),
+    on_tick: &mut impl FnMut(&Tick),
+) -> Result<Read, BodyError<C::Error, D::Error>> {
+    let max = DISCARD + needed.div_ceil(TRANSFER_BYTES);
+    let mut out = Read::default();
+    while out.transfers < max && out.raw.len() < needed {
         let poll = match data.next(DATA_TIMEOUT).map_err(BodyError::Data)? {
             Some(buf) => {
                 out.transfers += 1;
@@ -385,22 +433,22 @@ fn body<C: Channel, D: DataChannel>(
                         DATA_TIMEOUT.as_millis(),
                         out.discarded_bytes + out.raw.len()
                     ));
-                    return Ok(());
+                    return Ok(out);
                 }
                 true
             }
         };
         if poll {
-            n_tick += 1;
-            let t = tick(ch, model, n_tick, report).map_err(BodyError::Cmd)?;
+            *n_tick += 1;
+            let t = tick(ch, model, *n_tick, report).map_err(BodyError::Cmd)?;
             on_tick(&t);
             if let Some(why) = fault(model, &t) {
                 out.stopped = Some(why);
-                return Ok(());
+                return Ok(out);
             }
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 /// The dark read: stage-2 init (with its probe), the stage-3 set-up without the lamp, then

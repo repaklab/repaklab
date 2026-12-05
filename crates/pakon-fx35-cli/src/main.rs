@@ -96,6 +96,20 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Stage-5 dark calibration of a loaded scanner (0F05:F135), LEDs off, no film motion: the
+    /// stage-2 init, the stage-3 set-up without the lamp, TLB's dark-offset search (AFE offsets
+    /// stepped until the first pixels read 300 ± 32, at most 8 passes of 32 lines) and its
+    /// fixed-pattern dark pass (128 lines averaged per pixel), then the clean-up and the probe
+    /// (docs/design/session.md §9). Prints each pass's offsets and means.
+    DarkCal {
+        /// Directory for offsets.txt, dark_r/g/b.u16 (2000 LE u16 each) and summary.txt;
+        /// created if missing, existing files are never overwritten.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Print the planned sequence and exit; no USB access at all.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Print our stage-1 loader as Intel HEX (for the emulator and review).
     #[command(hide = true)]
     Stage1Hex,
@@ -119,6 +133,7 @@ fn main() -> Result<()> {
             out,
             dry_run,
         } => dark_read(lines as usize, out.as_deref(), dry_run),
+        Command::DarkCal { out, dry_run } => dark_cal(out.as_deref(), dry_run),
         Command::Stage1Hex => {
             print!("{}", pakon_fx35::stage1::to_hex());
             Ok(())
@@ -847,6 +862,297 @@ fn dark_read(lines: usize, out: Option<&Path>, dry_run: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn dark_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
+    use session::capture as cap;
+    use session::darkcal::{self as dc, Planned, Progress};
+    let print_write = |i: &str, r: &session::Request| {
+        print_request(i, r);
+        if r.packet.addr() != session::FX2 {
+            println!(
+                "      {:<26} then STATUS polls until bit0 clears",
+                format!("03 01 {:02X} (repeated)", r.packet.addr())
+            );
+        }
+    };
+    let read_text = |lines: usize| {
+        format!(
+            "ResetFifos (FX2 0x84, PicL 0x8A, as above; TLB: bGetScanLines → bCalibrateFlush 1001d0d0), drop {} transfers, keep {} lines + 1 spare = {} bytes (at most {} transfers, {} timeouts of {} ms; a poll tick every {} transfers and after each timeout, stop on a fault)",
+            cap::DISCARD,
+            lines,
+            (lines + 1) * dc::CAL_LINE_BYTES,
+            cap::DISCARD + ((lines + 1) * dc::CAL_LINE_BYTES).div_ceil(cap::TRANSFER_BYTES),
+            cap::MAX_TIMEOUTS,
+            cap::DATA_TIMEOUT.as_millis(),
+            cap::POLL_EVERY
+        )
+    };
+    if dry_run {
+        println!(
+            "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each.",
+            session::EP_OUT,
+            session::EP_IN,
+            session::TIMEOUT.as_millis()
+        );
+        println!(
+            "Writes as in `init`: 07 02 addr 00 required, then STATUS polls for a PIC (at most {}). The LEDs are never switched on. Once stage 2 has completed, the clean-up (EP6 cancel, acquire off, FPGA reg 4 = 0x3E, FIFO reset) runs in every case.",
+            session::init::READY_POLLS
+        );
+        println!(
+            "Image data: bulk IN on EP {:#04x} only, transfers of {} bytes, {} queued; calibration line = {} px (FPGA reg 4 = {}, reg 5 = 2062) x {} channels x 16 bit = {} bytes.",
+            cap::EP_DATA,
+            cap::TRANSFER_BYTES,
+            cap::QUEUE_DEPTH,
+            dc::CAL_PIXELS,
+            dc::CAL_FIRST_PIXEL,
+            cap::CHANNELS,
+            dc::CAL_LINE_BYTES
+        );
+        for model in session::Model::ALL {
+            println!("\nIf PicM answers as {model}:");
+            for (i, p) in dc::plan(model).iter().enumerate() {
+                match p {
+                    Planned::Init(m) => println!(
+                        "  {i:2}  the stage-2 init for {m} (see `pakon-fx35 init --dry-run`), including its probe"
+                    ),
+                    Planned::Write(r) => print_write(&i.to_string(), r),
+                    Planned::StartData => println!(
+                        "  {i:2}  {:<26} queue {} bulk IN transfers of {:#x} bytes (TLB: the ring ReadFile, bCalibrateStartDataFlow 1001fe10)",
+                        format!("EP {:#04x} IN", cap::EP_DATA),
+                        cap::QUEUE_DEPTH,
+                        cap::TRANSFER_BYTES
+                    ),
+                    Planned::Search => {
+                        println!(
+                            "  {i:2}  offset search (bCalibrateFindDarkOffset 1001e1c0), at most {} passes, offsets R/G/B start at {:+}; each pass:",
+                            dc::MAX_PASSES,
+                            dc::OFFSET_START
+                        );
+                        println!(
+                            "      a) AFE offset writes, only channels whose (clamped) value changed; first pass all three:"
+                        );
+                        for c in 0..cap::CHANNELS {
+                            print_write("", &dc::offset_request(model, c, dc::OFFSET_START));
+                        }
+                        println!(
+                            "         later values: any v in -{0}..=+{0}, sign-magnitude (bit 8 = negative), e.g. -8 = {1}",
+                            dc::OFFSET_LIMIT,
+                            dc::offset_request(model, 0, -8).packet
+                        );
+                        println!("      b) {}", read_text(dc::OFFSET_LINES));
+                        println!(
+                            "      c) mean per channel of pixels 0..{} over the {} lines (truncated); accept {}..={}; otherwise offset += trunc((mean - 300) x 2 x {})",
+                            dc::BLACK_PIXELS,
+                            dc::OFFSET_LINES,
+                            dc::TARGET - dc::TOLERANCE,
+                            dc::TARGET + dc::TOLERANCE,
+                            dc::STEP_FACTOR
+                        );
+                        println!(
+                            "      ends when all three are accepted or after {} passes. Each poll tick:",
+                            dc::MAX_PASSES
+                        );
+                        for (when, r, text) in session::lamp::tick_plan(model) {
+                            match r {
+                                Some(r) => println!(
+                                    "        {when:<20} {:<26} {} {text}",
+                                    r.packet.to_string(),
+                                    r.name
+                                ),
+                                None => println!("        {when:<20} {text}"),
+                            }
+                        }
+                    }
+                    Planned::FixedPattern(n) => println!(
+                        "  {i:2}  fixed-pattern pass {n} (bCalibrateFixedPatternDark 1001e4a0): {}; {}",
+                        read_text(dc::FP_LINES),
+                        if *n == 1 {
+                            format!(
+                                "per-pixel average (truncated) of pixels {}..{} = the dark tables",
+                                dc::IMAGE_FIRST,
+                                dc::CAL_PIXELS
+                            )
+                        } else {
+                            "128-line sums averaged over the black pixels and over the scan pixels"
+                                .into()
+                        }
+                    ),
+                    Planned::StopData => println!(
+                        "  {i:2}  {:<26} cancel every queued transfer and wait for them (TLB: CancelIo, bCalibrateEndDataFlow 1001d8e0)",
+                        format!("EP {:#04x} IN", cap::EP_DATA)
+                    ),
+                    Planned::Tick => println!("  {i:2}  one poll tick, as in the reads"),
+                    Planned::Probe(m) => {
+                        println!("  {i:2}  then the stage-1 probe:");
+                        for (j, r) in session::plan(*m).into_iter().enumerate() {
+                            print_request(&format!("{}", (b'a' + j as u8) as char), r);
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "\nThe only packets built at run time are the AFE offset writes above (PicM 0x84, regs 5-7, values within +-{}). No WRITE/COMMAND uses {}; no bootloader address is ever addressed.",
+            dc::OFFSET_LIMIT,
+            session::init::FORBIDDEN_CMDS
+                .iter()
+                .map(|c| format!("{c:#04x}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        return Ok(());
+    }
+
+    // Output files are created before any USB access and never overwritten.
+    const NAMES: [&str; 5] = [
+        "offsets.txt",
+        "dark_r.u16",
+        "dark_g.u16",
+        "dark_b.u16",
+        "summary.txt",
+    ];
+    let mut files = match out {
+        Some(dir) => {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+            let mut v = Vec::new();
+            for n in NAMES {
+                let p = dir.join(n);
+                v.push(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&p)
+                        .with_context(|| {
+                            format!(
+                                "creating {} (existing files are never overwritten)",
+                                p.display()
+                            )
+                        })?,
+                );
+            }
+            Some(v)
+        }
+        None => None,
+    };
+    println!("dark calibration, LEDs off, no motion");
+    let (device, interface, mut ch) = open_command_channel()?;
+    let mut data = NusbData {
+        ep: interface
+            .endpoint::<Bulk, In>(cap::EP_DATA)
+            .context("opening EP 0x86 IN")?,
+        len: 0,
+    };
+    let progress = |p: Progress| match p {
+        Progress::Pass(p) => println!("{}", pass_line(p)),
+        Progress::FixedPattern { n, lines } => {
+            println!("fixed-pattern pass {n}: {lines} lines read")
+        }
+    };
+    let result = dc::run(&mut ch, &mut data, print_step, print_tick, progress);
+    drop(data);
+    drop(ch);
+    drop(interface);
+    drop(device);
+    let o = result?;
+
+    let mut summary = String::new();
+    let mut line = |s: String| {
+        println!("{s}");
+        summary.push_str(&s);
+        summary.push('\n');
+    };
+    line(format!("model {}", o.model));
+    line(format!(
+        "transfers {} ({} short), timeouts {}",
+        o.transfers, o.short_transfers, o.timeouts
+    ));
+    for p in &o.search.passes {
+        line(pass_line(p));
+    }
+    line(format!(
+        "offset search: {} after {} passes; TLB's stored offsets R/G/B = {:?}; last written to the AFE = {:?}",
+        if o.search.converged() {
+            "converged"
+        } else {
+            "NOT converged"
+        },
+        o.search.passes.len(),
+        o.search.offsets,
+        o.written
+    ));
+    for (c, t) in o.dark.iter().enumerate() {
+        if t.is_empty() {
+            line(format!("dark table {}: not measured", ["R", "G", "B"][c]));
+            continue;
+        }
+        let sum: u64 = t.iter().map(|v| *v as u64).sum();
+        line(format!(
+            "dark table {}: {} px, min {}, mean {:.1}, max {}",
+            ["R", "G", "B"][c],
+            t.len(),
+            t.iter().min().unwrap(),
+            sum as f64 / t.len() as f64,
+            t.iter().max().unwrap()
+        ));
+    }
+    if let (Some(b), Some(i)) = (o.black_sum_mean, o.image_sum_mean) {
+        line(format!(
+            "second pass (128-line sums per pixel, averaged, as TLB): black px R/G/B {b:?} (/128: {:?}), scan px {i:?} (/128: {:?})",
+            b.map(|v| v / dc::FP_LINES as u32),
+            i.map(|v| v / dc::FP_LINES as u32)
+        ));
+    }
+    if let Some(why) = &o.stopped {
+        line(format!("stopped early: {why}"));
+    }
+    if let Some(f) = files.as_mut() {
+        use std::io::Write;
+        let offsets = format!(
+            "{} {} {}\n",
+            o.search.offsets[0], o.search.offsets[1], o.search.offsets[2]
+        );
+        f[0].write_all(offsets.as_bytes())
+            .context("writing offsets.txt")?;
+        for c in 0..cap::CHANNELS {
+            let b: Vec<u8> = o.dark[c].iter().flat_map(|v| v.to_le_bytes()).collect();
+            f[1 + c]
+                .write_all(&b)
+                .with_context(|| format!("writing {}", NAMES[1 + c]))?;
+        }
+        f[4].write_all(summary.as_bytes())
+            .context("writing summary.txt")?;
+        println!("written: {}", NAMES.join(", "));
+    }
+    if let Some(why) = o.stopped {
+        bail!("stopped early: {why}");
+    }
+    if !o.search.converged() {
+        bail!(
+            "the offset search did not converge in {} passes",
+            dc::MAX_PASSES
+        );
+    }
+    Ok(())
+}
+
+fn pass_line(p: &session::darkcal::Pass) -> String {
+    let ch = |c: usize| {
+        format!(
+            "{} off {:+4} mean {:5}{}",
+            ["R", "G", "B"][c],
+            p.offsets[c],
+            p.means[c],
+            if !p.measured[c] {
+                " (done)"
+            } else if p.accepted[c] {
+                " ok"
+            } else {
+                "   "
+            }
+        )
+    };
+    format!("pass {}: {}  {}  {}", p.n, ch(0), ch(1), ch(2))
 }
 
 /// EP 0x86 bulk IN. Every wait is bounded; `stop` cancels and waits at most [`CANCEL_WAIT`] per

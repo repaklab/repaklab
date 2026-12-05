@@ -1,0 +1,11 @@
+[package]
+name = "pakon-fx35"
+description = "User-space driver for Kodak Pakon F-X35 film scanners (F-135, F-135 Plus)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+sha2.workspace = true

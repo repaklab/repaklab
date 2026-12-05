@@ -1,0 +1,22 @@
+# Original Kodak/Pakon software: proprietary, never commit or redistribute.
+/original/
+
+# Analysis working files (Ghidra projects, firmware dumps, captures of the vendor stack)
+/work/
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Python
+__pycache__/
+*.pyc
+
+# Claude Code per-user settings
+.claude/settings.local.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

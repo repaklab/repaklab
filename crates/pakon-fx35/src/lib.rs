@@ -1,0 +1,8 @@
+//! User-space driver for Kodak Pakon F-135 film scanners.
+//!
+//! Reverse-engineering notes live in `docs/re/`. Nothing here sends a request that hasn't been
+//! seen from the original software, and nothing writes the scanner's flash or EEPROM.
+
+pub mod firmware;
+pub mod ids;
+pub mod ihex;

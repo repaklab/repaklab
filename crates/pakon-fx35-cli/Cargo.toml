@@ -1,0 +1,17 @@
+[package]
+name = "pakon-fx35-cli"
+description = "Command-line tool for Kodak Pakon F-X35 film scanners (F-135, F-135 Plus)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "pakon-fx35"
+path = "src/main.rs"
+
+[dependencies]
+pakon-fx35.workspace = true
+nusb.workspace = true
+anyhow.workspace = true
+clap.workspace = true

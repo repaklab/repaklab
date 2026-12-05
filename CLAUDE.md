@@ -1,0 +1,59 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+`pakon-fx35`: an open-source, cross-platform (Windows 11, Linux, macOS) user-space driver for Kodak Pakon F-X35 film scanners, F-135 / F-135 Plus first. The original software only runs on Windows XP. It is written in Rust (`crates/pakon-fx35` library, `crates/pakon-fx35-cli` binary `pakon-fx35`) on top of `nusb`.
+
+Two strands of work:
+- **Reverse engineering** of the original stack (kernel drivers, Cypress FX2 firmware `Pakon7.hex`, COM server DLLs), with findings in `docs/re/`. Since 2026-12-05 this includes a decompilation: byte-for-byte matching rebuilds of the four `.sys` drivers (Windows XP DDK) and of `Pakon7.hex` (reassemblable 8051 asm), and compilable, non-matching C++ of `tlx`/`TLA`/`TLB`/`TLC.dll` (matching them is only a stretch goal).
+- **The driver**, written from the protocol documentation in `docs/re/`, never copied from decompiled code.
+
+## Safety (the scanner is real and irreplaceable)
+
+- Only send requests observed from the original software. Never send PIC-flash, PIC-bootloader or EEPROM-write traffic: the forbidden list is `docs/re/host-stack.md` §7. Never load `PknInit.hex`. Never run `FirmwareLoader.exe` or other Kodak binaries on the host.
+- **Hardware access is for the main session only, with the user present.** Subagents never open, enumerate or send anything to USB devices.
+- Firmware loads go to RAM only. The loader is being redesigned from the decompiled original (`work/decomp/drivers/F235Ldr/`); the first, guessed attempt is kept out of the repo in `work/experimental-loader/` for reference only.
+- Only commit what we are keeping: no guesswork, no decompiled code.
+
+## Legal
+
+- Kodak binaries and firmware are never redistributed. `original/` (the user's copy of the driver ISO, extracted) is gitignored; the tool reads firmware from the user's own copy.
+- Decompiled or rebuilt Kodak code is a derivative work: it lives only under `work/decomp/` (gitignored), never in `crates/` or `docs/`. `docs/re/` holds findings in our own words (behaviour, request codes, tables, addresses).
+
+## Layout
+
+- `crates/pakon-fx35/src/`: `ids.rs` (USB IDs, device states), `ihex.rs` (Intel HEX), `firmware.rs` (allow-list of known firmware digests; refuses `PknInit.hex`).
+- `crates/pakon-fx35-cli/src/main.rs`: `list`, `fw-info`.
+- `docs/re/`: `fx2-firmware.md`, `host-stack.md`, and the decompilation write-ups (`drivers.md`, `tlx.md`, `scanner-control.md`).
+- `original/` (gitignored): the driver ISO and its extraction under `original/iso/`.
+- `work/` (gitignored): scratch, tool output, Ghidra projects (`work/ghidra/`), decompilation (`work/decomp/<area>/`), agent reports (`work/reports/`).
+
+## Commands
+
+Windows, Git Bash or PowerShell; Python 3 with `capstone`. Cargo is at `%USERPROFILE%\.cargo\bin\cargo.exe` (not on PATH in every shell).
+
+```sh
+cargo test                     # unit tests (no hardware)
+cargo clippy --all-targets     # must stay clean
+cargo build                    # target/debug/pakon-fx35(.exe)
+target/debug/pakon-fx35 list   # main session only: touches USB
+python -I work/fx2/scripts/fx2dis.py <in.hex> <outprefix>   # 8051 disassembler with FX2 register names
+python -I work/ghidra/scripts/richhdr.py <pe file>          # PE Rich header: compiler/linker builds
+```
+
+## Tools (outside the repo, in D:\Tools)
+
+- Ghidra 12.2: `D:\Tools\ghidra_12.2_PUBLIC` (needs Java 25: `support/launch.properties` points at `D:\Tools\jdk-25.0.5.1+2`). Headless: `"/d/Tools/ghidra_12.2_PUBLIC/support/analyzeHeadless.bat" <projDir> <name> -import <file> -overwrite -scriptPath "D:/Projects/pakon/work/ghidra/scripts" -postScript ExportDecomp.java <out.c>`. One process per Ghidra project at a time: give each agent its own project dir under `work/ghidra/`.
+- New tools go in `D:\Tools\<name>`, portable builds preferred, verified against published hashes.
+
+## Agents
+
+Use the project agents in `.claude/agents/` for delegated work:
+- `pakon-worker` (Sonnet): routine, well-scoped tasks: decompiling/documenting a given binary area, matching a list of functions, implementing a specified Rust change with tests.
+- `pakon-escalation` (Opus): what a worker left unfinished or got stuck on, cross-cutting doc consolidation, toolchain/matching research, protocol synthesis across areas, and design-level Rust work.
+
+Brief them with a task name, explicit scope, inputs and the deliverable; they write a checkpointed report to `work/reports/<task>.txt`. The main session reviews reports and relays results; agents never touch hardware or git.
+
+A PreToolUse hook (`.claude/hooks/shell_guard.py`, tests beside it) blocks heredocs, `python -`, `sed -i` and redirects, `tee` or `Set-Content` into the repo outside `work/` and `target/`. Write files with the Write and Edit tools.

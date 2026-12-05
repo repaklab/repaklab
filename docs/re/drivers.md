@@ -316,6 +316,8 @@ reset (`1059E`); failure -> abort pipe (`106DA`).
   slot bookkeeping failure -> 0xC0000232; MDL map failure -> 0xC000009A. Completion routine re-arms the slot's URBs and signals the user event when the
   fill reaches the trigger count. One detail to re-check: the data pipe reset URB (`10816`) is issued when an interlocked flag shows a previous
   read has run, so "before every new ReadFile" in host-stack.md is probably "from the second ReadFile on" **[I]**.
+* **Cancelling a ReadFile [V, confirmed by matched source]:** a cancelled read frees all of its sub-IRPs, URBs and MDLs and completes the
+  IRP with `STATUS_CANCELLED`; it does not report an allocation failure.
 
 ---
 

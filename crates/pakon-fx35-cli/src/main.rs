@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use nusb::MaybeFuture;
+use pakon_fx35::eeprom;
 use pakon_fx35::ids::DeviceState;
 use pakon_fx35::ihex::{Image, parse_records};
 use pakon_fx35::loader::{self, Control, Started};
@@ -36,6 +37,16 @@ enum Command {
         #[arg(long)]
         verify: bool,
     },
+    /// Read the calibration EEPROM (read-only, the requests TLB.dll sends) and save the four
+    /// stored copies to a directory. The scanner must be loaded (0F05:F135) and WinUSB-bound.
+    EepromBackup {
+        /// Directory for the raw copies and summary.txt; existing files are never overwritten.
+        #[arg(long)]
+        out: PathBuf,
+        /// Print the planned requests and exit; no USB access at all.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Print our stage-1 loader as Intel HEX (for the emulator and review).
     #[command(hide = true)]
     Stage1Hex,
@@ -50,6 +61,7 @@ fn main() -> Result<()> {
             dry_run,
             verify,
         } => load_firmware(&firmware, dry_run, verify),
+        Command::EepromBackup { out, dry_run } => eeprom_backup(&out, dry_run),
         Command::Stage1Hex => {
             print!("{}", pakon_fx35::stage1::to_hex());
             Ok(())
@@ -216,6 +228,129 @@ fn load_firmware(path: &Path, dry_run: bool, verify: bool) -> Result<()> {
         "0f05:f135 did not appear within {} s",
         ARRIVAL_TIMEOUT.as_secs()
     )
+}
+
+fn eeprom_backup(out: &Path, dry_run: bool) -> Result<()> {
+    if dry_run {
+        println!(
+            "dry run: no USB access. Requests (bmRequestType bRequest wValue wIndex wLength):"
+        );
+        for l in eeprom::dry_run_lines() {
+            println!("  {l}");
+        }
+        return Ok(());
+    }
+    let existing: Vec<_> = eeprom::COPIES
+        .iter()
+        .map(|c| c.file)
+        .chain(["summary.txt"])
+        .filter(|f| out.join(f).exists())
+        .collect();
+    if !existing.is_empty() {
+        bail!(
+            "{} already contains {}; refusing to overwrite",
+            out.display(),
+            existing.join(", ")
+        );
+    }
+
+    let found: Vec<_> = nusb::list_devices()
+        .wait()
+        .context("enumerating USB devices")?
+        .filter(|d| (d.vendor_id(), d.product_id()) == loader::ARRIVAL)
+        .collect();
+    let info = match found.as_slice() {
+        [one] => one,
+        [] => bail!("no loaded scanner (0f05:f135) found; load the firmware first"),
+        _ => bail!("more than one 0f05:f135 scanner; connect only one"),
+    };
+    let device = info
+        .open()
+        .wait()
+        .context("opening the scanner (on Windows it must be bound to WinUSB, e.g. with Zadig)")?;
+    let interface = device
+        .claim_interface(0)
+        .wait()
+        .context("claiming interface 0")?;
+    let mut bus = NusbControl {
+        interface: &interface,
+    };
+    let results = eeprom::read_all(&mut bus, |i| {
+        eprintln!("reading {}", eeprom::COPIES[i].file)
+    })?;
+    drop(interface);
+    drop(device);
+
+    std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
+    let mut summary = String::new();
+    for r in &results {
+        use std::io::Write;
+        let path = out.join(r.copy.file);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(&r.raw))
+            .with_context(|| format!("writing {}", path.display()))?;
+        summary.push_str(&r.summary_line());
+        summary.push('\n');
+    }
+    let path = out.join("summary.txt");
+    {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(summary.as_bytes()))
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    print!("{summary}");
+    Ok(())
+}
+
+impl eeprom::Bus for NusbControl<'_> {
+    type Error = nusb::transfer::TransferError;
+
+    fn select(&mut self, request: u8, value: u16, index: u16) -> Result<(), Self::Error> {
+        use nusb::transfer::{ControlOut, ControlType, Recipient};
+        self.interface
+            .control_out(
+                ControlOut {
+                    control_type: ControlType::Vendor,
+                    recipient: Recipient::Device,
+                    request,
+                    value,
+                    index,
+                    data: &[],
+                },
+                TRANSFER_TIMEOUT,
+            )
+            .wait()
+    }
+
+    fn read(
+        &mut self,
+        request: u8,
+        value: u16,
+        index: u16,
+        len: u16,
+    ) -> Result<Vec<u8>, Self::Error> {
+        use nusb::transfer::{ControlIn, ControlType, Recipient};
+        self.interface
+            .control_in(
+                ControlIn {
+                    control_type: ControlType::Vendor,
+                    recipient: Recipient::Device,
+                    request,
+                    value,
+                    index,
+                    length: len,
+                },
+                TRANSFER_TIMEOUT,
+            )
+            .wait()
+    }
 }
 
 /// [`Control`] over an nusb interface. Windows only allows control transfers through a

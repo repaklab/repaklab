@@ -178,6 +178,13 @@ Kaufman package ships `Pakon5/7/8.hex` for F135/F335 and `Pakon.hex/Pakon1.hex/p
 and `GenericHandlePowerIoctl` (the 0x223FC0/C4/CB private power IOCTLs). Kaufman's `FX35USB/generic/` is the matching source (Oney's book
 sample, which carries its own copyright). The PnP dispatch table is at 0x12A80:
 
+**Matching rebuild (2026-12-05) [V]:** the binary is Oney's GENERIC **1.8**, not the published 2.0 source, built with WIN98SAFE
+(no DllInitialize/DllUnload). A reconstruction rebuilt with the XP SP1 DDK is byte-identical to the original (SHA-256 `6cfba708…42995059`,
+all 91 functions), with only the build-time fields carried over. Differences from 2.0 that decide behaviour: the GENERIC_EXTENSION has no
+FlushPendingIo/GetDevicePowerState and uses a FAST_MUTEX for the interface lock; pending IOCTLs share one global spin lock with a
+completion routine; the 1.8 `RestartRequests` loop has no `CurrentIrp` check; the PnP handlers make fewer wake-up calls and use no
+critical regions. The reconstruction itself stays outside the repository (`work/decomp/drivers/F235Lib/`).
+
 | Minor | Handler | Behaviour (as in the book sample) |
 |---|---|---|
 | 0 START | `1222C` | forward and wait; then call the driver's StartDevice callback; mark working; restart queues |

@@ -8,4 +8,5 @@ pub mod firmware;
 pub mod ids;
 pub mod ihex;
 pub mod loader;
+pub mod session;
 pub mod stage1;

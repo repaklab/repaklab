@@ -4,10 +4,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use nusb::MaybeFuture;
+use nusb::transfer::{Buffer, Bulk, In, Out};
 use pakon_fx35::eeprom;
 use pakon_fx35::ids::DeviceState;
 use pakon_fx35::ihex::{Image, parse_records};
 use pakon_fx35::loader::{self, Control, Started};
+use pakon_fx35::session;
 
 #[derive(Parser)]
 #[command(version, about = "Kodak Pakon F-X35 (F-135) film scanner tool")]
@@ -47,6 +49,14 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Read-only probe of a loaded scanner (0F05:F135) over its command channel: FX2 status and
+    /// version, PicM presence, PIC status, interrupt, lamp and temperature reads
+    /// (docs/design/session.md). Stops at the first error.
+    Probe {
+        /// Print the packets and exit; no USB access at all.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Print our stage-1 loader as Intel HEX (for the emulator and review).
     #[command(hide = true)]
     Stage1Hex,
@@ -62,6 +72,7 @@ fn main() -> Result<()> {
             verify,
         } => load_firmware(&firmware, dry_run, verify),
         Command::EepromBackup { out, dry_run } => eeprom_backup(&out, dry_run),
+        Command::Probe { dry_run } => probe(dry_run),
         Command::Stage1Hex => {
             print!("{}", pakon_fx35::stage1::to_hex());
             Ok(())
@@ -307,6 +318,139 @@ fn eeprom_backup(out: &Path, dry_run: bool) -> Result<()> {
     }
     print!("{summary}");
     Ok(())
+}
+
+fn probe(dry_run: bool) -> Result<()> {
+    if dry_run {
+        println!(
+            "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each.",
+            session::EP_OUT,
+            session::EP_IN,
+            session::TIMEOUT.as_millis()
+        );
+        for model in session::Model::ALL {
+            println!("\nIf PicM answers as {model}:");
+            for (i, r) in session::plan(model).iter().enumerate() {
+                println!("  {i:2}  {:<16} {}", r.packet.to_string(), r.name);
+                println!("      {:<16} from {}", "", r.source);
+            }
+        }
+        println!(
+            "\nThe 0x44 ping is sent at most twice; 0x24 only if 0x44 gave NoAck both times. Bootloader addresses 0x46/0x26 are never probed."
+        );
+        return Ok(());
+    }
+
+    let found: Vec<_> = nusb::list_devices()
+        .wait()
+        .context("enumerating USB devices")?
+        .filter(|d| (d.vendor_id(), d.product_id()) == loader::ARRIVAL)
+        .collect();
+    let info = match found.as_slice() {
+        [one] => one,
+        [] => bail!("no loaded scanner (0f05:f135) found; load the firmware first"),
+        _ => bail!("more than one 0f05:f135 scanner; connect only one"),
+    };
+    let device = info
+        .open()
+        .wait()
+        .context("opening the scanner (on Windows it must be bound to WinUSB, e.g. with Zadig)")?;
+    let interface = device
+        .claim_interface(0)
+        .wait()
+        .context("claiming interface 0")?;
+    let mut ch = NusbChannel {
+        out: interface
+            .endpoint::<Bulk, Out>(session::EP_OUT)
+            .context("opening EP 0x01 OUT")?,
+        inp: interface
+            .endpoint::<Bulk, In>(session::EP_IN)
+            .context("opening EP 0x81 IN")?,
+    };
+    let result = session::run(&mut ch, |s| {
+        println!(
+            "{:<34} -> {:<16} <- {}",
+            s.request.name,
+            s.request.packet.to_string(),
+            session::hex(&s.raw)
+        );
+        println!("{:<34}    {}", "", s.answer);
+    });
+    drop(ch);
+    drop(interface);
+    drop(device);
+    let model = result?;
+    println!("probe complete: {model}");
+    Ok(())
+}
+
+/// EP1 bulk pair. Every transfer has a timeout; a timed-out transfer is cancelled and waited
+/// for at most [`CANCEL_WAIT`] more.
+struct NusbChannel {
+    out: nusb::Endpoint<Bulk, Out>,
+    inp: nusb::Endpoint<Bulk, In>,
+}
+
+const CANCEL_WAIT: Duration = Duration::from_secs(3);
+
+fn bounded<D: nusb::transfer::EndpointDirection>(
+    ep: &mut nusb::Endpoint<Bulk, D>,
+    buf: Buffer,
+) -> std::io::Result<nusb::transfer::Completion> {
+    ep.submit(buf);
+    if let Some(c) = ep.wait_next_complete(session::TIMEOUT) {
+        return Ok(c);
+    }
+    ep.cancel_all();
+    match ep.wait_next_complete(CANCEL_WAIT) {
+        Some(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "no completion within {} ms (transfer cancelled)",
+                session::TIMEOUT.as_millis()
+            ),
+        )),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "transfer timed out and did not return after cancel",
+        )),
+    }
+}
+
+impl session::Channel for NusbChannel {
+    type Error = std::io::Error;
+
+    fn send(&mut self, packet: &session::Packet) -> std::io::Result<()> {
+        let c = bounded(&mut self.out, Buffer::from(packet.bytes()))?;
+        c.status.map_err(std::io::Error::other)?;
+        if c.actual_len != packet.bytes().len() {
+            return Err(std::io::Error::other(format!(
+                "short OUT: {} of {} bytes",
+                c.actual_len,
+                packet.bytes().len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self) -> std::io::Result<Vec<u8>> {
+        // nusb wants IN lengths in whole packets; the FX2 answers with one short packet.
+        let len = self.inp.max_packet_size();
+        let c = bounded(&mut self.inp, Buffer::new(len))?;
+        c.status.map_err(|e| {
+            if e == nusb::transfer::TransferError::Stall {
+                std::io::Error::other(
+                    "EP 0x81 stalled: the FX2 message engine is stuck (fx2-firmware.md §5.1); power-cycle the scanner and reload the firmware",
+                )
+            } else {
+                std::io::Error::other(e)
+            }
+        })?;
+        let n = c.actual_len;
+        let mut v = c.buffer.into_vec();
+        v.truncate(n);
+        Ok(v)
+    }
 }
 
 impl eeprom::Bus for NusbControl<'_> {

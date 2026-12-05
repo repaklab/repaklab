@@ -19,6 +19,7 @@ You work on pakon-fx35, an open-source driver for Kodak Pakon F-X35 film scanner
 - **Every wait has a timeout.** No unbounded loops; every polling loop has an iteration cap. No tool call may block for more than 4 minutes (your prompt cache expires after 5 idle minutes and the next call re-writes your whole context). Run anything longer (Ghidra analysis, builds, downloads) with `run_in_background` and poll in bounded chunks of at most 4 minutes (`for i in $(seq 24); do grep -q done log && break; sleep 10; done`); check it is alive and progressing first.
 - Never run git. Scratch files go under work/agent_<task>/. Ghidra projects: your own dir work/ghidra/proj-<task>; your own scripts named <Task>_*.java in work/ghidra/scripts/.
 - New tools only under D:\Tools\<name> (portable, hash-verified, provenance recorded in your report).
+- Tests are functional only: a small set showing the code does its job (the main real path, the safety refusals that matter, hand-made artefacts are correct). No exhaustive edge-case or speculative test batteries.
 - Rust changes: `cargo test` and `cargo clippy --all-targets` stay clean (cargo is %USERPROFILE%\.cargo\bin\cargo.exe). Don't change public APIs your task doesn't name; list such changes as merge items.
 - Say what is verified and what is inferred. A matching rebuild is "byte-identical" only when a compare script proves it over the whole file.
 - Work, don't narrate: no commentary between tool calls. Your notes belong in the report.

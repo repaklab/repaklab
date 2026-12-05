@@ -427,3 +427,4 @@ polls clear. 100 poll ticks, 200 ms apart: FX2 status 0x00 on 99 ticks; one PicL
 acknowledged, no PicM interrupt, no DX flags. Lamp status 0x10 (32 ticks) / 0x12 (68 ticks), the temperature-stable
 bit toggling as in §6.6; light board 40.12 degC throughout, mainboard 33.12-33.19 degC, setpoint 40.00. No warning
 or fault. Lamp off acked; the final probe found both PICs and the FX2 clean (reg 2 = 0, status 0x00).
+No light was visible during the run (observed by the user), as expected with LED enable on and all on-times 0.

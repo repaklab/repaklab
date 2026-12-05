@@ -477,9 +477,11 @@ Our loader (`docs/design/loader.md`) sends the original's sequence with our own 
   as `USB\VID_0F05&PID_F135\010-203-04`, product "F135-USB Film Scanner", descriptors read; the only problem is
   `CM_PROB_FAILED_INSTALL` (no driver bound yet).
 
-So the come-up failure was caused by the path through the ASMedia hub, not by the load sequence; the experimental
-loader's failure in §9.3 went through the same hub. Connect the scanner to a port on the chipset's root hub, not
-one behind an add-on hub chip. Why the hub breaks it (high-speed handshake, timing after the ~3 s disconnect) is not
+The failing port is one of the board's blue USB 3.0 ports, wired through an ASMedia hub chip (`174C:3074` SuperSpeed
+side, `174C:2074` USB 2.0 side; the scanner, a high-speed USB 2.0 device, ran through the 2.0 side). The working port is
+a USB 2.0 port wired directly to the chipset's xHCI root hub. The scanner ran at USB 2.0 high speed on both, so the
+difference is the hub chip in the path. The experimental loader's failure in §9.3 went through the same hub. Connect the
+scanner to a USB 2.0 / chipset port, not one behind an add-on hub chip. Why the hub breaks it (high-speed handshake, timing after the ~3 s disconnect) is not
 known.
 
 ---

@@ -244,7 +244,7 @@ AFE registers (cmd 0x84). The layout matches an **AD9826**-class 16-bit, 3-chann
 | 0xD0 / 0xD1 | W 1 | TEC/temperature-control mode ("Direct TEC control" in the firmware readme) **[I]** |
 | 0x90 | R 30 | DX/perforation event buffer: `[0..1]` timestamp, `[2]` count, then 5-byte events (`bDrvGetHardwareStatusDx` `10009790`) |
 | 0x91 | W 3 | DX start `{u16 timing, u8 mode}` (`bDrvDxStart` `1000a7b0`) |
-| 0x92 | C | DX stop (`10009da0`) |
+| 0x92 | C | TLB calls it "DX stop" (`10009da0`), but in the PicL firmware it is a DX calibration step that **writes PicL data EEPROM** when the pot readings changed (pic-firmware.md §3.2; forbidden, §7 F9) |
 | 0x93 / 0x94 / 0x96 | R4 / W8 / W4 | DX hardware get / put / change pots (sensor calibration) |
 | 0x97 | W 1 | Written after a firmware update (=1) and in AdjustDxPots (=0xFF) **[I]** |
 
@@ -282,7 +282,7 @@ and exit sensors, lamp, temperature and motor faults **[C]** (TLXLib enum).
    - "bDrvCcdAcquireAndDxStart" (`10009bf0`) sets FPGA reg0 bit0 (acquire) and sends PicL 0x91 (DX start).
    - The host consumes slots as the event fires and polls the PPB status for film-exit and DX events.
 6. **Stop**: clear the acquire bit (`10029810(...,0)`), set the ring stop flag or `CancelIo`, then `GetOverlappedResult`. **[Corrected]** Actual order: `CancelIo`, set the stop flags, signal the packet event, wait up to 500 ms for ring byte `+0x31` to clear, **then** clear the acquire bit, then `GetOverlappedResult` (`ERROR_OPERATION_ABORTED` is accepted), then join the worker threads (6000 ms each).
-7. **After scan** ("bAfterScan" `1002a900`): PicL 0x80 = 0 (LEDs off), ResetFifos, DX stop (PicL 0x92), motor stop (PicM 0xA2).
+7. **After scan** ("bAfterScan" `1002a900`): PicL 0x80 = 0 (LEDs off), ResetFifos, "DX stop" (PicL 0x92: actually an EEPROM-writing DX calibration step, see §7 F9; our driver never sends it), motor stop (PicM 0xA2).
 8. "AdvanceFilm(ms, speed)": PicM 0xA5 + 0xA0/0xA1, wait, then 0xA2. Eject works the same way. The F-135 has no film-guide or pressure-roller actuators **[I]**.
 
 ---

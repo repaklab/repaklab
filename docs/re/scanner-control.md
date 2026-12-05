@@ -221,7 +221,7 @@ Order of PPB traffic **[C]** (`bBeforeScan` `1002dbd0`, `iScanStrips` `10029b80`
 8. Post the overlapped `ReadFile` on the ring (host-stack §2.4); acquire: PicM FPGA reg 0 bit0 = 1 (`bDrvCcdAcquireControl`) and DX start (`bDrvCcdAcquireAndDxStart` `10009bf0`).
 9. While scanning: the poll thread watches FX2 STATUS bit7; film-exit and DX events come from PicL `0x90` (30 bytes).
 10. Stop: `CancelIo`, set the ring stop flags (`+0x30`), wait up to 500 ms for `+0x31` to clear, clear FPGA reg 0 bit0, `GetOverlappedResult` (aborted is accepted), join the worker threads (6000 ms each).
-11. After scan: PicL `0x80`=0 (LEDs off), ResetFifos, DX stop (PicL `0x92`), motor stop (PicM `0xA2`).
+11. After scan: PicL `0x80`=0 (LEDs off), ResetFifos, "DX stop" (PicL `0x92`; per the PicL firmware this step writes PicL data EEPROM when values changed, see pic-firmware.md §3.2 and host-stack §7 F9: our driver never sends it), motor stop (PicM `0xA2`).
 
 Timeouts that govern a scan: `ScanPacketReadyTimeOut`, `NoFilmTimeOut` (registry), the 50 s
 per-IRP timeout in the kernel driver, 2000 ms per PPB packet.

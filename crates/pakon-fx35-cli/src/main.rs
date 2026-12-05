@@ -1,10 +1,12 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use nusb::MaybeFuture;
 use pakon_fx35::ids::DeviceState;
-use pakon_fx35::ihex::Image;
+use pakon_fx35::ihex::{Image, parse_records};
+use pakon_fx35::loader::{self, Control, Started};
 
 #[derive(Parser)]
 #[command(version, about = "Kodak Pakon F-X35 (F-135) film scanner tool")]
@@ -19,18 +21,48 @@ enum Command {
     List,
     /// Show which memory regions a firmware .hex file writes, and whether it is a known image.
     FwInfo { hex: PathBuf },
+    /// Load firmware into a scanner waiting for it (0F05:F235), into RAM only, the way the
+    /// original loader does (docs/design/loader.md). The scanner then re-enumerates as 0F05:F135.
+    LoadFirmware {
+        /// The firmware from your own copy of the original driver, e.g. Pakon7.hex from
+        /// program files\Pakon\F-135\F135Driver. Only known images are accepted.
+        #[arg(long)]
+        firmware: PathBuf,
+        /// Print every control transfer of the load and exit; no USB access at all.
+        #[arg(long)]
+        dry_run: bool,
+        /// Also read back everything written before the firmware is started (adds read-only
+        /// requests the original never sends; see the design doc).
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Print our stage-1 loader as Intel HEX (for the emulator and review).
+    #[command(hide = true)]
+    Stage1Hex,
 }
 
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::List => list(),
         Command::FwInfo { hex } => fw_info(&hex),
+        Command::LoadFirmware {
+            firmware,
+            dry_run,
+            verify,
+        } => load_firmware(&firmware, dry_run, verify),
+        Command::Stage1Hex => {
+            print!("{}", pakon_fx35::stage1::to_hex());
+            Ok(())
+        }
     }
 }
 
 fn list() -> Result<()> {
     let mut found = 0;
-    for dev in nusb::list_devices().wait().context("enumerating USB devices")? {
+    for dev in nusb::list_devices()
+        .wait()
+        .context("enumerating USB devices")?
+    {
         let Some(state) =
             DeviceState::classify(dev.vendor_id(), dev.product_id(), dev.device_version())
         else {
@@ -54,14 +86,178 @@ fn list() -> Result<()> {
     Ok(())
 }
 
-fn fw_info(path: &PathBuf) -> Result<()> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+fn read_image(path: &Path) -> Result<(String, Image)> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let image = Image::parse(&text).with_context(|| format!("parsing {}", path.display()))?;
+    Ok((text, image))
+}
+
+fn fw_info(path: &Path) -> Result<()> {
+    let (_, image) = read_image(path)?;
     println!("{image}");
     println!("digest {}", image.digest());
     match pakon_fx35::firmware::identify(&image) {
-        Ok(k) => println!("known image: {} for bcdDevice {:04x} ({})", k.name, k.bcd_device, k.note),
+        Ok(k) => println!(
+            "known image: {} for bcdDevice {:04x} ({})",
+            k.name, k.bcd_device, k.note
+        ),
         Err(e) => println!("{e}"),
     }
     Ok(())
+}
+
+/// Per-transfer timeout. The original waits forever; every transfer here is a short control
+/// transfer the boot ROM or the stage-1 answers within milliseconds.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long to wait for 0F05:F135 after the start. Pakon7 stays disconnected about 3 s
+/// (emulator), then the host enumerates it.
+const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn load_firmware(path: &Path, dry_run: bool, verify: bool) -> Result<()> {
+    let (text, image) = read_image(path)?;
+    let records = parse_records(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let plan = loader::plan(&records, verify);
+
+    if dry_run {
+        let known = pakon_fx35::firmware::identify(&image)?;
+        println!(
+            "firmware {} = {} for bcdDevice {:04x} ({})",
+            path.display(),
+            known.name,
+            known.bcd_device,
+            known.note
+        );
+        println!("dry run: no USB access; the board check (bcdDevice) happens on a real load");
+        println!(
+            "{} control transfers, bmRequestType bRequest wValue wIndex wLength data:",
+            plan.steps.len()
+        );
+        for (i, s) in plan.steps.iter().enumerate() {
+            println!("{i:4}  {s}");
+        }
+        return Ok(());
+    }
+
+    let waiting: Vec<_> = nusb::list_devices()
+        .wait()
+        .context("enumerating USB devices")?
+        .filter(|d| {
+            matches!(
+                DeviceState::classify(d.vendor_id(), d.product_id(), d.device_version()),
+                Some(DeviceState::Unloaded { .. } | DeviceState::BlankFx2)
+            ) || (d.vendor_id(), d.product_id()) == (0x0547, 0x1002)
+        })
+        .collect();
+    let info = match waiting.as_slice() {
+        [one] => one,
+        [] => bail!("no scanner waiting for firmware (run `pakon-fx35 list`)"),
+        _ => bail!("more than one scanner waiting for firmware; connect only one"),
+    };
+    let known = loader::select(
+        info.vendor_id(),
+        info.product_id(),
+        info.device_version(),
+        &image,
+    )?;
+    println!(
+        "loading {} into {:04x}:{:04x} rev {:04x}",
+        known.name,
+        info.vendor_id(),
+        info.product_id(),
+        info.device_version()
+    );
+
+    let device = info
+        .open()
+        .wait()
+        .context("opening the scanner (on Windows it must be bound to WinUSB, e.g. with Zadig)")?;
+    let interface = device
+        .claim_interface(0)
+        .wait()
+        .context("claiming interface 0")?;
+    let mut ctl = NusbControl {
+        interface: &interface,
+    };
+    let total = plan.steps.len();
+    let started = loader::execute(&plan, &mut ctl, |i| {
+        if i % 100 == 0 || i + 1 == total {
+            eprint!("\r{}/{total} transfers", i + 1);
+        }
+    });
+    eprintln!();
+    drop(interface);
+    drop(device);
+    match started? {
+        Started::Acknowledged => println!("firmware started"),
+        Started::Unconfirmed(e) => {
+            println!("firmware release not acknowledged ({e}); waiting for it anyway")
+        }
+    }
+
+    let t0 = Instant::now();
+    while t0.elapsed() < ARRIVAL_TIMEOUT {
+        std::thread::sleep(Duration::from_millis(250));
+        let arrived = nusb::list_devices()
+            .wait()
+            .context("enumerating USB devices")?
+            .find(|d| (d.vendor_id(), d.product_id()) == loader::ARRIVAL);
+        if let Some(d) = arrived {
+            println!(
+                "0f05:f135 rev {:04x} arrived after {:.1} s (driver {}); on Windows it needs its own WinUSB binding",
+                d.device_version(),
+                t0.elapsed().as_secs_f32(),
+                d.driver().unwrap_or("-")
+            );
+            return Ok(());
+        }
+    }
+    bail!(
+        "0f05:f135 did not appear within {} s",
+        ARRIVAL_TIMEOUT.as_secs()
+    )
+}
+
+/// [`Control`] over an nusb interface. Windows only allows control transfers through a
+/// claimed interface (WinUSB), so this goes through `Interface` on every OS.
+struct NusbControl<'a> {
+    interface: &'a nusb::Interface,
+}
+
+impl Control for NusbControl<'_> {
+    type Error = nusb::transfer::TransferError;
+
+    fn vendor_out(&mut self, request: u8, value: u16, data: &[u8]) -> Result<(), Self::Error> {
+        use nusb::transfer::{ControlOut, ControlType, Recipient};
+        self.interface
+            .control_out(
+                ControlOut {
+                    control_type: ControlType::Vendor,
+                    recipient: Recipient::Device,
+                    request,
+                    value,
+                    index: 0,
+                    data,
+                },
+                TRANSFER_TIMEOUT,
+            )
+            .wait()
+    }
+
+    fn vendor_in(&mut self, request: u8, value: u16, len: u16) -> Result<Vec<u8>, Self::Error> {
+        use nusb::transfer::{ControlIn, ControlType, Recipient};
+        self.interface
+            .control_in(
+                ControlIn {
+                    control_type: ControlType::Vendor,
+                    recipient: Recipient::Device,
+                    request,
+                    value,
+                    index: 0,
+                    length: len,
+                },
+                TRANSFER_TIMEOUT,
+            )
+            .wait()
+    }
 }

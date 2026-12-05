@@ -36,53 +36,98 @@ pub enum HexError {
     MissingEof,
 }
 
-impl Image {
-    pub fn parse(text: &str) -> Result<Self, HexError> {
-        let mut records: Vec<(usize, u16, Vec<u8>)> = Vec::new();
-        let mut saw_eof = false;
+/// One data record as it appears in the file, at most [`MAX_RECORD`] bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    pub addr: u16,
+    pub data: Vec<u8>,
+}
 
-        for (i, raw) in text.lines().enumerate() {
-            let line = i + 1;
-            let raw = raw.trim();
-            if raw.is_empty() {
-                continue;
-            }
-            if saw_eof {
-                return Err(HexError::Syntax { line, msg: "data after end-of-file record" });
-            }
-            let body = raw
-                .strip_prefix(':')
-                .ok_or(HexError::Syntax { line, msg: "missing ':'" })?;
-            let bytes = decode_hex(body).ok_or(HexError::Syntax { line, msg: "bad hex digits" })?;
-            if bytes.len() < 5 || bytes.len() != bytes[0] as usize + 5 {
-                return Err(HexError::Syntax { line, msg: "length field does not match record" });
-            }
-            if bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b)) != 0 {
-                return Err(HexError::Checksum { line });
-            }
-            let addr = u16::from_be_bytes([bytes[1], bytes[2]]);
-            let data = &bytes[4..bytes.len() - 1];
-            match bytes[3] {
-                0x00 => {
-                    if addr as u32 + data.len() as u32 > 0x1_0000 {
-                        return Err(HexError::Syntax { line, msg: "record crosses 64 KiB" });
-                    }
+/// Longest record the original loader sends in one transfer: `F235Ldr.sys` splits every hex
+/// line into pieces of at most 16 bytes (docs/re/drivers.md §2.3).
+pub const MAX_RECORD: usize = 16;
+
+/// The data records of `text` in file order, each line split into pieces of at most
+/// [`MAX_RECORD`] bytes, empty records dropped. Checks the same things as [`Image::parse`]
+/// (syntax, checksums, end record, no overlaps).
+pub fn parse_records(text: &str) -> Result<Vec<Record>, HexError> {
+    Image::parse(text)?;
+    let mut out = Vec::new();
+    for (_, addr, data) in read_lines(text)? {
+        for (i, piece) in data.chunks(MAX_RECORD).enumerate() {
+            out.push(Record {
+                addr: addr + (i * MAX_RECORD) as u16,
+                data: piece.to_vec(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Every data record as (line, address, bytes), in file order.
+fn read_lines(text: &str) -> Result<Vec<(usize, u16, Vec<u8>)>, HexError> {
+    let mut records: Vec<(usize, u16, Vec<u8>)> = Vec::new();
+    let mut saw_eof = false;
+
+    for (i, raw) in text.lines().enumerate() {
+        let line = i + 1;
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        if saw_eof {
+            return Err(HexError::Syntax {
+                line,
+                msg: "data after end-of-file record",
+            });
+        }
+        let body = raw.strip_prefix(':').ok_or(HexError::Syntax {
+            line,
+            msg: "missing ':'",
+        })?;
+        let bytes = decode_hex(body).ok_or(HexError::Syntax {
+            line,
+            msg: "bad hex digits",
+        })?;
+        if bytes.len() < 5 || bytes.len() != bytes[0] as usize + 5 {
+            return Err(HexError::Syntax {
+                line,
+                msg: "length field does not match record",
+            });
+        }
+        if bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b)) != 0 {
+            return Err(HexError::Checksum { line });
+        }
+        let addr = u16::from_be_bytes([bytes[1], bytes[2]]);
+        let data = &bytes[4..bytes.len() - 1];
+        match bytes[3] {
+            0x00 => {
+                if addr as u32 + data.len() as u32 > 0x1_0000 {
+                    return Err(HexError::Syntax {
+                        line,
+                        msg: "record crosses 64 KiB",
+                    });
+                }
+                if !data.is_empty() {
                     records.push((line, addr, data.to_vec()));
                 }
-                0x01 => saw_eof = true,
-                kind => return Err(HexError::Unsupported { line, kind }),
             }
+            0x01 => saw_eof = true,
+            kind => return Err(HexError::Unsupported { line, kind }),
         }
-        if !saw_eof {
-            return Err(HexError::MissingEof);
-        }
+    }
+    if !saw_eof {
+        return Err(HexError::MissingEof);
+    }
+    Ok(records)
+}
 
+impl Image {
+    pub fn parse(text: &str) -> Result<Self, HexError> {
+        let mut records = read_lines(text)?;
         records.sort_by_key(|r| r.1);
         let mut segments: Vec<Segment> = Vec::new();
         for (line, addr, data) in records {
-            if data.is_empty() {
-                continue;
-            }
             match segments.last_mut() {
                 Some(last) if last.end() > addr as u32 => {
                     return Err(HexError::Overlap { line, addr });
@@ -133,9 +178,20 @@ impl Image {
 impl fmt::Display for Image {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for s in &self.segments {
-            writeln!(f, "{:04X}-{:04X}  {:5} bytes", s.addr, s.end() - 1, s.data.len())?;
+            writeln!(
+                f,
+                "{:04X}-{:04X}  {:5} bytes",
+                s.addr,
+                s.end() - 1,
+                s.data.len()
+            )?;
         }
-        write!(f, "total {} bytes in {} segments", self.total_bytes(), self.segments.len())
+        write!(
+            f,
+            "total {} bytes in {} segments",
+            self.total_bytes(),
+            self.segments.len()
+        )
     }
 }
 
@@ -160,8 +216,14 @@ mod tests {
         assert_eq!(
             img.segments,
             vec![
-                Segment { addr: 0x0000, data: vec![0x02, 0x00, 0x0A, 0xAA, 0xBB] },
-                Segment { addr: 0x0010, data: vec![0x55] },
+                Segment {
+                    addr: 0x0000,
+                    data: vec![0x02, 0x00, 0x0A, 0xAA, 0xBB]
+                },
+                Segment {
+                    addr: 0x0010,
+                    data: vec![0x55]
+                },
             ]
         );
     }
@@ -171,7 +233,12 @@ mod tests {
         let img = Image::parse(":0300000002000AF1\n:02000300AABB96\n:01001000559A\n:00000001FF\n")
             .unwrap();
         assert_eq!(Image::parse(&img.to_hex()).unwrap(), img);
-        let big = Image { segments: vec![Segment { addr: 0x1FF8, data: (0..40).collect() }] };
+        let big = Image {
+            segments: vec![Segment {
+                addr: 0x1FF8,
+                data: (0..40).collect(),
+            }],
+        };
         assert_eq!(Image::parse(&big.to_hex()).unwrap(), big);
     }
 
@@ -185,7 +252,10 @@ mod tests {
 
     #[test]
     fn requires_eof() {
-        assert_eq!(Image::parse(":0300000002000AF1\n"), Err(HexError::MissingEof));
+        assert_eq!(
+            Image::parse(":0300000002000AF1\n"),
+            Err(HexError::MissingEof)
+        );
     }
 
     #[test]

@@ -24,9 +24,9 @@ Two strands of work:
 
 ## Layout
 
-- `crates/pakon-fx35/src/`: `ids.rs` (USB IDs, device states), `ihex.rs` (Intel HEX), `firmware.rs` (allow-list of known firmware digests; refuses `PknInit.hex`).
-- `crates/pakon-fx35-cli/src/main.rs`: `list`, `fw-info`.
-- `docs/re/`: `fx2-firmware.md`, `host-stack.md`, and the decompilation write-ups (`drivers.md`, `tlx.md`, `scanner-control.md`).
+- `crates/pakon-fx35/src/`: `ids.rs` (USB IDs, device states), `ihex.rs` (Intel HEX, file-order records), `firmware.rs` (allow-list of known firmware digests; refuses `PknInit.hex`), `stage1.rs` (our own 8051 stage-1, `A3` only), `loader.rs` (load plan as the original sends it, executor that holds the 8051 in reset on failure, firmware selection).
+- `crates/pakon-fx35-cli/src/main.rs`: `list`, `fw-info`, `load-firmware --firmware <hex> [--dry-run] [--verify]`, hidden `stage1-hex`.
+- `docs/re/`: `fx2-firmware.md`, `host-stack.md`, and the decompilation write-ups (`drivers.md`, `tlx.md`, `scanner-control.md`). `docs/design/loader.md`: the loader design and its evidence.
 - `original/` (gitignored): the driver ISO and its extraction under `original/iso/`.
 - `work/` (gitignored): scratch, tool output, Ghidra projects (`work/ghidra/`), decompilation (`work/decomp/<area>/`), agent reports (`work/reports/`).
 

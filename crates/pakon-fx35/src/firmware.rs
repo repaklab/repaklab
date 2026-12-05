@@ -6,6 +6,7 @@
 
 use crate::ihex::Image;
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct KnownFirmware {
     pub name: &'static str,
     /// The unloaded board's `bcdDevice` this image is for.
@@ -51,8 +52,14 @@ pub enum FirmwareCheck {
     PknInit,
     #[error("unrecognised firmware image (digest {0}); only known Pakon images are loaded")]
     Unknown(String),
-    #[error("{name} is for boards reporting bcdDevice {expected:#06x}, but this one reports {actual:#06x}")]
-    WrongBoard { name: &'static str, expected: u16, actual: u16 },
+    #[error(
+        "{name} is for boards reporting bcdDevice {expected:#06x}, but this one reports {actual:#06x}"
+    )]
+    WrongBoard {
+        name: &'static str,
+        expected: u16,
+        actual: u16,
+    },
 }
 
 /// Accept `image` only if it is one of the [`KNOWN`] images.
@@ -61,7 +68,10 @@ pub fn identify(image: &Image) -> Result<&'static KnownFirmware, FirmwareCheck> 
     if digest == FORBIDDEN_PKNINIT {
         return Err(FirmwareCheck::PknInit);
     }
-    KNOWN.iter().find(|k| k.digest == digest).ok_or(FirmwareCheck::Unknown(digest))
+    KNOWN
+        .iter()
+        .find(|k| k.digest == digest)
+        .ok_or(FirmwareCheck::Unknown(digest))
 }
 
 /// Accept `image` only if it is a known image for a board reporting `bcd_device`.
@@ -84,6 +94,9 @@ mod tests {
     #[test]
     fn unknown_image_is_refused() {
         let img = Image::parse(":0300000002000AF1\n:00000001FF\n").unwrap();
-        assert!(matches!(check(&img, 0xAA07), Err(FirmwareCheck::Unknown(_))));
+        assert!(matches!(
+            check(&img, 0xAA07),
+            Err(FirmwareCheck::Unknown(_))
+        ));
     }
 }

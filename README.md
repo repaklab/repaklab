@@ -6,13 +6,13 @@ The original Pakon software runs only on 32-bit Windows XP-era systems. This pro
 
 ## Status
 
-Reverse engineering in progress. Nothing usable yet.
+Reverse engineering in progress. The firmware loader is written (`pakon-fx35 load-firmware --firmware <your Pakon7.hex> --dry-run` shows every USB transfer it would send; design in `docs/design/loader.md`) but not yet tested on hardware. No scanning yet.
 
 ## Layout
 
 - `crates/pakon-fx35` — the library (USB transport, firmware loading, scanner protocol).
 - `crates/pakon-fx35-cli` — the `pakon-fx35` command-line tool.
-- `docs/` — protocol notes and the reverse-engineering log.
+- `docs/` — protocol notes and the reverse-engineering log (`docs/re/`), designs (`docs/design/`).
 - `original/` — *not committed.* Your own copy of the vendor software, used for analysis and as the source of the USB controller firmware the scanner needs at power-on.
 - `work/` — *not committed.* Scratch analysis output (Ghidra projects, disassembly, captures).
 

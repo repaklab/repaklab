@@ -467,6 +467,21 @@ now kept out of the repo in `work/experimental-loader/`), not from the original'
   (Windows: `USB\VID_0000&PID_0002`, "Device Descriptor Request Failed"). Via an ASMedia
   174C:2074 hub. Cause not yet known; see the open questions below.
 
+### 9.4 Our loader on hardware (2026-12-05) **[C]**
+
+Our loader (`docs/design/loader.md`) sends the original's sequence with our own stage-1, without `A4`/`A9`.
+* **Behind the motherboard's ASMedia 174C:2074 hub** (rear port, `port [3, 2]`): all 750 transfers accepted and the
+  firmware started, but about 29 s later Windows saw a device that failed the device-descriptor request
+  (`USB\VID_0000&PID_0002`), the same failure as §9.3.
+* **Directly on the Intel xHCI root hub** (8086:7A60, `port [11]`), same command, same scanner: the scanner re-enumerated
+  as `USB\VID_0F05&PID_F135\010-203-04`, product "F135-USB Film Scanner", descriptors read; the only problem is
+  `CM_PROB_FAILED_INSTALL` (no driver bound yet).
+
+So the come-up failure was caused by the path through the ASMedia hub, not by the load sequence; the experimental
+loader's failure in §9.3 went through the same hub. Connect the scanner to a port on the chipset's root hub, not
+one behind an add-on hub chip. Why the hub breaks it (high-speed handshake, timing after the ~3 s disconnect) is not
+known.
+
 ---
 
 ## 10. Open questions for USB captures

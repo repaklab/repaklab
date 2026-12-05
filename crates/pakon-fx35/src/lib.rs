@@ -6,3 +6,5 @@
 pub mod firmware;
 pub mod ids;
 pub mod ihex;
+pub mod loader;
+pub mod stage1;

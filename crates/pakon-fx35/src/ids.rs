@@ -21,7 +21,10 @@ pub const CYPRESS_FX2_PID: u16 = 0x8613;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceState {
     /// Waiting for firmware. `firmware` names the vendor hex file the INF maps this board to.
-    Unloaded { bcd_device: u16, firmware: Option<&'static str> },
+    Unloaded {
+        bcd_device: u16,
+        firmware: Option<&'static str>,
+    },
     /// An F-135 running its firmware.
     F135Ready { bcd_device: u16 },
     /// An F-235/F-335 running its firmware (not a target of this project yet).
@@ -65,7 +68,10 @@ mod tests {
     fn classifies_f135_motherboard() {
         assert_eq!(
             DeviceState::classify(0x0F05, 0xF235, 0xAA07),
-            Some(DeviceState::Unloaded { bcd_device: 0xAA07, firmware: Some("Pakon7.hex") })
+            Some(DeviceState::Unloaded {
+                bcd_device: 0xAA07,
+                firmware: Some("Pakon7.hex")
+            })
         );
         assert_eq!(
             DeviceState::classify(0x0F05, 0xF135, 0x0002),

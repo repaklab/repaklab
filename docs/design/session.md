@@ -1,4 +1,4 @@
-# Command session: stage 1 read-only probe, stage 2 minimal init (§6), stage 3 lamp and poll loop (§7), stage 4 dark read (§8), stage 5 dark calibration (§9)
+# Command session: stage 1 read-only probe, stage 2 minimal init (§6), stage 3 lamp and poll loop (§7), stage 4 dark read (§8), stage 5 dark calibration (§9), stage 6 LED calibration (§10)
 
 Scope: the first traffic our driver sends to a scanner whose FX2 runs Pakon7 (`0F05:F135`):
 how one command ("PPB") transaction travels from TLB.dll through `F135usb2.sys` to the FX2
@@ -295,7 +295,7 @@ Every write is handled as in stage 2 (§6.1: host ack 0 required, then STATUS po
 | 2 | `04 03 40 00 8A` | PicL re-apply pots + control word | same (`bDrvPutCommandAlt`) | NL 0x3FE0 sets main-loop flag 0xB3.6; the main loop (0x6720 → 0x1130) writes all six pot/DAC channels and the control word to the light board [C] | The light board gets the stored values again; after stage 2's 0x87 = 0 the control word is 0 (all LED enables off) | `07 02 40 00`, polls |
 | 3 | `02 04 40 01 80 01` | LED enable, visible | `CiScanner::bDrvLampOn` 1002c5f0, called by `bDrvInitCcd` 1002d5c0 as `LampOn(vis 1, IR 0, currents 0, integration 0xFFD, duties 0)` | NL 0x3E4C: data bit0 sets the low nibble of the control word (four LED enables), bit1 (IR) clears bit4 [C] | LED drivers enabled; with every on-time 0 (step 4) the LEDs should stay dark [I] | `07 02 40 00`, polls |
 | 4 | `02 0F 40 0C 82` + `00`×10 + `97 09` | lamp timings `{B, IR, R, 0, G, period}` = `{0, 0, 0, 0, 0, 2455}` | same (`bDrvPutRegister`, 12 bytes) | NL: six words to RAM 0x6C-0x77, flag 0xB3.6 → all six channels and the control word go to the light board [C]. The frame (15 bytes) is within the PIC's 30-byte limit and its count 12 ≤ 14 [C] | Light-board timing channels loaded with zero on-times and period 2455 | `07 02 40 00`, polls |
-| 5 | `02 04 40 01 80 00` | LED enable off | `CiCmdComm::bDrvLampOff` 1000c4d0, from `bDrvInitCcd` | 0x80 data 0 clears the four enables [C] | LED drivers off | same |
+| 5 | `02 04 40 01 80 00` | LED enable off | `CiCmdComm::bDrvLampOff` 1000c4d0, from `bDrvInitCcd` | 0x80 data 0 clears the four enables [C] | **[Corrected, §7.9]** enables off only; the LED currents are untouched (here they are still 0 from power-up, so dark) | same |
 | 6 | `02 04 40 01 89 00` | control-word high byte bit1 = 0 (four-line flag) | `bDrvInitCcd` (`bDrvPutRegisterByte`) | NL: set/clear bit1 of the control word's high byte, main loop sends the word [C] | Control word re-sent, unchanged (already 0) | same |
 | 7 | `02 06 44 03 82 06 FD 0F` | FPGA reg 6 integration = 0xFFD | `CiScanner::bDrvPutCcdFpgaSettings` 1002c340 (2000, 0x3E, 0xFFD, IR 0, binned 0, four-line 0) from `bDrvInitCcd` | NM 0x82: `{reg, u16}` → bit-banged FPGA write (0x8E4), reg ≤ 0x0B [C] | CCD integration time to its maximum | `07 02 44 00`, polls |
 | 8 | `02 06 44 03 82 00 60 00` | FPGA reg 0 control = 0x0060 | `bDrvPutCcdFpgaControlReg` 10029770, first configuration only (integration shadow was −1) | same | Control bits 0x20/0x40 ("set once at first configuration"); bit0 acquire stays off | same |
@@ -308,7 +308,7 @@ Every write is handled as in stage 2 (§6.1: host ack 0 required, then STATUS po
 | 17 | `02 06 44 03 84 01 80 00` | AFE reg 1 = 0x80 | same | same | AFE MUX/channel register [I] | same |
 | 18-19 | as 3 and 4 | lamp on for the test | as 3-4 (the same `bDrvLampOn` values) | as 3-4 | as 3-4 | as 3-4 |
 | 20 | §7.3 | poll loop, N s, 200 ms ticks | `CiScanner::uiDriverPollPPB` 1002eb70 | §7.3 | none (reads and acknowledges) | §7.6 |
-| 21 | `02 04 40 01 80 00` | lamp off, always | `bDrvLampOff` 1000c4d0 | as 5 | LED drivers off | `07 02 40 00`, polls |
+| 21 | `02 04 40 01 80 00` | lamp off, always | `bDrvLampOff` 1000c4d0 | as 5 | **[Corrected]** not a lamp-off if currents were ever set; replace by §7.9's sequence | `07 02 40 00`, polls |
 | 22 | stage-1 probe (§2) | final state | — | — | — | as §5 |
 
 TLB order for comparison [C]: `bInit2` = FX2 0x85, 0x8F, pings, EEPROM, version, `bUpdate`, then `CiScanner::bInit2`
@@ -393,7 +393,7 @@ the queue as TLB would; we skip TLB's "DX mode inactive" reason to read it on la
 
 | Item | Reason |
 |---|---|
-| Lamp on with the values of a real scan (0x81 currents, 0x82 with duties) | Per unit: `Current_R/G/B/Ir` and `DutyCycle_*` (registry `Light` keys, `CiConfigLight` 1000fd80) are found by `bCalibrateFindLedCurrent` 1001e7b0 / `...DutyCycle` in a closed loop on image data; the constructor defaults (currents 1, duties 0) are placeholders. Not pinned down statically, so the test uses `bDrvInitCcd`'s values |
+| Lamp on with the values of a real scan (0x81 currents, 0x82 with duties) | Per unit: `Current_R/G/B/Ir` and `DutyCycle_*` (registry `Light` keys, `CiConfigLight` 1000fd80) are found by `bCalibrateFindLedCurrent` 1001e7b0 / `...DutyCycle` in a closed loop on image data; the constructor defaults (currents 1, duties 0) are placeholders. Not pinned down statically, so the test uses `bDrvInitCcd`'s values. **[Added]** the search itself is §10 |
 | PicL 0xD0 = 0 / 0xD1 = 1, 0x8E | Still unknown / not sent by TLB by default (§6.2) |
 | FX2 0x8F (PA2), focus board 0x28 polling | PA2 wiring unknown; we never look for 0x28 |
 | Front-panel LEDs (`bDrvSetLed` 1000c1f0, FPGA reg 9) | Only with the LED option; not needed |
@@ -411,7 +411,8 @@ the queue as TLB would; we skip TLB's "DX mode inactive" reason to read it on la
   is switched off. TLB only reports warnings, flags faults, and never switches the lamp off from the poll thread. A
   light board more than 1.5 degC from its setpoint (e.g. just after power-on) therefore stops the test at once.
 - The lamp-off write is always sent (TLB: only if its cache says on). Enter on stdin stops the loop cleanly; Ctrl-C
-  is not trapped (it would end the process without the lamp off; the LEDs are dark anyway with zero on-times [I]).
+  is not trapped (it would end the process without the lamp off; the LEDs are dark here only because no current was
+  ever set; **[Corrected]** zero on-times do not darken a lit lamp, §7.9).
 
 ### 7.6 What to expect on hardware
 
@@ -430,6 +431,73 @@ or fault. Lamp off acked; the final probe found both PICs and the FX2 clean (reg
 No light was visible during the run (observed by the user), as expected with LED enable on and all on-times 0.
 
 ---
+
+### 7.8 HAZARD found 2026-12-05: our "lamp off" does not switch the LEDs off
+
+After a `led-cal` run (currents 2/2/1, on-times > 0) the light stayed on (bluish) although every one of these was
+sent and acked: PicL `0x80 = 0` (LED enable off, our lamp-off), then a stage-2 `init` (`0x87 = 0`, lamp status read
+0x00), then `lamp-test` (`0x8A`, `0x80 = 1`, `0x82` with all on-times 0, `0x80 = 0`). Only a power cycle switched it
+off. The `lamp-test` run earlier showed no light only because the LEDs had never been lit (on-times 0 from power-up).
+So the model in §7 (0x80 = enable, 0x82 = on-times, 0x87 = control word) is wrong or incomplete for switching a lit
+lamp off. **Do not run `lamp-test` or `led-cal` until the PicL firmware analysis says what turns the LEDs off and it
+is verified on hardware.**
+
+(Record kept as written. Analysis: §7.9 and pic-firmware.md §8. Short answer: the LED current is set only by PicL
+`0x81`; none of `0x80`, `0x82`, `0x87`, `0x89`, `0x8A` changes it, and the lamp status read 0x00 = "currents non-zero"
+throughout.)
+
+### 7.9 Lamp off, corrected (analysis 2026-12-05; hardware check pending)
+
+**The model in §7.1 (rows 5, 21), §7.5, §10.4-§10.6 was wrong**: `0x80 = 0` clears the enable bits of the light-board
+control word, but the LED current is a separate latch that only `0x81`/`0x85` load (pic-firmware.md §8.1-8.2). The
+PIC's own fault and inactivity paths switch the LEDs off by zeroing the four currents *and* clearing the enables
+(pic-firmware.md §8.3). On our hardware the enables and on-times had no visible effect at all: during the led-cal duty
+rounds a 2.1× cut in every on-time left all channels saturated, while a current step changed the reading at once
+(`work/captures/ledcal1/summary.txt`) [verified]. Why each attempt failed: pic-firmware.md §8.5.
+
+**Every way TLB switches the light off** [C, TLB decompilation]:
+
+| Where | What it sends |
+|---|---|
+| `CiCmdComm::bDrvLampOff` 1000c4d0 | `0x80 = 0`, only if the enable cache `CiCmdComm+0xD4` (= `CiScanner+0x29C`) is non-zero; clears the cache. **Currents are not touched and their cache (+0xD8..+0xE4) is kept**, so the next `bDrvLampOn` with the same currents sends no 0x81 |
+| `CiScanner::bAfterScan` 1002a900 | `bDrvLampOff` |
+| `CiScanner::bCalibrateAfter` 1001dd80 | `bDrvLampOff` (end argument, error, or state tests) |
+| `CiScanner::bCalibrateLEDs` 10020dc0 | `bDrvLampOff` before its dark offset / fixed-pattern dark passes; then `bDrvLampOn` with the same currents (no 0x81) |
+| `CiScanner::bCalibrateEndDataFlow` 1001d8e0 | nothing for the lamp |
+| `CiTLAMain::FuncCorrections` 100347b0 | `bDrvLampOff` |
+| `CiScanner` destructor 100294f0 | `bDrvSetLed(0)`, `bDrvSetLed(0x40)` (front panel, LED option only), `bDrvLampOff` |
+| `CiScanner::bDrvInitCcd` 1002d5c0 (from `bInit3`) | `0x87 = 0`; `bDrvLampOn(vis 1, IR 0, currents 0, 0xFFD, duties 0)` = `0x80 = 1` if the enable cache is 0, **`0x81 {0, 0, 0, 0, 0}` if the current cache is non-zero**, `0x82 {0, 0, 0, 0, 0, 2455}`; `bDrvLampOff` (`0x80 = 0`); `0x89 = 0` |
+| poll thread, error paths | no lamp writes (§7.3) |
+
+So `bDrvInitCcd` is TLB's only path that zeroes the currents, and it is TLB's own packet: in a process that has lit
+the lamp it sends exactly `02 08 40 05 81 00 00 00 00 00`. TLB otherwise relies on the enables (path B), which in
+TLB's full scan set-up may work; on our set-up they do not, so we cannot rely on them.
+
+**Correct lamp-off** (F-135 Plus; PicL 0x20 on the F-135), each a WRITE acked `07 02 40 00` with STATUS polls as §6.1:
+
+| # | Bytes | Why |
+|---|---|---|
+| 1 | `02 08 40 05 81 00 00 00 00 00` | currents R/G/B/IR = 0: main loop shifts all-zero segment codes and latches them (the step that removes the light) [C] |
+| 2 | `02 0F 40 0C 82 00 00 00 00 00 00 00 00 00 00 97 09` | on-times 0, period 2455 (as `bDrvInitCcd`) |
+| 3 | `02 04 40 01 80 00` | enables off (as `bDrvLampOff`) |
+| 4 | READ `01 03 40 01 83`, repeat ≤ 10 times 100 ms apart | **confirm**: byte 0 bit 4 set (0x10 / 0x12) = `function_014` has latched all-zero currents [C]. Not set → treat the lamp as on: report, tell the user to power-cycle |
+
+This is `bDrvInitCcd`'s lamp sequence in the "already lit" state, without its `0x87`/`0x89`. Every write is a shape
+and value TLB sends; nothing from host-stack §7 F1-F9. Order 1 before 3 also keeps the PIC's inactivity timeout armed
+until the currents are gone (it only runs while the enables are on; pic-firmware.md §8.4).
+
+**Hardware check** (main session, user watching the film gate; lowest light TLB sends):
+
+1. Power-cycle; stage-2 init; READ 0x83 → expect 0x10/0x12; user confirms dark.
+2. Lamp on with the first lamp-on of TLB's current search (`bCalibrateFindLedCurrent`, already sent in the led-cal run):
+   `02 04 40 01 80 01`, `02 08 40 05 81 01 00 01 00 01`, `02 0F 40 0C 82 DA 01 00 00 E3 06 00 00 D2 03 97 09`. READ 0x83
+   → expect bit 4 clear (0x00/0x02); user confirms a dim light.
+3. Send only lamp-off step 1 (`81` zeros); READ 0x83 until bit 4 set. User confirms dark. **This is the test.**
+4. Send steps 2-3; READ 0x83 → 0x10/0x12; user confirms still dark.
+5. If the light stays after 3 or 4: power-cycle, stop, record. No other packets are tried.
+
+Expected [I, strong]: dark after step 3. (Optional, only if wanted: between 2 and 3 send `80 00` alone and watch, to
+re-confirm on purpose that the enables do not darken it; leaves the light on at the lowest setting.)
 
 ## 8. Stage 4: dark read
 
@@ -734,3 +802,187 @@ the reg-6 acknowledge stays with `init::ack_request`. A `const` assertion covers
 - Fixed-pattern dark (128 lines, scan pixels 56..2055): R mean 271.4 (263-299), G 284.0 (277-311), B 286.4 (280-325).
   The scan pixels read slightly below CCD pixels 6-11 (second pass: black 286/291/293, scan 271/284/287 per line).
 - Output: `work/captures/darkcal1/` (offsets, per-channel u16 dark tables, summary), log `work/captures/darkcal1.log`.
+
+---
+
+## 10. Stage 6: LED calibration
+
+Implementation: `crates/pakon-fx35/src/session/ledcal.rs`, command `pakon-fx35 led-cal [--out <dir>] [--dry-run]`.
+It runs the stage-2 init, TLB's lamp-ready wait, the whole stage-5 dark calibration (§9, shared code), then the LED
+part of `bCalibrateLEDs` 10020dc0: the current search, the duty-cycle rounds and the bright fixed-pattern pass; then the
+LEDs off, stage 5's clean-up, a poll tick and the stage-1 probe. No film motion, nothing in the film path. Not yet run
+on hardware.
+
+Sources (TLB.dll): `bCalibrateFindCorrections` 10021590, `bCalibrateLEDs` 10020dc0, `bCalibrateFindLedCurrent`
+1001e7b0, `bCalibrateFindLedDutyCycle` 1001ec90, `bCalibrateFixedPatternBright` 1001f550, `bDrvLampOn` 1002c5f0,
+`sub_10020230` (densities), `sub_100203c0` (current limits), `sub_1001e020` (duty back-off), `CiConfigLight`
+1000fc10/1000fd80/10010250, `CiConfigTest` 10010b60 (`WaitForLamp_*`). Constants were read from the image
+(10065e80-10065eb8, 10065d40-10065d50, 1005d348) and the compares checked in the disassembly (1001e8da, 1001e92d,
+1001e97a, 1001e9c8, 1001ee68-1001ef12) [C]. PicL side: NL050A [C where an address is given].
+
+### 10.1 Which path TLB takes, and where the start values come from
+
+- `bCalibrateFindCorrections` passes `full = option bit 0 | CiConfigLight::sub_10010250(light)`; the latter is true when
+  more than 72000 s (20 h) have passed since `FullLightCorrections` (light config +0x30, a time stamp). `full = 0` uses
+  the stored `Current_*` / `DutyCycleOpenGate_*` / `Gain_*` and only runs the duty rounds; `full = 1` searches the
+  currents first [C].
+- The light config (`CiConfigLight`, one per film type/resolution in `CiConfigScan`, ColNeg at +0xB8) is loaded from the
+  registry only (`Light` keys, sub_1000fd80); the constructor defaults are currents 1, gains 0xD, offsets 0, duties 0,
+  `FullLightCorrections` 0 [C]. We found no shipped registry values for it (an ASCII search of the extracted ISO finds
+  `Current_R` / `DutyCycleOpenGate` only in the DLLs; an installer-created value is not excluded) [I, strong], so a
+  fresh install runs the full path, and so do we (we keep no state).
+- **The calibration EEPROM does not seed it**: section A holds identity, motor offsets/speeds and colour matrices;
+  light `Gain/Offset/Current/DutyCycle` are registry-only (scanner-control.md §9, table "registry only") [C]. The
+  backup in `work/eeprom-backup/` is not used.
+- Film type: `CiScanner+0x374` = 1 after `bInit3` (constructor and bInit3 set 1, IR flag `+0x378` = 0) [C]; type 1 is the
+  colour-negative case of `sub_10020230`. IR is off (`+0x378` = 0), so the IR channel is "done" from the start in both
+  searches (1001e83a: state = (IR ? 0 : 2); 1001ec90: `local_90 = IR == 0`) and its current and on-time are 0. **IR is
+  left out** (not needed for a visible-light calibration).
+- Before the first calibration of a process TLB waits for the lamp temperature (`bLampTemperatureStable`, §7.3):
+  250 ms checks, 300 s limit [C].
+
+### 10.2 The numbers
+
+| Item | Value | Source |
+|---|---|---|
+| Max current R/G/B (IR) | **F-135 Plus 4/20/20 (0)**, F-135 6/8/8 (0); with IR 8/24/24/8 (Plus), 8/8/8/8 | `sub_100203c0`; the model test is `CiScanner+0x2F8 == 0x44`, the byte `bInit3` 1002e910 uses as the address of its PicM 0xEF read (+0x2F9 is the PicL address of every lamp write) [C; that +0x2F8 always holds the PicM address is I, strong] |
+| Densities D (film type 1) | R 0.144, G 0.4, B 0.715 (type 8: 0.1/0.25/0.25/IR 0.08; others 0/0.03/0) | `sub_10020230`, `pow(10, D)` via `_CIpow` 10049210 |
+| Open-gate duty cap | 10^−D = **0.7178 / 0.3981 / 0.1928** | same, `param_1 = 1` takes the reciprocal |
+| Film duty | open-gate × 10^D, ≤ 1.0 (`DutyCycle_R/G/B`) | end of 1001ec90 |
+| Period | trunc(0xFFD × 1e6 / (2 × 833333.3)) = **2455**; unrounded 2455.80 | `bDrvLampOn`, §7.2 |
+| On-time | **min(ceil(2455.80 × duty), 2453)**, duty clamped to 0..1 | `bDrvLampOn` 1002cd06-1002cdb8 |
+| Saturation (current search) | brightest pixel > **0xFA00** (R, G), > **0xFFDC** (B) | 1001e8da, 1001e92d, 1001e97a |
+| Duty target / window | scale to **63968**; accept **0xF9C0..=0xFA00** (63936-64000) | 10065d50, 1001ee68 |
+| Lines per pass | 32, averaged per pixel (`bCalibrateAcquireAndAverageLines(.., 0x20, divide 1)`) | 1001e8a8, 1001edfd |
+| Pixels measured | the **maximum** over scan pixels 56..2056 of the calibration line (CCD 0x3E..2061) | loops from `O − 6` to the line end |
+| Gains | start 13 (`sub_100201d0(1.2)`); bump +1; error 0xDA when a gain is already > 0x3E | `bCalibrateLEDs` |
+| Settle wait | `WaitForLamp_R/G/B` = 5.0 ms (constructor), scaled: enable rising → current/max × 5 × duty; else rise in current/max × 5 (× rise in duty if any), or rise in duty × 5; max over channels, truncated; **≤ 5 ms** | `bDrvLampOn` (wait at 1002ce43-1002ce5c), `CiConfigTest` 10010b60 (+0x90.. = 0x4014000000000000) |
+
+### 10.3 Algorithm, exactly
+
+1. Dark part as §9 (window reg 4 = 6, gains 13, offset search, fixed-pattern dark; the second dark pass's per-pixel
+   128-line sums are kept for step 6).
+2. Full path set-up: currents R = G = B = 1, open-gate duties = 1.0 × the caps (`bCalibrateLEDs`, full branch, then
+   `sub_10020230(.., 1, ..)`).
+3. **Current search** (`bCalibrateFindLedCurrent`): `bDrvLampOn(currents, duties)`; then each pass: (abort check)
+   read 32 lines, for each channel still searching take the brightest scan pixel: above the saturation limit → state 2
+   (saturated), else if current < max → current + 1, else state 1 (at the limit); `bDrvLampOn` again. When all three
+   have a state: duty = cap × (c − 1)/c (cap / 2 for c < 3), `bDrvLampOn`, return. No pass limit in TLB; each pass raises
+   a current or ends a channel, so at most max + 1 passes (Plus 21).
+4. Gains 13 into the light config (the AFE already has 13; nothing sent).
+5. **Duty rounds** (`bCalibrateLEDs` loop around `bCalibrateFindLedDutyCycle`), each round at most 32 passes; per round:
+   duty = the stored open-gate duties, on-time history (last two) 0/0, confirm count 2. Each pass: read 32 lines
+   (the first pass of a round measures with the lamp as the previous round left it); per channel:
+   - not yet done: done if the brightest pixel is in 63936..=64000, or duty > 1.0, or the on-time just measured equals
+     one of the two before (history updated); else duty × 2 if the brightest is 0, else duty / brightest × 63968;
+   - already done: duty / brightest × 63968 anyway;
+   - then if duty > cap: done, duty = cap + 0.001 (marks "short of light").
+   (Abort check.) When all are done: flags = channels with duty > cap; any flag → the round ends; else confirm − 1 and,
+   on the second all-done pass, the round ends; else wait 200 ms. Otherwise `bDrvLampOn(currents, duty)`.
+   After the passes: duties clamped to the caps → `DutyCycleOpenGate_*`; with no flag also the film duties.
+   Back in `bCalibrateLEDs`: no flag → done. Per flagged channel (R, G, B order): current < max → gain = 13,
+   current + 1; else gain > 0x3E → **error 0xDA** (channel name, the brightest value), the calibration fails; else
+   gain + 1. Then `bDrvPutCcdAtoDGains` (changed registers only), and if a current rose, every open-gate duty =
+   cap × (c − 1)/c (`sub_1001e020`). Next round. TLB has no round limit (each round raises a current or a gain).
+6. `CiScanner+0x390` = 1 if any gain ≥ 0x33 (meaning not traced). **Bright fixed pattern** (`bCalibrateFixedPatternBright`,
+   `UseFixedPatternCorrection` on): read 128 lines **summed**; bb = mean of the sums over pixels 0-5, bs = over 56..2056
+   (`sub_1001d4c0` divisor 1, checked: `push 1` at 1001f6c4); db/ds the same from the second dark pass. Per channel:
+   - leak = (bb − db) × 65536 / (bs − ds) if bs > ds, kept only if 1..=699, else 0 → fixed-pattern config +0x40/+0x44/+0x48;
+   - per scan pixel p: v = bright[p] − dark[p] − bb + db (u32), gain = 0 if v = 0 else min((125 << 32) / v, 0x3FFFF)
+     → u32 tables +0x30/+0x34/+0x38 (16.16: 0x10000 = 1.0 ↔ 64000 counts per line after dark subtraction). The dark
+     sums are buffer arrays 4-6 (`bCalibrateFixedPatternDark` reads its second pass to `param_6 + 4 × pixels`) [C].
+   With the option off TLB fills 0x10000.
+7. `bCalibrateEndDataFlow` stops the data flow (acquire off) and leaves the LEDs as they are; `bCalibrateAfter`
+   1001dd80, which closes a calibration/scan session, calls `bDrvLampOff` when called with its "end" argument set or
+   after an error (and in its other branch only under further state tests) [C].
+
+### 10.4 Packets
+
+All lamp writes are PicL WRITEs (Plus 0x40, F-135 0x20), acked `07 02 40 00`, then STATUS polls (§6.1). Order inside
+`bDrvLampOn` is **0x80, 0x81, 0x82** (1002c697 < 1002cc26 < 1002cdf0) [C].
+
+| Packet | When | TLB | PicL side (NL050A) [C] |
+|---|---|---|---|
+| `02 04 40 01 80 01` LED enable | first `bDrvLampOn` (enable cache `+0x29C` was 0) | `bDrvLampOn` | 0x3E4C: low nibble of the control word set (four enables); main loop sends the word |
+| `02 08 40 05 81 B 00 R 00 G` currents | when a clamped current differs from its cache | `bDrvLampOn` (`{B, IR, R, 0, G}`) | handler 0x3E9C: data[2] → 0x68 (R), data[4] → 0x69 (G), data[0] → 0x6A (B), data[1] → 0x6B (IR), flag 0xCB.0; main loop 0x66BE: G and B index 25-byte tables at RAM 0x36/0x4F (`0x1D + 0x19`, `+ 0x32`) and go to light-board channels 1/2 (function_032), then function_014 0xEDA writes R and splits G/B values > 16 (bit 0x7E.0/1 set, value − 8) into two halves. No range check in the PIC; TLB's maxima (≤ 20) stay inside the 25-entry tables [C for the addressing, I for the meaning "current DAC"] |
+| `02 0F 40 0C 82 {B, 0, R, 0, G, 2455}` on-times | every `bDrvLampOn` | `bDrvLampOn` | six words → RAM 0x6C-0x77, flag 0xB3.6, all channels and the control word re-sent (§7.1) |
+| `02 06 44 03 84 0r gain 00`, r = 2-4 | after a bump, changed channels | `bDrvPutCcdAtoDGains` 100298b0 | AFE PGA (§9.1); ≤ 0x3F |
+| `02 04 40 01 80 00` LED enable off | ours, first clean-up step | `bDrvLampOff` 1000c4d0 | 0x80 data 0 clears the enables. **[Corrected]** this alone left the LEDs on (§7.8); the clean-up must be §7.9's sequence starting with `81` zeros |
+
+Examples (Plus): first lamp-on = `80 01`, currents `02 08 40 05 81 01 00 01 00 01`, on-times
+`02 0F 40 0C 82 DA 01 00 00 E3 06 00 00 D2 03 97 09` (R 1763, G 978, B 474). Highest currents ever sent:
+`02 08 40 05 81 14 00 04 00 14`.
+
+### 10.5 Safety limits
+
+- **Currents**: clamped to the model's maxima (TLB's), checked again on the packet (`is_lamp_packet`: R/G/B ≤ max, IR
+  and byte 3 = 0, PicL address). **On-times** ≤ period − 2 = 2453 (TLB's cap: the light is never on for the whole
+  period), IR and word 3 = 0, period exactly 2455. **Gains** ≤ 63. Anything else panics before it is sent.
+- **Thermal**: the PicL regulates the light board itself; on a lamp temperature fault it raises flag 0x01, and its fault
+  routine 0x19A6 clears the four current bytes 0x68-0x6B and the LED enables (`0x8C &= 0xE0`) and re-sends the control
+  word [C]: a hardware-side interlock that switches the LEDs off by itself (it zeroes the currents, which is why it
+  works; pic-firmware.md §8.3). On our side the poll ticks during every
+  read (every 8 transfers, §8.3) stop the run on any condition in TLB's fault mask or flag 0x01; the LEDs are then
+  switched off at once (first clean-up step). Warnings are printed only (TLB only reports them).
+- **Warm-up**: TLB has no LED warm-up beyond the ≤ 5 ms `bDrvLampOn` settle wait and the once-per-process lamp
+  temperature wait (§7.3), which we run before the dark part.
+- **Time with light**: at most 21 current passes + 64 rounds × 32 passes of 33 lines (our bounds); realistic runs are a
+  few dozen passes.
+- Ctrl-C is not trapped: it would leave the LEDs lit until power-off (**[Corrected]** stage-2 init's 0x87 = 0 does not
+  switch them off, §7.8/§7.9; the PIC's inactivity timeout does not fire either while we poll, and not at all after
+  0x80 = 0, pic-firmware.md §8.4). Enter on stdin stops cleanly; the LEDs are only off if the clean-up is §7.9's.
+
+### 10.6 Sequence (F-135 Plus; the F-135 uses 0x20/0x24)
+
+| # | Step |
+|---|---|
+| 0 | stage-2 init (§6) with its probe |
+| 1 | lamp-ready wait: poll ticks every 250 ms until lamp status bit1 / PicL flag 0x02 was seen and one more tick followed (≤ 1200 ticks) |
+| 2-27 | §9.5 steps 2-26: dark set-up, data flow, window 6, gains 13, offset search, two fixed-pattern dark passes |
+| 28 | current search (10.3 step 3) |
+| 29 | duty rounds (step 5), gain writes |
+| 30 | bright pass (step 6) |
+| 31 | `02 04 40 01 80 00` LEDs off (every path). **[Corrected]** must become §7.9's lamp-off (`81` zeros, `82` zeros, `80 00`, READ 0x83 bit 4) |
+| 32-36 | EP6 cancel, acquire off, reg 4 = 0x3E, ResetFifos (§9.5 27-31) |
+| 37-38 | poll tick, stage-1 probe |
+
+### 10.7 Output (`--out <dir>`)
+
+Created before any USB access, never overwritten: `light.txt` (Offset/Gain/Current/DutyCycleOpenGate/DutyCycle as TLB
+would store them), `bright_r/g/b.u32` (2000 LE u32, 16.16), `dark_r/g/b.u16` (as stage 5), `summary.txt` (every pass,
+results, table statistics, stop reason). The command fails after writing if it stopped, failed (error 0xDA or our
+bound) or did not converge.
+
+### 10.8 Deliberately different from TLB, and left out
+
+- Bounds TLB does not have: 32 current passes, 64 rounds (the loops end earlier by construction).
+- The lamp-ready wait runs before the stage-3 set-up writes (TLB: after `bInit3`, before `bCalibrateStartDataFlow`);
+  none of those writes touches the temperature loop [I].
+- LEDs switched off right after the calibration, before the data-flow end (TLB: in `bCalibrateAfter`, after it); 0x80 = 0
+  is sent even if our cache says off. **[Corrected]** 0x80 = 0 alone did not switch them off (§7.8); see §7.9.
+- No IR (§10.1), no `bCalibrateFixedPatternIrLag`, no binned/four-line variants, no normal (stored-values) path, no
+  registry or time stamp, no `Corrections_*.txt` log. The front-panel LED and client callbacks are not modelled.
+- Results stay in files; nothing is written to the scanner (no EEPROM, no PIC data EEPROM).
+- Floating point: TLB computes in x87 extended precision, we in f64; an on-time could differ by one count at a ceil
+  boundary [I].
+
+### 10.9 What to expect on hardware [I]
+
+- Dark part as §9.10 (offsets near +47/+44/+46).
+- Then the LEDs come on: a dim light through the film gate at currents 1, getting brighter pass by pass as the
+  currents step up; colour roughly white to blue-ish as B (cap 19 % duty, limit 20) climbs furthest. Light pulses at the
+  line rate (~1.5 ms) and should look steady. **[Corrected by the 2026-12-05 run]** the on-times had no measurable
+  effect (§7.9); the light behaved as steady, set by the currents alone. The current search likely ends within 5-21 passes; G or B may reach
+  saturation early (the CCD is most sensitive in G).
+- R (limit 4 on the Plus) is the most likely to end at its current limit and need gain bumps (+1 code ≈ +1.6 % near code 13, up to ≈ +4 % near 50).
+  Error 0xDA would mean R cannot reach 64000 even at gain 63: then the light path or the limit is wrong; stop and look.
+- Final brightest pixels near 63968; bright gains around 1.0-1.3 across the line (lens fall-off at the edges).
+- Light-board temperature should stay within the warning band; a warning is printed, a fault stops with the LEDs off.
+- Data: each pass ≤ 26 transfers; whole run typically < 150 passes → < 30 MB.
+
+### 10.10 Allow-list
+
+`ledcal` adds no fixed table: the enable packets are stage 3's (`LAMP_ON[0]`, `LAMP_OFF`). Run-time packets come only
+from `currents_request` / `timings_request` (checked by `is_lamp_packet`) and `gain_request` (checked by
+`is_gain_packet`), plus stage 5's `offset_request`. A `const` assertion checks the command bytes/addresses of the
+run-time packet shapes against the forbidden list and the bootloader addresses.

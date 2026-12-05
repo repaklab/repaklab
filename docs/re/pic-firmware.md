@@ -117,15 +117,15 @@ Count is the number of data bytes. Reply bytes are written to the reply buffer.
 
 | Cmd | What it does | Class |
 |---|---|---|
-| 0x80 | lamp enable bits: data bit 0 sets or clears the low nibble of the control word (all four LED enables), bit 1 sets/clears bit 4; main loop writes the word to the light board [C 0x3E4C] | HW |
-| 0x81 (and 0x71) | four lamp setpoints (bytes 0, 1, 2, 4 of the data) -> RAM 0x68-0x6B, flag 0xCB.0 [C]. The alias 0x71/0x75 is an artifact of the compiler's compare chain [C] | HW |
+| 0x80 | lamp enable bits: data bit 0 sets or clears the low nibble of the control word (all four LED enables), bit 1 sets/clears bit 4; main loop writes the word to the light board [C 0x3E4C]. **[Corrected 2026-12-05]** It does not touch the LED currents; on its own it did not switch a lit lamp off on hardware. See section 8 | HW |
+| 0x81 (and 0x71) | four lamp setpoints (bytes 0, 1, 2, 4 of the data) -> RAM 0x68-0x6B, flag 0xCB.0 [C]. The alias 0x71/0x75 is an artifact of the compiler's compare chain [C]. **[Added]** The LED drive currents (TLB `bDrvLampOn` sends `{B, IR, R, 0, G}`): data[2] -> 0x68 (R), data[4] -> 0x69 (G), data[0] -> 0x6A (B), data[1] -> 0x6B (IR) (handler 0x3E9C); the main loop (0x66BE, on 0xCB.0) uses G and B as indices into 25-byte RAM tables at 0x36 / 0x4F (`0x1D + 0x19 / + 0x32`) for light-board channels 1/2 (function_032), then function_014 (0xEDA) handles R and splits a G/B value > 16 into a range bit (0x7E.0/0x7E.1) and two halves of value - 8. No range check in the PIC [C for the addressing; I that the tables are current settings]. The PicL fault routine 0x19A6 (flag 0x01) zeroes 0x68-0x6B and clears the LED enables (`0x8C &= 0xE0`) [C]. Host limits: session.md §10. **[Corrected 2026-12-05]** function_014 is the LED current itself: six 8-bit segment codes shifted out and latched, not a G/B trim; **`0x81` with all zeros is what switches the LEDs off** (section 8) | HW |
 | 0x82 | six 16-bit values -> RAM 0x6C-0x77; sets main-loop flag 0xB3.6, which makes the loop write **all six digital-pot / DAC channels and then the control word** to the light board (function at 0x1130) [C] | HW |
 | 0x85 (0x75) | set one of the four lamp setpoints, `data[0]` selects (0..3), `data[1]` value [C] | HW |
 | 0x86 | `{index, value16}`: stores into the table and writes that channel to the light board immediately (serial write routine 0x1036) [C] | HW |
 | 0x87 | write the 16-bit **lamp control word** (RAM 0x8C/0x8D) and flag 0xB3.7 so the main loop sends it to the light board. `0` = all enables and all bits off [C 0x3E68; the word is the one 0x80 and 0x89 edit] | HW |
 | 0x89 | set/clear bit 1 of the control word's high byte, same flag [C] | HW |
 | 0x8A | **sets flag 0xB3.6, the same flag command 0x82 sets: re-applies the stored pot values and the control word to the light board** [C 0x3FE0, main loop 0x6720]. It is **not** a FIFO reset (session.md's guess is wrong; see section 6) | HW |
-| 0x83 | lamp status: 2 bytes from RAM 0x106/0x107 [C] | R |
+| 0x83 | lamp status: 2 bytes from RAM 0x106/0x107 [C]. **[Added]** byte 0 bit 4 = **all four LED currents are 0** (set/cleared by function_014 each time it loads the currents, 0x0FE0-0x100A) [C]; bit 5 = fault routine ran (0x19D6) [C] | R |
 | 0x84 | temperature setpoint: 2 bytes (0x94/0x95) [C] | R |
 | 0x88 | temperatures: 4 bytes (light board and mainboard words) [C] | R |
 | 0x8E | `{lo, hi}` set the temperature setpoint, enables the regulation flags (0xB3.5, 0xB3.3), clears 0x06 bits [C 0x4018] | RAM/HW |
@@ -139,7 +139,7 @@ Count is the number of data bytes. Reply bytes are written to the reply buffer.
 | 0xD9 / 0xDA | read / write a 16-bit RAM variable (0x116/0x117) [C] | R / RAM |
 | 0xDB / 0xDD | read 4 bytes each from RAM 0x10E.. / 0x112.. [C] | R |
 | **0xDC**, **0xDE** | write two words (4 bytes) to RAM 0x10E / 0x112 *and* write ten bytes to data EEPROM: DC -> addresses 0x17-0x20, DE -> 0x21-0x2A (derived values stored five times over, with a checksum byte) [C]. Readme firmware 09 mentions "light timers" [I: these are the lamp-hours counters] | **EE** |
-| **0xDF** | `{n}` (limited to 5) -> RAM 0x118 and EEPROM address 0x2B [C] | **EE** |
+| **0xDF** | `{n}` -> RAM 0x118 and EEPROM address 0x2B; **[Corrected]** values below 5 are raised to 5 (`n <= 4` -> 5) [C 0x44EA]. 0x118 is the lamp **inactivity timeout** (section 8.4), default 0x90, 0xFF = off | **EE** |
 | 0x90 | DX event buffer: replies with TMR1 and moves queued event bytes into the reply, consuming them (pops the queue count in RAM) [C]. **Consumes a RAM queue**; no EEPROM, no hardware | RAM |
 | 0x91 | `{word}` sets a DX sample parameter (RAM 0xAF/0xB0) and a mode flag, then a helper at 0x34AC [C], meaning [I] | RAM |
 | **0x92** | DX calibration step: reads the ADC-derived pot readings and **writes data EEPROM addresses 8, 4, 5, 6, 2, 3** when values change [C: function 0x148C calls at 0x3BDE, 0x3C2A, 0x3C7A, 0x3CBC, 0x3D08, 0x3D58] | **EE** |
@@ -215,6 +215,9 @@ Persistent or bootloader-related: section 4. Not to be sent by the driver withou
   reset: the image shows 0x8A only sets the main-loop flag that re-sends the lamp pot values and control word to the
   light board; it does not touch the DX queue (that is 0x90's job) [C].
 - PicL 0x87 is the lamp control word, not an unknown (item 10).
+- **[2026-12-05]** "0x80 = 0 / 0x87 = 0 switches the LEDs off" (session.md §7, §10, earlier rows of section 3.2) is
+  wrong: the LED current is set only by 0x81/0x85 (section 8). The function_014 note in the 0x81 row ("splits G/B into a
+  range bit and halves") is right, but it is the current output itself, not a trim.
 - PicM `0x82` is an FPGA register write and `0x84` an AFE register write, with the register number as the first data byte [C].
 - `H` bit meanings (host-stack §3.3): bit 0 busy, bit 5 command error, bit 7 interrupt pending; bit 3 is an echo of
   "last frame was a read request", not a status bit.
@@ -226,3 +229,89 @@ Persistent or bootloader-related: section 4. Not to be sent by the driver withou
 - The older images (e.g. NL0509, PL, PM) were disassembled but not diffed command by command; their tables are expected to
   be subsets of the ones above.
 - Dependence of any command on state set at initialisation (for example the lamp control word before 0x87) is only partly read.
+- What the light-board timing device (channels 0-6, section 8.2) needs before its enables and on-times gate the LEDs:
+  on hardware they had no visible effect (section 8.5). Its logic is not in the PIC image.
+
+## 8. Lamp (LED) drive, PicL NL050A (added 2026-12-05, after the lamp-off failure of session.md §7.8)
+
+Two separate paths reach the light board, and only one of them carries the LED current. Everything here is [C] from
+NL050A unless marked; the hardware effects are from capture `work/captures/ledcal1.log` and its `summary.txt`.
+
+### 8.1 Path A: LED currents (commands 0x81, 0x85) — this is what makes light
+
+- `0x81 {B, IR, R, 0, G}` stores R/G/B/IR in RAM 0x68/0x69/0x6A/0x6B and sets flag 0xCB.0 (handler 0x3E9C). `0x85
+  {index, value}` sets one of them, same flag (0x3ECC). Nothing is sent from the handler.
+- Main loop 0x66BE, on 0xCB.0 (cleared there): (1) G and B each index a 25-byte RAM table (0x36 + G, 0x4F + B) and the
+  byte goes to one of two serial devices by `function_032` 0x1EB0 (chip selects = light-board shift-register bits
+  0x10A.5 / 0x10A.4, clock RB4, data RB5; skipped when the cached value is unchanged) [C]; [I] digital trim pots, one
+  per current level, tables loaded at start-up. (2) `function_014` 0x0EDA builds **six 8-bit segment codes**: R, G as
+  two halves, B as two halves, IR; each code is `table[n]` from flash 0x486 = `00 08 18 58 5A 5E 7E 7F FF` (verified
+  in the HEX: the number of 1-bits equals n). G or B above 16 sets a range bit (0x7E.0 / 0x7E.1, output on 0x10A.0 /
+  0x10A.1, active low) and uses n − 8. The 48 bits go out on RB5/RB4 and are latched by a pulse on 0x10A.6
+  (`function_011`) [C]. [I, strong] the codes switch parallel current-sink segments: n segments on for current n,
+  **code 0x00 = no segment on = no LED current**. (3) `function_014` then sets RAM 0x106 bit 4 if all four currents
+  are 0 and clears it otherwise; `0x83` byte 0 returns 0x106, so **lamp status bit 4 = "currents all zero"**.
+- Hardware [verified, ledcal1.log]: lamp status read 0x10/0x12 until the first `0x81` with non-zero currents and 0x00
+  from then on, including after our `0x80 = 0`, after stage-2 `0x87 = 0` and after `lamp-test`, i.e. the whole time the
+  light stayed on. Brightness followed the currents: currents 1/1/1 → 2/2/1 at the same on-times took R from 45376 to
+  saturation (summary.txt, current passes 1-2).
+
+### 8.2 Path B: control word and timing channels (0x80, 0x82, 0x86, 0x87, 0x89, 0x8A)
+
+- `0x80`, `0x87`, `0x89` edit the 12-bit control word RAM 0x8C (low byte) / 0x8D (low nibble) and set flag 0xB3.7:
+  `0x80` data bit 0 → 0x8C bits 0-3 all set/clear, data bit 1 → 0x8C bit 4 (0x3E4C); `0x87 {lo, hi}` replaces the word
+  (0x3E68); `0x89` sets/clears 0x8D bit 1 (0x3E8E). Main loop 0x673A, on 0xB3.7: `function_010` (thermal
+  bookkeeping, no output to the LEDs) then `function_016` 0x1036 writes **channel 0** = the control word; then 0xCB.1 =
+  (0x8C & 0x1F == 0), "enables all off".
+- `0x82` stores six words in RAM 0x6C-0x77 and sets 0xB3.6; `0x8A` only sets 0xB3.6 (0x3FE0). Main loop 0x6720, on
+  0xB3.6: `function_017` 0x1130 writes channels 6, 1, 2, 3, 4, 5 (the six words) and then channel 0 (control word).
+  `0x86 {index, value16}` writes one channel at once.
+- `function_016` is a 16-bit full-duplex serial frame `[channel:4][value:12]`, MSB first on RB5 with clock RB4, read-back
+  on RB3, chip select 0x10A.3 low during the frame; it keeps a copy in RAM 0x78 + 2 × channel. The device behind it
+  (timing generator for the on-times and period [I]) is on the light board; its logic is not in the image.
+- **None of path B touches RAM 0x68-0x6B or the segment latch.** Not one of 0x80, 0x82, 0x87, 0x89, 0x8A changes the LED
+  current [C].
+
+### 8.3 The PIC's own lamp-off (both internal paths do the same) [C]
+
+| Path | Trigger | Writes |
+|---|---|---|
+| Fault, `function_026` 0x19A6 | temperature beyond the fault limits while 0xB3.1 is set (0x61E8, 0x62EA), also 0x5FA2, 0x1D0A | 0x68-0x6B = 0, 0xCB.0 set (currents re-shifted as 0), `0x8C &= 0xE0`, 0xB3.7 set (control word re-sent), TEC off (0xB3.5 clear, CCPR1L = 0), 0x106 bit 5 set |
+| Inactivity timeout 0x67E2-0x6818 | counter 0x119 reaches 0 | 0x68-0x6B = 0, 0xCB.0 set, `0x8C &= 0xE0`, 0xB3.7 set, 0x119 reloaded |
+
+So the firmware's own definition of "off" is: **currents to 0 (path A) and enables cleared (path B)**.
+
+### 8.4 Inactivity timeout [C]
+
+0x118 = timeout, 0x119 = counter. 0x118 comes from data EEPROM 0x2B at start-up (0x2B72; raised to 5 and written back
+if below), or 0x90 from the routine at 0x29AA that also writes it to EEPROM 0x2B ([I] the EEPROM-defaults routine),
+and from `0xDF`. The counter is reloaded from 0x118 at the common exit
+of **every executed command** (0x4538), read requests included (only the never-queued READ 0x07 is not a command run).
+It is decremented on the main-loop tick 0xB3.2 (every 8 Timer3 overflows, 0x4610; T3CON = 0xB5, Fosc/4 with 1:8
+prescale → 16 777 216 / Fosc per tick; [I] about 0.42 s at 40 MHz, so 0x90 ≈ 60 s, or 2 min at 20 MHz; the oscillator
+frequency is not known), but only while 0x118 ≠ 0xFF, **the enables are on** (0xCB.1 clear) and **a current is non-zero**
+(0x106.4 clear). At 2 it raises interrupt flag 0x40 (warning), at 0 it switches off as above. (The tick path goes
+0x678A → temperature read → regulation → thermal checks 0x61A8 → 0x6348 → 0x67C4; that every regulation branch ends
+there is [I, strong].) Consequences: a host that
+polls (any command) never lets it expire, and after `0x80 = 0` it never runs at all, even with the currents still on.
+
+### 8.5 Why each off attempt on 2026-12-05 failed
+
+| Sent | PIC effect | Why the light stayed on |
+|---|---|---|
+| `0x80 = 0` (led-cal end) | 0x8C bits 0-4 cleared, channel 0 re-sent | currents 2/2/1 still latched (status 0x00); and the timeout is now suspended (enables off) |
+| `0x87 = 0` (stage-2 init) | whole control word 0, channel 0 re-sent | same; 0x87 never touches currents |
+| `0x8A`, `0x80 = 1`, `0x82` with on-times 0, `0x80 = 0` (lamp-test) | channels 0-6 re-sent with zero on-times | same; and our 200 ms polls reloaded the timeout counter |
+| power cycle | RAM cleared | currents 0 |
+
+Hardware also shows that path B had no visible effect on the light at all in our set-up [verified, summary.txt]: during
+the duty rounds the on-times fell from 882/489/237 to 417/231/112 (2.1×) at constant currents and every channel stayed
+saturated (65534). Why the light-board timing device does not gate the LEDs here is open [I: it may apply its registers
+only on a line-sync edge from the CCD board, or the LED drive bypasses it when idle]. TLB itself relies on path B (its
+`bDrvLampOff` is `0x80 = 0` only; session.md §7.9), so in TLB's full set-up it may work; for us it does not.
+
+### 8.6 Rule
+
+**Switch the LEDs off with `0x81 {0, 0, 0, 0, 0}`** (path A, as the PIC's own fault and timeout paths do), then clear the
+enables with `0x80 = 0`, and confirm with READ `0x83`: byte 0 bit 4 set means `function_014` has latched all-zero
+currents. `0x80`/`0x87`/`0x82` alone are not a lamp-off. Packets and the hardware check: session.md §7.9.

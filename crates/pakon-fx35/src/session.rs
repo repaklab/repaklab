@@ -9,10 +9,12 @@
 //! request tables (its fields are private and it has no public constructor), and the [`Channel`]
 //! trait can only send a `Packet`. The probe's table holds only READ (type 1), STATUS (type 3)
 //! and the presence ping (type 4, command 0x00 to PicM's application address). The stage-2
-//! writes live in [`init`], a child module (the only other place that can build a `Packet`); no
-//! table has a packet to a PIC bootloader address.
+//! writes live in [`init`] and the stage-3 lamp set-up and poll loop in [`lamp`], child modules
+//! (the only other places that can build a `Packet`); no table has a packet to a PIC bootloader
+//! address.
 
 pub mod init;
+pub mod lamp;
 
 use std::fmt;
 use std::time::Duration;
@@ -36,8 +38,8 @@ const COMMAND: u8 = 4;
 /// Reply type of an FX2 "host" ack/nak.
 pub const HOST_ACK: u8 = 7;
 
-/// Most data bytes any allow-listed WRITE carries (the lamp limits: two words).
-const WRITE_MAX: usize = 4;
+/// Most data bytes any allow-listed WRITE carries (PicL 0x82 lamp timings: six words).
+const WRITE_MAX: usize = 12;
 
 /// One request packet as it goes on the wire (`pkt[1] + 2` bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,29 +48,32 @@ pub struct Packet {
 }
 
 impl Packet {
+    const fn head(kind: u8, len: u8, addr: u8, b3: u8, cmd: u8) -> Packet {
+        let mut bytes = [0u8; 5 + WRITE_MAX];
+        bytes[0] = kind;
+        bytes[1] = len;
+        bytes[2] = addr;
+        bytes[3] = b3;
+        bytes[4] = cmd;
+        Packet { bytes }
+    }
     /// READ `01 03 addr count cmd`.
     const fn read(addr: u8, count: u8, cmd: u8) -> Packet {
-        Packet {
-            bytes: [READ, 3, addr, count, cmd, 0, 0, 0, 0],
-        }
+        Packet::head(READ, 3, addr, count, cmd)
     }
     /// STATUS `03 01 addr`.
     const fn status(addr: u8) -> Packet {
-        Packet {
-            bytes: [STATUS, 1, addr, 0, 0, 0, 0, 0, 0],
-        }
+        Packet::head(STATUS, 1, addr, 0, 0)
     }
     /// COMMAND `04 03 addr 00 cmd`.
     const fn command(addr: u8, cmd: u8) -> Packet {
-        Packet {
-            bytes: [COMMAND, 3, addr, 0, cmd, 0, 0, 0, 0],
-        }
+        Packet::head(COMMAND, 3, addr, 0, cmd)
     }
     /// WRITE `02 (n+3) addr n cmd data[n]`, as `bDrvWritePacketNL` 100095a0 sets `pkt[1]`.
     const fn write(addr: u8, cmd: u8, data: &[u8]) -> Packet {
         assert!(!data.is_empty() && data.len() <= WRITE_MAX);
         let n = data.len() as u8;
-        let mut bytes = [WRITE, n + 3, addr, n, cmd, 0, 0, 0, 0];
+        let mut bytes = Packet::head(WRITE, n + 3, addr, n, cmd).bytes;
         let mut i = 0;
         while i < data.len() {
             bytes[5 + i] = data[i];
@@ -136,6 +141,8 @@ pub enum Decode {
     Ack,
     /// PIC DevInfo block (READ cmd 0x07 after WRITE 0x03 = 1), 12 bytes.
     DevInfo,
+    /// PicL 0x90 DX event buffer, 30 bytes (read to drain the queue, shown raw).
+    DxEvents,
 }
 
 /// One allow-listed request.
@@ -486,6 +493,12 @@ pub fn interpret(req: &Request, reply: &Reply) -> Result<String, String> {
                 data[0], data[1], data[2], data[2], data[1]
             )
         }
+        Decode::DxEvents => format!(
+            "DX queue: timer {:#06x}, {} event(s), byte 3 {:#04x}; status {st}",
+            u16::from_be_bytes([data[0], data[1]]),
+            data[2],
+            data[3]
+        ),
         Decode::Ping | Decode::Ack => unreachable!(),
     })
 }

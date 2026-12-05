@@ -65,6 +65,20 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Stage-3 lamp test of a loaded scanner (0F05:F135): the stage-2 init, TLB's non-motion
+    /// set-up (FIFO re-arm, PicL 0x8A, CCD/FPGA/AFE), lamp on with TLB's init values, the
+    /// poll-and-acknowledge loop printing lamp status and temperatures every 200 ms, then lamp
+    /// off (always) and the probe (docs/design/session.md §7). No film motion. Press Enter to
+    /// stop early; the loop also stops on any thermal warning or fault.
+    LampTest {
+        /// How long to poll with the lamp on, in seconds (1 to 120).
+        #[arg(long, default_value_t = session::lamp::DEFAULT_SECONDS,
+              value_parser = clap::value_parser!(u64).range(1..=session::lamp::MAX_SECONDS))]
+        seconds: u64,
+        /// Print the planned sequence and exit; no USB access at all.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Print our stage-1 loader as Intel HEX (for the emulator and review).
     #[command(hide = true)]
     Stage1Hex,
@@ -82,6 +96,7 @@ fn main() -> Result<()> {
         Command::EepromBackup { out, dry_run } => eeprom_backup(&out, dry_run),
         Command::Probe { dry_run } => probe(dry_run),
         Command::Init { dry_run } => init(dry_run),
+        Command::LampTest { seconds, dry_run } => lamp_test(seconds, dry_run),
         Command::Stage1Hex => {
             print!("{}", pakon_fx35::stage1::to_hex());
             Ok(())
@@ -470,6 +485,151 @@ fn init(dry_run: bool) -> Result<()> {
     drop(device);
     let model = result?;
     println!("init complete: {model}");
+    Ok(())
+}
+
+fn print_step(s: &session::Step) {
+    if s.raw.is_empty() {
+        println!("{:<44}    (nothing sent) {}", s.request.name, s.answer);
+        return;
+    }
+    println!(
+        "{:<44} -> {:<26} <- {}",
+        s.request.name,
+        s.request.packet.to_string(),
+        session::hex(&s.raw)
+    );
+    println!("{:<44}    {}", "", s.answer);
+}
+
+fn lamp_test(seconds: u64, dry_run: bool) -> Result<()> {
+    use session::lamp::{self, Planned};
+    if dry_run {
+        println!(
+            "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each.",
+            session::EP_OUT,
+            session::EP_IN,
+            session::TIMEOUT.as_millis()
+        );
+        println!(
+            "Writes as in `init`: 07 02 addr 00 required, then STATUS polls for a PIC (at most {}). Any error stops the test; the lamp-off write is sent after the loop in every case once stage 2 has completed.",
+            session::init::READY_POLLS
+        );
+        for model in session::Model::ALL {
+            println!("\nIf PicM answers as {model}:");
+            for (i, p) in lamp::plan(model, seconds).iter().enumerate() {
+                match p {
+                    Planned::Init(m) => println!(
+                        "  {i:2}  the stage-2 init for {m} (see `pakon-fx35 init --dry-run`), including its probe"
+                    ),
+                    Planned::Write(r) => {
+                        print_request(&i.to_string(), r);
+                        if r.packet.addr() != session::FX2 {
+                            println!(
+                                "      {:<26} then STATUS polls until bit0 clears",
+                                format!("03 01 {:02X} (repeated)", r.packet.addr())
+                            );
+                        }
+                    }
+                    Planned::Loop(n) => {
+                        println!(
+                            "  {i:2}  poll loop: {n} ticks, {} ms apart; each tick:",
+                            lamp::POLL_INTERVAL_MS
+                        );
+                        for (when, r, text) in lamp::tick_plan(model) {
+                            match r {
+                                Some(r) => println!(
+                                    "        {when:<20} {:<26} {} {text}",
+                                    r.packet.to_string(),
+                                    r.name
+                                ),
+                                None => println!("        {when:<20} {text}"),
+                            }
+                        }
+                        println!(
+                            "        stop (then lamp off) on: PicL flag 0x01, lamp status bit0/5/6, or a reading beyond TLB's warning/fault limits (lamp: setpoint -1.5/+1.5 warning, -2/+2 fault; mainboard 15/50 warning, 10/55 degC fault)"
+                        );
+                    }
+                    Planned::Probe(m) => {
+                        println!("  {i:2}  then the stage-1 probe:");
+                        for (j, r) in session::plan(*m).into_iter().enumerate() {
+                            print_request(&format!("{}", (b'a' + j as u8) as char), r);
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "\nNo WRITE/COMMAND uses {}; no bootloader address is ever addressed.",
+            session::init::FORBIDDEN_CMDS
+                .iter()
+                .map(|c| format!("{c:#04x}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        return Ok(());
+    }
+
+    // Enter on stdin stops the loop cleanly (Ctrl-C would end the process without the lamp off).
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            // EOF (no console, e.g. stdin from /dev/null) reads 0 bytes and must not stop the loop.
+            if matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+    }
+    println!(
+        "lamp test, {seconds} s; press Enter to stop early (do not use Ctrl-C: it would skip the lamp off)"
+    );
+    let (device, interface, mut ch) = open_command_channel()?;
+    let started = Instant::now();
+    let deg = |v: u16| v as f64 / 16.0;
+    let result = lamp::run(
+        &mut ch,
+        seconds,
+        || stop.load(std::sync::atomic::Ordering::Relaxed),
+        print_step,
+        |t| {
+            let r = &t.reading;
+            println!(
+                "== tick {:3} {:6.1} s  FX2 {:#04x}  irq {:02X?}  lamp status {:#04x}  setpoint {:.2}  light board {:.2}  mainboard {:.2} degC{}",
+                t.n,
+                started.elapsed().as_secs_f64(),
+                t.fx2_status,
+                t.interrupts,
+                r.status,
+                deg(r.setpoint),
+                deg(r.lamp),
+                deg(r.board),
+                t.conditions
+                    .iter()
+                    .map(|c| format!(
+                        "  {} {} ({:#x})",
+                        if c.fault { "FAULT" } else { "WARNING" },
+                        c.what,
+                        c.tlb_bit
+                    ))
+                    .collect::<String>()
+            );
+        },
+    );
+    drop(ch);
+    drop(interface);
+    drop(device);
+    let out = result?;
+    println!(
+        "lamp test complete: {}, {} ticks, lamp off; temperature-stable bit (status bit1) {}",
+        out.model,
+        out.ticks,
+        if out.stable_seen { "seen" } else { "not seen" }
+    );
+    if let Some(why) = out.stopped {
+        bail!("stopped early: {why}");
+    }
     Ok(())
 }
 

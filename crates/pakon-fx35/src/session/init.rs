@@ -182,13 +182,13 @@ const fn contains(set: &[u8], b: u8) -> bool {
 
 /// A packet is acceptable if it never addresses a bootloader and, when it is a WRITE or a
 /// COMMAND, its command byte is not in [`FORBIDDEN_CMDS`].
-const fn safe(p: &Packet) -> bool {
+pub(super) const fn safe(p: &Packet) -> bool {
     let kind = p.bytes[0];
     !contains(&BOOTLOADER_ADDRS, p.bytes[2])
         && !((kind == WRITE || kind == COMMAND) && contains(&FORBIDDEN_CMDS, p.bytes[4]))
 }
 
-const fn all_safe(reqs: &[Request]) -> bool {
+pub(super) const fn all_safe(reqs: &[Request]) -> bool {
     let mut i = 0;
     while i < reqs.len() {
         if !safe(&reqs[i].packet) {
@@ -296,7 +296,7 @@ fn poll_request(model: Model, addr: u8) -> Request {
 
 /// `bDrvWritePacketNL` without its resends: the write, its host ack (code 0 only), then for a
 /// PIC the STATUS polls until not busy; any error bit seen during the polls stops the init.
-fn write<C: Channel>(
+pub(super) fn write<C: Channel>(
     ch: &mut C,
     model: Model,
     req: &Request,

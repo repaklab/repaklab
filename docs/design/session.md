@@ -1,4 +1,4 @@
-# Command session: stage 1 read-only probe, stage 2 minimal init (§6)
+# Command session: stage 1 read-only probe, stage 2 minimal init (§6), stage 3 lamp and poll loop (§7)
 
 Scope: the first traffic our driver sends to a scanner whose FX2 runs Pakon7 (`0F05:F135`):
 how one command ("PPB") transaction travels from TLB.dll through `F135usb2.sys` to the FX2
@@ -275,3 +275,155 @@ Every write answered `07 02 addr 00`; every STATUS poll was clear on the first t
   light board at 40.12 degC and the setpoint unchanged at 40.00 degC, so 0x87 = 0 did not stop the temperature loop;
   bit1 toggles as the loop runs [I]. PicL raised its interrupt line again shortly afterwards (header bit7): a
   session needs TLB's continuous poll-and-acknowledge loop.
+
+---
+
+## 7. Stage 3: non-motion set-up, lamp, poll loop
+
+Implementation: `crates/pakon-fx35/src/session/lamp.rs`, command `pakon-fx35 lamp-test [--seconds N] [--dry-run]`
+(N = 1..120, default 20). It runs the stage-2 init (§6, with its probe), the set-up below, the lamp on, the poll
+loop for N seconds, the lamp off (always, also after an error or an early stop) and the stage-1 probe. No film motion.
+Not yet run on hardware.
+
+### 7.1 Sequence (F-135 Plus addresses; the F-135 uses 0x20/0x24)
+
+Every write is handled as in stage 2 (§6.1: host ack 0 required, then STATUS polls for a PIC).
+
+| # | Bytes | Request | TLB source | PIC/FX2-side evidence | What physically happens | Expected answer |
+|---|---|---|---|---|---|---|
+| 1 | `02 04 10 01 84 02` | FX2 re-arm capture | `CiCmdComm::bDrvResetFifos` 1000a730 (`bDrvPutRegisterByteAlt`), from `CiScanner::bInit2` | Pakon7 opcode 0x84 (2E38 → 36BD): GPIF abort, all FIFOs reset, endless GPIF→EP6 read re-armed, STATUS bits 1/6 cleared; the data byte is ignored (fx2-firmware.md §5.3, §6) [C] | The FX2 image path restarts; it is already armed since boot (3CEC), so nothing visible | `07 02 10 00`, no polls (FX2) |
+| 2 | `04 03 40 00 8A` | PicL re-apply pots + control word | same (`bDrvPutCommandAlt`) | NL 0x3FE0 sets main-loop flag 0xB3.6; the main loop (0x6720 → 0x1130) writes all six pot/DAC channels and the control word to the light board [C] | The light board gets the stored values again; after stage 2's 0x87 = 0 the control word is 0 (all LED enables off) | `07 02 40 00`, polls |
+| 3 | `02 04 40 01 80 01` | LED enable, visible | `CiScanner::bDrvLampOn` 1002c5f0, called by `bDrvInitCcd` 1002d5c0 as `LampOn(vis 1, IR 0, currents 0, integration 0xFFD, duties 0)` | NL 0x3E4C: data bit0 sets the low nibble of the control word (four LED enables), bit1 (IR) clears bit4 [C] | LED drivers enabled; with every on-time 0 (step 4) the LEDs should stay dark [I] | `07 02 40 00`, polls |
+| 4 | `02 0F 40 0C 82` + `00`×10 + `97 09` | lamp timings `{B, IR, R, 0, G, period}` = `{0, 0, 0, 0, 0, 2455}` | same (`bDrvPutRegister`, 12 bytes) | NL: six words to RAM 0x6C-0x77, flag 0xB3.6 → all six channels and the control word go to the light board [C]. The frame (15 bytes) is within the PIC's 30-byte limit and its count 12 ≤ 14 [C] | Light-board timing channels loaded with zero on-times and period 2455 | `07 02 40 00`, polls |
+| 5 | `02 04 40 01 80 00` | LED enable off | `CiCmdComm::bDrvLampOff` 1000c4d0, from `bDrvInitCcd` | 0x80 data 0 clears the four enables [C] | LED drivers off | same |
+| 6 | `02 04 40 01 89 00` | control-word high byte bit1 = 0 (four-line flag) | `bDrvInitCcd` (`bDrvPutRegisterByte`) | NL: set/clear bit1 of the control word's high byte, main loop sends the word [C] | Control word re-sent, unchanged (already 0) | same |
+| 7 | `02 06 44 03 82 06 FD 0F` | FPGA reg 6 integration = 0xFFD | `CiScanner::bDrvPutCcdFpgaSettings` 1002c340 (2000, 0x3E, 0xFFD, IR 0, binned 0, four-line 0) from `bDrvInitCcd` | NM 0x82: `{reg, u16}` → bit-banged FPGA write (0x8E4), reg ≤ 0x0B [C] | CCD integration time to its maximum | `07 02 44 00`, polls |
+| 8 | `02 06 44 03 82 00 60 00` | FPGA reg 0 control = 0x0060 | `bDrvPutCcdFpgaControlReg` 10029770, first configuration only (integration shadow was −1) | same | Control bits 0x20/0x40 ("set once at first configuration"); bit0 acquire stays off | same |
+| 9 | `02 06 44 03 82 0B 00 00` | FPGA reg 0xB = 0 | `bDrvPutCcdFpgaSettings`, first configuration | same | unknown register cleared | same |
+| 10 | `02 06 44 03 82 04 3E 00` | FPGA reg 4 first pixel = 0x3E | `bDrvPutCcdFpgaSettings` | same | CCD window start | same |
+| 11 | `02 06 44 03 82 05 0E 08` | FPGA reg 5 last pixel = 2062 | same (offset + height) | same | CCD window end | same |
+| 12-14 | `02 06 44 03 82 0n 00 00`, n = 1, 2, 3 | FPGA regs 1, 2, 3 = 0 | `bDrvInitCcd` (`bDrvPutRegisterCcd` 1000a5d0) | same | meaning of the registers unknown | same |
+| 15 | `02 06 44 03 82 0A 00 04` | FPGA reg 0xA = 0x400 | same | same | meaning unknown | same |
+| 16 | `02 06 44 03 84 00 78 00` | AFE reg 0 = 0x78 | same | NM 0x84: `{reg, u16}` → bit-banged AFE write (0xD7C) [C] | AFE configuration register (AD9826-class [I]) | same |
+| 17 | `02 06 44 03 84 01 80 00` | AFE reg 1 = 0x80 | same | same | AFE MUX/channel register [I] | same |
+| 18-19 | as 3 and 4 | lamp on for the test | as 3-4 (the same `bDrvLampOn` values) | as 3-4 | as 3-4 | as 3-4 |
+| 20 | §7.3 | poll loop, N s, 200 ms ticks | `CiScanner::uiDriverPollPPB` 1002eb70 | §7.3 | none (reads and acknowledges) | §7.6 |
+| 21 | `02 04 40 01 80 00` | lamp off, always | `bDrvLampOff` 1000c4d0 | as 5 | LED drivers off | `07 02 40 00`, polls |
+| 22 | stage-1 probe (§2) | final state | — | — | — | as §5 |
+
+TLB order for comparison [C]: `bInit2` = FX2 0x85, 0x8F, pings, EEPROM, version, `bUpdate`, then `CiScanner::bInit2`
+10028d30 = `bDrvResetFifos` (1-2) → `bDrvInitLampTemperatures` (limits, 0xD0/0xD1); `bInit3` 1002e910 =
+`bDrvInitCcd` (0x87 = 0, then 3-17) → motor stop 0xA2 → (self-test) → `bResetAllPicErrors`.
+
+### 7.2 Where the values come from
+
+All stage-3 values are constants in TLB's code; no registry value and no EEPROM field enters them [C]:
+
+- **0x80 = 1 / 0** (steps 3, 5): `bDrvLampOn` builds `vis | ir << 1` and writes 0x80 only when it differs from its
+  cache at `CiScanner+0x29c` (= `CiCmdComm+0xD4`, 0 in the `CiCmdComm` constructor 1000ae30); `bDrvLampOff` writes 0 only
+  when the cache is non-zero and clears it.
+- **No 0x81** at init: `bDrvLampOn` writes 0x81 only when a current differs from its cache `+0x2A0..+0x2AC` (0 from the
+  constructor); `bDrvInitCcd` passes 0 [C, 1002cc26 is reached only on a change].
+- **0x82 always**: the "changed" test compares the integration time with `+0x2B0` (1002cc69) but nothing ever stores
+  it there (checked in the disassembly), so 0x82 is sent on every `bDrvLampOn` [C]. Layout [C, stores at
+  1002cd2f-1002ce04]: `{B, IR, R, 0, G, period}`, LE words. `period = _ftol2(integration × 1e6 / (2 × 833333.3))`
+  (1002cb93; 833333.3 is the `CiConfigMain` constructor constant at +0x450, `0x41296E6A9999999A`; `FUN_10048e9c` is
+  `_ftol2`, truncating) = 2455 = 0x0997 for 0xFFD. Each on-time is `min(ceil(period × duty), period − 2)`
+  (`FUN_100490b0` is `ceil`), so 0 for duty 0. With all currents unchanged the settle wait at the end of `bDrvLampOn`
+  is 0 (no sleep).
+- **FPGA**: `bDrvInitCcd` first resets the shadows (`+0x340..+0x364` = −1, control shadow `+0x358` = 0), then calls
+  `bDrvPutCcdFpgaSettings(2000, 0x3E, 0xFFD, 0, 0, 0, 0)`: IR mode off → no write (shadow already clear); reg 6 =
+  0xFFD; first configuration → control |= 0x60 (reg 0 = 0x0060) and reg 0xB = 0; control bit 2 clear → no write;
+  reg 4 = 0x3E; reg 5 = 2000 + 0x3E; 0x89 not sent here because its shadow `+0x38C` was set to 0 by `bInit3`, equal to
+  the argument. Then regs 1/2/3 = 0, 0xA = 0x400, AFE 0 = 0x78, AFE 1 = 0x80, literal in `bDrvInitCcd`.
+- None of these depend on the model.
+
+### 7.3 The poll loop as TLB runs it
+
+`uiDriverPollPPB` 1002eb70 [C]: wait up to 200 ms on its event (1 ms while the poll thread is in its scanning mode,
+`+0x74`), then `bDrvGetPpbInterruptStatus` 1000bdd0. A forced pass (flag `+0xD4`, set by `bResetAllPicErrors`) reads
+everything; a normal pass:
+
+1. FX2 STATUS. If bit7 (a PIC holds the interrupt line) is clear and the DX scan mode is not active, the pass ends
+   (STATUS bit1 = FIFO overflow is only logged).
+2. For PicL, PicM and the focus board 0x28 (only if found): READ reg 2. If its header has bit7, acknowledge with reg-6
+   `{0, flags}` (`{0, 0xFF}` if the flags read 0). After a PIC that had an interrupt, the next PIC is preceded by
+   another FX2 STATUS; if bit7 is then clear the pass ends. A PIC without one is followed directly by the next reg 2.
+3. PicL with an interrupt: READ 0x90 (30 bytes) if the DX mode is not active or `flags & 0xA4`; then, on the Plus,
+   if `flags & 0x5B`, `bDrvGetHardwareStatusLamp` 1000b890: READ 0x83 if `flags & 0x18` (or forced), and READ 0x84 +
+   0x88. PicM: nothing more. PicF: READ 0xEA.
+4. The lamp reading is turned into status-word bits: lamp status bit0 → 0x4000 (PicL firmware > 3), bit5 → 0x40,
+   bit6 → 0x80; light board below setpoint − FaultLow → 0x10000, else below − WarningLow → 0x20000; above + FaultHigh →
+   0x800, else above + WarningHigh → 0x400; mainboard below FaultLow → 0x40000, else below WarningLow → 0x80000; above
+   FaultHigh → 0x4000000, else above WarningHigh → 0x2000000 (limits as §6.2). [C; the guard before these compares
+   reads a stack slot that Ghidra could not name, so whether they run on every lamp read is [I].]
+5. New bits: `EC_HardwareFault` is logged and client callback 13 carries the status word. Bits in the fault mask
+   0x05F5FBFF (everything except the four warnings 0x400, 0x20000, 0x80000, 0x2000000) set the front-panel LED state
+   to 4 (error) and, while a long operation in states 3-6 runs, abort it. **TLB does not switch the lamp off from the
+   poll thread** (no `bDrvLampOff` in it); on its own fault the PicL stops regulation (flag 0x01 below).
+
+**Lamp ready** (`bLampTemperatureStable` 1002cf10, called from `bCalibrateFindCorrections` 10021590 before the first
+calibration, not from init) [C]: waits until `CiCmdComm+0xD0` > 0. That field starts at −1, becomes 0 when lamp status
+bit1 or PicL flag 0x02 is seen and 1 on the next full lamp read, and never goes back, so the wait is once per process.
+It checks every 250 ms, sends progress callbacks (0x18), and fails with `EC_LampWarmUpFailure` after 300 000 ms or at
+once if any of 0x040548C0 is set. There is no separate LED warm-up; the only lamp settling is `bDrvLampOn`'s computed
+sleep when currents or duties rise (0 here).
+
+**PicL interrupt flags** (who raises them in NL050A: every call site of the set routine 0x1478) [C for the sites, I
+for the names]:
+
+| Flag | Raised at | Together with | TLB reaction |
+|---|---|---|---|
+| 0x01 | 0x5FA2 | lamp status bit6, regulation flag 0xB3.3 cleared, routine 0x19A6 | lamp read; status bit6 → fault 0x80 |
+| 0x02 | 0x5EC4 | lamp status bit1 (temperature in window after a stable count) | lamp read; "lamp ready" |
+| 0x04 | 0x4F6C (TMR1 overflow, flag 0x10D.1) | — | DX read |
+| 0x08 | 0x6246, 0x6338 | RAM 0x006 bits, lamp status bit7 | lamp read with 0x83 |
+| 0x10 | 0x193E, 0x1956, 0x2220, 0x61EC, 0x62EE | lamp status bit3 (bit1 cleared) or bit7; at 0x2220 bit3 of the second status byte (RAM 0x107) | lamp read with 0x83 |
+| 0x20 | 0x47FE | DX event queue holds more than 30 bytes, or event type 7/8 | DX read |
+| 0x40 | 0x67C4 (only with mode flag 0xB3.0, PicL 0xD0), 0x682E | — | lamp read |
+| 0x80 | 0x182E, 0x1850, 0x5822, 0x58F2 | DX state bits | DX read |
+
+**PicL 0x90, decision**: the queue is safe to leave unread [C]: events are appended only while `index + 5 ≤ 0x4F`
+(NL 0x477C-0x4784), so a full queue drops events and cannot overrun RAM; nothing in the lamp or temperature path reads
+it. Not reading it only means flag 0x20 is raised again for each new event once more than 30 bytes are queued. We
+read it anyway when a DX flag (0xA4) is set, as TLB does, because it is a RAM-only pop (pic-firmware.md §3.2) and keeps
+the queue as TLB would; we skip TLB's "DX mode inactive" reason to read it on lamp-only interrupts.
+
+### 7.4 Left out, and why
+
+| Item | Reason |
+|---|---|
+| Lamp on with the values of a real scan (0x81 currents, 0x82 with duties) | Per unit: `Current_R/G/B/Ir` and `DutyCycle_*` (registry `Light` keys, `CiConfigLight` 1000fd80) are found by `bCalibrateFindLedCurrent` 1001e7b0 / `...DutyCycle` in a closed loop on image data; the constructor defaults (currents 1, duties 0) are placeholders. Not pinned down statically, so the test uses `bDrvInitCcd`'s values |
+| PicL 0xD0 = 0 / 0xD1 = 1, 0x8E | Still unknown / not sent by TLB by default (§6.2) |
+| FX2 0x8F (PA2), focus board 0x28 polling | PA2 wiring unknown; we never look for 0x28 |
+| Front-panel LEDs (`bDrvSetLed` 1000c1f0, FPGA reg 9) | Only with the LED option; not needed |
+| The READ busy fallback (STATUS polls + READ 0x07) | Not implemented: a busy reply stops the test, then the lamp-off follows. None of these reads went busy on hardware |
+| Acknowledge with 0xFF when the flags read 0 | As stage 2 (§6.4) |
+| Motor, self-test, DX-pot path, everything in host-stack §7 | Out of scope / forbidden |
+
+### 7.5 Deliberately different from TLB
+
+- Order: TLB sends steps 1-2 before the thermal limits and before 0x87 = 0; we send them after stage 2, so 0x8A
+  re-applies a control word that is already 0.
+- The lamp is switched on twice: steps 3-5 are `bDrvInitCcd`'s on/off pair, 18-19 the same values again for the test.
+- The three lamp reads run every tick (TLB: only on a lamp interrupt); they are pure reads.
+- Any warning or fault condition of §7.3 item 4, PicL flag 0x01, or lamp status bit0/5/6 stops the loop, and the lamp
+  is switched off. TLB only reports warnings, flags faults, and never switches the lamp off from the poll thread. A
+  light board more than 1.5 degC from its setpoint (e.g. just after power-on) therefore stops the test at once.
+- The lamp-off write is always sent (TLB: only if its cache says on). Enter on stdin stops the loop cleanly; Ctrl-C
+  is not trapped (it would end the process without the lamp off; the LEDs are dark anyway with zero on-times [I]).
+
+### 7.6 What to expect on hardware
+
+Every write `07 02 addr 00` and STATUS polls clear, as in §6.6. Per tick: FX2 status 0x00 most of the time; lamp
+status 0x10/0x12, setpoint 0x0280 (40.00 degC), light board within ±1.5 degC of it, mainboard about 32 degC. PicL
+interrupts with flags 0x02, 0x10 or 0x08 as the temperature loop moves; 0x20 once if the power-up film report is
+still queued. No visible light is expected [I].
+
+### 7.7 Hardware result (2026-12-05, F-135 Plus, 20 s run)
+
+Every set-up write (FX2 0x84, PicL 0x8A/0x80/0x82/0x89, PicM FPGA 0x82 ×9, AFE 0x84 ×2, lamp on) acked `07 02 addr 00`,
+polls clear. 100 poll ticks, 200 ms apart: FX2 status 0x00 on 99 ticks; one PicL interrupt (flags 0x02, tick 33)
+acknowledged, no PicM interrupt, no DX flags. Lamp status 0x10 (32 ticks) / 0x12 (68 ticks), the temperature-stable
+bit toggling as in §6.6; light board 40.12 degC throughout, mainboard 33.12-33.19 degC, setpoint 40.00. No warning
+or fault. Lamp off acked; the final probe found both PICs and the FX2 clean (reg 2 = 0, status 0x00).

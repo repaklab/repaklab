@@ -5,7 +5,9 @@ how one command ("PPB") transaction travels from TLB.dll through `F135usb2.sys` 
 and on to the PICs, and a probe made only of reads that TLB itself sends. Implementation:
 `crates/pakon-fx35/src/session.rs`, command `pakon-fx35 probe [--dry-run]`.
 
-There is no USB capture of the original software (the user decided to skip it). Every packet
+**[Added 2026-12-05]** Captures of the original software now exist: `docs/re/capture-xp.md` (init sequence as sent,
+diff against ours in its §3: PicM 0x97 = 1, FX2 0x8F = 0, PicL 0xD0/0xD1 are sent by TLB on every start; the `0x82`
+period is 982, not 2455). The text below predates them. There was no USB capture of the original software. Every packet
 below is taken from the decompiled TLB.dll and checked against the Pakon7 firmware source;
 addresses are TLB virtual addresses (base `0x10000000`), `F135usb2.sys` addresses (base
 `0x10000`) and 8051 code addresses. Tags: **[C]** read from code, **[I]** inferred.
@@ -149,7 +151,9 @@ understood** — PicL 0x8A, lamp on/off 0x80-0x82, PicM FPGA 0x82 / AFE 0x84 set
 The PicM 0xEF busy reply was a read that arrived before the command's delay loop finished, not an init dependency.
 
 Never: PIC bootloader entry and flashing, PIC data-EEPROM writes (host-stack §7 F9), EEPROM writes, the track test with its DX-pot writes
-(PicL 0x94/0x96/0x97, 0xD2), PicM 0x97 (written only after a PIC flash, CiFirmware), PknInit.
+(PicL 0x94/0x96/0x97, 0xD2), PknInit. **[Corrected, capture-xp.md §3]** PicM 0x97 was listed here as "written only
+after a PIC flash"; TLB sends `02 04 44 01 97 01` on every process start (`bUpdate` 1001c49b), and in NM0506 it only sets
+RAM flag 0x2B.3 (enables the front-panel LED command 0x98). It is not the PicL 0x97 EEPROM write.
 
 ---
 

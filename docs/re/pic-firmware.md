@@ -143,7 +143,7 @@ Count is the number of data bytes. Reply bytes are written to the reply buffer.
 | 0x90 | DX event buffer: replies with TMR1 and moves queued event bytes into the reply, consuming them (pops the queue count in RAM) [C]. **Consumes a RAM queue**; no EEPROM, no hardware | RAM |
 | 0x91 | `{word}` sets a DX sample parameter (RAM 0xAF/0xB0) and a mode flag, then a helper at 0x34AC [C], meaning [I] | RAM |
 | **0x92** | DX calibration step: reads the ADC-derived pot readings and **writes data EEPROM addresses 8, 4, 5, 6, 2, 3** when values change [C: function 0x148C calls at 0x3BDE, 0x3C2A, 0x3C7A, 0x3CBC, 0x3D08, 0x3D58] | **EE** |
-| 0x93 | read 4 bytes (DX hardware values) if the sampling index <= 3 [C] | R |
+| 0x93 | read 4 bytes = RAM 0x1B7-0x1BA, the latest readings of ADC channels 0-3 (channels 0 and 2 are the film-guide sensors, capture-xp.md §4.2); **[Corrected]** answered only when the sample index 0x1B6 is > 3, otherwise the error exit [C 0x3D6C] | R |
 | **0x94** | 8 data bytes -> data EEPROM addresses 2-9 [C 0x3D8E] | **EE** |
 | 0x95 | the same 8 bytes -> RAM 0x166-0x16D only [C 0x3E0E] | RAM |
 | 0x96 | 4 bytes -> RAM 0x271-0x274 and a helper at 0x120C (clamps and stores the DX offset values into RAM 0x21B-0x21E, as far as read) [C/I] | RAM |
@@ -204,7 +204,12 @@ Order of danger: 0x0A (anything), 0x01 and 0x0D (only dangerous after 0x0A 00 55
 
 ## 5. Safe/unsafe summary for the driver
 
-Safe, pure reads [C]: 0x00 ping, 0x02, 0x03+0x07 (DevInfo), 0x07, 0x08, 0x09, 0x0B, 0x0E, 0x11, PicL 0x83/0x84/0x88/0x90 (queue pop only)/0x93/0xD3/0xD7/0xD9/0xDB/0xDD, PicM 0x83/0x85/0xA6/0xEF/0xEA/0x89.
+**[Corrected, xp-capture]** PicL 0x08 is not a pure read: it calls function_024 (0x16C4), the DX self-test that
+sets the four DX pots to 0xE1 and 0x1F (via 0x120C) and sweeps the ADC, and replies with the result byte 0x108; the
+same test runs at start-up (0x2908). 0x0B is a data-EEPROM byte read (address in the write's data byte; fetch with
+0x07). The film-guide state (RAM 0x1B3) reported through 0x90 is described in `capture-xp.md` §4.
+
+Safe, pure reads [C]: 0x00 ping, 0x02, 0x03+0x07 (DevInfo), 0x07, 0x09, 0x0B, 0x0E, 0x11, PicL 0x83/0x84/0x88/0x90 (queue pop only)/0x93/0xD3/0xD7/0xD9/0xDB/0xDD, PicM 0x83/0x85/0xA6/0xEF/0xEA/0x89.
 RAM-only writes: 0x06 (acknowledge), PicL 0x8B-0x8F thresholds, 0x95, 0xD0/D1/DA.
 Moves hardware: lamp (PicL 0x80-0x89, 0x8A), TEC (0xD2, 0xD8), motor (PicM 0xA0-0xA5), FPGA/AFE registers (PicM 0x80-0x85, 0x97-0x9A, 0xAA-0xAC).
 Persistent or bootloader-related: section 4. Not to be sent by the driver without a specific reason: 0x0A, 0x01, 0x0D, 0x10, PicL 0x92, 0x94, 0x97, 0xDC, 0xDE, 0xDF.

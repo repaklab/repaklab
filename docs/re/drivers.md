@@ -64,6 +64,13 @@ link, no CREATE/CLOSE/IOCTL handlers: **user mode cannot talk to it**. All work 
 `ZwCreateFile`, `ZwReadFile`, `IoBuildDeviceIoControlRequest`); **no `KeDelayExecutionThread` or
 `KeStallExecutionProcessor`, so there are no delays anywhere** **[V]**.
 
+**Matching rebuild (2026-12-05) [V]:** a C reconstruction (two objects, `F235Ldr.c` + `loader.c`, laid out like Cypress's
+`ezloader.c`/`loader.c` sample) rebuilt with the XP SP1 DDK is byte-identical to the original (SHA-256 `785bd29f…06504838ed2f1`, all 24
+functions), with only the build-time fields carried over. The behaviour in this section is therefore confirmed by compiled source, not
+only by reading the disassembly. The hex reader's record fill sets the record address in both arms of the length check, and parses
+address and length through a signed temporary checked for `< 0`. The reconstruction stays outside the repository
+(`work/decomp/drivers/F235Ldr/`).
+
 ### 2.1 DriverEntry (`11518`) and dispatch **[V]**
 
 | Slot | Handler |

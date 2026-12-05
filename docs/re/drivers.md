@@ -215,6 +215,13 @@ ReadFile/WriteFile.
 
 ## 4. `F135usb2.sys` (= `F235usb2.sys` = `FX35usb2.sys`): scanner driver
 
+**Reconstruction (2026-12-05) [V]:** six C++ objects (the Rich header shows 6 C++ compilations), built with the XP SP1
+DDK. The header, import table and section layout match the original, and 37 of 38 functions are identical. The exception is
+`OnSubComplete` (the completion routine of the ReadFile sub-requests): its behaviour is reconstructed, but the compiler
+lays out its final block differently (register assignment), which leaves the file 15 bytes short. The three variants
+build from the same source and differ only in the device name. Matching stopped there because the behaviour is
+fully known. The reconstruction stays outside the repository (`work/decomp/drivers/usb2/`).
+
 ### 4.1 DriverEntry (`12600`) and dispatch table **[V]**
 `IoIsWdmVersionAvailable(1,0)` must be true; saves the registry path; sets:
 

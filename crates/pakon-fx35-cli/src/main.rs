@@ -79,6 +79,23 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Stage-4 dark read of a loaded scanner (0F05:F135): the stage-2 init, the stage-3 set-up
+    /// without the lamp (LEDs stay off), then TLB's dark data flow: FPGA acquire on, AFE dark
+    /// gains/offsets, CCD lines read from EP 0x86, acquire off, FIFO reset, a poll tick and the
+    /// probe (docs/design/session.md §8). No film motion, no lamp. Prints per-line R/G/B
+    /// min/mean/max.
+    DarkRead {
+        /// Lines to read (1 to 1000).
+        #[arg(long, default_value_t = session::capture::DEFAULT_LINES as u64,
+              value_parser = clap::value_parser!(u64).range(1..=session::capture::MAX_LINES as u64))]
+        lines: u64,
+        /// File for the raw EP 0x86 stream (after the discarded transfers); never overwritten.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Print the planned sequence and exit; no USB access at all.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Print our stage-1 loader as Intel HEX (for the emulator and review).
     #[command(hide = true)]
     Stage1Hex,
@@ -97,6 +114,11 @@ fn main() -> Result<()> {
         Command::Probe { dry_run } => probe(dry_run),
         Command::Init { dry_run } => init(dry_run),
         Command::LampTest { seconds, dry_run } => lamp_test(seconds, dry_run),
+        Command::DarkRead {
+            lines,
+            out,
+            dry_run,
+        } => dark_read(lines as usize, out.as_deref(), dry_run),
         Command::Stage1Hex => {
             print!("{}", pakon_fx35::stage1::to_hex());
             Ok(())
@@ -631,6 +653,244 @@ fn lamp_test(seconds: u64, dry_run: bool) -> Result<()> {
         bail!("stopped early: {why}");
     }
     Ok(())
+}
+
+fn print_tick(t: &session::lamp::Tick) {
+    let r = &t.reading;
+    let deg = |v: u16| v as f64 / 16.0;
+    println!(
+        "== tick {:3}  FX2 {:#04x}  irq {:02X?}  lamp status {:#04x}  setpoint {:.2}  light board {:.2}  mainboard {:.2} degC{}",
+        t.n,
+        t.fx2_status,
+        t.interrupts,
+        r.status,
+        deg(r.setpoint),
+        deg(r.lamp),
+        deg(r.board),
+        t.conditions
+            .iter()
+            .map(|c| format!(
+                "  {} {} ({:#x})",
+                if c.fault { "FAULT" } else { "WARNING" },
+                c.what,
+                c.tlb_bit
+            ))
+            .collect::<String>()
+    );
+}
+
+fn dark_read(lines: usize, out: Option<&Path>, dry_run: bool) -> Result<()> {
+    use session::capture::{self as cap, Planned};
+    if dry_run {
+        println!(
+            "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each.",
+            session::EP_OUT,
+            session::EP_IN,
+            session::TIMEOUT.as_millis()
+        );
+        println!(
+            "Writes as in `init`: 07 02 addr 00 required, then STATUS polls for a PIC (at most {}). The LEDs are never switched on. Once stage 2 has completed, the clean-up (EP6 cancel, acquire off, FIFO reset) runs in every case.",
+            session::init::READY_POLLS
+        );
+        println!(
+            "Image data: bulk IN on EP {:#04x} only, transfers of {} bytes, {} queued; line = {} px x {} channels x 16 bit = {} bytes.",
+            cap::EP_DATA,
+            cap::TRANSFER_BYTES,
+            cap::QUEUE_DEPTH,
+            cap::PIXELS,
+            cap::CHANNELS,
+            cap::LINE_BYTES
+        );
+        for model in session::Model::ALL {
+            println!("\nIf PicM answers as {model}:");
+            for (i, p) in cap::plan(model, lines).iter().enumerate() {
+                match p {
+                    Planned::Init(m) => println!(
+                        "  {i:2}  the stage-2 init for {m} (see `pakon-fx35 init --dry-run`), including its probe"
+                    ),
+                    Planned::Write(r) => {
+                        print_request(&i.to_string(), r);
+                        if r.packet.addr() != session::FX2 {
+                            println!(
+                                "      {:<26} then STATUS polls until bit0 clears",
+                                format!("03 01 {:02X} (repeated)", r.packet.addr())
+                            );
+                        }
+                    }
+                    Planned::StartData => println!(
+                        "  {i:2}  {:<26} queue {} bulk IN transfers of {:#x} bytes (TLB: the ring ReadFile, bCalibrateStartDataFlow 1001fe10)",
+                        format!("EP {:#04x} IN", cap::EP_DATA),
+                        cap::QUEUE_DEPTH,
+                        cap::TRANSFER_BYTES
+                    ),
+                    Planned::Read(n) => {
+                        println!(
+                            "  {i:2}  read loop: drop the first {} transfers ({} bytes), then keep data until {} lines + 1 spare ({} bytes) have arrived; at most {} transfers, each re-queued on completion; wait {} ms per transfer, give up after {} timeouts",
+                            cap::DISCARD,
+                            cap::DISCARD * cap::TRANSFER_BYTES,
+                            n,
+                            (n + 1) * cap::LINE_BYTES,
+                            cap::max_transfers(*n),
+                            cap::DATA_TIMEOUT.as_millis(),
+                            cap::MAX_TIMEOUTS
+                        );
+                        println!(
+                            "        a poll tick every {} transfers and after every timeout; stop on PicL flag 0x01 or a TLB fault condition (warnings are only shown). Each tick:",
+                            cap::POLL_EVERY
+                        );
+                        for (when, r, text) in session::lamp::tick_plan(model) {
+                            match r {
+                                Some(r) => println!(
+                                    "        {when:<20} {:<26} {} {text}",
+                                    r.packet.to_string(),
+                                    r.name
+                                ),
+                                None => println!("        {when:<20} {text}"),
+                            }
+                        }
+                    }
+                    Planned::StopData => println!(
+                        "  {i:2}  {:<26} cancel every queued transfer and wait for them (TLB: CancelIo, bCalibrateEndDataFlow 1001d8e0)",
+                        format!("EP {:#04x} IN", cap::EP_DATA)
+                    ),
+                    Planned::Tick => println!("  {i:2}  one poll tick, as in the read loop"),
+                    Planned::Probe(m) => {
+                        println!("  {i:2}  then the stage-1 probe:");
+                        for (j, r) in session::plan(*m).into_iter().enumerate() {
+                            print_request(&format!("{}", (b'a' + j as u8) as char), r);
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "\nLines are cut as TLB's bGetScanLines does: skip to the first sample with LSB 1, take {} samples (R,G,B per pixel), repeat. No WRITE/COMMAND uses {}; no bootloader address is ever addressed.",
+            cap::PIXELS * cap::CHANNELS,
+            session::init::FORBIDDEN_CMDS
+                .iter()
+                .map(|c| format!("{c:#04x}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        return Ok(());
+    }
+
+    // The output file is created before any USB access and never overwritten.
+    let mut file = match out {
+        Some(p) => Some(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(p)
+                .with_context(|| {
+                    format!(
+                        "creating {} (existing files are never overwritten)",
+                        p.display()
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    println!("dark read, {lines} lines, LEDs off, no motion");
+    let (device, interface, mut ch) = open_command_channel()?;
+    let mut data = NusbData {
+        ep: interface
+            .endpoint::<Bulk, In>(cap::EP_DATA)
+            .context("opening EP 0x86 IN")?,
+        len: 0,
+    };
+    let result = cap::run(&mut ch, &mut data, lines, print_step, print_tick);
+    drop(data);
+    drop(ch);
+    drop(interface);
+    drop(device);
+    let o = result?;
+    println!(
+        "transfers {} ({} short), timeouts {}, discarded {} bytes, kept {} bytes, lines cut {}",
+        o.transfers,
+        o.short_transfers,
+        o.timeouts,
+        o.discarded_bytes,
+        o.raw.len(),
+        o.lines.len()
+    );
+    for (i, l) in o.lines.iter().enumerate() {
+        let s = &l.stats;
+        println!(
+            "line {i:4} @{:8} skip {:5}  R {:5}/{:8.1}/{:5}  G {:5}/{:8.1}/{:5}  B {:5}/{:8.1}/{:5}  inner LSB {}",
+            l.start,
+            l.skipped,
+            s[0].min,
+            s[0].mean,
+            s[0].max,
+            s[1].min,
+            s[1].mean,
+            s[1].max,
+            s[2].min,
+            s[2].mean,
+            s[2].max,
+            l.inner_lsb
+        );
+    }
+    if let Some(f) = file.as_mut() {
+        use std::io::Write;
+        f.write_all(&o.raw).context("writing the raw stream")?;
+        println!("raw stream: {} bytes written", o.raw.len());
+    }
+    if let Some(why) = o.stopped {
+        bail!("stopped early: {why}");
+    }
+    if o.lines.len() < lines {
+        bail!(
+            "only {} of {lines} lines found (no start-of-line bit, TLB: EC_DRV_CannotFindStartOfScanLine)",
+            o.lines.len()
+        );
+    }
+    Ok(())
+}
+
+/// EP 0x86 bulk IN. Every wait is bounded; `stop` cancels and waits at most [`CANCEL_WAIT`] per
+/// transfer.
+struct NusbData {
+    ep: nusb::Endpoint<Bulk, In>,
+    len: usize,
+}
+
+impl session::capture::DataChannel for NusbData {
+    type Error = std::io::Error;
+
+    fn start(&mut self, len: usize, depth: usize) -> std::io::Result<()> {
+        self.len = len;
+        for _ in 0..depth {
+            self.ep.submit(Buffer::new(len));
+        }
+        Ok(())
+    }
+
+    fn next(&mut self, timeout: Duration) -> std::io::Result<Option<Vec<u8>>> {
+        let Some(c) = self.ep.wait_next_complete(timeout) else {
+            return Ok(None);
+        };
+        c.status.map_err(std::io::Error::other)?;
+        let n = c.actual_len;
+        let mut v = c.buffer.into_vec();
+        v.truncate(n);
+        self.ep.submit(Buffer::new(self.len));
+        Ok(Some(v))
+    }
+
+    fn stop(&mut self) -> std::io::Result<()> {
+        self.ep.cancel_all();
+        for _ in 0..self.ep.pending() {
+            if self.ep.wait_next_complete(CANCEL_WAIT).is_none() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "EP 0x86 transfer did not return after cancel",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// EP1 bulk pair. Every transfer has a timeout; a timed-out transfer is cancelled and waited

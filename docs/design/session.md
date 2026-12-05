@@ -1,4 +1,4 @@
-# Command session: stage 1 read-only probe, stage 2 minimal init (§6), stage 3 lamp and poll loop (§7)
+# Command session: stage 1 read-only probe, stage 2 minimal init (§6), stage 3 lamp and poll loop (§7), stage 4 dark read (§8)
 
 Scope: the first traffic our driver sends to a scanner whose FX2 runs Pakon7 (`0F05:F135`):
 how one command ("PPB") transaction travels from TLB.dll through `F135usb2.sys` to the FX2
@@ -428,3 +428,140 @@ acknowledged, no PicM interrupt, no DX flags. Lamp status 0x10 (32 ticks) / 0x12
 bit toggling as in §6.6; light board 40.12 degC throughout, mainboard 33.12-33.19 degC, setpoint 40.00. No warning
 or fault. Lamp off acked; the final probe found both PICs and the FX2 clean (reg 2 = 0, status 0x00).
 No light was visible during the run (observed by the user), as expected with LED enable on and all on-times 0.
+
+---
+
+## 8. Stage 4: dark read
+
+Implementation: `crates/pakon-fx35/src/session/capture.rs`, command
+`pakon-fx35 dark-read [--lines N] [--out <file>] [--dry-run]` (N = 1..1000, default 32). It runs the stage-2 init, the
+stage-3 set-up **without** the lamp-on pair, TLB's dark data flow, reads N lines from EP 0x86, cleans up, polls once and
+runs the stage-1 probe. The LEDs are never enabled, nothing moves. Not yet run on hardware.
+
+### 8.1 Data flows without film motion [C]
+
+TLB reads dark lines with the motor stopped. Its run-time corrections are
+`bCalibrateFindCorrections` 10021590 → `bCalibrateStartDataFlow` 1001fe10 → `bCalibrateLEDs` 10020dc0 →
+`bCalibrateEndDataFlow` 1001d8e0, with `bCalibrateBefore` 1001daa0 / `bCalibrateAfter` 1001dd80 around them. None of
+these sends PicM 0xA5/0xA0 (the only motion there is `bExerciseSteppers`, PicF focus steppers, only with option bit
+0x40). The data path does not depend on the motor either:
+
+| Layer | What starts line output | Evidence |
+|---|---|---|
+| TLB | FPGA reg 0 bit 0 ("acquire") via `bDrvCcdAcquireControl(1)` 10029810 → `bDrvPutCcdFpgaControlReg` 10029770 = PicM WRITE 0x82 reg 0 = shadow \| 1. With the stage-3 shadow 0x0060 that is `02 06 M 03 82 00 61 00` | [C] |
+| PicM | 0x82 is a plain bit-banged FPGA register write (NM 0x8E4); PicM has no capture state of its own. Its motor step timer (CCP2, 0xA5/0xA0) is a separate path | pic-firmware.md §3.3 [C]; what the FPGA does with reg 0 bit 0 is [I] |
+| FX2 | Capture is armed since boot and free-running: endless GPIF FIFO-read into EP6, AUTOIN 512-byte packets; 0x84 aborts, resets the FIFOs and re-arms | fx2-firmware.md §6 [C] |
+| F135usb2 | ReadFile ring on the EP6 pipe (3-endpoint layout: pipe 2) | drivers.md §4.3, §4.5 [C] |
+
+`bCalibrateBefore` also sends PicL 0x91 (DX start, `bDrvDxStart`) before it allocates the ring. 0x91's effect in the PIC
+is not established (pic-firmware.md §7), it belongs to the DX/film-edge reader on PicL, not to the CCD path on PicM, and
+the scan path sends it again separately (`bDrvCcdAcquireAndDxStart` 10009bf0). **Left out.** If no data arrives on
+hardware, 0x91 is the first candidate to examine (§8.7).
+
+### 8.2 Sequence (F-135 Plus addresses; the F-135 uses 0x20/0x24)
+
+Writes are handled as in stage 2 (host ack 0, then STATUS polls for a PIC).
+
+| # | Bytes / action | Request | TLB source | Notes |
+|---|---|---|---|---|
+| 1 | stage-2 init (§6) | init + probe | — | |
+| 2-16 | §7.1 steps 1, 2, 5-17 | FX2 0x84, PicL 0x8A, **0x80 = 0**, 0x89 = 0, FPGA regs 6, 0, 0xB, 4, 5, 1, 2, 3, 0xA, AFE 0, 1 | `bInit2` / `bDrvInitCcd` | §7.1 steps 3-4 (LED enable on, 0x82 timings) and 18-19 are **not** sent. 0x80 = 0 is `bDrvInitCcd`'s LampOff and `bCalibrateLEDs`' `bDrvLampOff` call (10020dc0) |
+| 17-18 | `02 04 10 01 84 02`, `04 03 40 00 8A` | ResetFifos | `bCalibrateStartDataFlow` 1001fe10 → `bDrvResetFifos` 1000a730 | |
+| 19 | EP 0x86: queue 4 bulk IN transfers of 0x5000 bytes | the ring `ReadFile` | same, posted before the acquire bit | §8.3 |
+| 20 | `02 06 44 03 82 00 61 00` | FPGA reg 0 = 0x0061, acquire on | `bDrvCcdAcquireControl(1)` 10029810, last step of `bCalibrateStartDataFlow` | |
+| 21-23 | `02 06 44 03 84 0r 0D 00`, r = 2, 3, 4 | AFE gains = 13 | `bCalibrateFindDarkOffset` 1001e1c0 → `bDrvPutCcdAtoDGains` 100298b0 | `sub_100201d0(1.2)` = ceil((1 − 1/1.2) × 75.6) = 13 for all three |
+| 24-26 | `02 06 44 03 84 0r 0A 00`, r = 5, 6, 7 | AFE offsets = +10 | same, first pass → `bDrvPutCcdAtoDOffsets` 100299c0 | sign-magnitude 9-bit (bit 8 = negative); TLB starts at 10 |
+| 27-28 | `02 04 10 01 84 02`, `04 03 40 00 8A` | ResetFifos (flush) | `bGetScanLines` 1001d170 → `bCalibrateFlush` 1001d0d0 | done while acquiring and with the read posted, as TLB does |
+| 29 | read loop | drop 6 transfers, keep data until N + 1 lines have arrived | `uiGetCorrections` 1001cea0, `bGetScanLines` | §8.3. A poll tick (§7.3 / `lamp::tick`) every 8 transfers and after each timeout |
+| 30 | EP 0x86: cancel all, wait for each (≤ 3 s) | stop the read | `bCalibrateEndDataFlow` 1001d8e0 (`CancelIo`, wait ≤ 1000 ms, `GetOverlappedResult`) | always, once the transfers were queued |
+| 31 | `02 06 44 03 82 00 60 00` | FPGA reg 0 = 0x0060, acquire off | `bCalibrateEndDataFlow` → `bDrvCcdAcquireControl(0)` | always |
+| 32-33 | `02 04 10 01 84 02`, `04 03 40 00 8A` | ResetFifos | `bAfterScan` 1002a900 (not in the calibration end) | always; drops the partial EP6 packet the FX2 never commits (no INPKTEND, fx2-firmware.md §6) |
+| 34 | one poll tick | acknowledge what the PICs raised | `uiDriverPollPPB` 1002eb70 | |
+| 35 | stage-1 probe (§2) | final state | — | |
+
+New packets compared with stage 3: FPGA reg 0 = 0x0061 / 0x0060 (0x0060 is already in the stage-3 set-up) and AFE regs
+2-7. All are PicM 0x82/0x84 writes of registers TLB writes in every calibration and scan.
+
+### 8.3 Transfers on EP 0x86
+
+| Item | TLB / F135usb2 | Ours |
+|---|---|---|
+| Transfer size | ring slot = `CiConfigTest` +0x60, constructor default 0x5000 (sub_10010b60), raised only by the registry; StartIo cuts a slot into URBs of ≤ 0x5000 bytes, so one 0x5000-byte URB per slot, flags IN \| short-OK [C, drivers.md §4.5] | 0x5000 (40 packets of 512) |
+| In flight | `DriverSimultaneousPackets` (+0x64), constructor default **1**, registry range 1..0x80; event trigger = the same value [C, CiConfigTest 10010b60/10010cc0, `bCalibrateBefore` 1001daa0] | 4 (a design choice: keeps EP6 busy while the command channel is polled) |
+| Ring | 0x800000 / 0x5000 = 409 slots + header page (`sub_10028af0`) | none: data is appended to one buffer |
+| Re-arm | the completion routine resubmits the slot's URB to the next free slot at once (OnSubComplete) | one transfer re-queued per completion |
+| Timeouts | ring URBs have no timeout; the consumer waits `12 ms × slots missing` per pass, `bGetScanLines` gives up after 6000 × 1 ms ("Worker Pause", `EC_ScanLineAcquisition`) | 1000 ms per transfer; the read ends after 5 timeouts in total |
+| Discard after flush | `bCalibrateFlush` sets +0x15c = 2; the consumer then marks everything completed as consumed, twice, 20 ms apart | the first 6 transfers (the 4 queued when the FIFOs were reset + 2) |
+| End | after the requested lines (`bGetScanLines` counts lines, not bytes) | after (N + 1) × 12000 bytes, at most 6 + ⌈(N + 1) × 12000 / 0x5000⌉ transfers |
+
+The FX2 only ever sends full 512-byte packets (AUTOIN, no INPKTEND), so every transfer should complete full; short
+transfers are counted and reported.
+
+### 8.4 Line format
+
+- 16-bit little-endian samples, pixel-interleaved R, G, B (`bGetScanLines` 1001d170: first sample of a pixel into the
+  first sum array, which `bCalibrateFindDarkOffset` pairs with AFE offset reg 5; host-stack §4 names them R, G, B) [C].
+  No IR block: FPGA reg 0 bit 0x100 is clear.
+- Start of line: the reader skips samples until one has bit 0 set, takes `pixels × 3` samples, and continues right
+  after them, searching again (so a line that starts with its marker costs no skip) [C]. Which sample carries the
+  marker within a line is not stated by the code; the parse assumes the first (R0), as the reader does.
+- Pixels per line = FPGA reg 5 − reg 4. `bCalibrateLEDs` sets the window to height `H + O − 6` at offset 6 and reads
+  lines of `P + O − 6` pixels, where `CiConfigScan` sets H (+0x64) = P (+0x68) = 2000 and O = 0x3E for the base-16
+  setting [C]; with `bDrvInitCcd`'s window (reg 4 = 0x3E, reg 5 = 2062, our stage 3) that is **2000 pixels = 6000
+  samples = 12000 bytes per line** [C for TLB's arithmetic; that `bCalibrateLEDs`' argument is that `CiConfigScan`
+  entry, and that the FPGA emits exactly that many samples, are I].
+- No header or footer other than the marker bit is known. Whether bit 0 of other samples is always 0 (15-bit data) is
+  [I]; the tool counts set LSBs inside lines (`inner LSB`) to settle it.
+
+### 8.5 Clean stop
+
+Cancel the EP6 transfers and wait for every one to return, FPGA acquire off, then ResetFifos (FX2 0x84 aborts GPIF,
+resets all FIFOs and re-arms EP6, so no stale or partial packet survives). The clean-up runs in every case once the
+stage-2 init has completed; if it fails, the tool says to power-cycle.
+
+### 8.6 What TLB does with dark data
+
+- **Dark offset** (`bCalibrateFindDarkOffset` 1001e1c0): gains 13, offsets start at +10; up to 8 passes of: write
+  offsets 5/6/7, average 0x20 lines per pixel (`bCalibrateAcquireAndAverageLines` 1001d590 sums, then divides by the
+  line count), take the mean of the first `6` pixels of each channel (3 when binned: the window starts at CCD pixel 6,
+  so these are the first pixels after the calibration offset, [I] optically black), and accept a channel when it lies in
+  300 ± 32 (`sub_1001ce50(v, 300, 32, 32)`); otherwise step that channel's offset and repeat. Results go to the light
+  config +0x4C/+0x50/+0x54 (Offset R/G/B).
+- **Fixed-pattern dark** (`bCalibrateFixedPatternDark` 1001e4a0): with gains 13 again, average 0x80 lines and keep the
+  per-pixel means as u16 tables (R, G, B, or the IR table in IR mode) in the fixed-pattern object; they are subtracted
+  per pixel in the scan-line path (scanner-control.md §9.4).
+- Then `bCalibrateLEDs` switches the LEDs on with the light config and continues with the bright/LED-current part.
+
+Our tool only reads and reports; it does not search the offset. The expected dark level with TLB's starting values is
+near 300 counts only after the search; the first pass can be anywhere [I].
+
+### 8.7 Deliberately different from TLB, and what is left out
+
+- Window: TLB's calibration window starts at CCD pixel 6 (`bCalibrateLEDs`); we keep `bDrvInitCcd`'s window (0x3E,
+  2000) that stage 3 already sends, because the calibration's H/O/P come from the per-resolution scan config.
+- Four transfers in flight instead of one; six transfers discarded instead of TLB's two time-based passes.
+- No PicL 0x91 DX start (§8.1), no 0x92 DX stop (PicL 0x92 writes data EEPROM, pic-firmware.md §4: forbidden).
+- No offset search and no fixed-pattern tables.
+- Poll ticks during the read: faults (PicL flag 0x01, a condition in TLB's fault mask) stop it; warnings are only shown
+  (the LEDs are off).
+- **If nothing arrives** (5 timeouts, 0 bytes): the tool still cleans up and reports it. Next step then is not motion:
+  compare with `bCalibrateBefore`, i.e. examine PicL 0x91 in NL050A before adding it, and read FPGA reg 0 back with PicM
+  READ 0x83 (a pure read, pic-firmware.md §5) to confirm the acquire bit is set.
+
+### 8.9 Hardware result (2026-12-05, F-135 Plus, 32 lines, LEDs off, no motion)
+
+- Every write acked; acquire on/off and the clean-up ran; final probe clean.
+- **Data flows on EP 0x86 without film motion** [C now]: 26 transfers of 0x5000 bytes, none short, no timeouts.
+- Line markers (a sample with bit 0 set) exactly every **12000 bytes = 6000 samples = 2000 px × 3 channels**,
+  confirming §8.4. The first kept line started 2475 samples into the kept data.
+- Every other sample was **0**: 409566 of 409600 bytes zero, the only set bits are the 34 line markers (`inner LSB 0`
+  on every line). With TLB's first-pass AFE values (gain 13, offset +10) and the LEDs off, the dark signal sits below
+  the AFE's output floor. That is consistent with §8.6: TLB's offset search steps the offsets until the first pixels
+  read 300 ± 32, so +10 is only its starting point [I until the search is run]. Raw data and log:
+  `work/captures/dark1.raw`, `dark1.log`.
+
+### 8.8 Allow-list
+
+`capture::allowed()` = the stage-3 list + `CAPTURE` (acquire on, AFE 2-7, acquire off) per model; the reg-6 acknowledge
+is still only built by `init::ack_request`. A `const` assertion covers the new tables (forbidden command bytes,
+bootloader addresses). EP 0x86 is only ever read.

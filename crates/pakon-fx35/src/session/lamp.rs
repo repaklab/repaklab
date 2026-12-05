@@ -367,8 +367,8 @@ fn service<C: Channel>(
 
 /// One poll tick: FX2 STATUS; if a PIC interrupt is pending, PicL then (FX2 STATUS again if
 /// PicL had one) PicM; then the three lamp reads, every tick (TLB reads them only on a lamp
-/// interrupt; they are pure reads).
-fn tick<C: Channel>(
+/// interrupt; they are pure reads). Also used by the stage-4 dark read ([`super::capture`]).
+pub(super) fn tick<C: Channel>(
     ch: &mut C,
     model: Model,
     n: u64,

@@ -9,10 +9,12 @@
 //! request tables (its fields are private and it has no public constructor), and the [`Channel`]
 //! trait can only send a `Packet`. The probe's table holds only READ (type 1), STATUS (type 3)
 //! and the presence ping (type 4, command 0x00 to PicM's application address). The stage-2
-//! writes live in [`init`] and the stage-3 lamp set-up and poll loop in [`lamp`], child modules
-//! (the only other places that can build a `Packet`); no table has a packet to a PIC bootloader
+//! writes live in [`init`], the stage-3 lamp set-up and poll loop in [`lamp`] and the stage-4
+//! dark read (FPGA acquire, AFE dark gains/offsets, EP6 data) in [`capture`], child modules (the
+//! only other places that can build a `Packet`); no table has a packet to a PIC bootloader
 //! address.
 
+pub mod capture;
 pub mod init;
 pub mod lamp;
 

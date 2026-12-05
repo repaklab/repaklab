@@ -367,6 +367,7 @@ Never issue any of the following.
 | F5 | Rewrite the FX2 boot EEPROM ("personality") | Vendor `0xA4` select dev **1** (I2C 0x51), then OUT `0xA2`/`0xA9`. That includes the size probe that writes and restores offset 0x1FFF | `IFWLoaderMain.SetPersonality`, `FindPersonality` (`FirmwareLoaderCom @ 10002eb0`, size probe `@ 10004110`; PPB transact `@ 10002900`) |
 | F6 | Erase or overwrite the calibration EEPROM | Vendor OUT `0xA2`/`0xA9` to dev **2**. COM methods `EraseEEPROM`, `CalibrationPutEEProm`, `CalibrationPutIdentification` | `FirmwareLoaderCom`, TLB "bEEPromWrite" `10016230` |
 | F7 | FX2 RAM download (0xA0) | Volatile, but it is how firmware gets in. Only the agreed loader should do it | IOCTL 0x22201C / 0x22206D |
+| F9 | Write a PIC's own data EEPROM (persistent settings, lamp timers, DX calibration) | Both PICs: WRITE cmd `0x0A` (raw `{addr, value}`, no range check), cmd `0x10`. PicL also: `0x92`, `0x94`, `0x97`, `0xDC`, `0xDE`, `0xDF`. Also never COMMAND `0x01` (soft reset) or PicM `0x0D` (jump to boot code) | PIC18F452 application images nl050A / nm0506, docs/re/pic-firmware.md §4 |
 | F8 | COM methods | `IFWLoaderMain.LoadFirmware`, `CancelFirmware`, `SetPersonality`, `EraseEEPROM`. `ICalibrationWizard.CalibrationPutEEProm` | `Interop.LLCLib.dll`, `Interop.TLXLib.dll` |
 
 **Personality files** (`FirmwareLoader\Personalities\*.bin`, 9 bytes) are FX2 **C0 boot

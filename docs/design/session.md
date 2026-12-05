@@ -132,7 +132,7 @@ effect; "unknown" = effect not established.
 | 5 | `bDrvGetRegisterWord(0x10, 3)` | FX2 version | read | In the probe |
 | 6 | `CiFirmware::bUpdate(0, 1)` 1001c3e0 | resume of an interrupted PIC flash | forbidden | Only acts if the persisted retry record is non-zero; our driver never does this |
 | 7 | `bUpdate(PicL, 0)`, `bUpdate(PicM, 0)` | `bDrvGetDevInfo`: WRITE `02 04 L 01 03 01` + STATUS polls + READ `01 03 L 0C 07`; same for M | unknown (write-then-read) | Firmware/hardware version of each PIC (`[1]` fw, `[2]` hw). With the update flag clear `bUpdate` returns right after this [C, 1001c5da]. Stage-2 candidate |
-| 8 | `CiScanner::bInit2` 10028d30 → `bDrvResetFifos` 1000a730 | FX2 WRITE 0x84 = 2; PicL COMMAND 0x8A | write | FX2: abort GPIF, reset FIFOs, re-arm EP6 [C]. PicL 0x8A: reset its FIFO/DX buffer [I] |
+| 8 | `CiScanner::bInit2` 10028d30 → `bDrvResetFifos` 1000a730 | FX2 WRITE 0x84 = 2; PicL COMMAND 0x8A | write | FX2: abort GPIF, reset FIFOs, re-arm EP6 [C]. PicL 0x8A is **not** a FIFO reset: it re-sends the lamp pot values and control word to the light board, so it moves hardware (pic-firmware.md) [C] |
 | 9 | `bDrvInitLampTemperatures` 1002d190 | PicL WRITE 0x8F, 0x8C, 0x8B, 0x8D (4 bytes each), optional 0x8E, then 0xD0 = 0, 0xD1 = 1 | write | Thermal warning/fault thresholds and TEC mode; whether the PIC keeps them across power-off is unknown |
 | 10 | `CiScanner::bInit3` 1002e910 → `bDrvInitCcd` 1002d5c0 | PicL WRITE 0x87 = 0 (word) | unknown | Meaning of 0x87 unknown |
 | 11 | same | LampOn with all-off values (PicL 0x81, 0x82, 0x80), LampOff (0x80 = 0) | write (lamp) | Switches the LED enable; with zero currents |
@@ -142,7 +142,13 @@ effect; "unknown" = effect not established.
 | 15 | `bResetAllPicErrors` 1002a690 → poll thread 1002eb70 | FX2 STATUS; READ reg 2 of PicL/PicM; WRITE reg 6 `{0, mask}`; READ PicL 0x90, 0x83, 0x84, 0x88 | write (acknowledge) + reads | The acknowledge is the first write a status monitor needs |
 | 16 | `bDrvSetLed` 1000c1f0 | PicM FPGA reg 9 | write (front LEDs) | Only if the LED option is enabled |
 
-Never: PIC bootloader entry and flashing, EEPROM writes, the track test with its DX-pot writes
+Verdicts from the PIC firmware disassembly (docs/re/pic-firmware.md §5): **safe** — DevInfo (the 0x03 write only
+selects the reply block), lamp thermal limits 0x8F/0x8B/0x8C/0x8D (RAM only), PicL 0x87 = 0 (lamp control word),
+PicM motor stop 0xA2, reg 6 acknowledge (clears RAM flags only). **Moves hardware, wait until lamp state is
+understood** — PicL 0x8A, lamp on/off 0x80-0x82, PicM FPGA 0x82 / AFE 0x84 set-up. **Unknown** — PicL 0xD0, 0xD1.
+The PicM 0xEF busy reply was a read that arrived before the command's delay loop finished, not an init dependency.
+
+Never: PIC bootloader entry and flashing, PIC data-EEPROM writes (host-stack §7 F9), EEPROM writes, the track test with its DX-pot writes
 (PicL 0x94/0x96/0x97, 0xD2), PicM 0x97 (written only after a PIC flash, CiFirmware), PknInit.
 
 ---

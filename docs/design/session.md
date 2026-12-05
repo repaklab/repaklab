@@ -1,4 +1,4 @@
-# Command session, stage 1: read-only probe
+# Command session: stage 1 read-only probe, stage 2 minimal init (§6)
 
 Scope: the first traffic our driver sends to a scanner whose FX2 runs Pakon7 (`0F05:F135`):
 how one command ("PPB") transaction travels from TLB.dll through `F135usb2.sys` to the FX2
@@ -57,7 +57,7 @@ last local command was a READ, bit5 unknown opcode, bit7 PA0 low (a PIC interrup
 | Checksum (3), endpoint timeout (6), bus (9), comm error (bit4) | retried, at most 3 sends in total, then reported | `bDrvPacketHandleErrorNL` |
 | NoAck (1), format (2), endpoint format/length (4/5), algorithm (7), bit5 | reported at once | same |
 | FX2 version READ with status bit5 | sends FX2 COMMAND 0x85 and takes version 100 | `bDrvGetRegisterWord` |
-| WRITE | re-sent while busy, then STATUS polled until not busy (except cmds 0x01, 0x0D, 0x25) | `bDrvWritePacketNL` 100095a0 |
+| WRITE / COMMAND | The reply is always the type-7 host code: 0 or 8 OK; 3, 6, 9 re-sent (at most 3 sends); 1, 2, 4, 5, 7 fail. After an OK, a PIC (not 0x10) is STATUS-polled until bit0 clears (≤ 44 polls, the n-th followed by n ms while busy); the polls OR their status bits `& 0x36` into one byte, which then goes through the same host-code switch: 0 OK, 6 (bits 1+2) re-sends the write, anything else fails the write. No polls for cmds 0x01, 0x0D, 0x25. **Correction (session-init):** the earlier "re-sent while busy" was wrong; a write reply never carries a busy bit [C] | `bDrvWritePacketNL` 100095a0, `bDrvGetPpbDeviceReadyNL` 100092f0 |
 | Ping | sent twice at most; found only on `07 02 addr 00` | `bDrvFindPicController` 10008ba0 |
 
 ### 1.4 How our executor maps this
@@ -186,3 +186,92 @@ init writes, so it was removed from the probe. Second run, complete:
 The command path (EP1 OUT/IN through WinUSB, FX2 relay over I2C to both PICs) works as described in §1,
 and every reply had the predicted shape. The PicL holds its light board at its 40 degC setpoint with
 no host init at all.
+
+---
+
+## 6. Stage 2: minimal init
+
+Implementation: `crates/pakon-fx35/src/session/init.rs`, command `pakon-fx35 init [--dry-run]`. Only the steps
+the PIC firmware disassembly classes as safe (pic-firmware.md §5, §3 verdicts above), in TLB's order, then the
+stage-1 probe again. Run on hardware: §6.6.
+
+### 6.1 Sequence (F-135 Plus addresses; the F-135 uses 0x20/0x24)
+
+| # | Bytes | Request | TLB source | PIC/FX2-side evidence | Expected answer |
+|---|---|---|---|---|---|
+| 1 | `04 03 10 00 85` | FX2 clear STATUS | `CiCmdComm::bInit2` 1000b100, first packet (`bDrvPutCommand` 10009a40) | Pakon7 opcode 0x85 (2E63): STATUS = 0, nothing else (fx2-firmware.md §5.3) [C] | `07 02 10 00`; no STATUS polls for 0x10 (`bDrvGetPpbDeviceReadyNL` returns at once) |
+| 2 | `04 03 44 00 00` (0x24 fallback as in the probe) | PicM presence | `bDrvFindPicControllers` 1000afd0 (TLB's next step after the FX2 0x8F write we leave out) | command 0x00 = echo (pic-firmware.md §3.1) [C] | `07 02 44 00` |
+| 3 | `02 04 40 01 03 01`, STATUS polls, `01 03 40 0C 07` | PicL DevInfo | `bDrvGetDevInfo` 1000a370 from `CiFirmware::bUpdate` 1001c3e0 (PicL first, then PicM; update flag clear) | 0x03 data 1 copies a 12-byte RAM block into the reply buffer (NL 0x3914); a read request for 0x07 is answered in the ISR and never goes busy [C] | `07 02 40 00`; polls end with bit0 clear; `01 0E 40 H` + 12 bytes |
+| 4 | same with `44` | PicM DevInfo | same | NM 0x1D64 [C] | same |
+| 5 | `02 07 40 04 8F E8 FF 18 00` | lamp warning limits `{-WarningLow, WarningHigh}` | `CiScanner::bDrvInitLampTemperatures` 1002d190 (called from `CiScanner::bInit2` after `bDrvResetFifos`) | NL 0x4060-0x4196: RAM 0xA3-0xB2 only, no EEPROM [C] | `07 02 40 00`, polls |
+| 6 | `02 07 40 04 8C E0 FF 20 00` | lamp fault limits `{-FaultLow, FaultHigh}` | same | same | same |
+| 7 | `02 07 40 04 8B F0 00 20 03` | mainboard warning limits `{WarningLow, WarningHigh}` | same | same | same |
+| 8 | `02 07 40 04 8D A0 00 70 03` | mainboard fault limits `{FaultLow, FaultHigh}` | same | same | same |
+| 9 | `02 05 40 02 87 00 00` | lamp control word = 0 | `CiScanner::bDrvInitCcd` 1002d5c0 (`bDrvPutRegisterWord`), from `CiScanner::bInit3` 1002e910 | NL 0x3E68: word to RAM 0x8C/0x8D, main loop sends it to the light board; 0 = all enables off [C] | `07 02 40 00`, polls |
+| 10 | `04 03 44 00 A2` | motor stop | `bDriveMotorStop` 1000a440 (`bDrvPutCommandAlt`), from `bInit3` | NM 0x15D4: run flag off, PORTD.0 high, step-timer interrupt off [C] | `07 02 44 00`, polls |
+| 11 | `03 01 10`, `01 03 40 01 02`, then only if the reply's header has bit7 and flags `f` ≠ 0: `02 05 40 02 06 00 f` + polls | PicL interrupt acknowledge | `bResetAllPicErrors` 1002a690 wakes the poll thread `uiDriverPollPPB` 1002eb70, which runs `bDrvGetPpbInterruptStatus` 1000bdd0 forced: FX2 status, reg 2, and on header bit7 `bDrvPutRegister(addr, 6, {0, f})` | reg 2 only reads the flag byte; `{0, mask}` to 6 clears those bits and releases the line (NL 0x39C2) [C] | e.g. hardware §5: `01 03 40 88 22` → `02 05 40 02 06 00 22` |
+| 12 | same for `44` | PicM interrupt acknowledge | same (PicL before PicM, TLB's address table) | NM 0x1E12 [C] | §5: `01 03 44 08 00` → nothing sent |
+| 13 | the stage-1 probe (§2) | clean state | — | — | FX2 STATUS 0 (or bit7 if a PIC raised a new interrupt), PicL reg 2 = 0 |
+
+Write handling follows `bDrvWritePacketNL` (§1.3) without its resends: the host code must be 0 (8 is not
+accepted either), then up to 44 STATUS polls with TLB's waits; any of bits 0x36 seen during the polls, or still
+busy after 44, stops the init. Every transfer has the 2000 ms timeout.
+
+### 6.2 Where the limit values come from
+
+`bDrvInitLampTemperatures` reads ten fields of the `CiConfigTest` object at `g_pConfig + 0x15A0` (loaded by
+`sub_10010cc0`, called from CiTLAMain): `+0xB4` UseTemperatureSetpoints, `+0xB8` LampTempFaultLow, `+0xBC`
+LampTempWarningLow, `+0xC0` LampTempWorking, `+0xC4` LampTempWarningHigh, `+0xC8` LampTempFaultHigh, `+0xCC..+0xD8`
+MotherBoardTemp FaultLow / WarningLow / WarningHigh / FaultHigh [C]. The registry values are read **only if
+UseTemperatureSetpoints is non-zero**; its default is 0 and nothing in the install sets these names (they occur only
+inside TLB.dll on the ISO), so TLB sends the constructor defaults (`sub_10010b60`) [C]:
+
+| Field | Default | degC (1/16) | Sent in |
+|---|---|---|---|
+| LampTempFaultLow / FaultHigh | 0x20 / 0x20 | 2.0 below / above the setpoint | 0x8C (low negated) |
+| LampTempWarningLow / WarningHigh | 0x18 / 0x18 | 1.5 below / above | 0x8F (low negated) |
+| LampTempWorking | 0x280 | 40.0 | 0x8E, sent only if UseTemperatureSetpoints ≠ 0: **not sent by TLB by default**, and left out here. Matches the 0x0280 setpoint the PicL reported on hardware (§5) |
+| MotherBoardTempFaultLow / FaultHigh | 0xA0 / 0x370 | 10.0 / 55.0 absolute | 0x8D |
+| MotherBoardTempWarningLow / WarningHigh | 0xF0 / 0x320 | 15.0 / 50.0 absolute | 0x8B |
+
+The values are not model-dependent. The registry clamps (applied only when the registry is used) accept all of
+these defaults unchanged.
+
+### 6.3 DevInfo block (from the images)
+
+12 bytes [C, NL 0x65D6/0x33C0, NM 0x2C28/0x1A1A]: `[0]` board id (0x0F PicL, 0x10 PicM), `[1]` firmware version,
+`[2]` hardware version, `[3]`, `[4]` 0, `[5..]` a NUL-terminated string that the image initialises to `"12345"`
+(whether anything changes it was not checked), last byte 0. NL050A gives `0F 0A 05 00 00 31 32 33 34 35 00 00`,
+NM0506 `10 06 05 00 00 31 32 33 34 35 00 00`. TLB uses `[1]` and `[2]` (`bUpdate` stores them per PIC and picks the
+`NL`/`NM<hw><fw>.HEX` file name from them).
+
+### 6.4 Deliberately different from TLB
+
+- No resends, no 0x07 fetch-retry: busy or an error stops the init and prints the reply.
+- Left out between TLB's steps: FX2 WRITE 0x8F (PA2), FX2 0x84 + PicL 0x8A (`bDrvResetFifos`), PicL 0xD0 = 0 / 0xD1 = 1
+  (always sent by TLB after the limits; meaning unknown), LampOn/LampOff (0x81/0x82/0x80), PicL 0x89, PicM FPGA 0x82
+  and AFE 0x84, the motor self-test (0xEF/0xA5/0xA0), PicL 0x90 (DX queue pop, part of TLB's forced interrupt poll),
+  the lamp reads of that poll (the probe repeats them), and FX2 version (the probe repeats it).
+- TLB acknowledges a pending interrupt (header bit7) with mask 0xFF when the flag byte reads 0; we only send masks
+  that are non-zero subsets of the bits just read, so that case is reported and nothing is sent.
+
+### 6.5 Allow-list
+
+`init::allowed()` = the probe's packets + FX2 0x85 + the ten fixed packets per model; the STATUS polls are probe
+packets. The reg-6 acknowledge is the only data-dependent packet and only `init::ack_request` can build it (PicL or
+PicM application address, mask ≠ 0, mask ⊆ bits read). A `const` assertion fails the build if any fixed WRITE/COMMAND
+uses a command byte of `FORBIDDEN_CMDS` (0x01, 0x0A, 0x0D, 0x10, 0x25, 0x92, 0x94, 0x96, 0x97, 0xD2, 0xDC, 0xDE,
+0xDF) or any packet goes to a bootloader address (0x22, 0x26, 0x42, 0x46, 0x2A, 0x3A); checked by temporarily
+changing the motor stop to 0x0D, which stopped the build (`E0080`).
+
+### 6.6 Hardware result (2026-12-05, F-135 Plus)
+
+Every write answered `07 02 addr 00`; every STATUS poll was clear on the first try (bit0 never set).
+- DevInfo: PicL `0F 0A 05 00 00 "12345"` (fw 0x0A, hw 0x05), PicM `10 06 05 00 00 "12345"` (fw 0x06, hw 0x05):
+  exactly the nl050A / nm0506 images predicted in §6.3, so the disassembled images are the ones in this unit.
+- PicL reg 2 read `0x22` → acknowledged with `02 05 40 02 06 00 22`; afterwards PicL status 0x00, FX2 status 0x00,
+  reg 2 = 0 on both PICs.
+- Right after the init the lamp status read 0x10 (bit1 clear); a probe a few seconds later read 0x12 again with the
+  light board at 40.12 degC and the setpoint unchanged at 40.00 degC, so 0x87 = 0 did not stop the temperature loop;
+  bit1 toggles as the loop runs [I]. PicL raised its interrupt line again shortly afterwards (header bit7): a
+  session needs TLB's continuous poll-and-acknowledge loop.

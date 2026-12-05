@@ -57,6 +57,14 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Stage-2 minimal init of a loaded scanner (0F05:F135): FX2 STATUS clear, PIC DevInfo,
+    /// PicL thermal limits, lamp control word 0, motor stop, interrupt acknowledge, then the
+    /// probe again (docs/design/session.md §6). Stops at the first error.
+    Init {
+        /// Print the planned sequence and exit; no USB access at all.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Print our stage-1 loader as Intel HEX (for the emulator and review).
     #[command(hide = true)]
     Stage1Hex,
@@ -73,6 +81,7 @@ fn main() -> Result<()> {
         } => load_firmware(&firmware, dry_run, verify),
         Command::EepromBackup { out, dry_run } => eeprom_backup(&out, dry_run),
         Command::Probe { dry_run } => probe(dry_run),
+        Command::Init { dry_run } => init(dry_run),
         Command::Stage1Hex => {
             print!("{}", pakon_fx35::stage1::to_hex());
             Ok(())
@@ -341,6 +350,26 @@ fn probe(dry_run: bool) -> Result<()> {
         return Ok(());
     }
 
+    let (device, interface, mut ch) = open_command_channel()?;
+    let result = session::run(&mut ch, |s| {
+        println!(
+            "{:<34} -> {:<16} <- {}",
+            s.request.name,
+            s.request.packet.to_string(),
+            session::hex(&s.raw)
+        );
+        println!("{:<34}    {}", "", s.answer);
+    });
+    drop(ch);
+    drop(interface);
+    drop(device);
+    let model = result?;
+    println!("probe complete: {model}");
+    Ok(())
+}
+
+/// Open the one loaded scanner (0F05:F135) and its EP1 command pipe pair.
+fn open_command_channel() -> Result<(nusb::Device, nusb::Interface, NusbChannel)> {
     let found: Vec<_> = nusb::list_devices()
         .wait()
         .context("enumerating USB devices")?
@@ -359,7 +388,7 @@ fn probe(dry_run: bool) -> Result<()> {
         .claim_interface(0)
         .wait()
         .context("claiming interface 0")?;
-    let mut ch = NusbChannel {
+    let ch = NusbChannel {
         out: interface
             .endpoint::<Bulk, Out>(session::EP_OUT)
             .context("opening EP 0x01 OUT")?,
@@ -367,20 +396,80 @@ fn probe(dry_run: bool) -> Result<()> {
             .endpoint::<Bulk, In>(session::EP_IN)
             .context("opening EP 0x81 IN")?,
     };
-    let result = session::run(&mut ch, |s| {
+    Ok((device, interface, ch))
+}
+
+fn print_request(prefix: &str, r: &session::Request) {
+    println!("  {prefix:>2}  {:<26} {}", r.packet.to_string(), r.name);
+    println!("      {:<26} from {}", "", r.source);
+}
+
+fn init(dry_run: bool) -> Result<()> {
+    use session::init::{self as init, Planned};
+    if dry_run {
         println!(
-            "{:<34} -> {:<16} <- {}",
+            "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each.",
+            session::EP_OUT,
+            session::EP_IN,
+            session::TIMEOUT.as_millis()
+        );
+        println!(
+            "Every WRITE/COMMAND must be answered 07 02 addr 00; the init stops at the first error, busy timeout or unexpected reply."
+        );
+        for model in session::Model::ALL {
+            println!("\nIf PicM answers as {model}:");
+            for (i, p) in init::plan(model).iter().enumerate() {
+                match p {
+                    Planned::Send(r) => print_request(&i.to_string(), r),
+                    Planned::Polls(a) => println!(
+                        "  {i:2}  {:<26} STATUS polls until bit0 clears: at most {}, the n-th followed by n ms while busy; stop if bits 0x36 were seen",
+                        format!("03 01 {a:02X} (repeated)"),
+                        init::READY_POLLS
+                    ),
+                    Planned::AckIfPending(a) => println!(
+                        "  {i:2}  {:<26} only if the reg-2 reply above has header bit7 and flags != 0: mm = those flags (then STATUS polls)",
+                        format!("02 05 {a:02X} 02 06 00 mm")
+                    ),
+                    Planned::Probe(m) => {
+                        println!("  {i:2}  then the stage-1 probe:");
+                        for (j, r) in session::plan(*m).into_iter().enumerate() {
+                            print_request(&format!("{}", (b'a' + j as u8) as char), r);
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "\nThe 0x44 ping is sent at most twice; 0x24 only if 0x44 gave NoAck both times. Bootloader addresses are never addressed; no WRITE/COMMAND uses {}.",
+            init::FORBIDDEN_CMDS
+                .iter()
+                .map(|c| format!("{c:#04x}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        return Ok(());
+    }
+
+    let (device, interface, mut ch) = open_command_channel()?;
+    let result = init::run(&mut ch, |s| {
+        if s.raw.is_empty() {
+            println!("{:<44}    (nothing sent) {}", s.request.name, s.answer);
+            return;
+        }
+        println!(
+            "{:<44} -> {:<26} <- {}",
             s.request.name,
             s.request.packet.to_string(),
             session::hex(&s.raw)
         );
-        println!("{:<34}    {}", "", s.answer);
+        println!("{:<44}    {}", "", s.answer);
+        println!("{:<44}    from {}", "", s.request.source);
     });
     drop(ch);
     drop(interface);
     drop(device);
     let model = result?;
-    println!("probe complete: {model}");
+    println!("init complete: {model}");
     Ok(())
 }
 

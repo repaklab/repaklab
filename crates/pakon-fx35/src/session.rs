@@ -6,10 +6,13 @@
 //! each request is read-only are in docs/design/session.md.
 //!
 //! Safety by construction: a [`Packet`] can only be one of the fixed entries of this module's
-//! request table (its fields are private and it has no public constructor), the table holds only
-//! READ (type 1), STATUS (type 3) and the presence ping (type 4, command 0x00 to PicM's
-//! application address), and the [`Channel`] trait can only send a `Packet`. There is no WRITE
-//! (type 2) at all, and no packet to a PIC bootloader address.
+//! request tables (its fields are private and it has no public constructor), and the [`Channel`]
+//! trait can only send a `Packet`. The probe's table holds only READ (type 1), STATUS (type 3)
+//! and the presence ping (type 4, command 0x00 to PicM's application address). The stage-2
+//! writes live in [`init`], a child module (the only other place that can build a `Packet`); no
+//! table has a packet to a PIC bootloader address.
+
+pub mod init;
 
 use std::fmt;
 use std::time::Duration;
@@ -27,35 +30,55 @@ pub const REPLY_MAX: usize = 0x40;
 pub const FX2: u8 = 0x10;
 
 const READ: u8 = 1;
+const WRITE: u8 = 2;
 const STATUS: u8 = 3;
 const COMMAND: u8 = 4;
 /// Reply type of an FX2 "host" ack/nak.
 pub const HOST_ACK: u8 = 7;
 
+/// Most data bytes any allow-listed WRITE carries (the lamp limits: two words).
+const WRITE_MAX: usize = 4;
+
 /// One request packet as it goes on the wire (`pkt[1] + 2` bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Packet {
-    bytes: [u8; 5],
+    bytes: [u8; 5 + WRITE_MAX],
 }
 
 impl Packet {
     /// READ `01 03 addr count cmd`.
     const fn read(addr: u8, count: u8, cmd: u8) -> Packet {
         Packet {
-            bytes: [READ, 3, addr, count, cmd],
+            bytes: [READ, 3, addr, count, cmd, 0, 0, 0, 0],
         }
     }
     /// STATUS `03 01 addr`.
     const fn status(addr: u8) -> Packet {
         Packet {
-            bytes: [STATUS, 1, addr, 0, 0],
+            bytes: [STATUS, 1, addr, 0, 0, 0, 0, 0, 0],
         }
     }
     /// COMMAND `04 03 addr 00 cmd`.
     const fn command(addr: u8, cmd: u8) -> Packet {
         Packet {
-            bytes: [COMMAND, 3, addr, 0, cmd],
+            bytes: [COMMAND, 3, addr, 0, cmd, 0, 0, 0, 0],
         }
+    }
+    /// WRITE `02 (n+3) addr n cmd data[n]`, as `bDrvWritePacketNL` 100095a0 sets `pkt[1]`.
+    const fn write(addr: u8, cmd: u8, data: &[u8]) -> Packet {
+        assert!(!data.is_empty() && data.len() <= WRITE_MAX);
+        let n = data.len() as u8;
+        let mut bytes = [WRITE, n + 3, addr, n, cmd, 0, 0, 0, 0];
+        let mut i = 0;
+        while i < data.len() {
+            bytes[5 + i] = data[i];
+            i += 1;
+        }
+        Packet { bytes }
+    }
+    /// Command byte of a READ, WRITE or COMMAND (byte 4); 0 for a STATUS.
+    pub fn cmd(&self) -> u8 {
+        self.bytes[4]
     }
     /// The bytes to send.
     pub fn bytes(&self) -> &[u8] {
@@ -109,10 +132,14 @@ pub enum Decode {
     Setpoint,
     /// PicL 0x88 temperatures, two LE u16 in 1/16 degC.
     Temperatures,
+    /// WRITE or COMMAND: only the FX2 host ack `07 02 addr 00` is accepted.
+    Ack,
+    /// PIC DevInfo block (READ cmd 0x07 after WRITE 0x03 = 1), 12 bytes.
+    DevInfo,
 }
 
 /// One allow-listed request.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct Request {
     pub name: &'static str,
     pub packet: Packet,
@@ -380,9 +407,10 @@ fn deg(raw: u16) -> String {
 pub fn interpret(req: &Request, reply: &Reply) -> Result<String, String> {
     let addr = req.packet.addr();
     let (status, data) = match reply {
-        Reply::Host(code) if req.decode == Decode::Ping => {
+        Reply::Host(code) if matches!(req.decode, Decode::Ping | Decode::Ack) => {
             return match code {
-                0 => Ok("present (host ack 0)".into()),
+                0 if req.decode == Decode::Ping => Ok("present (host ack 0)".into()),
+                0 => Ok("host ack 0 (OK)".into()),
                 _ => Err(format!("host code {code}: {}", host_code_name(*code))),
             };
         }
@@ -392,8 +420,8 @@ pub fn interpret(req: &Request, reply: &Reply) -> Result<String, String> {
                 host_code_name(*code)
             ));
         }
-        Reply::Data { .. } if req.decode == Decode::Ping => {
-            return Err("data reply to a ping (TLB: EC_DRV_InvalidPacketType)".into());
+        Reply::Data { .. } if matches!(req.decode, Decode::Ping | Decode::Ack) => {
+            return Err("data reply to a write (TLB: EC_DRV_InvalidPacketType)".into());
         }
         Reply::Data { status, data } => (*status, data.as_slice()),
     };
@@ -443,7 +471,22 @@ pub fn interpret(req: &Request, reply: &Reply) -> Result<String, String> {
             word(0),
             word(2)
         ),
-        Decode::Ping => unreachable!(),
+        Decode::DevInfo => {
+            // Block layout from the PIC images (pic-firmware.md §3.1): [0] board id (0x0F PicL,
+            // 0x10 PicM), [1] firmware version, [2] hardware version, [3..5] 0, [5..] a
+            // NUL-terminated string the image initialises to "12345". TLB uses [1] and [2]
+            // (CiFirmware::bUpdate 1001c3e0).
+            let text: String = data[5..12]
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| if c.is_ascii_graphic() { c as char } else { '.' })
+                .collect();
+            format!(
+                "id {:#04x}, firmware {:#04x}, hardware {:#04x} (image xx=hw yy=fw: {:02X}{:02X}), string \"{text}\"; status {st}",
+                data[0], data[1], data[2], data[2], data[1]
+            )
+        }
+        Decode::Ping | Decode::Ack => unreachable!(),
     })
 }
 
@@ -455,12 +498,16 @@ pub trait Channel {
     fn send(&mut self, packet: &Packet) -> Result<(), Self::Error>;
     /// Bulk IN of one reply (at most [`REPLY_MAX`] bytes are used).
     fn receive(&mut self) -> Result<Vec<u8>, Self::Error>;
+    /// Wait between STATUS polls (TLB's `sub_10022f70`, in ms). Tests replace it.
+    fn delay(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
 }
 
 /// Result of one request.
 #[derive(Debug, Clone)]
 pub struct Step {
-    pub request: &'static Request,
+    pub request: Request,
     pub raw: Vec<u8>,
     pub answer: String,
 }
@@ -491,7 +538,7 @@ pub enum ProbeError<E: std::error::Error + 'static> {
 /// read, fx2-firmware §5.1). Returns the raw reply and its parse.
 fn transact<C: Channel>(
     ch: &mut C,
-    req: &'static Request,
+    req: &Request,
 ) -> Result<(Vec<u8>, Reply), ProbeError<C::Error>> {
     ch.send(&req.packet)
         .map_err(|source| ProbeError::Transfer {
@@ -513,18 +560,18 @@ fn transact<C: Channel>(
 
 fn step<C: Channel>(
     ch: &mut C,
-    req: &'static Request,
+    req: &Request,
     report: &mut impl FnMut(&Step),
-) -> Result<(), ProbeError<C::Error>> {
+) -> Result<Reply, ProbeError<C::Error>> {
     let (raw, reply) = transact(ch, req)?;
     match interpret(req, &reply) {
         Ok(answer) => {
             report(&Step {
-                request: req,
+                request: *req,
                 raw,
                 answer,
             });
-            Ok(())
+            Ok(reply)
         }
         Err(reason) => Err(ProbeError::Stop {
             what: req.name,
@@ -545,7 +592,7 @@ fn find<C: Channel>(
         let (raw, reply) = transact(ch, req)?;
         match reply {
             Reply::Host(1) => report(&Step {
-                request: req,
+                request: *req,
                 raw,
                 answer: "no answer (NoAck)".into(),
             }),
@@ -556,7 +603,7 @@ fn find<C: Channel>(
                     reason,
                 })?;
                 report(&Step {
-                    request: req,
+                    request: *req,
                     raw,
                     answer,
                 });
@@ -573,21 +620,34 @@ pub fn run<C: Channel>(
     ch: &mut C,
     mut report: impl FnMut(&Step),
 ) -> Result<Model, ProbeError<C::Error>> {
-    step(ch, &FX2_STATUS, &mut report)?;
-    step(ch, &FX2_VERSION, &mut report)?;
-    let mut model = None;
+    run_with(ch, &mut report)
+}
+
+fn run_with<C: Channel>(
+    ch: &mut C,
+    report: &mut impl FnMut(&Step),
+) -> Result<Model, ProbeError<C::Error>> {
+    step(ch, &FX2_STATUS, report)?;
+    step(ch, &FX2_VERSION, report)?;
+    let model = find_picm(ch, report)?;
+    for req in &PIC_READS[model.index()] {
+        step(ch, req, report)?;
+    }
+    step(ch, &FX2_STATUS, report)?;
+    Ok(model)
+}
+
+/// PicM at 0x44 (F-135 Plus), else at 0x24 (F-135), as `bDrvFindPicControllers` 1000afd0.
+fn find_picm<C: Channel>(
+    ch: &mut C,
+    report: &mut impl FnMut(&Step),
+) -> Result<Model, ProbeError<C::Error>> {
     for m in Model::ALL {
-        if find(ch, &PING_PICM[m.index()], &mut report)? {
-            model = Some(m);
-            break;
+        if find(ch, &PING_PICM[m.index()], report)? {
+            return Ok(m);
         }
     }
-    let model = model.ok_or(ProbeError::NoPicM)?;
-    for req in &PIC_READS[model.index()] {
-        step(ch, req, &mut report)?;
-    }
-    step(ch, &FX2_STATUS, &mut report)?;
-    Ok(model)
+    Err(ProbeError::NoPicM)
 }
 
 #[cfg(test)]

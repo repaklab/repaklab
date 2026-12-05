@@ -273,3 +273,137 @@ XP install is the FX35Driver build. Script: `work/agent_xp-capture/loadcmp.py`.
 2. What drives the guide/DX emitters, and what the four DX pots (EEPROM 0x0A-0x0D → 0x271-0x274) control.
 3. The physical position of ADC channels 0 and 2.
 4. PicL 0xD1 = 1 (RAM 0x0B3.1): what the flag gates.
+
+**Answered by run 4 (§8)**: question 1 — the clock is 2083333.3 on the F-135 Plus (`CiConfigMain` constructor
+10012390, double 0x413FCA054CCCCCCD); `bSetF135` 10011510 replaces it with 833333.3 only for the F-135 (PicM at
+0x24). Our 2455 was the F-135 value; our stage-6 LED calibration did use the wrong period [V capture, C TLB].
+
+---
+
+## 8. Run 4: a complete Light Correction (calibration) with EP6 data
+
+Run 4 (`run4/xp_f135.pcap`, 146 MB with EP6): power cycle, firmware load, TLXClientDemo start (auto-init), Scan
+Settings → Light Correction with registry `RequireDxSensorsDuringLightCalibration = 0`; it completed. Decoders:
+`work/captures/tools/calpass.py` (command stream, compressed, one line per EP6 read) and `calcheck.py` (what TLB
+measured in every read). Times below are seconds from the first EP1 packet (the `.txt` decode counts from
+enumeration: add 3.94 s). Outputs: `work/agent_cal-from-capture/run4_seq.txt`, `run4_check.txt`.
+
+### 8.1 Init (0.000-1.10 s) [V]
+
+Identical to run 2 (§2), in this order: FX2 `85`; FX2 `8F = 0`; PicM ping; EEPROM `A4`/`A9` reads; FX2 version;
+PicM ping; PicM `97 = 1`; DevInfo PicL, PicM; ResetFifos (`84 02`, PicL `8A`); limits `8F 8C 8B 8D`; `D0 = 0`;
+`D1 = 1`; `87 = 0`; `80 01`; `82` zeros period **0x03D6**; `80 00`; `89 00`; FPGA regs 6 (0xFFD), 0 (0x60), B, 4
+(0x3E), 5 (0x80E), 1, 2, 3, A (0x400); AFE 0 = 0x78, 1 = 0x80; motor stop `A2`. Poll-thread reads/acks
+interleave. Forced pass at 1.04 s, LED reg 9 = 0x1C / 0x14.
+
+### 8.2 Calibration command sequence [V]
+
+| t (s) | Packets | TLB |
+|---|---|---|
+| 3.597 | forced pass (reg 2, `90`, `83`, `84`, `88`, PicM reg 2) | `ForceCorrections` → `bResetAllPicErrors` |
+| 3.672 | PicL `02 06 40 03 91 07 01 01` | DX start (timing 0x0107, mode 1) |
+| 3.849 | FPGA reg 9 = 0x0310 | front-panel LED |
+| 4.06-8.30 | idle ticks ×21, then PicL flag `0x02` (reg 2 = `88 02`), ack `06 00 02`, `90`, `84`, `88` | `bLampTemperatureStable` |
+| 8.377-8.420 | FPGA reg 6 = **0x0AFD**, reg 4 = **6**, reg 5 = **0x0822**, PicL **`89 01`** | `bCalibrateLEDs` → `bDrvPutCcdFpgaSettings` |
+| 8.435-8.479 | ResetFifos, FPGA reg 0 = 0x61 (acquire) | `bCalibrateStartDataFlow` |
+| 8.492-8.565 | AFE gains 2/3/4 = 0x0D; offsets 5/6/7 = 0x0A | `bCalibrateFindDarkOffset` |
+| 8.58-9.95 | 8 offset passes (ResetFifos + read), offset writes after passes 1-5 only | §8.4 |
+| 9.95, 10.27 | ResetFifos + 128-line reads ×2 | `bCalibrateFixedPatternDark` |
+| 10.580-10.613 | `80 01`; `81 01 00 01 00 01`; `82 83 00 00 00 E5 01 00 00 0D 01 A3 02` | first `bDrvLampOn` |
+| 11.54-19.91 | 13 current passes (§8.5) | `bCalibrateFindLedCurrent` |
+| 19.91-37.01 | duty rounds: 92 passes, `82` writes, 31 gain writes (`84 02 0E…2B`), one `81` (G 13 → 14) | `bCalibrateFindLedDutyCycle` + bumps |
+| 37.03, 37.18 | ResetFifos + 32-line read; ResetFifos + 128-line read | (last duty confirm), `bCalibrateFixedPatternBright` |
+| 37.499 | FPGA reg 0 = 0x60 (acquire off) | `bCalibrateEndDataFlow` |
+| 37.512 | PicL COMMAND **`92`** | "DX stop" (an EEPROM-writing step, host-stack §7 F9: **never sent by us**) |
+| 37.549 | PicL `80 00` | `bDrvLampOff` (no `81`/`82` zeros) |
+| 37.617, 47.3 | FPGA reg 9 = 0x14; 0x1C, 0x1F at exit | LEDs |
+
+The window is **not** restored. Every write was followed by a clean STATUS poll.
+
+### 8.3 EP6 read pattern [V]
+
+- Transfers of **0x5000** bytes only (7039 completions, 144 158 720 bytes), one submission per completion
+  (`DriverSimultaneousPackets` 1). Each read starts with ResetFifos (`84 02`, `8A`) and data streams continuously.
+- Line markers (bit 0) every **4671 samples = 1557 px × 3**; no other set LSBs in dark reads.
+- Lines per read: offset/duty passes 55-94 complete lines (TLB uses 32 after its flush), 128-line reads 165-185,
+  current passes 229-828 (they include the `bDrvLampOn` settle wait, §8.5).
+- **Line rate** ≈ 586 lines/s = integration 0xAFD / (2 × 833333.3) s: the FPGA counts integration at 1.667 MHz,
+  whatever the lamp clock.
+
+### 8.4 Dark-offset search (gains 13) [V]
+
+Means of line pixels 0-5 over the 32 lines TLB used:
+
+| Pass | Offsets R/G/B | Means R/G/B | Written next |
+|---|---|---|---|
+| 1-4 | +10 / +18 / +26 / +34 | 0 / 0 / 0 | +8 each |
+| 5 | +42 | 49 / 182 / 99 | R +6, G +3, B +5 → 0x30 / 0x2D / 0x2F |
+| 6 | 48 / 45 / 47 | 333 / 315 / 316 | none: R 333 > 332 but step trunc(−33 × 3/112) = 0; G, B accepted |
+| 7, 8 | same | 334 / 315 / 316, 335 / 315 / 315 | none |
+
+**R never converged**; TLB spent all 8 passes and kept +48 (§9.2 of session.md predicted exactly this dead zone).
+Fixed-pattern dark (128 lines): black 334 / 314 / 315, scan pixels mean 327 / 310 / 311.
+
+### 8.5 LED current search [V]
+
+Currents in `81 {B, 0, R, 0, G}`; on-times stay at the caps (B 131, R 485, G 269 of period 675). Maxima = brightest
+32-line-averaged scan pixel (line pixels 57-1556):
+
+| Pass | R/G/B current | Max R / G / B | Decision |
+|---|---|---|---|
+| 1 | 1/1/1 | 22048 / 11655 / 11199 | all +1 |
+| 2 | 2/2/2 | 33461 / 20357 / 21636 | +1 |
+| 3 | 3/3/3 | 35860 / 27615 / 31050 | +1 |
+| 4 | 4/4/4 | 36248 / 33748 / 39599 | R at limit 4 (state 1); G, B +1 |
+| 5-7 | 4 / 5-7 / 5-7 | … / 39009-47603 / 47200-60512 | G, B +1 |
+| 8 | 4/8/8 | 37632 / 51296 / **65534** | B > 0xFFDC: saturated at 8 |
+| 9-12 | 4 / 9-12 / 8 | G 54411 → 62165 | G +1 |
+| 13 | 4/13/8 | 37741 / **64492** / 65534 | G > 0xFA00: saturated at 13 → duties cap × (c−1)/c: `82 72 00 / 6C 01 / F9 00` (B 114, R 364, G 249) |
+
+The settle wait of `bDrvLampOn` is in **seconds**: `WaitForLamp` = 5.0 × the rise in current/max (× duty when the
+enable rises): 0.93 s after the first lamp-on (R 1/4 × 5 × 0.718 = 0.90), 1.27 s after each R step of 1/4, 0.27 s
+after G/B steps of 1/20 [V timing].
+
+### 8.6 Duty rounds and gains [V]
+
+Every pass computes duty × 63968 / max; on-time = ceil(675.12 × duty). Pass 1 of round 1: R 28945 → duty 1.19 > cap
+0.7178 → R done, "short of light", on-time cap + 0.001 → **486**; G 60072 → 265; B 64753 → 113 (all exactly
+TLB's arithmetic). R is flagged in every round: gain R +1 per round, 0x0E → 0x1F (rounds of 2-3 passes; R's maximum
+rises 37k → 49.8k). At 28.98 s G is flagged too (on-time 270 > cap 269): G current 13 → 14 (`81 08 00 04 00 0E`,
+gain G back to 13: no packet), duties reset to cap × (c−1)/c, and the next pass scales them (`82 73 / 1D3 / FB`).
+R gains then continue 0x20 → **0x2B**. Last round: R 64478, G 64030, B 63897 (all in 63936..64000 or within the
+on-time-repeat rule); final on-times `82 6A 00 00 00 E1 01 00 00 03 01` (B 106, R 481, G 259).
+
+### 8.7 Final values the original settled on (this scanner, this configuration) [V]
+
+| | R | G | B |
+|---|---|---|---|
+| AFE offset | +48 (0x30; not converged) | +45 (0x2D) | +47 (0x2F) |
+| AFE gain | 0x2B (43) | 0x0D | 0x0D |
+| Current | 4 (limit) | 14 | 8 |
+| Last on-time (period 675) | 481 | 259 | 106 |
+| Bright pass max (128 lines) | 62837 | 63992 | 63879 |
+
+### 8.8 Where the values that differed from ours come from [C, matched to V]
+
+| Value | Origin | Scope |
+|---|---|---|
+| Lamp clock 2083333.3 → periods 982 (0xFFD) and 675 (0xAFD) | `CiConfigMain` constructor 10012390; `bSetF135` 10011510 sets 833333.3 (F-135 only) | per model |
+| Integration 0xAFD, H 2000, P 1500, four-line (`89 01`, `+0x90 = 1`) | `CiConfigScan::sub_10011a60` with index 1 = the **`DpiBase8_35`** entry (index 2 `DpiBase16_35`: 0xFFD, P 2000; index 0 `DpiBase4_35`: 0x753, P 1000, binned) | per resolution |
+| reg 5 = 0x822: height H + O − 6 = 2076 | O = registry/EEPROM `Offset` of that entry: this scanner's EEPROM section A +0x1A = **82** (Base 4 41, Base 16 81) | per scanner and resolution |
+| Line 1557 px, scan pixels from 57 | `bCalibrateLEDs`: (O − 6) × 1500/2000 = 57, P + 57 | per resolution |
+| Settle wait seconds | `WaitForLamp_*` 5.0, used as seconds | constant |
+| PicM `97`, PicL `D0`/`D1`, FX2 `8F` | `bUpdate`, `bDrvInitLampTemperatures`, `bInit2` (§3) | every start |
+
+**Which resolution**: the user selected "Base 16", but the window, integration and line length are unambiguously the
+`DpiBase8_35` entry with this unit's Base-8 offset (Base 16 would give 0xFFD, reg 5 = 0x821, 2075 px). Either the
+TLXClientDemo list maps "Base 16" to that entry or Light Correction calibrates it regardless [open].
+
+### 8.9 Our implementation against it
+
+`led-cal` now sends, as captured: the init order of §8.1 (plus our `81` zeros after `87`, and the stage-1 probe),
+the window of §8.2, the data-flow start, gains, offsets and the offset-search decisions; the replay test
+(`crates/pakon-fx35/src/session/replay.rs`, data from `work/`) checks the first 76 comparable writes byte for byte.
+Deliberate differences: no PicL `91`/`92` (DX start; `92` is forbidden), no FPGA reg 9 LED writes, the lamp-off is
+§7.9's (`81` zeros, `82` zeros, `80 00`, `83` check) before acquire off, and no EEPROM reads (the window uses this
+unit's offset 82 as a constant).

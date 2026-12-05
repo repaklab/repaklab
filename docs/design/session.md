@@ -817,6 +817,14 @@ the reg-6 acknowledge stays with `init::ack_request`. A `const` assertion covers
 
 ## 10. Stage 6: LED calibration
 
+> **Reference since 2026-12-05: the original software's own calibration, captured with EP6 data
+> (docs/re/capture-xp.md §8).** Where this section and the capture disagree, the capture wins. Corrections already
+> applied in the code: lamp clock 2083333.3 on the Plus (periods 982 at init, **675** in the calibration; 2455 was
+> the F-135 value), calibration window = the `DpiBase8_35` entry (reg 6 0xAFD, reg 4 6, reg 5 0x822, PicL 0x89 = 1,
+> 1557-px lines, scan pixels from 57; O = 82 is this unit's EEPROM offset), settle wait in seconds (≤ 5 s, not
+> ms), init order and extras (FX2 0x8F, PicM 0x97, PicL 0xD0/0xD1; ResetFifos before the limits; motor stop after
+> AFE), no window restore. The 2455-based numbers below (on-times 1763/978/474, ≤ 5 ms) are **superseded**.
+
 Implementation: `crates/pakon-fx35/src/session/ledcal.rs`, command `pakon-fx35 led-cal [--out <dir>] [--dry-run]`.
 It runs the stage-2 init, TLB's lamp-ready wait, the whole stage-5 dark calibration (§9, shared code), then the LED
 part of `bCalibrateLEDs` 10020dc0: the current search, the duty-cycle rounds and the bright fixed-pattern pass; then the

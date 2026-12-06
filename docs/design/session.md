@@ -821,7 +821,10 @@ the reg-6 acknowledge stays with `init::ack_request`. A `const` assertion covers
 > (docs/re/capture-xp.md §8).** Where this section and the capture disagree, the capture wins. Corrections already
 > applied in the code: lamp clock 2083333.3 on the Plus (periods 982 at init, **675** in the calibration; 2455 was
 > the F-135 value), calibration window = the `DpiBase8_35` entry (reg 6 0xAFD, reg 4 6, reg 5 0x822, PicL 0x89 = 1,
-> 1557-px lines, scan pixels from 57; O = 82 is this unit's EEPROM offset), settle wait in seconds (≤ 5 s, not
+> 1557-px lines, scan pixels from 57; O = 82 is this unit's EEPROM offset; since 2026-12-06 `dark-cal` and
+> `led-cal` read O from EEPROM section A +0x1A at run time, before the init, with the read-only A4/A9 reads, and the
+> window (reg 5 = 2000 + O) and line layout ((O − 6) × 1500 / 2000 px before the scan pixels) follow it;
+> `darkcal::Entry::base8` refuses an O outside 7..120 or with 1994 + O not a multiple of 4), settle wait in seconds (≤ 5 s, not
 > ms), init order and extras (FX2 0x8F, PicM 0x97, PicL 0xD0/0xD1; ResetFifos before the limits; motor stop after
 > AFE), no window restore. The 2455-based numbers below (on-times 1763/978/474, ≤ 5 ms) are **superseded**.
 
@@ -1056,14 +1059,16 @@ computed the same way (capture-scan.md §9); none of them is copied from the cap
 | motor speed word | trunc(MotorSpeed × MotorAdjust / 1000), clamped to 1000..32766 | 5860 = `A5 E4 16` (= run 5) |
 | scan on-times | per channel min(ceil(p × min(1, open-gate duty × 10^D)), trunc(p) − 2), D = R 0.144, G 0.4, B 0.715, p = 0xFFD × 10^6 / (2 × 2 083 333.3) = 982.32 | from this run's corrections |
 | correction tables | dark (128-line average) and bright (16.16 gain to 64 000) per scan pixel, from this run's corrections | |
+| NegMatrix | section A +0x26, 30 f32 (3 rows × 10), for the colour path (§11.8) | diagonal 0.297 / 0.299 / 0.322, constants 176 / 457 / 650 |
 
 The EEPROM is read before the init with the same A4/A9 reads as `eeprom-backup` (read-only). The drag variant
 (MotorAdjustDrag) is not used: TLB takes it only for scan controls with the film-drag flag.
 
 ### 11.2 Corrections at Base 16
 
-`darkcal::Entry` describes a resolution entry (H, P, O, integration, four-line mode); `Entry::BASE8` is the one
-`led-cal` keeps using, `Entry::base16(O)` the scan's. At Base 16 the calibration window is FPGA reg 4 = 6 and reg 5 =
+`darkcal::Entry` describes a resolution entry (H, P, O, integration, four-line mode); `Entry::base8(O)` (Base-8
+Offset from the EEPROM) is the one `dark-cal`/`led-cal` use, `Entry::base16(O)` the scan's (`Entry::BASE8` = this
+unit's O = 82, for dry runs and tests). At Base 16 the calibration window is FPGA reg 4 = 6 and reg 5 =
 H + O = 2081 only: the run-5 corrections send no reg 6 (the integration stays at the set-up's 0xFFD) and no PicL 0x89
 (no four-line mode). Calibration lines are P + (O − 6) × P / H = 2075 px (6225 samples), as the capture's markers
 show; the scan pixels are 75..2075 of them, i.e. CCD pixels O..O + 2000, the scan window. Every 0x82 carries period
@@ -1129,11 +1134,40 @@ adds the currents/on-times zeroing (§7.9) and leaves out 0x92.
 
 `strip.raw` (u16 LE as received, marker bit included, lines × 2000 px × R, G, B, from film start), `scan.txt`
 (EEPROM values, window, period, corrections, on-times, speed, end reason, line counts, timings) and `strip.png`: a
-quick-look positive, film travel left to right, half resolution (quarter above 40 000 lines): per pixel the
-dark/bright correction (no black-level leak term), registration with G from line j + 8 and B from line j + 16 (TLB's
-Base-16 stagger, capture-scan.md §9.3), per channel the film base = 99.5th percentile, density = −log10(value /
-base), stretched between its 0.5th and 99.5th percentiles, gamma 1/1.6, 8 bits. This is our own simple rendering, not
-TLB's colour path. The PNG is written uncompressed (no image dependency).
+quick-look positive, film travel left to right, half resolution (quarter above 40 000 lines, eighth above 100 000):
+per sample TLB's 14-bit correction (no black-level leak term), registration with G from line j + 8 and B from line
+j + 16 (TLB's Base-16 stagger, capture-scan.md §9.3), bin × bin averaging of the corrected values, then the colour
+path of §11.8 (TLB's LUT and NegMatrix, our display step), gamma 1/1.6, 8 bits. The PNG is written uncompressed (no
+image dependency).
+
+The scan also keeps its correction tables (`dark_r/g/b.u16`, `bright_r/g/b.u32`, 2000 LE values each, as `led-cal`)
+and the unit's NegMatrix (`negmatrix.txt`: three rows of ten values that read back to the same f32), and then runs
+the framing below on the files it has just written (a framing failure does not fail the scan).
+
+### 11.6a Frames (`frames <scan dir>`, offline)
+
+`crates/pakon-fx35/src/frames.rs` implements TLB's post-scan framing (rules: `docs/re/capture-scan.md` §10); the
+CLI side (`crates/pakon-fx35-cli/src/frames.rs`) only reads and writes files, so it runs on any scan directory
+without a scanner.
+
+`pakon-fx35 frames <dir> [--tables <led-cal dir>] [--eeprom <eeprom-backup dir>] [--out <dir>] [--kodak12]`.
+
+1. Tables: the scan's own if present, else `--tables <led-cal dir>`, else per-pixel gains from the strip's film base
+   (99.5th percentile of every 8th line, no dark subtraction). NegMatrix: `--eeprom <dir>` (section A from an
+   `eeprom-backup` directory, first CRC-good copy) if given, else the scan's `negmatrix.txt`; without either the
+   command stops (scans before 2026-12-06 did not save it: use `--eeprom work/eeprom-backup`).
+2. One pass over `strip.raw`: registration, the framing statistic per 8 lines from the 16-bit correction (255 −
+   8-bit mean for negatives; unchanged by the colour path), and TLB's 14-bit corrected values of every 8th line /
+   4th pixel for the display step.
+3. `frames::find`: peak threshold, tuned for nominal-length runs, nice pictures, frames between them, extrapolation
+   to both ends, blind placement if nothing is found. Every frame is TLB's fixed rectangle: 3000 lines from the
+   found start, all 2000 pixels.
+4. Output `frames/` (or `--out`): `frame_NN.tif` (16-bit RGB, 3000 × 2000, film travel along the width as in
+   `strip.png`; the display value of §11.8, linear in density, one mapping for the whole roll; with `--kodak12`
+   TLB's 12-bit output × 16 instead), `frame_NN.png` (8-bit, 1/4 size, gamma 1/1.6) and `frames.txt` (tables and
+   matrix source, the display step's film base and span, threshold, skip, run count, and per frame first and last
+   line, first and last pixel, how it was found). Lines are registered lines counted from the first stored line of
+   `strip.raw`.
 
 ### 11.7 Not verified, and what to watch on the first hardware scan [I]
 
@@ -1145,3 +1179,30 @@ TLB's colour path. The PNG is written uncompressed (no image dependency).
 - Whether 16 queued transfers and a poll tick every 64 transfers keep the stream free of marker losses natively.
 - Watch: the motor starts only after the corrections; the LEDs go dark and the motor stops at the end (also after
   Enter); the progress lines show `markers ok`; `scan.txt` end reason.
+
+### 11.8 Colour: TLB's part and ours (`crates/pakon-fx35/src/colour.rs`)
+
+`strip.raw` is never altered: it holds exactly what the scanner delivered. The positive in `strip.png` and in
+`frames` follows TLB's own colour-negative path (docs/re/scanner-control.md §9.5) as far as it is decoded, then one
+small display step of ours. No correction that TLB does not make is added; in particular the red-LED line-to-line
+flicker of this unit (capture-scan.md §5.5) is left as it is.
+
+| Step | Whose | What |
+|---|---|---|
+| 1. correction | TLB (`CiList::sub_100246d0`) | x = min(16383, (raw −sat dark) × (bright >> 2) >> 16): 14 bits. TLB's per-channel black-level leak term is not applied (our tables do not carry it) |
+| 2. density LUT | TLB (`sub_1000dfc0`, K = 3500) | D = LUT[x], LUT[0] = 16383, LUT[i] = trunc(3500 × log10(16383 / i)) |
+| 3. NegMatrix | TLB (`bReadMatrix_3x10_2`) | out_k = clamp(trunc(f32(Σ m_kj · term_j + m_k9 + 0.5)), 0, 4095) with terms R, G, B, R², G², B², RG, RB, GB of the densities; the unit's matrix from the EEPROM: 12-bit output |
+| 4. display | ours | base = step 3 applied to the film base (per channel the 99.5th percentile of x over the strip: clear film between frames); span = 99.5th percentile of out − base over all samples and all three channels together; x_k = clamp((out_k − base_k) / span, 0, 1) |
+| 5. encoding | ours | TIFF: 16-bit x (linear in density); PNG: x^(1/1.6) in 8 bits. `--kodak12`: TIFF = step 3's output × 16, no display step |
+
+Why step 4 exists: TLB hands step 3's output to Kodak's Ansel scene balance and ICC profiles, which are not decoded.
+Step 3's output still carries the film-base density that the matrix constants put back (≈ 230 / 511 / 705 on scan2),
+so a viewable positive needs it removed. Step 4 removes exactly the film base's own value per channel and scales all
+channels alike; it does no per-channel stretch and no white balance, so casts that Ansel would balance stay visible.
+Bit-exactness of steps 1-3: same operations and order as the disassembly; TLB's x87 code keeps a², b² and the sum in
+extended precision where we use f64, so a value at an exact rounding boundary could differ by one count [I].
+
+Checked on scan2 (no saved tables or matrix: `frames work/captures/scan2 --eeprom work/eeprom-backup --out
+work/captures/scan2/frames_tlb`): the same 38 frames as before (framing unchanged); against the earlier per-channel
+stretch, R is about 5 % lower and B about 4 % higher in the 8-bit previews, G unchanged, i.e. a slightly cooler
+rendering; the images are otherwise alike.

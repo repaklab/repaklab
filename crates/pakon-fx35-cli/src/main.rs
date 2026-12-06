@@ -11,6 +11,8 @@ use pakon_fx35::ihex::{Image, parse_records};
 use pakon_fx35::loader::{self, Control, Started};
 use pakon_fx35::session;
 
+mod frames;
+
 #[derive(Parser)]
 #[command(version, about = "Kodak Pakon F-X35 (F-135) film scanner tool")]
 struct Cli {
@@ -180,6 +182,30 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Find the frames of a scan directory's strip (offline, no USB) and write frames/:
+    /// frame_NN.tif (16-bit RGB positive, full resolution), frame_NN.png (8-bit preview) and
+    /// frames.txt (the rectangles). Framing follows the original's rules (docs/re/capture-scan.md
+    /// §10); colour follows TLB's colour-negative path with the unit's NegMatrix, then our
+    /// display step (docs/design/session.md §11.8).
+    Frames {
+        /// Scan directory with strip.raw (and the scan's dark_/bright_ tables and
+        /// negmatrix.txt if it kept them).
+        dir: PathBuf,
+        /// A led-cal output directory whose tables to use when the scan kept none (without
+        /// either, gains are derived from the strip's own film base).
+        #[arg(long)]
+        tables: Option<PathBuf>,
+        /// An eeprom-backup directory to take the unit's NegMatrix from (for scans that did
+        /// not save negmatrix.txt; overrides it if both exist).
+        #[arg(long)]
+        eeprom: Option<PathBuf>,
+        /// Output directory (default <dir>/frames).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Write TLB's 12-bit colour output (x 16) to the TIFFs instead of the display values.
+        #[arg(long)]
+        kodak12: bool,
+    },
     /// Print our stage-1 loader as Intel HEX (for the emulator and review).
     #[command(hide = true)]
     Stage1Hex,
@@ -222,6 +248,22 @@ fn main() -> Result<()> {
                 dx_diag(dry_run)
             }
         }
+        Command::Frames {
+            dir,
+            tables,
+            eeprom,
+            out,
+            kodak12,
+        } => frames::frames(
+            &dir,
+            &frames::Opts {
+                tables: tables.as_deref(),
+                eeprom: eeprom.as_deref(),
+                out: out.as_deref(),
+                kodak12,
+            },
+            &pakon_fx35::frames::BASE16,
+        ),
         Command::Stage1Hex => {
             print!("{}", pakon_fx35::stage1::to_hex());
             Ok(())
@@ -1207,15 +1249,17 @@ fn dark_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
             session::init::READY_POLLS
         );
         println!(
-            "Image data: bulk IN on EP {:#04x} only, transfers of {} bytes, {} queued; calibration line = {} px (FPGA reg 4 = {}, reg 5 = 2062) x {} channels x 16 bit = {} bytes.",
+            "Image data: bulk IN on EP {:#04x} only, transfers of {} bytes, {} queued; calibration line = {} px (FPGA reg 4 = {}, reg 5 = {}) x {} channels x 16 bit = {} bytes.",
             cap::EP_DATA,
             cap::TRANSFER_BYTES,
             cap::QUEUE_DEPTH,
             dc::CAL_PIXELS,
             dc::CAL_FIRST_PIXEL,
+            dc::CAL_LAST_PIXEL,
             cap::CHANNELS,
             dc::CAL_LINE_BYTES
         );
+        println!("{BASE8_NOTE}");
         for model in session::Model::ALL {
             println!("\nIf PicM answers as {model}:");
             for (i, p) in dc::plan(model).iter().enumerate() {
@@ -1344,6 +1388,7 @@ fn dark_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
     };
     println!("dark calibration, LEDs off, no motion");
     let (device, interface, mut ch) = open_command_channel()?;
+    let entry = base8_entry(&interface)?;
     let mut data = NusbData {
         ep: interface
             .endpoint::<Bulk, In>(cap::EP_DATA)
@@ -1356,7 +1401,7 @@ fn dark_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
             println!("fixed-pattern pass {n}: {lines} lines read")
         }
     };
-    let result = dc::run(&mut ch, &mut data, print_step, print_tick, progress);
+    let result = dc::run(&mut ch, &mut data, entry, print_step, print_tick, progress);
     drop(data);
     drop(ch);
     drop(interface);
@@ -1485,6 +1530,7 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
             dc::IMAGE_FIRST,
             dc::CAL_PIXELS
         );
+        println!("{BASE8_NOTE}");
         let caps = lc::caps();
         for model in session::Model::ALL {
             let m = match model {
@@ -1663,6 +1709,7 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         "LED calibration, no motion, nothing in the film path; press Enter to stop early (do not use Ctrl-C: it would skip the LED off)"
     );
     let (device, interface, mut ch) = open_command_channel()?;
+    let entry = base8_entry(&interface)?;
     let mut data = NusbData {
         ep: interface
             .endpoint::<Bulk, In>(cap::EP_DATA)
@@ -1717,7 +1764,7 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         ),
         Progress::Bright => println!("bright fixed-pattern pass: 128 lines read"),
     };
-    let result = lc::run(&mut ch, &mut data, print_step, print_tick, progress, || {
+    let result = lc::run_at(&mut ch, &mut data, entry, print_step, print_tick, progress, || {
         stop.load(std::sync::atomic::Ordering::Relaxed)
     });
     drop(data);
@@ -1870,11 +1917,7 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
     if dry_run {
         // Example values: this unit's EEPROM backup (Base-16 offset 81, MotorSpeed 5780,
         // MotorAdjust 1014) and run 5's film duties. At run time both come from the scanner.
-        let unit = sc::Unit {
-            offset: 81,
-            motor_speed: 5780,
-            motor_adjust: 1014,
-        };
+        let unit = sc::EXAMPLE_UNIT;
         let entry = unit.entry().map_err(anyhow::Error::msg)?;
         let p = entry.exact_period(session::Model::Plus);
         let film = [971.0, 953.0, 859.0].map(|on: f64| (on - 0.5) / p);
@@ -2156,7 +2199,7 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
         } else {
             8
         };
-        let mut dev = sc::Developer::new(o.tables.clone(), bin);
+        let mut dev = sc::Developer::new(o.tables.clone(), o.unit.neg_matrix, bin);
         let mut f = std::io::BufReader::new(
             std::fs::File::open(out.join("strip.raw")).context("reading strip.raw back")?,
         );
@@ -2173,13 +2216,32 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
         let img = dev.finish();
         write_png(png_file, img.width, img.height, &img.rgb).context("writing strip.png")?;
         line(format!(
-            "strip.png: {} x {} (film travel left to right, 1/{bin} resolution), dark/bright corrected, registered, base-normalised negative inversion, gamma 1/{}",
+            "strip.png: {} x {} (film travel left to right, 1/{bin} resolution), TLB colour path (14-bit correction, density LUT, NegMatrix, 12 bits), display: film base 12-bit {:?} subtracted, common span {}, gamma 1/{}",
             img.width,
             img.height,
+            img.display.base,
+            img.display.span,
             sc::GAMMA
         ));
     } else {
         line("strip.png: not written (too few lines or no correction tables)".into());
+    }
+    // The scan's own correction tables, for `frames` on this directory later.
+    if o.tables.usable() {
+        use std::io::Write;
+        for (c, n) in ["r", "g", "b"].iter().enumerate() {
+            let d: Vec<u8> = o.tables.dark[c].iter().flat_map(|v| v.to_le_bytes()).collect();
+            create(&format!("dark_{n}.u16"))?.write_all(&d)?;
+            let b: Vec<u8> = o.tables.bright[c].iter().flat_map(|v| v.to_le_bytes()).collect();
+            create(&format!("bright_{n}.u32"))?.write_all(&b)?;
+        }
+        line("tables: dark_r/g/b.u16 and bright_r/g/b.u32 (the scan's corrections, 2000 px each)".into());
+    }
+    // The unit's colour-negative matrix, for `frames` on this directory later.
+    {
+        use std::io::Write;
+        create(frames::NEG_MATRIX_FILE)?.write_all(o.unit.neg_matrix.to_text().as_bytes())?;
+        line(format!("{}: the unit's NegMatrix (EEPROM section A +0x26)", frames::NEG_MATRIX_FILE));
     }
     {
         use std::io::Write;
@@ -2187,10 +2249,43 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
             .write_all(meta.as_bytes())
             .context("writing scan.txt")?;
     }
+    if lines_stored > 2 * sc::STAGGER + 8 && o.tables.usable() {
+        // Framing is offline work on the files just written; a failure here does not fail the scan.
+        if let Err(e) = frames::frames(out, &frames::Opts::default(), &pakon_fx35::frames::BASE16) {
+            eprintln!("framing failed: {e:#} (run `pakon-fx35 frames {}` to retry)", out.display());
+        }
+    }
     match o.end {
         sc::End::FilmEnd | sc::End::MaxLines | sc::End::TimeLimit | sc::End::UserStop => Ok(()),
         e => bail!("scan ended: {e:?}"),
     }
+}
+
+const BASE8_NOTE: &str = "Window and line sizes above are for this unit's Base-8 Offset 82 (example). At run time the calibration EEPROM is read first (vendor A4 select + A9 IN, read-only, as `eeprom-backup`) and the Offset from section A +0x1A sets reg 5 = 2000 + O and the line layout ((O - 6) x 1500 / 2000 pixels before the scan pixels).";
+
+/// The calibration EEPROM's per-unit values (read-only: vendor A4 select + A9 IN, as
+/// `eeprom-backup`), first CRC-good copy of each section.
+fn read_unit(interface: &nusb::Interface) -> Result<session::scan::Unit> {
+    let mut bus = NusbControl { interface };
+    let copies = eeprom::read_all(&mut bus, |i| {
+        eprintln!("reading EEPROM {}", eeprom::COPIES[i].file)
+    })?;
+    session::scan::Unit::from_copies(&copies).map_err(anyhow::Error::msg)
+}
+
+/// The Base-8 calibration entry with this unit's EEPROM Offset (`dark-cal`, `led-cal`).
+fn base8_entry(interface: &nusb::Interface) -> Result<session::darkcal::Entry> {
+    let e = read_unit(interface)?
+        .base8_entry()
+        .map_err(anyhow::Error::msg)?;
+    println!(
+        "EEPROM: Base-8 offset {} -> calibration window reg 5 = {}, {} px per line ({} before the scan pixels)",
+        e.offset,
+        e.cal_last_pixel(),
+        e.pixels(),
+        e.image_first()
+    );
+    Ok(e)
 }
 
 /// An 8-bit RGB PNG with stored (uncompressed) deflate blocks: no image dependency.

@@ -28,6 +28,7 @@ use super::{
     Channel, FX2_STATUS, Model, PIC_READS, Packet, ProbeError, Reply, Request, Step, run_with,
     step,
 };
+use crate::colour::{Display, Kodak, NegMatrix, correct14};
 use crate::eeprom::{self, CopyResult};
 
 /// Scan pixels per line at Base 16 (FPGA reg 5 − reg 4 = H).
@@ -55,7 +56,7 @@ pub const POLL_EVERY: usize = 64;
 pub const MAX_LINES: usize = 150_000;
 /// `NoFilmTimeOut` (TLB's registry default not found): 10 s from acquire on; the run-5 scan saw
 /// film after ≈ 100 lines (0.2 s).
-pub const NO_FILM_SECONDS: u64 = 30;
+pub const NO_FILM_SECONDS: u64 = 10;
 /// Default and upper bound of the scan's wall-clock limit (data flow only).
 pub const DEFAULT_SECONDS: u64 = 360;
 pub const MAX_SECONDS: u64 = 900;
@@ -84,15 +85,30 @@ const _: () = assert!(
         && safe(&word(0x44, 0x82, 4, 0))
 );
 
-/// The per-unit values the scan takes from the calibration EEPROM (scanner-control.md §9.2):
-/// section A +0x20 Base-16 `{Offset, MotorSpeed}`, section B +0x18 Base-16 `MotorAdjust`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The per-unit values the driver takes from the calibration EEPROM (scanner-control.md §9.2):
+/// section A +0x20 Base-16 `{Offset, MotorSpeed}`, section B +0x18 Base-16 `MotorAdjust`, the
+/// three per-resolution triples (section A +0x14) and the colour-negative matrix (+0x26).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Unit {
     pub offset: u16,
     pub motor_speed: u16,
     /// As stored (before TLB's 900..=1100 clamp).
     pub motor_adjust: u16,
+    /// Section A +0x14: Base 4, Base 8, Base 16, each `{Offset, Speed, Speed_Ir}`.
+    pub bases: [[u16; 3]; 3],
+    /// Section A +0x26 (`NegMatrix`), for the colour-negative positive.
+    pub neg_matrix: NegMatrix,
 }
+
+/// This unit's values (work/eeprom-backup), for dry runs and tests; at run time they come from
+/// the scanner's EEPROM. The matrix is not included (zero).
+pub const EXAMPLE_UNIT: Unit = Unit {
+    offset: 81,
+    motor_speed: 5780,
+    motor_adjust: 1014,
+    bases: [[41, 25207, 19225], [82, 11203, 7405], [81, 5780, 4739]],
+    neg_matrix: NegMatrix::ZERO,
+};
 
 impl Unit {
     /// From the two sections as read (header included, CRC checked by `eeprom::check`).
@@ -118,13 +134,31 @@ impl Unit {
                 .map(|x| u16::from_le_bytes([x[0], x[1]]))
                 .ok_or(format!("EEPROM section too short for +{o:#x}"))
         };
+        let mut bases = [[0u16; 3]; 3];
+        for (k, t) in bases.iter_mut().enumerate() {
+            for (j, v) in t.iter_mut().enumerate() {
+                *v = w(&a.raw, 0x14 + 6 * k + 2 * j)?;
+            }
+        }
         let unit = Unit {
             offset: w(&a.raw, 0x20)?,
             motor_speed: w(&a.raw, 0x22)?,
             motor_adjust: w(&b.raw, 0x18)?,
+            bases,
+            neg_matrix: NegMatrix::from_section_a(&a.raw)
+                .ok_or("EEPROM section A too short for the NegMatrix")?,
         };
         unit.entry()?;
         Ok(unit)
+    }
+
+    /// The Base-8 entry (the `dark-cal` / `led-cal` resolution) with this unit's Base-8 Offset
+    /// (section A +0x1A).
+    pub fn base8_entry(&self) -> Result<Entry, String> {
+        let o = self.bases[1][0];
+        Entry::base8(o).ok_or(format!(
+            "Base-8 offset {o} outside {OFFSET_RANGE:?} or H + O − 6 not a multiple of 4"
+        ))
     }
 
     /// The Base-16 entry with this unit's offset.
@@ -638,7 +672,7 @@ where
     }
 
     /// The stop path, every step attempted: EP6 cancel, acquire off, LEDs off (confirmed),
-    /// ResetFifos, motor stop, front LED (stopped; error after a marker loss).
+    /// ResetFifos, motor stop, front LED (stopped, then error after a marker loss, else ready).
     fn stop_path<C: Channel, D: DataChannel>(
         &mut self,
         ch: &mut C,
@@ -669,10 +703,13 @@ where
             errs.push(format!("MOTOR STOP FAILED: {e}"));
         }
         if self.scanning {
-            let mut leds = vec![LED_STOPPED];
-            if marker_lost {
-                leds.push(LED_ERROR);
-            }
+            // Stopped, then error after a marker loss (as TLB after LostSync) or back to ready
+            // (the idle value TLB sets after init and the corrections) otherwise; without the
+            // last write the panel stays on "scan stopped" (hardware 2026-12-06).
+            let leds = vec![
+                LED_STOPPED,
+                if marker_lost { LED_ERROR } else { LED_READY },
+            ];
             for v in leds {
                 if let Err(e) = self.w(ch, &led_request(model, v)) {
                     errs.push(format!("front LED: {e}"));
@@ -867,14 +904,15 @@ fn finish<C: Channel, D: DataChannel>(
     })
 }
 
-/// Quick-look positive of a colour-negative strip (our own, simple; not TLB's colour path):
-/// per pixel the dark/bright correction ([`correct`]), channel registration (G from line
-/// j + [`STAGGER`], B from j + 2 × [`STAGGER`]), `bin × bin` averaging, then per channel the
-/// film base = the 99.5th percentile of the corrected values, density = −log10(value / base),
-/// stretched between its 0.5th and 99.5th percentiles, gamma 1 / [`GAMMA`], 8 bits. Film
-/// travel runs along the image width.
+/// Quick-look positive of a colour-negative strip: per sample TLB's 14-bit correction
+/// ([`correct14`]), channel registration (G from line j + [`STAGGER`], B from j + 2 ×
+/// [`STAGGER`]), `bin × bin` averaging of the corrected values, then TLB's colour path
+/// ([`Kodak`]: density LUT and the unit's NegMatrix, 12-bit) and our display step
+/// ([`Display`]: film base removed per channel, one common span), gamma 1 / [`GAMMA`], 8 bits.
+/// Film travel runs along the image width.
 pub struct Developer {
     tables: Tables,
+    kodak: Kodak,
     bin: usize,
     /// The last 2 × STAGGER + 1 corrected lines.
     ring: Vec<Vec<u16>>,
@@ -894,13 +932,16 @@ pub struct Image {
     pub width: usize,
     pub height: usize,
     pub rgb: Vec<u8>,
+    /// The display step's film base and span.
+    pub display: Display,
 }
 
 impl Developer {
-    pub fn new(tables: Tables, bin: usize) -> Developer {
+    pub fn new(tables: Tables, matrix: NegMatrix, bin: usize) -> Developer {
         let bin = bin.clamp(1, 16);
         Developer {
             tables,
+            kodak: Kodak::new(matrix),
             bin,
             ring: Vec::new(),
             pushed: 0,
@@ -918,7 +959,7 @@ impl Developer {
     pub fn push(&mut self, raw: &[u16]) {
         let t = &self.tables;
         let line: Vec<u16> = (0..LINE_SAMPLES)
-            .map(|i| correct(raw[i] & !1, t.dark[i % 3][i / 3], t.bright[i % 3][i / 3]))
+            .map(|i| correct14(raw[i] & !1, t.dark[i % 3][i / 3], t.bright[i % 3][i / 3]))
             .collect();
         let span = 2 * STAGGER + 1;
         if self.ring.len() == span {
@@ -952,53 +993,19 @@ impl Developer {
     pub fn finish(self) -> Image {
         let h = self.height();
         let width = self.cols.len() / (h * 3).max(1);
-        let pct = |hist: &[u64], total: u64, q: f64| -> usize {
-            let want = (total as f64 * q) as u64;
-            let mut acc = 0;
-            for (i, n) in hist.iter().enumerate() {
-                acc += n;
-                if acc > want {
-                    return i;
-                }
-            }
-            hist.len() - 1
-        };
-        let total = (width * h) as u64;
-        const DBINS: usize = 4096;
-        const DMAX: f64 = 4.0;
-        // Per channel a lookup table corrected value → 8-bit positive.
-        let luts: Vec<Vec<u8>> = (0..CHANNELS)
-            .map(|c| {
-                let mut hist = vec![0u64; 65536];
-                for v in self.cols.iter().skip(c).step_by(3) {
-                    hist[*v as usize] += 1;
-                }
-                let base = pct(&hist, total, 0.995).max(1) as f64;
-                let dens: Vec<usize> = (0..65536usize)
-                    .map(|v| {
-                        let d = -((v.max(1) as f64) / base).log10();
-                        ((d.clamp(0.0, DMAX) / DMAX) * (DBINS - 1) as f64) as usize
-                    })
-                    .collect();
-                let mut dh = vec![0u64; DBINS];
-                for (v, n) in hist.iter().enumerate() {
-                    dh[dens[v]] += n;
-                }
-                let lo = pct(&dh, total, 0.005);
-                let hi = pct(&dh, total, 0.995).max(lo + 1);
-                dens.iter()
-                    .map(|&d| {
-                        let x = ((d as f64 - lo as f64) / (hi - lo) as f64).clamp(0.0, 1.0);
-                        (x.powf(1.0 / GAMMA) * 255.0).round() as u8
-                    })
-                    .collect()
-            })
+        let px: Vec<[u16; 3]> = self
+            .cols
+            .chunks_exact(3)
+            .map(|p| [p[0], p[1], p[2]])
             .collect();
+        let disp = Display::fit(&self.kodak, &px);
+        let lut8 = display_lut8();
         let mut rgb = vec![0u8; width * h * 3];
         for x in 0..width {
             for y in 0..h {
+                let v = disp.x(self.kodak.pixel(px[x * h + y]));
                 for c in 0..CHANNELS {
-                    rgb[(y * width + x) * 3 + c] = luts[c][self.cols[(x * h + y) * 3 + c] as usize];
+                    rgb[(y * width + x) * 3 + c] = lut8[(v[c] * 4095.0).round() as usize];
                 }
             }
         }
@@ -1006,8 +1013,16 @@ impl Developer {
             width,
             height: h,
             rgb,
+            display: disp,
         }
     }
+}
+
+/// 8-bit display value of a display value 0..=1 in 4096 steps: gamma 1 / [`GAMMA`].
+pub fn display_lut8() -> Vec<u8> {
+    (0..4096)
+        .map(|i| ((i as f64 / 4095.0).powf(1.0 / GAMMA) * 255.0).round() as u8)
+        .collect()
 }
 
 /// One line of the planned sequence (for the dry run).

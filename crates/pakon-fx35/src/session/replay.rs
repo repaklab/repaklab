@@ -190,7 +190,18 @@ fn led_cal_replays_the_original() {
         line: 0,
         pass: 0,
     };
-    let out = ledcal::run(&mut s, &mut d, |_| {}, |_| {}, |_| {}, || false).unwrap();
+    // The Base-8 entry as `led-cal` builds it at run time: Offset from this unit's EEPROM
+    // (the backup; 82), falling back to the same value if the backup is absent.
+    let ee = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../work/eeprom-backup");
+    let entry = match (
+        std::fs::read(ee.join("sectionA-primary.bin")),
+        std::fs::read(ee.join("sectionB-primary.bin")),
+    ) {
+        (Ok(a), Ok(b)) => scan::Unit::parse(&a, &b).unwrap().base8_entry().unwrap(),
+        _ => super::darkcal::Entry::BASE8,
+    };
+    assert_eq!(entry.offset, 82);
+    let out = ledcal::run_at(&mut s, &mut d, entry, |_| {}, |_| {}, |_| {}, || false).unwrap();
     let ours: Vec<String> = s
         .sent
         .iter()
@@ -294,11 +305,7 @@ fn writes(s: &Scanner) -> Vec<String> {
 /// and confirmed, ResetFifos, motor stop, front LED) after the data on every path.
 #[test]
 fn scan_fake_device_film_and_marker_loss() {
-    let unit = scan::Unit {
-        offset: 81,
-        motor_speed: 5780,
-        motor_adjust: 1014,
-    };
+    let unit = scan::EXAMPLE_UNIT;
     // Lines 0-19 open gate (raw G 65000), 20-119 film (G 25000), then open gate again. A line
     // is 2000 px R, G, B; marker = bit 0 of its first sample. The stream starts one sample early.
     let line = |g: u16| -> Vec<u8> {
@@ -445,7 +452,7 @@ fn scan_replays_run5_scan1() {
     };
     let mut kept = 0;
     let cal = calibrated(film);
-    let mut dev = scan::Developer::new(scan::tables_of(&cal).unwrap().0, 2);
+    let mut dev = scan::Developer::new(scan::tables_of(&cal).unwrap().0, unit.neg_matrix, 2);
     let out = scan::scan_with(&mut s, &mut d, unit, limits, cal, |_| {}, |_| {}, |_| {}, || false, |l: &[u16]| {
         kept += 1;
         dev.push(l);
@@ -465,7 +472,10 @@ fn scan_replays_run5_scan1() {
     };
     assert!((50..200).contains(&start), "film start {start}");
     assert_eq!(kept, 1000 - start);
-    let ours: Vec<String> = writes(&s).into_iter().filter(|h| !skip(h)).collect();
+    let mut ours: Vec<String> = writes(&s).into_iter().filter(|h| !skip(h)).collect();
+    // Our one addition: after a clean end the front panel goes back to ready (0x0014, TLB's
+    // idle value); the captured scan ended in LostSync, so TLB showed the error instead.
+    assert_eq!(ours.pop().as_deref(), Some("02 06 44 03 82 09 14 00"));
     // 6 end-of-corrections writes, 8 scan writes, 6 stop writes.
     assert_eq!(captured.len(), 20, "{captured:?}");
     assert_eq!(captured, ours);

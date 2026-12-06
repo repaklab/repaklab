@@ -205,8 +205,8 @@ TLB, TLA and TLC use no other FX2 local opcodes. 0x8C–0x8E and 0x90 never appe
 | Cmd | Kind | Meaning |
 |---|---|---|
 | 0xA5 | W word | Film motor speed. Clamped to 1000..32766 (Plus) or 400..9500 (F-135) (`bDriveMotorAdvanceFilm` `1000b6d0`) |
-| 0xA0 / 0xA1 | C | Run the motor forward / reverse |
-| 0xA2 | C | Stop the motor (`1000a440`) |
+| 0xA0 / 0xA1 | C | Run the motor forward / reverse. **0xA1 is a reverse run, not a stop** (NM0506: both set the direction flag and start the step timer; TLB picks 0xA1 for a negative speed, i.e. eject). An external reference (pakon-reference, CC BY 4.0) names 0xA1 "StopFilmDrive"; that is wrong and would keep the film moving, backwards |
+| 0xA2 | C | Stop the motor (`1000a440`; NM0506 0x15D4 clears the run flag and disables the step-timer interrupt). This is the only stop: PicM 0x82 reg 0 is the FPGA control word (bit 0 = acquire), not a motor speed, and TLB never touches it to stop the motor **[C, V run 5]**. (The same external reference reports, from another project, that only rewriting reg 0 stopped the motor; unexplained, not seen on our unit) |
 | 0x82 | W 3 `{reg, u16}` | Write a CCD-FPGA register. Optional read-back through 0x83 (`bDrvPutRegisterCcd` `1000a5d0`) |
 | 0x84 | W 3 `{reg, u16}` | Write an AFE register. Read-back through 0x85 |
 | 0xEF | R 1 | **[Corrected]** Motor state. Bit0 = film drive running. The `bInit3` motor self-test checks that it is 0 at rest, 1 about 200 ms after 0xA0, and that 0xA2 stops it |
@@ -238,7 +238,7 @@ AFE registers (cmd 0x84). The layout matches an **AD9826**-class 16-bit, 3-chann
 | 0x87 | W word | **[Corrected]** Written 0 at the start of "bDrvInitCcd" (`1002d5c0`). This is a PicL command, not PicM. Meaning unknown |
 | 0x88 | R 4 | Temperatures, two LE u16 in 1/16 °C: `[0..1]` light board, `[2..3]` mainboard |
 | 0x89 | W 1 | Four-line mode flag (set with the FPGA window; `height % 4 == 0` is required when it is 1). "bDrvInitCcd" writes 0 |
-| 0x8A | C | Reset the PicL FIFO / DX buffer (part of ResetFifos) |
+| 0x8A | C | **[Corrected]** Re-applies the stored pot/timing values and the light-board control word (pic-firmware.md §3.2, NL050A). It is not a FIFO or DX-buffer reset and is not sent per line; TLB sends it as the second half of `bDrvResetFifos` (after FX2 0x84) |
 | 0x8B/0x8C/0x8D/0x8F | W 4 | Temperature-control thresholds ("bDrvInitLampTemperatures" `1002d190`): 0x8F = light-board warning `{s16 −low, u16 high}`, 0x8C = light-board fault (same form), 0x8B = mainboard warning `{u16 low, u16 high}`, 0x8D = mainboard fault |
 | 0x8E | W word | **[Corrected: missing before]** Light-board working setpoint (`LampTempWorking`, 1/16 °C), sent only when `UseTemperatureSetpoints` ≠ 0 |
 | 0xD0 / 0xD1 | W 1 | TEC/temperature-control mode ("Direct TEC control" in the firmware readme) **[I]** |
@@ -294,14 +294,14 @@ and exit sensors, lamp, temperature and motor faults **[C]** (TLXLib enum).
 - **Line layout** for `P` pixels and `ch` channels (`bGetScanLines` `1001d170`) **[C]**:
   `R0 G0 B0 R1 G1 B1 ... R(P-1) G(P-1) B(P-1)` (pixel-interleaved RGB), then, when ch = 4, `IR0 IR1 ... IR(P-1)` (a planar IR block). Line length = `P × ch × 2` bytes.
 - **P** = the CCD window set in FPGA regs 4/5: up to 2120 pixels, or 1060 in binned mode, across the film width. The long axis comes from film transport, one line per CCD integration **[C/I]**.
-- **IR channel:** IR LED plus FPGA IR mode (reg0 bit 0x100). Used for Digital ICE (`DMLDICELib`) and for "four channel save" (release notes) **[C]**. Whether IR is captured in the same integration or interleaved with visible lines is unknown **[I]**.
+- **IR channel:** IR LED plus FPGA IR mode (reg0 bit 0x100). Used for Digital ICE (`DMLDICELib`) and for "four channel save" (release notes) **[C]**. Whether IR is captured in the same integration or interleaved with visible lines is unknown **[I]**. External corroboration (pakon-reference, measured on two units at Base 4): lines of 4000 samples = 1000 px × (RGB + a planar IR block) in one line, i.e. not separate IR lines; strides without IR 4500 (Base 8) and 3000 (Base 4) samples, matching the P × ch rule.
 - **Resolutions** (TLXLib `FRAME_SIZES_000`; user manual) **[C]**:
 
 | Setting | 35 mm output frame (H × W px) | F-135 | F-135 Plus |
 |---|---|---|---|
 | Base 4 | 1000 × 1500 | yes | yes |
 | Base 8 | 1500 × 2250 (`BASE8_35_135`) | yes | yes |
-| Base 16 | 2000 × 3000 | no | **Plus only** |
+| Base 16 | 2000 × 3000 | no (not offered; the F-135's EEPROM still holds a Base-16 entry, e.g. unit 2233 in the external reference's dumps) | **Plus only** |
 
 24 mm sizes also exist in the enum but apply to other models. The supported films are 35 mm colour negative, plus B&W C41 since SDK 3.x. Strips of 3–40 frames are accepted, with at least 4 frames needed for DX reading (manual).
 - Host-side ring parameters: `RingTailDriverBytes`, `DriverTriggerBytes`, and timeouts `ScanPacketReadyTimeOut` and `NoFilmTimeOut` (`GetScannerInfo000/001`).
@@ -341,10 +341,20 @@ bytes, wIndex is always `0x1234` **[C]**.
 | Read (≤ 32 B per call) | `0xA2` (8-bit addr) / `0xA9` (16-bit addr) | IN | EEPROM offset | bytes |
 | Write (≤ 32 B per call) | `0xA2` / `0xA9` | OUT | EEPROM offset | bytes |
 
+**Direction rule (safety):** whether `0xA2`/`0xA9` read or write is decided by bmRequestType
+alone (0xC0 = read, 0x40 = write; Pakon7 2AC1/2BCA, fx2-firmware.md §4.2) **[C]**. `0xA9` OUT
+writes. An allow-list must therefore fix bmRequestType 0xC0, not just the request code. The
+low bit of the `0xA4` select is TLB's "wide" (16-bit addressing) flag, not a direction bit, and
+the firmware ignores wIndex in every vendor request. (An external reference, pakon-reference,
+states that 0xA2 is the write and 0xA9 the read; that is the caller's choice in TLB, not the
+firmware's rule.) `eeprom.rs` builds only `0xA4` OUT without data and `0xA9` IN (0xC0).
+
 Calibration EEPROM: `dev = 2` (I2C 0x52), 8 KB (offsets < 0x2000). Data is stored as
 sections `{u32 length; u32 crc32; payload}` using the standard reflected CRC-32
 (poly 0x04C11DB7) (`100160a0`, `100163c0`) **[C]**. `dev = 1` (I2C 0x51) is the **FX2 boot
-EEPROM** (§7).
+EEPROM** (§7). Not yet reconciled: the Windows loader reads the boot-EEPROM header with select
+wValue `0xA1` = I2C 0x50 with the wide flag (fx2-firmware.md §9), not 0x51. Which address the
+board's boot EEPROM answers on is unverified **[open]**; neither is ever written.
 
 **[Added]** Section placement **[C]**: section A ("CalWiz", 0x18E bytes including the 8-byte
 header) at offset `0x0000` with a backup copy at `0x0400`; section B ("Adjust", 0x24 bytes) at

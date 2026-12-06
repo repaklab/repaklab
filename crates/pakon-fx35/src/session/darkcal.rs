@@ -42,9 +42,10 @@ pub const CAL_H: u16 = 2000;
 /// `CiConfigScan` P (+0x68): output pixels after the four-line reduction.
 pub const CAL_P: u16 = 1500;
 /// CCD start offset O: **this scanner's** EEPROM section A Base-8 `Offset` (82, read from the
-/// backup in work/eeprom-backup; it gives exactly the captured window). Per scanner: a
-/// different unit needs its own value (follow-up: read it at run time with the `A4`/`A9`
-/// EEPROM reads TLB makes during init).
+/// backup in work/eeprom-backup; it gives exactly the captured window). Other units hold
+/// 54-66 (scanner-control.md §9.2). The constants below describe this unit's window (run 4,
+/// dry runs, tests); `dark-cal` and `led-cal` read the Offset from the EEPROM at run time
+/// ([`Entry::base8`]) and take the line layout from the entry.
 pub const CAL_OFFSET: u16 = 82;
 /// FPGA window height `H + O − 6` (`bCalibrateLEDs` local_48): 2076, a multiple of 4 as the
 /// four-line mode requires.
@@ -119,7 +120,9 @@ pub struct Entry {
 pub const OFFSET_RANGE: std::ops::RangeInclusive<u16> = 7..=120;
 
 impl Entry {
-    /// `DpiBase8_35` with this unit's Offset 82: the entry of the run-4 capture and `led-cal`.
+    /// `DpiBase8_35` with this unit's Offset 82: the entry of the run-4 capture, the dry runs
+    /// and the tests. At run time `dark-cal` and `led-cal` use [`Entry::base8`] with the
+    /// Offset read from the scanner's EEPROM.
     pub const BASE8: Entry = Entry {
         name: "Base 8",
         h: CAL_H,
@@ -128,6 +131,18 @@ impl Entry {
         integration: CAL_INTEGRATION,
         four_line: true,
     };
+
+    /// `DpiBase8_35` with the unit's Base-8 Offset (EEPROM section A +0x1A), as TLB takes it in
+    /// `bReadEEPromToRegistry`. `None` if the offset is outside [`OFFSET_RANGE`] or the window
+    /// height H + O − 6 is not a multiple of 4 (the four-line mode; TLB's `bCalibrateLEDs` does
+    /// not round it, so we refuse rather than guess). Offset 82 gives [`Entry::BASE8`].
+    pub fn base8(offset: u16) -> Option<Entry> {
+        let ok = OFFSET_RANGE.contains(&offset) && (CAL_H + offset - CAL_FIRST_PIXEL) % 4 == 0;
+        ok.then_some(Entry {
+            offset,
+            ..Entry::BASE8
+        })
+    }
 
     /// `DpiBase16_35` with the unit's Base-16 Offset (EEPROM section A +0x20): H = P = 2000, no
     /// four-line mode, integration 0xFFD (the set-up's value; the run-5 corrections send no reg
@@ -630,13 +645,14 @@ pub(super) fn body<C: Channel, D: DataChannel>(
 pub fn run<C: Channel, D: DataChannel>(
     ch: &mut C,
     data: &mut D,
+    entry: Entry,
     mut report: impl FnMut(&Step),
     mut on_tick: impl FnMut(&Tick),
     mut progress: impl FnMut(Progress),
 ) -> Result<Outcome, DarkError<C::Error, D::Error>> {
     let report = &mut report;
     let model = init::run(ch, &mut *report).map_err(DarkError::Init)?;
-    let mut out = Outcome::new(model, Entry::BASE8);
+    let mut out = Outcome::new(model, entry);
     let mut started = false;
     // Stage-3 set-up without the LED enable pulse (this command never enables the LEDs).
     let mut main = Ok(());
@@ -884,6 +900,7 @@ mod tests {
         let out = run(
             &mut s,
             &mut d,
+            Entry::BASE8,
             |_| {},
             |_| {},
             |p| passes += matches!(p, Progress::Pass(_)) as usize,
@@ -973,6 +990,21 @@ mod tests {
                 "02 04 40 01 89 01"
             ]
         );
+        // The Base-8 entry from another unit's EEPROM Offset (58): same packets, reg 5 = H + O.
+        assert_eq!(Entry::base8(CAL_OFFSET), Some(Entry::BASE8));
+        assert_eq!(Entry::base8(81), None);
+        let e = Entry::base8(58).unwrap();
+        let w: Vec<String> = e.window(Model::Plus).iter().map(|r| hex(r.packet.bytes())).collect();
+        assert_eq!(
+            w,
+            [
+                "02 06 44 03 82 06 FD 0A",
+                "02 06 44 03 82 04 06 00",
+                "02 06 44 03 82 05 0A 08",
+                "02 04 40 01 89 01"
+            ]
+        );
+        assert_eq!((e.image_first(), e.pixels()), (39, 1539));
         for m in Model::ALL {
             assert!(!SETUP[idx(m)].is_empty());
             for c in 0..CHANNELS {

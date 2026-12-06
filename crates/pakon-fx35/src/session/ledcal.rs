@@ -919,26 +919,9 @@ where
 /// search, the duty-cycle rounds and the bright pass. Then, always: LEDs off (0x80 = 0), EP6
 /// transfers cancelled, acquire off, FPGA reg 4 = 0x3E, ResetFifos; one poll tick and the
 /// stage-1 probe. `stop` is checked once per pass (and per ready tick).
-pub fn run<C: Channel, D: DataChannel>(
-    ch: &mut C,
-    data: &mut D,
-    report: impl FnMut(&Step),
-    on_tick: impl FnMut(&Tick),
-    progress: impl FnMut(Progress),
-    stop: impl FnMut() -> bool,
-) -> Result<Outcome, LedError<C::Error, D::Error>> {
-    run_at(
-        ch,
-        data,
-        darkcal::Entry::BASE8,
-        report,
-        on_tick,
-        progress,
-        stop,
-    )
-}
-
-/// [`run`] at another resolution entry (the scan's Base 16: [`darkcal::Entry::base16`]).
+///
+/// `entry` is the resolution entry with the unit's EEPROM Offset: `led-cal` runs at Base 8
+/// ([`darkcal::Entry::base8`]), the scan at Base 16 ([`darkcal::Entry::base16`]).
 pub fn run_at<C: Channel, D: DataChannel>(
     ch: &mut C,
     data: &mut D,
@@ -1096,6 +1079,18 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::time::Duration;
+
+    /// `led-cal` at this unit's Base-8 entry (EEPROM Offset 82).
+    fn run<C: Channel, D: DataChannel>(
+        ch: &mut C,
+        data: &mut D,
+        report: impl FnMut(&Step),
+        on_tick: impl FnMut(&Tick),
+        progress: impl FnMut(Progress),
+        stop: impl FnMut() -> bool,
+    ) -> Result<Outcome, LedError<C::Error, D::Error>> {
+        run_at(ch, data, darkcal::Entry::BASE8, report, on_tick, progress, stop)
+    }
 
     #[derive(Debug, thiserror::Error)]
     #[error("model")]

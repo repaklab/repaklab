@@ -143,6 +143,10 @@ inferred from one observation per state; the "error" LED state after each scan w
   across the line (18 bands) and in both scans (`chanlag.py`) [V]. The sensor rows are spaced ≈ 8 lines at this
   speed; a scan path must delay R by 16 and G by 8 lines (or resample) to register the colours. Where TLB does this is
   not found yet (open question).
+- Other resolutions (not scanned by us; external corroboration from pakon-reference, measured on two units): Base 8
+  without IR 4500 samples (1500 px × 3), Base 4 without IR 3000 (1000 px × 3), Base 4 with IR 4000 (1000 px × RGB,
+  then a planar IR block in the same line). All follow host-stack.md §4's P × ch rule. Calibration lines are longer
+  (P + scan-offset pixels, §2), so scan strides must not be reused for them.
 - Line rate (VM timestamps): 457.6 lines/s (scan 1), 465.7 lines/s (scan 2) = 5.5-5.6 MB/s [V].
 - Geometry: frame pitch ≈ 3240 lines, frames ≈ 3080-3110 lines long, 2000 px across the 24 mm frame height
   (the full frame fits) → ≈ 85 lines/mm along the film at speed 5860 [V from the images].
@@ -189,6 +193,25 @@ host did not visibly slow down; the VM timestamps are reap times, not bus times)
 
 **For our driver.** Keep several transfers queued on EP 0x86 at all times (we already queue 4), check the marker on
 every line, and on a miss stop or resynchronise and report the line number; FX2 STATUS bit 1 cannot be relied on.
+
+### 5.5 Known hardware fault of this unit: red-LED line-to-line flicker [V data, C for TLB]
+
+- **What** (banding analysis, work/reports/banding.txt): the R channel has abrupt, multiplicative, common-mode steps
+  from one scan line to the next (all pixels together, step size proportional to the level, i.e. the red light),
+  holding for a few lines and jumping back; G and B do not. Robust line-step sigma R/G/B: ours 0.52/0.22/0.20 %,
+  the original's scan 1 0.57/0.19/0.16 %, scan 2 0.48/0.21/0.19 %; steps above 1 % per 1000 lines: ours 85, the
+  original's 87 and 63. In uniform areas the R level jumps by up to ~3 % for a few lines; this shows as faint
+  cyan/pink bands across the film travel. The original's open-gate calibration lines show it too (R line-mean rms
+  1.56 % vs G 0.20 %, B 0.22 %), and so do the original's own duty rounds (R on-time jumping 673..707 between passes
+  while G and B stay put). Step positions are weakly phase-locked to a ~35-line period in ours and both original
+  scans; the mechanism is inside the light board [I] (a constant-current red string at the edge of its headroom fits,
+  pic-firmware.md §8.1 [I]).
+- **Same in the original's data**: it is the scanner, not our driver (same operating point, same size).
+- **TLB does not correct it**: its line reader (`CiList::sub_100246d0`) applies per-pixel dark/bright tables only;
+  there is no per-line light normalisation, and the scan window carries no reference pixels [C].
+- **Our rule**: `strip.raw` stays exactly what the scanner delivered, and `frames` follows TLB's own pipeline only;
+  we deliberately do **not** add a flicker correction that would mask this hardware fault. (An offline estimator
+  that reduces the bands exists as a prototype in work/agent_banding/, analysis only.)
 
 ### 5.4 Frames rebuilt (`work/captures/run5/frames/`) [V]
 
@@ -340,7 +363,9 @@ resolution) [C].
 `bBeforeScan` from DPI entry +0xAC (visible) or +0xB0 (IR) [C 1002e655]. +0xAC is computed at config load as
 q = round(clock × 237 / (integration × H)) [C 10011e2c-10011e8c, constants 237.0 and 0.5 read from the DLL]:
 Base 16: 2 083 333.3 × 237 / (4093 × 2000) = 60.3 → **60 = 0x3C** (= run 5 [V]); Base 8: 117 (0x75); Base 4: 263
-(0x107). (IR: the same with 118.5 and the IR integration.) So the word is a line-rate/film-speed timing for the PicL's
+(0x107). The visible words agree with the table in the external reference pakon-reference (0x3C/0x75/0x107). (IR:
+the same with 118.5 and the IR integration; that reference lists IR words Base 4 0x00C5, Base 8 0x004D, Base 16 0x0031,
+which with this formula imply IR integrations of about 1253, 2137 and 2519 [I, back-computed].) So the word is a line-rate/film-speed timing for the PicL's
 DX (edge code) reader; with 0x92 it brackets DX reading. TLB's film detection (§9.5) does not use it. Our scan does
 not need it for image data (stage 4 streamed lines without it) [I]; leaving it out also keeps the 0x91/0x92 pair,
 whose 0x92 half we may not send, unused.
@@ -364,7 +389,7 @@ The scan-line reader (`uiGetScanLines_5` 1002f550) decides from the image, not f
   the start rule fires at about line 100; the end never came (sync loss first).
 - **Frames** are found after the scan, on the strip's decimated framing image (`CiBufferStrip::iFramePictures`
   100079c0, `iFramingFindPictures` 10006e70, ...), with nominal frame length DPI +0x6C (Base 16: 3000 lines) and
-  pitch +0x70 (3206) [C names and inputs; the algorithm is not decoded].
+  pitch +0x70 (3206). *Correction (framing task):* the algorithm is now decoded, see §10.
 
 ### 9.6 Rules for our `scan` (from 9.1-9.5)
 
@@ -375,3 +400,105 @@ The scan-line reader (`uiGetScanLines_5` 1002f550) decides from the image, not f
 - Start/end of film from the per-line G mean against DetectFilm/DetectWhite (re-based on the first 3 lines); never
   from the PicL guide sensors.
 - PicL 0x91 is optional; never 0x92.
+
+## 10. Frame finding after the scan (framing task) [C unless tagged]
+
+TLB frames a strip once the scan has ended (`bAfterScan` → `CiBufferStrip::iFramePictures` 100079c0 →
+`iFramePicturesSub` 100072c0 → `iFramingFindPictures` 10006e70). Our implementation: `crates/pakon-fx35/src/frames.rs`.
+
+### 10.1 Inputs and constants
+
+Per resolution (`CiConfigScan` 10011a60, passed to `CiBufferStrip::bInit`):
+
+| | Base 16 | Base 8 | Base 4 |
+|---|---|---|---|
+| pixels per line (+0x68) | 2000 | 1500 | 1000 |
+| nominal frame length L, lines (+0x6C / +0x94) | 3000 | 2250 | 1500 |
+| nominal pitch P, lines (+0x70 / +0x98) | 3206 | 2405 | 1603 |
+| framing decimation d (+0x88) | 8 | 6 | 4 |
+| framing image height (+0x74 = pixels / d) | 250 | 250 | 250 |
+| frame rectangle (+0x9C..+0xA8): line offsets 0..L−1, pixels 0..pixels−1 | 0..2999, 0..1999 | 0..2249, 0..1499 | 0..1499, 0..999 |
+| film height covered by the line (+0x60) | 23 700 µm | same | same |
+
+- The **framing image** is one 8-bit RGB triple per d strip lines (`CiBufferStrip+0x6C`, sized max lines / d + 2).
+  The routine that fills it was not found in the decompiled C (no direct writer of +0x6C); that it holds the
+  per-line mean transmission (not the inverted positive) follows from the polarity rule below [I].
+- **Statistic** per framing line (`sub_10006870`): s = (R + G + B) / 3 for positive film (`FILM_COLOR` 2), else
+  s = 255 − (R + G + B) / 3. On a negative the film base between frames is the clearest part, so s is low in the
+  gaps and high in pictures; on a slide the unexposed gap is black, the same rule with the mean itself.
+- **Edge skip**: if the strip is longer than 10 pitches, the statistic is used only from framing line k to
+  n − k − 1, k = h × 25 400 / 23 700 (h = the getter at vtable +0x10, read as the framing-image height 250 → k = 267
+  framing lines ≈ one inch of film) [C formula, I meaning of the getter]. Cut strips use everything.
+- All framing works in framing lines: L/d = 375, P/d = 400 at Base 16; gap G = P/d − L/d = 25.
+
+### 10.2 Threshold and picture runs
+
+1. Histogram of s over the used range. **Peak threshold** (`sub_10005d20`, argument 0): walk the bins up from 0,
+   tracking the largest bin; stop once that maximum exceeds (count / 150) and a bin falls below 3/5 of it (the first
+   dominant peak from the low end = the film base). From the peak, walk down while bins ≥ max/20 (lo) and up (at
+   most 50 bins) while bins ≥ max/10 (hi). If (peak − lo) × 4 < (hi − peak): threshold = first bin above the peak
+   below max/2; else threshold = hi + (hi − peak) / 2.
+2. Lines with s > threshold are picture lines; **runs** of them are classified against L: nominal if
+   0.95 L < length < 1.15 L, too long if ≥ 1.15 L, too short otherwise (`iFramingCreateOnesArray` 10006140).
+3. Fewer than two runs: threshold = the bin where the cumulative histogram passes 2 % (argument −1).
+4. **Tuning** (`iFramePicturesSub`): from the start threshold, raise it in steps of 2 (below 250) while there are
+   too-long runs, keeping the threshold with the most nominal runs and stopping when the count drops; then from the
+   start threshold lower it in steps of 2 (while 26..255) until there are no too-short runs and more than one run,
+   again keeping the best and stopping when the count drops below the last improvement. The best threshold's runs
+   go on. (TLB logs the result to the strip log as "Framing Ones": LoLim, Target, HiLim, Actual, Variance, edges.)
+
+### 10.3 Placing frames (`iFramingFindPictures`)
+
+Frames live in slots of half a pitch (slot = 2 × start / P; 2n/P slots), each start, length, how-found code
+(1 picture, 2 between, 3 beginning, 4 end, 9 blind: TLB's log codes).
+
+1. **Nice pictures** (`sub_10006930`, log "LookForNicePictures"): every nominal run gives a frame starting at
+   run start + (run length − L) / 3 (a third of any excess before the frame, two thirds after); a run of length
+   between 0.95 L + P and 1.15 L + P is two pictures with no visible gap: one at start + (length − P − L) / 3,
+   one at start + P. Starts are kept after the used range's first line; the length is L or cut at its end.
+   (For APS film each frame must also match the film's frame holes, `sub_10006310` with `CiDxAndApsHole`; skipped
+   when the hole object reports none [I: 35 mm].)
+2. **Between ends** (`sub_100063d0`, "FramingLookInBetweenEnds"), with two or more nice pictures: for each pair of
+   neighbours, centre distance D; k = D / P, minus one if the remainder is below P/4; k > 0 → k frames evenly at
+   D / (k + 1) after the first. This is what recovers blank, very thin or very dense frames inside the roll.
+3. **Towards the end** (`bFramingLookAtEnd` 10006ae0): from the last frame's end + G/2, while short of the used
+   end − L/2: stop if there is no picture run ahead within 20 gaps (`sub_10006630`); otherwise
+   `iFramingEstimatePlacement` (100064e0) slides a window of L over G start positions and takes the one covering the
+   most picture lines (ties: nearest the middle; none: the middle), places a frame there and continues from its end +
+   G/2. When less than G/2 + P remains, a last (possibly short) frame goes at + G if at least P/2 + G/2 remains.
+4. **Towards the beginning** (`bFramingLookAtBeginning` 10006ca0): the same backwards from the first frame's start
+   − G/2 down to the used range's start; the last frame is placed at − G/2 − L, or from the range start if that is
+   before it.
+5. Nothing found at all: `bAfterScan` calls `iFramePictures` again in blind mode (`sub_10006720`,
+   "FramingBlindlyPlacePictures"): frames every P from (P − L)/2, a last one if more than L/2 remains.
+
+### 10.4 Rectangles
+
+For a roll (`CiBufferStrip+0xC98` = 0; the flag comes from `CiScanner+0x370`, read as the strip mode [I]) every
+slot with a non-zero start becomes a picture of **fixed size**: strip lines d × start + 0 .. + L − 1 (clamped to the
+strip), pixels 0 .. pixels − 1. So TLB never crops across the film (the 2000-px window is already the image height,
+§9) and every frame has the nominal length. In strip mode short frames at the very start are anchored to their end
+instead (a frame shorter than L that starts within the first 5 framing lines ends where its run ends),
+and frames shorter than 16 × d lines are stretched to that [C, not used by us].
+
+### 10.5 Checked on our scan (`work/captures/scan2`, colour negative, Base 16) [V]
+
+- 128 079 lines; threshold 62; 44 picture runs; **38 frames**: 35 nice, 2 between (frames 17 and 26, whose runs
+  were not of nominal length at the chosen threshold), 1 at the beginning (frame 1: the fogged leader, blank).
+  Nothing is placed in the fogged tail (no picture runs ahead).
+- On this unit the picture runs are 3060-3086 lines long and the pitch is 3224-3232 lines (nominal 3000 / 3206):
+  the motor runs about 0.6 % slow against the nominal pitch, and the 3000-line rectangle sits inside the picture
+  with ~20 lines cut at the start and ~50 at the end (the (length − L)/3 rule). No frame shows the film base.
+
+### 10.6 Where our `frames.rs` differs [I, our choices]
+
+- The statistic comes from our corrected, *registered* lines (R j, G j + 8, B j + 16), mean over the whole line and
+  the d lines, top 8 bits. TLB's framing image may be built before registration; the difference is at most 2 × s
+  lines at the run edges.
+- After the 2 % fallback threshold TLB keeps the run counts of the peak threshold for the first tuning test; we
+  recount. Slot indices outside the array are dropped (TLB does not check).
+- Roll mode only; no APS hole test; strip-mode anchoring not implemented.
+- If a scan kept no correction tables, `frames` derives per-pixel gains from the strip's own film base (99.5th
+  percentile of each pixel, no dark subtraction); the thresholds are histogram-relative, so framing does not depend
+  on the absolute scale.
+

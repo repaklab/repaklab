@@ -196,6 +196,16 @@ earlier impression that run 2 had no traffic around the click came from the old 
   ever seen at power-up (reg 2 = 0x20/0x22) [V], which suggests the ADC chain and pots respond [I: whether the pots
   drive the emitters or the receiver gain is not established], and points towards cause 1 over cause 2.
 
+**Outcome (later, work/reports/dx-threshold-cal.txt; known hardware fault of this unit).** Cause 1 in effect, from
+dimmed guide light: the sensors work and respond to film, but the empty-gate clock-channel readings are only about
+163-174 (ch0 163-164, ch2 172-174; run 5 and our `dx-diag`) [V], far below the EEPROM guide thresholds 230 (ch0) /
+211 (ch2) that the PicL compares against [V]. Those thresholds fit Kodak's own rule (threshold = empty maximum − 1/16)
+for empty levels of about 245/225, i.e. the emitter/receiver light has dropped since they were set [I]. The bottom
+reader never crosses its threshold, so the original's "film in guides" with an empty path is this fault, not a host
+problem. Our driver does not write the PicL EEPROM to hide it: `led-cal` and `scan` lower the thresholds in PicL RAM
+only (0x95, until power-off), and only when the empty gate reads clearly above the new value (docs/design/session.md
+§10.11). The same symptom (no bottom-guide event ever) is reported for an external reference unit [I].
+
 ### 4.5 Next diagnostic steps
 
 Read-only first (each is a pure RAM/EEPROM read in NL050A; none is in host-stack §7; the main session decides,

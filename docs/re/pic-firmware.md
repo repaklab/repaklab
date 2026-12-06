@@ -263,6 +263,14 @@ NL050A unless marked; the hardware effects are from capture `work/captures/ledca
   (`function_011`) [C]. [I, strong] the codes switch parallel current-sink segments: n segments on for current n,
   **code 0x00 = no segment on = no LED current**. (3) `function_014` then sets RAM 0x106 bit 4 if all four currents
   are 0 and clears it otherwise; `0x83` byte 0 returns 0x106, so **lamp status bit 4 = "currents all zero"**.
+- Corroboration [I, strong; source: photos in the external reference pakon-reference, CC BY 4.0]: an F-135 Plus main
+  board (PCB 125430 REV C, our hardware family) carries five Allegro serial-input, latched, constant-current LED sink
+  drivers (A6277 at U8/U25/U26/U29, A6275 at U27). That is the device class the segment chain above implies: the
+  current code is the number of driver outputs switched on. A red ceiling (light that stops rising with more outputs,
+  red-divergence) then reads as output-voltage headroom of the red string, which also fits a red-only line-to-line
+  flicker (capture-scan.md §5.5). [I] The same photos show four X9015 digital pots (U20-U23); the only firmware path
+  that steps pots by signed counts is the DX pot path (0x96 → RAM 0x271-0x274 → `function_019`), so they are most
+  likely the four DX-sensor pots, not LED trims [I, moderate].
 - Hardware [verified, ledcal1.log]: lamp status read 0x10/0x12 until the first `0x81` with non-zero currents and 0x00
   from then on, including after our `0x80 = 0`, after stage-2 `0x87 = 0` and after `lamp-test`, i.e. the whole time the
   light stayed on. Brightness followed the currents: currents 1/1/1 → 2/2/1 at the same on-times took R from 45376 to

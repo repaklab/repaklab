@@ -399,6 +399,25 @@ On read, each motor adjust value is clamped to 900..1100 (`0x384`..`0x44C`) befo
 used. The adjust values default to 1000 (Drag 1008 in the factory reset); the quantity
 scales speeds in thousandths.
 
+**Values on five units** (ours plus four published dumps in the external reference pakon-reference, decoded with
+this layout; all CRCs recomputed, both copies good except where noted) **[V data]**:
+
+| Unit (type) | Base 4 Offset / Speed / Speed_Ir | Base 8 | Base 16 | IR/visible speed 4 / 8 / 16 | Section B |
+|---|---|---|---|---|---|
+| ours 17354 (Plus) | 41 / 25207 / 19225 | 82 / 11203 / 7405 | 81 / 5780 / 4739 | 0.763 / 0.661 / 0.820 | Base-16 MotorAdjust **1014**, rest default |
+| 2233 (F-135) | 27 / 8162 / 6119 | 54 / 3627 / 2720 | 54 / 2325 / 1530 | 0.750 / 0.750 / 0.658 | Base-4 MotorAdjust_Ir 1008, rest default |
+| 5963 (Plus) | 29 / 25512 / 19117 | 58 / 11338 / 7494 | 59 / 5850 / 4796 | 0.749 / 0.661 / 0.820 | default |
+| 16402 (Plus, primary A bad CRC) | 30 / 25726 / 19278 | 58 / 11434 / 7557 | 60 / 5900 / 4836 | 0.749 / 0.661 / 0.820 | default |
+| 17157 (Plus) | 34 / 25498 / 19107 | 66 / 11332 / 7490 | 68 / 5847 / 4793 | 0.749 / 0.661 / 0.820 | default |
+
+("Default" section B = `1000 1008 1000 1008` per base, trailing u32 0.) All five: hardware version 400, PosMatrix a
+plain 0.25 diagonal, bytes 0x116-0x18D zero, NegMatrix diagonal 0.26-0.34 with quadratic and cross terms
+~1e-8..6e-5. Ours stands out: the largest Offsets (and Base 16 below Base 8, unique), the only written section-B word
+(1014, which TLB uses: run 5's scan speed 5860 = trunc(5780 × 1014 / 1000) [V]), a Base-4 IR ratio off the 0.749
+design value, and NegMatrix constants R 176 / G 457 above the others' 145-166 / 386-445 (B 650 in range). The Offset
+spread (27-41 at Base 4, 54-82 at Base 8) is why the driver reads it from the EEPROM instead of hard-coding it. The
+F-135 (2233) holds a full Base-16 entry although that model does not offer Base 16.
+
 ### 9.3 Registry mapping [C names, I for exact key paths]
 
 The EEPROM values are loaded into the same in-memory configuration object that the registry
@@ -440,7 +459,48 @@ The corrections that are not in the EEPROM are computed by the host at power-up 
 
 The classic per-pixel form is subtract dark, multiply by white/bright, applied in the
 host; the exact arithmetic (fixed-point width and rounding) was not extracted for this
-report **[I]**.
+report **[I]**. **[Corrected, 2026-12-06]** Now extracted (`CiList::sub_100246d0`, MMX): per
+sample `(raw −sat dark[p]) −sat leak[c]`, then `pmulhuw` with `bright[p] >> 2` (the 16.16 gain,
+clamped to 0x3FFFF when computed, stored as a 16-bit multiplier), then a saturating clamp to
+0x3FFF (add/subtract 0xC000). The corrected line is therefore **14-bit** (0..16383; open gate
+about 16000) **[C]**.
+
+### 9.5 Colour-negative path after the scan (F-135 line) **[C, TLB.dll 3.1.0.28]**
+
+What turns the corrected 14-bit lines into colour output when a picture is loaded
+(`CiPicture`, the call site at CiPicture.c:908-926, when the colour flag 0x10 is set):
+
+1. **LUT** (`sub_10022a60`, dst = table[src], no shift): `CiConfigColorKodak` +0x40 for
+   colour negative and B&W, +0x44 for positive, applied in place to the three planes. The
+   default table is built by `sub_1000dfc0` (1000dfc0): entry 0 = 0x3FFF, entry i = truncate
+   (−K × log10(i × 6.103888e-05)) = trunc(K × log10(16383 / i)) for i = 1..16383, with K =
+   `CiConfigColorKodak` +0x20 = 0xDAC = **3500** from the constructor (x87 `fldlg2`/`fyl2x`,
+   then `_ftol`). Higher value = denser negative; one density decade = 3500 counts. A client
+   LUT file (`bLoadClientLut` 1000ec20) can replace the table.
+2. **3×10 matrix** (`bReadMatrix_3x10_2` 1000d880; the arithmetic is in x87 code the
+   decompiler drops, read from the disassembly 1000d936-1000da47): per pixel, with a, b, c =
+   the R, G, B planes after the LUT, for output k = 0..2 (row k, ten f32 coefficients
+   m0..m9): `m0·a + m1·b + m2·c + m3·a² + m4·b² + m5·c² + m6·ab + m7·ac + m8·bc + m9 + 0.5`,
+   summed in that order (c², ab, ac, bc are rounded to f32 first), stored as f32, clamped to
+   0..4095, truncated: a **12-bit** output, written back in place. The matrix is chosen by
+   film colour (jump table at 1000dbd8): colour negative (1) and B&W (4, 8) use
+   `CiConfigColorKodak` +0x50 = **NegMatrix0..29** (the EEPROM section A +0x26 matrix,
+   §9.3); positive (2) uses +0xC8 (PosMatrix) and then calls the PakonIma `ColRev` kernel
+   (+0x4C). Other film colours are rejected (`EC_InvalidParameter`).
+3. Then Kodak's Ansel scene-balance stages and the ICC output profiles (`InputProfileFile` /
+   `OutputProfileFile`); not decoded (proprietary), not reproduced by us.
+
+TLB never calls PakonIma's ColNeg kernels (+0x44/+0x48) on this path; no 3×4 matrix is used.
+Why the matrix looks as it does **[I, strong]**: the diagonal (~0.3) maps 3500 counts per
+decade to ~1000-1190 12-bit counts per decade, and the constants (ours 176 / 457 / 650) are
+close to the orange-mask densities that the scan's LED film-duty boost already removed
+optically (capture-scan.md §9.1: D 0.144 / 0.4 / 0.715 × 3500 × diagonal ≈ 151 / 420 / 801).
+So the film base is compensated once, optically, and the constants re-encode it for Ansel;
+the 12-bit output is not yet a viewable positive.
+
+Our `frames` and the scan's `strip.png` reproduce steps 1-2 exactly (with the tables we
+have, without the leak term) and then apply our own display step, described in
+docs/design/session.md §11.8.
 
 ---
 

@@ -3,8 +3,10 @@
 //! Reverse-engineering notes live in `docs/re/`. Nothing here sends a request that hasn't been
 //! seen from the original software, and nothing writes the scanner's flash or EEPROM.
 
+pub mod colour;
 pub mod eeprom;
 pub mod firmware;
+pub mod frames;
 pub mod ids;
 pub mod ihex;
 pub mod loader;

@@ -98,6 +98,118 @@ const OFFSET_NAMES: [&str; CHANNELS] = [
     "PicM AFE reg 7 (offset B)",
 ];
 
+/// A resolution entry of `CiConfigScan` as the run-time corrections use it: CCD height H,
+/// output pixels P, the unit's CCD start offset O (EEPROM section A), the integration time and
+/// whether the FPGA's four-line mode (PicL 0x89 = 1, 3 of 4 pixels) is on. The calibration
+/// window is FPGA reg 4 = 6, reg 5 = H + O; a calibration line holds `(O − 6) × P / H` pixels
+/// before the P scan pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry {
+    pub name: &'static str,
+    pub h: u16,
+    pub p: u16,
+    pub offset: u16,
+    /// Per model index (Plus, F-135).
+    pub integration: [u16; 2],
+    pub four_line: bool,
+}
+
+/// Smallest and largest CCD start offset accepted for a run-time entry (the window must start
+/// after the 6 black pixels and end at or below 0x848, the bound the Base-8 window respects).
+pub const OFFSET_RANGE: std::ops::RangeInclusive<u16> = 7..=120;
+
+impl Entry {
+    /// `DpiBase8_35` with this unit's Offset 82: the entry of the run-4 capture and `led-cal`.
+    pub const BASE8: Entry = Entry {
+        name: "Base 8",
+        h: CAL_H,
+        p: CAL_P,
+        offset: CAL_OFFSET,
+        integration: CAL_INTEGRATION,
+        four_line: true,
+    };
+
+    /// `DpiBase16_35` with the unit's Base-16 Offset (EEPROM section A +0x20): H = P = 2000, no
+    /// four-line mode, integration 0xFFD (the set-up's value; the run-5 corrections send no reg
+    /// 6). `None` if the offset is outside [`OFFSET_RANGE`].
+    pub fn base16(offset: u16) -> Option<Entry> {
+        OFFSET_RANGE.contains(&offset).then_some(Entry {
+            name: "Base 16",
+            h: 2000,
+            p: 2000,
+            offset,
+            integration: [super::lamp::INTEGRATION; 2],
+            four_line: false,
+        })
+    }
+
+    /// FPGA reg 5 of the calibration window: 6 + (H + O − 6).
+    pub fn cal_last_pixel(&self) -> u16 {
+        self.h + self.offset
+    }
+    /// Pixels before the scan pixels in a calibration line: (O − 6) × P / H.
+    pub fn image_first(&self) -> usize {
+        (self.offset - CAL_FIRST_PIXEL) as usize * self.p as usize / self.h as usize
+    }
+    /// Pixels per calibration line.
+    pub fn pixels(&self) -> usize {
+        self.p as usize + self.image_first()
+    }
+    pub fn line_bytes(&self) -> usize {
+        self.pixels() * CHANNELS * 2
+    }
+    pub fn integration(&self, model: Model) -> u16 {
+        self.integration[idx(model)]
+    }
+    /// `bDrvLampOn`'s exact period at this integration.
+    pub fn exact_period(&self, model: Model) -> f64 {
+        super::lamp::exact_period(model, self.integration(model))
+    }
+    /// The 0x82 period word (truncated).
+    pub fn period(&self, model: Model) -> u16 {
+        self.exact_period(model) as u16
+    }
+
+    /// The calibration window as `bCalibrateLEDs` → `bDrvPutCcdFpgaSettings` sends it. Base 8
+    /// (run 4): reg 6, reg 4 = 6, reg 5, PicL 0x89 = 1 ([`WINDOW`]). Base 16 (run 5, 313.92 s):
+    /// reg 4 = 6 and reg 5 = H + O only.
+    pub fn window(&self, model: Model) -> Vec<Request> {
+        if *self == Entry::BASE8 {
+            return WINDOW[idx(model)].to_vec();
+        }
+        let m = model.pic_m();
+        let mut v = Vec::new();
+        if self.integration(model) != super::lamp::INTEGRATION {
+            v.push(ack(
+                "PicM FPGA reg 6 integration (calibration entry)",
+                word(m, 0x82, 6, self.integration(model)),
+                SRC_WINDOW,
+            ));
+        }
+        v.push(ack(
+            "PicM FPGA reg 4 first pixel = 6 (calibration window)",
+            word(m, 0x82, 4, CAL_FIRST_PIXEL),
+            SRC_WINDOW_16,
+        ));
+        v.push(ack(
+            "PicM FPGA reg 5 last pixel = H + O (calibration window)",
+            word(m, 0x82, 5, self.cal_last_pixel()),
+            SRC_WINDOW_16,
+        ));
+        if self.four_line {
+            v.push(ack(
+                "PicL four-line mode (0x89 = 1)",
+                Packet::write(model.pic_l(), 0x89, &[0x01]),
+                SRC_WINDOW,
+            ));
+        }
+        assert!(v.iter().all(|r| safe(&r.packet)), "window packets");
+        v
+    }
+}
+
+const SRC_WINDOW_16: &str = "CiScanner::bDrvPutCcdFpgaSettings 1002c340 (offset 6, height H + O − 6), from bCalibrateLEDs 10020dc0 (run 5, Base 16)";
+
 /// Number of window packets.
 pub const WINDOW_LEN: usize = 4;
 
@@ -311,6 +423,8 @@ pub(super) fn mean(sums: &[u32], from: usize, to: usize, divisor: u64) -> u32 {
 #[derive(Debug, Clone)]
 pub struct Outcome {
     pub model: Model,
+    /// The resolution entry the corrections ran at (pixel layout of the tables below).
+    pub entry: Entry,
     pub search: Search,
     /// Offsets last written to the AFE (clamped), R, G, B.
     pub written: [i32; CHANNELS],
@@ -332,9 +446,10 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    pub(super) fn new(model: Model) -> Outcome {
+    pub(super) fn new(model: Model, entry: Entry) -> Outcome {
         Outcome {
             model,
+            entry,
             search: Search::default(),
             written: [0; CHANNELS],
             dark: Default::default(),
@@ -382,17 +497,18 @@ pub(super) fn sum_lines<C: Channel, D: DataChannel>(
     for r in reset_fifos(model) {
         write(ch, model, r, report).map_err(BodyError::Cmd)?;
     }
-    let needed = (lines + 1) * CAL_LINE_BYTES;
+    let pixels = out.entry.pixels();
+    let needed = (lines + 1) * out.entry.line_bytes();
     let r = read_flushed(ch, data, model, needed, n_tick, report, on_tick)?;
     out.add(&r);
     if let Some(why) = r.stopped {
         out.stopped = Some(why);
         return Ok(None);
     }
-    let (found, sums) = accumulate(&r.raw, CAL_PIXELS, lines);
+    let (found, sums) = accumulate(&r.raw, pixels, lines);
     if found < lines {
         out.stopped = Some(format!(
-            "only {found} of {lines} lines of {CAL_PIXELS} px found (TLB: EC_ScanLineAcquisition)"
+            "only {found} of {lines} lines of {pixels} px found (TLB: EC_ScanLineAcquisition)"
         ));
         return Ok(None);
     }
@@ -417,10 +533,8 @@ pub(super) fn body<C: Channel, D: DataChannel>(
     // The caller has sent the stage-2 init and the stage-3 set-up (TLB's bInit2/bInit3). As
     // captured (run 4): the calibration window, then bCalibrateStartDataFlow (ResetFifos, the
     // ring ReadFile, acquire on), then bCalibrateFindDarkOffset's gains 13.
-    let before: Vec<&Request> = WINDOW[idx(model)]
-        .iter()
-        .chain(reset_fifos(model))
-        .collect();
+    let window = out.entry.window(model);
+    let before: Vec<&Request> = window.iter().chain(reset_fifos(model)).collect();
     for r in before {
         write(ch, model, r, report).map_err(BodyError::Cmd)?;
     }
@@ -444,7 +558,7 @@ pub(super) fn body<C: Channel, D: DataChannel>(
                 out.written[c] = v;
             }
         }
-        let n = CAL_PIXELS;
+        let n = out.entry.pixels();
         let Some(sums) = sum_lines(
             ch,
             data,
@@ -471,12 +585,13 @@ pub(super) fn body<C: Channel, D: DataChannel>(
     }
     // bCalibrateFixedPatternDark, first pass: 128 lines averaged per pixel; the scan pixels
     // become the dark tables (low 16 bits of each average).
+    let (np, first) = (out.entry.pixels(), out.entry.image_first());
     let Some(sums) = sum_lines(ch, data, model, FP_LINES, &mut n_tick, report, on_tick, out)?
     else {
         return Ok(());
     };
     out.dark = std::array::from_fn(|c| {
-        sums[c * CAL_PIXELS + IMAGE_FIRST..(c + 1) * CAL_PIXELS]
+        sums[c * np + first..(c + 1) * np]
             .iter()
             .map(|s| (s / FP_LINES as u32) as u16)
             .collect()
@@ -491,12 +606,12 @@ pub(super) fn body<C: Channel, D: DataChannel>(
     else {
         return Ok(());
     };
-    let ch_sums = |c: usize| &sums[c * CAL_PIXELS..(c + 1) * CAL_PIXELS];
+    let ch_sums = |c: usize| &sums[c * np..(c + 1) * np];
     out.black_sum_mean = Some(std::array::from_fn(|c| {
         mean(ch_sums(c), 0, BLACK_PIXELS, 1)
     }));
     out.image_sum_mean = Some(std::array::from_fn(|c| {
-        mean(ch_sums(c), IMAGE_FIRST, CAL_PIXELS, 1)
+        mean(ch_sums(c), first, np, 1)
     }));
     out.dark_sums = sums;
     progress(Progress::FixedPattern {
@@ -521,7 +636,7 @@ pub fn run<C: Channel, D: DataChannel>(
 ) -> Result<Outcome, DarkError<C::Error, D::Error>> {
     let report = &mut report;
     let model = init::run(ch, &mut *report).map_err(DarkError::Init)?;
-    let mut out = Outcome::new(model);
+    let mut out = Outcome::new(model, Entry::BASE8);
     let mut started = false;
     // Stage-3 set-up without the LED enable pulse (this command never enables the LEDs).
     let mut main = Ok(());

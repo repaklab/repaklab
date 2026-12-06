@@ -7,7 +7,7 @@
 //! the test is skipped when they are absent.
 
 use super::capture::{CHANNELS, DataChannel, TRANSFER_BYTES};
-use super::ledcal;
+use super::{ledcal, scan};
 use super::{Channel, FX2, Packet, hex};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -224,4 +224,325 @@ fn led_cal_replays_the_original() {
     // fall below the reader's byte budget), so the run stops there; follow-up: dense lines.
     assert!(n >= 76, "only {n} writes compared");
     assert!(out.dark.search.passes.len() == 8 && !out.dark.search.converged());
+}
+
+/// EP 0x86 serving a fixed byte stream in 0x5000-byte transfers; once it is used up, data
+/// timeouts.
+struct Stream {
+    bytes: Vec<u8>,
+    pos: usize,
+}
+
+impl DataChannel for Stream {
+    type Error = ReplayErr;
+    fn start(&mut self, _len: usize, _depth: usize) -> Result<(), ReplayErr> {
+        Ok(())
+    }
+    fn next(&mut self, _t: Duration) -> Result<Option<Vec<u8>>, ReplayErr> {
+        if self.pos >= self.bytes.len() {
+            return Ok(None);
+        }
+        let end = (self.pos + TRANSFER_BYTES).min(self.bytes.len());
+        let v = self.bytes[self.pos..end].to_vec();
+        self.pos = end;
+        Ok(Some(v))
+    }
+    fn stop(&mut self) -> Result<(), ReplayErr> {
+        Ok(())
+    }
+}
+
+fn scanner() -> Scanner {
+    Scanner {
+        sh: Rc::new(RefCell::new(Shared::default())),
+        next: vec![],
+        sent: vec![],
+    }
+}
+
+/// Calibration results as the corrections leave them: LEDs on with the open-gate duties,
+/// currents R 4 / G 7 / B 5 (run 5), film duties `film`, flat tables (dark 300, gain 1.0).
+fn calibrated(film: [f64; CHANNELS]) -> ledcal::Outcome {
+    let entry = super::darkcal::Entry::base16(81).unwrap();
+    let mut cal = ledcal::Outcome::new(super::Model::Plus, entry);
+    cal.converged = true;
+    cal.currents = [4, 7, 5];
+    cal.open_gate = std::array::from_fn(|c| film[c] / 10f64.powf(ledcal::DENSITY[c]));
+    cal.film = Some(film);
+    cal.dark.dark = std::array::from_fn(|_| vec![300; scan::PIXELS]);
+    cal.bright = std::array::from_fn(|_| vec![0x10000; scan::PIXELS]);
+    let p = entry.exact_period(super::Model::Plus);
+    cal.lamp = ledcal::Lamp {
+        enabled: true,
+        currents: cal.currents,
+        duties: cal.open_gate,
+        on_times: cal.open_gate.map(|d| ledcal::on_time_at(p, d)),
+    };
+    cal
+}
+
+fn writes(s: &Scanner) -> Vec<String> {
+    s.sent
+        .iter()
+        .filter(|p| matches!(p[0], 2 | 4))
+        .map(|p| hex(p))
+        .collect()
+}
+
+/// The scan against a scripted fake scanner: film start and end from the image, every line's
+/// marker checked, a marker loss stopping the scan, and the stop path (acquire off, LEDs off
+/// and confirmed, ResetFifos, motor stop, front LED) after the data on every path.
+#[test]
+fn scan_fake_device_film_and_marker_loss() {
+    let unit = scan::Unit {
+        offset: 81,
+        motor_speed: 5780,
+        motor_adjust: 1014,
+    };
+    // Lines 0-19 open gate (raw G 65000), 20-119 film (G 25000), then open gate again. A line
+    // is 2000 px R, G, B; marker = bit 0 of its first sample. The stream starts one sample early.
+    let line = |g: u16| -> Vec<u8> {
+        let mut v = Vec::with_capacity(scan::LINE_BYTES);
+        for p in 0..scan::PIXELS {
+            for (c, x) in [30000u16, g, 30000].into_iter().enumerate() {
+                let x = if p == 0 && c == 0 { x | 1 } else { x & !1 };
+                v.extend(x.to_le_bytes());
+            }
+        }
+        v
+    };
+    let stream = |lose_at: Option<usize>| -> Vec<u8> {
+        let mut v = vec![0u8, 0];
+        for j in 0..200 {
+            let mut l = line(if (20..120).contains(&j) { 25000 } else { 65000 });
+            if Some(j) == lose_at {
+                l.drain(..14); // 7 samples lost before this line: its marker is off the grid
+            }
+            v.extend(l);
+        }
+        v
+    };
+    let film = [0.98, 0.96, 0.87];
+    for lose_at in [None, Some(50)] {
+        let mut s = scanner();
+        let mut d = Stream {
+            bytes: stream(lose_at),
+            pos: 0,
+        };
+        let mut kept = 0usize;
+        let out = scan::scan_with(
+            &mut s,
+            &mut d,
+            unit,
+            scan::Limits::default(),
+            calibrated(film),
+            |_| {},
+            |_| {},
+            |_| {},
+            || false,
+            |l: &[u16]| {
+                assert_eq!(l.len(), scan::LINE_SAMPLES);
+                assert_eq!(l[0] & 1, 1);
+                kept += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        match lose_at {
+            None => {
+                assert_eq!(out.end, scan::End::FilmEnd);
+                assert_eq!(out.status.film, scan::Film::Ended { start: 20, end: 120 });
+                assert_eq!((out.status.stored, kept), (100, 100));
+            }
+            Some(j) => {
+                assert_eq!(out.end, scan::End::MarkerLost { line: j });
+                assert_eq!((out.status.stored, kept), (j - 20, j - 20));
+            }
+        }
+        let w = writes(&s);
+        let pos = |h: &str| w.iter().rposition(|x| x == h).unwrap_or_else(|| panic!("{h} not sent"));
+        // Motor speed 5780 × 1014 / 1000 = 5860, motor run, then the stop path in order.
+        let run = pos("04 03 44 00 A0");
+        assert!(pos("02 05 44 02 A5 E4 16") < run);
+        let seq = [
+            "02 06 44 03 82 00 60 00",
+            "02 08 40 05 81 00 00 00 00 00",
+            "02 0F 40 0C 82 00 00 00 00 00 00 00 00 00 00 D6 03",
+            "02 04 40 01 80 00",
+            "02 04 10 01 84 02",
+            "04 03 44 00 A2",
+            "02 06 44 03 82 09 17 02",
+        ];
+        let at: Vec<usize> = seq.iter().map(|h| pos(h)).collect();
+        assert!(at.windows(2).all(|p| p[0] < p[1]) && run < at[0], "stop path order {at:?}");
+        // After the motor stop and the LEDs off no LED or motor packet follows.
+        assert!(w[at[5] + 1..].iter().all(|h| !h.contains(" A0") && !h.starts_with("02 04 40 01 80 01")));
+        assert_eq!(w.contains(&"02 06 44 03 82 09 1B 01".to_string()), lose_at.is_some());
+        assert!(!w.iter().any(|h| h.ends_with(" 92") || h.starts_with("02 06 40 03 91")));
+    }
+}
+
+/// Our scan's writes against the original's scan 1 (run 5, capture-scan.md §3): from the end
+/// of the corrections (335.36 s) to the end of the stop sequence (409.27 s). Inputs: this
+/// unit's EEPROM backup (offset 81, speed 5780, adjust 1014 → window 0x51, `A5 E4 16`), the
+/// film duties reconstructed from the captured on-times (B 859, R 971, G 953: duty = (on −
+/// 0.5) / p), and the first 1000 lines of the captured EP6 stream (`seg_01.bin`). Allowed
+/// differences: PicL 0x91/0x92 (not sent by us), interrupt acknowledges, our lamp-off currents
+/// and on-times 0 before 80 00, the original's error LED after its LostSync. Skipped when
+/// the capture or the backup is absent.
+#[test]
+fn scan_replays_run5_scan1() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../work");
+    let dec = root.join("captures/run5/dec");
+    let ee = root.join("eeprom-backup");
+    let (Ok(events), Ok(a), Ok(b)) = (
+        std::fs::read_to_string(dec.join("events.txt")),
+        std::fs::read(ee.join("sectionA-primary.bin")),
+        std::fs::read(ee.join("sectionB-primary.bin")),
+    ) else {
+        eprintln!("skipped: run-5 capture or EEPROM backup not in work/");
+        return;
+    };
+    let mut seg = vec![0u8; 900 * TRANSFER_BYTES];
+    {
+        use std::io::Read;
+        let Ok(mut f) = std::fs::File::open(dec.join("seg_01.bin")) else {
+            eprintln!("skipped: seg_01.bin absent");
+            return;
+        };
+        f.read_exact(&mut seg).unwrap();
+    }
+    let unit = scan::Unit::parse(&a, &b).unwrap();
+    assert_eq!((unit.offset, unit.motor_speed, unit.motor_adjust, unit.speed()), (81, 5780, 1014, 5860));
+    let entry = unit.entry().unwrap();
+    let p = entry.exact_period(super::Model::Plus);
+    let film = [971.0, 953.0, 859.0].map(|on: f64| (on - 0.5) / p);
+    let skip = |h: &str| {
+        h.starts_with("02 05 40 02 06")
+            || h.starts_with("02 05 44 02 06")
+            || h.starts_with("02 06 40 03 91")
+            || h == "04 03 40 00 92"
+            || h == "02 08 40 05 81 00 00 00 00 00"
+            || h.starts_with("02 0F 40 0C 82 00 00 00 00 00 00 00 00 00 00")
+            || h == "02 06 44 03 82 09 1B 01"
+            || h == "04 03 44 00 00"
+    };
+    let captured: Vec<String> = events
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let t: f64 = it.next()?.parse().ok()?;
+            (it.next()? == "OUT" && (335.30..409.30).contains(&t)).then(|| it.collect::<Vec<_>>().join(" "))
+        })
+        .filter(|h| h.starts_with("02 ") || h.starts_with("04 "))
+        .filter(|h| !skip(h))
+        .collect();
+    let mut s = scanner();
+    let mut d = Stream { bytes: seg, pos: 0 };
+    let limits = scan::Limits {
+        max_lines: 1000,
+        ..Default::default()
+    };
+    let mut kept = 0;
+    let cal = calibrated(film);
+    let mut dev = scan::Developer::new(scan::tables_of(&cal).unwrap().0, 2);
+    let out = scan::scan_with(&mut s, &mut d, unit, limits, cal, |_| {}, |_| {}, |_| {}, || false, |l: &[u16]| {
+        kept += 1;
+        dev.push(l);
+        Ok(())
+    })
+    .unwrap();
+    // The quick-look positive: (kept − 16 registered lines) / 2 wide, 1000 high, not flat.
+    let img = dev.finish();
+    assert_eq!((img.width, img.height), ((kept - 2 * scan::STAGGER) / 2, 1000));
+    assert!(img.rgb.iter().min() < img.rgb.iter().max());
+    assert_eq!(out.on_times, Some([971, 953, 859]));
+    assert_eq!(out.end, scan::End::MaxLines);
+    assert!(out.status.markers_ok);
+    // Scan 1 starts with ≈ 100 open-gate lines, then film base (capture-scan.md §9.5).
+    let scan::Film::Film { start } = out.status.film else {
+        panic!("no film found: {:?}", out.status.film)
+    };
+    assert!((50..200).contains(&start), "film start {start}");
+    assert_eq!(kept, 1000 - start);
+    let ours: Vec<String> = writes(&s).into_iter().filter(|h| !skip(h)).collect();
+    // 6 end-of-corrections writes, 8 scan writes, 6 stop writes.
+    assert_eq!(captured.len(), 20, "{captured:?}");
+    assert_eq!(captured, ours);
+}
+
+/// The same at the scan's resolution: our `led-cal` at the Base-16 entry (Offset 81, this
+/// unit's EEPROM value) against the run-5 corrections before the first scan (313.8-335.4 s,
+/// docs/re/capture-scan.md §2). Extract made from the decoded capture by
+/// `work/agent_scan-impl/run5cal.py` (`run5_passes.bin`, `run5_seq.txt`, 2075-px lines; same
+/// pass rule as `calcheck.py`); skipped when absent. Compared: every write from the calibration
+/// window (FPGA reg 4 = 6) to the original's acquire-off.
+#[test]
+fn led_cal_base16_replays_run5() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../work/agent_scan-impl");
+    let (Ok(raw), Ok(seq)) = (
+        std::fs::read(dir.join("run5_passes.bin")),
+        std::fs::read_to_string(dir.join("run5_seq.txt")),
+    ) else {
+        eprintln!("skipped: run-5 extract not in work/agent_scan-impl");
+        return;
+    };
+    let window = "02 06 44 03 82 04 06 00";
+    let captured: Vec<String> = seq
+        .lines()
+        .filter_map(|l| l.trim_start().split("  ").nth(1).map(str::to_string))
+        .filter(|h| comparable(h))
+        .skip_while(|h| h != window)
+        .collect();
+    let sh = Rc::new(RefCell::new(Shared::default()));
+    let mut s = Scanner {
+        sh: sh.clone(),
+        next: vec![],
+        sent: vec![],
+    };
+    let passes = load_passes(&raw);
+    assert_eq!(passes[0].1.len(), 2075 * CHANNELS);
+    let mut d = Data {
+        sh,
+        passes,
+        line: 0,
+        pass: 0,
+    };
+    let entry = super::darkcal::Entry::base16(81).unwrap();
+    let out = ledcal::run_at(&mut s, &mut d, entry, |_| {}, |_| {}, |_| {}, || false).unwrap();
+    let ours: Vec<String> = s
+        .sent
+        .iter()
+        .filter(|p| matches!(p[0], 2 | 4))
+        .map(|p| hex(p))
+        .filter(|h| comparable(h))
+        .skip_while(|h| h != window)
+        .collect();
+    let end_c = captured
+        .iter()
+        .rposition(|h| h == "02 06 44 03 82 00 60 00")
+        .unwrap();
+    let end_o = ours
+        .iter()
+        .rposition(|h| h.starts_with("02 0F 40 0C 82 00 00 00 00 00 00 00 00 00 00"))
+        .unwrap();
+    let n = end_c.min(end_o);
+    let same = (0..n).find(|&i| captured[i] != ours[i]).unwrap_or(n);
+    // Equal through the window, the whole dark-offset search (final 0x2F/0x2C/0x2E), both
+    // fixed-pattern passes, the LED current search (final R 4, G 7, B 5) and the first duty
+    // passes. The second duty pass's G on-time then differs by one count (0x175 vs 0x174):
+    // the extract's 32-line window is not TLB's exact one (TLB drops two ring chunks after the
+    // flush; capture-scan.md §9.1 found the same 0.1-0.4 % for R), and from there on the
+    // simulated lines no longer follow our on-times.
+    let lo = same.saturating_sub(3);
+    assert!(
+        same >= 77,
+        "first difference at write {same} of {n}:\n captured {:?}\n ours     {:?}",
+        &captured[lo..(same + 3).min(captured.len())],
+        &ours[lo..(same + 3).min(ours.len())],
+    );
+    assert_eq!(out.dark.search.offsets, [47, 44, 46]);
+    let cur = &captured[..same];
+    assert!(cur.contains(&"02 08 40 05 81 05 00 04 00 07".to_string()));
+    assert!(ours[..same].contains(&"02 08 40 05 81 05 00 04 00 07".to_string()));
 }

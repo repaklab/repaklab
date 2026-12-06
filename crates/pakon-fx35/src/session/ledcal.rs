@@ -26,8 +26,7 @@ use super::capture::{
     ACQUIRE_OFF, BodyError, CAPTURE, CHANNELS, DataChannel, fault, idx, reset_fifos, word,
 };
 use super::darkcal::{
-    self, BLACK_PIXELS, BodyErr, CAL_INTEGRATION, CAL_PIXELS, FP_LINES, IMAGE_FIRST, IMAGE_PIXELS,
-    OFFSET_LINES, mean, sum_lines,
+    self, BLACK_PIXELS, BodyErr, CAL_INTEGRATION, FP_LINES, OFFSET_LINES, mean, sum_lines,
 };
 use super::dxdiag;
 use super::init::{self, safe, write};
@@ -133,8 +132,15 @@ pub fn caps() -> [f64; CHANNELS] {
     DENSITY.map(|d| 1.0 / 10f64.powf(d))
 }
 
-/// On-time for a duty: `min(ceil(period × duty), period − 2)`, duty clamped to 0..=1.
+/// On-time for a duty at the Base-8 calibration period: `min(ceil(period × duty), period − 2)`,
+/// duty clamped to 0..=1.
 pub fn on_time(model: Model, duty: f64) -> u16 {
+    on_time_at(exact_period(model), duty)
+}
+
+/// `bDrvLampOn`'s on-time for a duty at the exact period `p`: `min(ceil(p × duty),
+/// trunc(p) − 2)`, duty clamped to 0..=1.
+pub fn on_time_at(p: f64, duty: f64) -> u16 {
     let d = if duty >= 1.0 {
         1.0
     } else if duty > 0.0 {
@@ -142,7 +148,13 @@ pub fn on_time(model: Model, duty: f64) -> u16 {
     } else {
         0.0
     };
-    ((exact_period(model) * d).ceil() as u32).min(max_on_time(model) as u32) as u16
+    ((p * d).ceil() as u32).min(p as u32 - 2) as u16
+}
+
+/// The 0x82 periods a run-time lamp packet may carry: the Base-8 calibration period and the
+/// `bDrvInitCcd` / Base-16 period (integration 0xFFD).
+pub fn lamp_periods(model: Model) -> [u16; 2] {
+    [cal_period(model), lamp::INIT_PERIOD[idx(model)]]
 }
 
 /// Duty after a current change (`sub_1001e020` 1001e020 and the end of
@@ -177,14 +189,14 @@ pub fn is_lamp_packet(model: Model, p: &Packet) -> bool {
         }
         (0x82, 12) => {
             let w = |i: usize| u16::from_le_bytes([d[2 * i], d[2 * i + 1]]);
-            let max_on = max_on_time(model);
+            let max_on = w(5).saturating_sub(2);
             b[3] == 12
+                && lamp_periods(model).contains(&w(5))
                 && w(0) <= max_on
                 && w(1) == 0
                 && w(2) <= max_on
                 && w(3) == 0
                 && w(4) <= max_on
-                && w(5) == cal_period(model)
         }
         _ => false,
     };
@@ -210,9 +222,16 @@ pub fn currents_request(model: Model, currents: [u32; CHANNELS]) -> Request {
 /// PicL 0x82 with on-times R, G, B (`{B, IR, R, 0, G, period}`), each clamped to
 /// [`MAX_ON_TIME`]. Panics (before anything is sent) if the packet were not allow-listed.
 pub fn timings_request(model: Model, on: [u16; CHANNELS]) -> Request {
-    let o = on.map(|t| t.min(max_on_time(model)));
+    timings_request_at(model, cal_period(model), on)
+}
+
+/// PicL 0x82 with on-times R, G, B and the 0x82 `period` (one of [`lamp_periods`]), each
+/// on-time clamped to `period − 2`. Panics (before anything is sent) if the packet were not
+/// allow-listed.
+pub fn timings_request_at(model: Model, period: u16, on: [u16; CHANNELS]) -> Request {
+    let o = on.map(|t| t.min(period.saturating_sub(2)));
     let mut d = [0u8; 12];
-    for (i, w) in [o[2], 0, o[0], 0, o[1], cal_period(model)]
+    for (i, w) in [o[2], 0, o[0], 0, o[1], period]
         .iter()
         .enumerate()
     {
@@ -297,9 +316,10 @@ pub fn settle_ms(
 /// `bDrvLampOn(vis 1, IR 0, currents, integration 0xFFD, duties)`: 0x80 = 1 if the enable
 /// cache was off, 0x81 if a current changed, 0x82 always (its "changed" test reads a field that
 /// is never stored), then the settle wait.
-fn lamp_on<C: Channel>(
+pub(super) fn lamp_on<C: Channel>(
     ch: &mut C,
     model: Model,
+    exact: f64,
     st: &mut Lamp,
     currents: [u32; CHANNELS],
     duties: [f64; CHANNELS],
@@ -326,8 +346,8 @@ fn lamp_on<C: Channel>(
         st.currents = cur;
         write(ch, model, &currents_request(model, cur), report)?;
     }
-    let on = duty.map(|d| on_time(model, d));
-    write(ch, model, &timings_request(model, on), report)?;
+    let on = duty.map(|d| on_time_at(exact, d));
+    write(ch, model, &timings_request_at(model, exact as u16, on), report)?;
     st.duties = duty;
     st.on_times = on;
     if wait > 0 {
@@ -418,10 +438,10 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn new(model: Model) -> Outcome {
+    pub(super) fn new(model: Model, entry: darkcal::Entry) -> Outcome {
         Outcome {
             guide: None,
-            dark: darkcal::Outcome::new(model),
+            dark: darkcal::Outcome::new(model, entry),
             ready_ticks: 0,
             current_passes: Vec::new(),
             duty_passes: Vec::new(),
@@ -505,8 +525,9 @@ where
         else {
             return Ok(None);
         };
+        let (np, first) = (out.dark.entry.pixels(), out.dark.entry.image_first());
         Ok(Some(std::array::from_fn(|c| {
-            sums[c * CAL_PIXELS + IMAGE_FIRST..(c + 1) * CAL_PIXELS]
+            sums[c * np + first..(c + 1) * np]
                 .iter()
                 .map(|s| s / OFFSET_LINES as u32)
                 .max()
@@ -530,7 +551,8 @@ where
         duties: [f64; CHANNELS],
     ) -> Result<(), ProbeError<C::Error>> {
         let cur = out.currents;
-        lamp_on(ch, self.model, &mut out.lamp, cur, duties, self.report)
+        let exact = out.dark.entry.exact_period(self.model);
+        lamp_on(ch, self.model, exact, &mut out.lamp, cur, duties, self.report)
     }
 
     /// `bLampTemperatureStable` 1002cf10: wait until lamp status bit1 / PicL flag 0x02 has been
@@ -739,7 +761,8 @@ where
         let (Some(db), Some(ds)) = (out.dark.black_sum_mean, out.dark.image_sum_mean) else {
             return Ok(());
         };
-        if out.dark.dark_sums.len() != CHANNELS * CAL_PIXELS {
+        let (np, first) = (out.dark.entry.pixels(), out.dark.entry.image_first());
+        if out.dark.dark_sums.len() != CHANNELS * np {
             return Ok(());
         }
         let Some(sums) = sum_lines(
@@ -756,10 +779,10 @@ where
             return Ok(());
         };
         for c in 0..CHANNELS {
-            let b = &sums[c * CAL_PIXELS..(c + 1) * CAL_PIXELS];
-            let d = &out.dark.dark_sums[c * CAL_PIXELS..(c + 1) * CAL_PIXELS];
+            let b = &sums[c * np..(c + 1) * np];
+            let d = &out.dark.dark_sums[c * np..(c + 1) * np];
             let bb = mean(b, 0, BLACK_PIXELS, 1);
-            let bs = mean(b, IMAGE_FIRST, CAL_PIXELS, 1);
+            let bs = mean(b, first, np, 1);
             out.leak[c] = if ds[c] < bs {
                 let r = (bb as i64 - db[c] as i64) * 0x10000 / (bs - ds[c]) as i64;
                 if (1..=LEAK_MAX).contains(&r) {
@@ -770,7 +793,7 @@ where
             } else {
                 0
             };
-            out.bright[c] = (IMAGE_FIRST..CAL_PIXELS)
+            out.bright[c] = (first..np)
                 .map(|p| {
                     let v = b[p].wrapping_sub(d[p]).wrapping_sub(bb).wrapping_add(db[c]);
                     if v == 0 {
@@ -781,14 +804,14 @@ where
                 })
                 .collect();
         }
-        debug_assert!(out.bright.iter().all(|t| t.len() == IMAGE_PIXELS));
+        debug_assert!(out.bright.iter().all(|t| t.len() == np - first));
         // Our check, not TLB's (TLB does not re-check channels already done): a channel whose
         // brightest raw 128-line average (dark level included) is near the ADC's full scale was
         // clipped, so its table is wrong (hardware 2026-12-06: R at 65534, flat table, leak 153).
         let saturated: Vec<&str> = (0..CHANNELS)
             .filter(|&c| {
-                let b = &sums[c * CAL_PIXELS..(c + 1) * CAL_PIXELS];
-                b[IMAGE_FIRST..CAL_PIXELS]
+                let b = &sums[c * np..(c + 1) * np];
+                b[first..np]
                     .iter()
                     .any(|&s| s / FP_LINES as u32 >= CLIP_LEVEL)
             })
@@ -899,45 +922,46 @@ where
 pub fn run<C: Channel, D: DataChannel>(
     ch: &mut C,
     data: &mut D,
+    report: impl FnMut(&Step),
+    on_tick: impl FnMut(&Tick),
+    progress: impl FnMut(Progress),
+    stop: impl FnMut() -> bool,
+) -> Result<Outcome, LedError<C::Error, D::Error>> {
+    run_at(
+        ch,
+        data,
+        darkcal::Entry::BASE8,
+        report,
+        on_tick,
+        progress,
+        stop,
+    )
+}
+
+/// [`run`] at another resolution entry (the scan's Base 16: [`darkcal::Entry::base16`]).
+pub fn run_at<C: Channel, D: DataChannel>(
+    ch: &mut C,
+    data: &mut D,
+    entry: darkcal::Entry,
     mut report: impl FnMut(&Step),
     mut on_tick: impl FnMut(&Tick),
     mut progress: impl FnMut(Progress),
     mut stop: impl FnMut() -> bool,
 ) -> Result<Outcome, LedError<C::Error, D::Error>> {
     let model = init::run(ch, &mut report).map_err(LedError::Init)?;
-    let mut out = Outcome::new(model);
+    let mut out = Outcome::new(model, entry);
     let mut started = false;
-    // TLB's bInit3 / bDrvInitCcd part (lamp enable pulse with the currents at 0, window, AFE,
-    // motor stop), exactly as captured.
-    let mut main = Ok(());
-    // Guide thresholds first: LEDs off, gate empty.
-    match dxdiag::set_thresholds(ch, model, &mut report) {
-        Ok(g) => {
-            progress(Progress::Guide(&g));
-            out.guide = Some(g);
-        }
-        Err(e) => main = Err(BodyError::Cmd(e)),
-    }
-    if main.is_ok() {
-        for r in &SETUP[idx(model)] {
-            if let Err(e) = write(ch, model, r, &mut report) {
-                main = Err(BodyError::Cmd(e));
-                break;
-            }
-        }
-    }
-    let mut ctx = Ctx {
-        model,
-        report: &mut report,
-        on_tick: &mut on_tick,
-        progress: &mut progress,
-        stop: &mut stop,
-        n_tick: 0,
-    };
-    if main.is_ok() {
-        main = ctx.body(ch, data, &mut started, &mut out);
-    }
-    let (report, on_tick) = (ctx.report, ctx.on_tick);
+    let main = calibrate(
+        ch,
+        data,
+        &mut report,
+        &mut on_tick,
+        &mut progress,
+        &mut stop,
+        &mut started,
+        &mut out,
+    );
+    let report = &mut report;
     let main_text = match &main {
         Ok(()) => String::new(),
         Err(e) => format!(" (after: {e})"),
@@ -980,6 +1004,43 @@ pub fn run<C: Channel, D: DataChannel>(
     on_tick(&t);
     run_with(ch, report).map_err(LedError::Probe)?;
     Ok(out)
+}
+
+/// Everything of the LED calibration after the stage-2 init and before its clean-up, at the
+/// resolution entry of `out` (`out.dark.entry`): the guide-threshold step, TLB's `bInit3` /
+/// `bDrvInitCcd` set-up exactly as captured (lamp enable pulse with the currents at 0, window,
+/// AFE, motor stop), the lamp-ready wait, the dark calibration, the current search, the duty
+/// rounds and the bright pass. Leaves the LEDs as they are and the data flow running
+/// (`started` is set once EP6 transfers are queued): the caller switches the LEDs off and
+/// cleans up on every path.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn calibrate<C: Channel, D: DataChannel>(
+    ch: &mut C,
+    data: &mut D,
+    report: &mut impl FnMut(&Step),
+    on_tick: &mut impl FnMut(&Tick),
+    progress: &mut impl FnMut(Progress),
+    stop: &mut impl FnMut() -> bool,
+    started: &mut bool,
+    out: &mut Outcome,
+) -> Result<(), BodyErr<C, D>> {
+    let model = out.model();
+    // Guide thresholds first: LEDs off, gate empty.
+    let g = dxdiag::set_thresholds(ch, model, report).map_err(BodyError::Cmd)?;
+    progress(Progress::Guide(&g));
+    out.guide = Some(g);
+    for r in &SETUP[idx(model)] {
+        write(ch, model, r, report).map_err(BodyError::Cmd)?;
+    }
+    let mut ctx = Ctx {
+        model,
+        report,
+        on_tick,
+        progress,
+        stop,
+        n_tick: 0,
+    };
+    ctx.body(ch, data, started, out)
 }
 
 /// One line of the planned sequence (for the dry run).
@@ -1029,6 +1090,7 @@ pub fn plan(model: Model) -> Vec<Planned> {
 mod tests {
     use super::*;
     use crate::session::capture::TRANSFER_BYTES;
+    use crate::session::darkcal::{CAL_PIXELS, IMAGE_FIRST, IMAGE_PIXELS};
     use crate::session::init::{BOOTLOADER_ADDRS, FORBIDDEN_CMDS, ack_request};
     use crate::session::{FX2, hex};
     use std::cell::RefCell;

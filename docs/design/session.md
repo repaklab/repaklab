@@ -1037,3 +1037,111 @@ PicM ping; the film path must be empty, the LEDs are off):
 
 Expected on hardware: [I] reply to the 0x95 write as for any write; flag 0x20 set within one sample round (a few ms);
 after the acknowledge the first 0x90 byte 3 reads 0x00 instead of 0x30.
+
+## 11. Stage 7: film scan (`scan`, v1)
+
+`pakon-fx35 scan --out <dir> [--max-seconds N] [--dry-run]`, module `session/scan.rs`. Version 1 covers one case:
+colour negative, Base 16 (2000 px across the frame), one strip, F-135 Plus (the scan was captured only on that model;
+another model stops after the init). Everything sent is either in the run-5 capture of the original's scans
+(docs/re/capture-scan.md §2-§3) or already sent by the earlier stages. The values TLB computes at run time are
+computed the same way (capture-scan.md §9); none of them is copied from the capture.
+
+### 11.1 Inputs read at run time
+
+| Value | From | This unit |
+|---|---|---|
+| Base-16 CCD start offset O | EEPROM section A +0x20 (`eeprom::read_all`, first CRC-good copy, primary then backup) | 81 |
+| MotorSpeed (Base 16) | section A +0x22 | 5780 |
+| MotorAdjust (Base 16) | section B +0x18, clamped to 900..1100 as TLB does | 1014 |
+| motor speed word | trunc(MotorSpeed × MotorAdjust / 1000), clamped to 1000..32766 | 5860 = `A5 E4 16` (= run 5) |
+| scan on-times | per channel min(ceil(p × min(1, open-gate duty × 10^D)), trunc(p) − 2), D = R 0.144, G 0.4, B 0.715, p = 0xFFD × 10^6 / (2 × 2 083 333.3) = 982.32 | from this run's corrections |
+| correction tables | dark (128-line average) and bright (16.16 gain to 64 000) per scan pixel, from this run's corrections | |
+
+The EEPROM is read before the init with the same A4/A9 reads as `eeprom-backup` (read-only). The drag variant
+(MotorAdjustDrag) is not used: TLB takes it only for scan controls with the film-drag flag.
+
+### 11.2 Corrections at Base 16
+
+`darkcal::Entry` describes a resolution entry (H, P, O, integration, four-line mode); `Entry::BASE8` is the one
+`led-cal` keeps using, `Entry::base16(O)` the scan's. At Base 16 the calibration window is FPGA reg 4 = 6 and reg 5 =
+H + O = 2081 only: the run-5 corrections send no reg 6 (the integration stays at the set-up's 0xFFD) and no PicL 0x89
+(no four-line mode). Calibration lines are P + (O − 6) × P / H = 2075 px (6225 samples), as the capture's markers
+show; the scan pixels are 75..2075 of them, i.e. CCD pixels O..O + 2000, the scan window. Every 0x82 carries period
+982. The rest is `led-cal` unchanged (guide-threshold step, set-up, lamp-ready wait, dark-offset search, both
+fixed-pattern dark passes, LED current search, duty rounds, bright pass), run through `ledcal::calibrate`.
+
+Replay check (`led_cal_base16_replays_run5`, against the decoded run-5 corrections 313.8-335.4 s): the first 77
+comparable writes are identical: the window, the dark-offset search to 0x2F / 0x2C / 0x2E, both fixed-pattern passes,
+the current search to R 4, G 7, B 5 and the first duty passes. The second duty pass then sends G on-time 0x175 where
+the original sent 0x174: our test extract picks a slightly different 32-line window than TLB (which drops two ring
+chunks after each flush), the same 0.1-0.4 % effect capture-scan.md §9.1 found for R.
+
+### 11.3 Sequence
+
+From the end of the corrections, in the captured order (run 5, 335.36 s and 347.94-409.27 s):
+
+1. End of corrections: cancel the calibration transfers, reg 0 = 0x0060, ResetFifos, **reg 4 = O** (scan window;
+   reg 5 = H + O stays), 0x82 with the scan on-times (`bDrvLampOn`: the LEDs stay enabled, the currents are unchanged,
+   so no 0x80/0x81; the settle wait follows TLB's rule for the rise in duty), reg 9 = 0x0014.
+2. Forced poll pass: PicL reg 2, 0x90, 0x83, 0x84, 0x88, FX2 STATUS, PicM reg 2 (a pending interrupt is acknowledged
+   with exactly the flags read).
+3. ResetFifos; 0x82 with the scan on-times (if the LEDs were off: 0x80 = 1 and the currents first, then the ≈ 5 s
+   settle the original showed before scan 2).
+4. `A5` motor speed, `A0` motor run, reg 9 = 0x0214, 16 EP6 transfers of 0x5000 queued, reg 0 = 0x0061.
+5. Data (11.4). After the first poll tick: reg 9 = 0x0215.
+6. Stop path (11.5).
+
+Left out against the original: PicL 0x91 (DX start; only needed for edge-code reading, and its partner 0x92 may write
+the PicL EEPROM), PicL 0x92, the CLEAR_FEATURE(ENDPOINT_HALT) on EP 0x86 that TLB sent before scan 1 only, and reg 9 =
+0x0310 during the corrections. Replay check (`scan_replays_run5_scan1`): fed this unit's EEPROM backup, film duties
+reconstructed from the captured on-times and the first 1000 lines of the captured scan-1 stream, our writes from the
+end of the corrections to the end of the stop path equal the original's 20 writes, apart from the listed differences,
+the interrupt acknowledges and the original's error LED after its sync loss.
+
+### 11.4 Data
+
+- Lines are 6000 samples (2000 px × R, G, B, 16-bit LE). The stream starts one sample before the first marker; the
+  reader skips to the first sample with bit 0 set (within the first line, else it stops at line 0), then requires
+  **bit 0 of the first sample of every line**. A missing marker stops the scan at once and reports the line number
+  (no resynchronisation in v1; TLB reports `EC_DRV_LostSync` there). FX2 STATUS bit 1 is not relied on.
+- 16 transfers stay queued (each completion re-queues one): run 5's sync losses came from gaps between transfers
+  with only one in flight.
+- A poll tick (FX2 STATUS, interrupts and their acknowledge, lamp reads) every 64 transfers (≈ 0.24 s); a fault ends
+  the scan.
+- Film detection on the dark/bright-corrected G mean of each line (corrected = (raw − dark) × bright / 65536, 0..65535):
+  thresholds white 61 000 / film 54 000; at the third line, if it is above the film threshold, both are re-based: white
+  = mean of lines 0-2 − 100, film = white − 7000. Film start = first line below film; film end = after the start, the
+  first line at or above white. Lines from film start (inclusive) to film end (exclusive) are kept.
+- Bounds: film end; 150 000 lines (strip capacity; TLB's value not decoded, ≈ 1.76 m of film at ≈ 85 lines/mm); no
+  film within 10 s (TLB's `NoFilmTimeOut` default not found); `--max-seconds` (default 360, at most 900); Enter; 5
+  data timeouts of 1 s; a transfer bound derived from the line bound.
+
+### 11.5 Stop path
+
+Runs on every path once the init has completed (end of film, any bound, user stop, marker loss, command or EP6
+error), every step attempted even if an earlier one failed: cancel the EP6 transfers, reg 0 = 0x0060, LEDs off
+(`lamp::switch_off`: 0x81 currents 0, 0x82 on-times 0, 0x80 = 0, then 0x83 until bit 4), ResetFifos, `A2` motor stop,
+reg 9 = 0x0217 (and 0x011B after a marker loss, as the original after its sync loss). Then one poll tick and the
+stage-1 probe. The original's stop order is acquire off, LampOff (0x80 = 0 only), ResetFifos, 0x92, motor stop; ours
+adds the currents/on-times zeroing (§7.9) and leaves out 0x92.
+
+### 11.6 Output
+
+`strip.raw` (u16 LE as received, marker bit included, lines × 2000 px × R, G, B, from film start), `scan.txt`
+(EEPROM values, window, period, corrections, on-times, speed, end reason, line counts, timings) and `strip.png`: a
+quick-look positive, film travel left to right, half resolution (quarter above 40 000 lines): per pixel the
+dark/bright correction (no black-level leak term), registration with G from line j + 8 and B from line j + 16 (TLB's
+Base-16 stagger, capture-scan.md §9.3), per channel the film base = 99.5th percentile, density = −log10(value /
+base), stretched between its 0.5th and 99.5th percentiles, gamma 1/1.6, 8 bits. This is our own simple rendering, not
+TLB's colour path. The PNG is written uncompressed (no image dependency).
+
+### 11.7 Not verified, and what to watch on the first hardware scan [I]
+
+- The corrections at Base 16 have only been replayed up to the duty search; the full run converging at Base 16 is
+  unverified (run 5 shows the original converging with currents R 4, G 7, B 5, AFE gain R 0x20).
+- Film detection thresholds on our corrected scale: the open gate at the scan on-times clips at 65535 after
+  correction, film base (raw G ≈ 28 600 in run 5) is far below; the film end needs the gate to read open again
+  right after the film.
+- Whether 16 queued transfers and a poll tick every 64 transfers keep the stream free of marker losses natively.
+- Watch: the motor starts only after the corrections; the LEDs go dark and the motor stops at the end (also after
+  Enter); the progress lines show `markers ok`; `scan.txt` end reason.

@@ -162,6 +162,24 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Stage-7 film scan of a loaded scanner (0F05:F135, F-135 Plus), v1: colour negative,
+    /// Base 16, one strip. Reads the unit's calibration EEPROM (read-only), runs the stage-2
+    /// init and the corrections at Base 16 (guide thresholds, dark, LEDs), then scans in the
+    /// original's order with the motor running; stops at film end, marker loss, the time limit
+    /// or Enter; LEDs off and motor stopped on every path (docs/design/session.md §11).
+    Scan {
+        /// Directory for strip.raw (u16 LE, lines × 2000 px × R,G,B, from film start),
+        /// scan.txt (settings and results) and strip.png (quick-look positive, half
+        /// resolution); created if missing, existing files are never overwritten.
+        #[arg(long)]
+        out: PathBuf,
+        /// Wall-clock limit of the data flow, 1..=900 s.
+        #[arg(long, default_value_t = session::scan::DEFAULT_SECONDS)]
+        max_seconds: u64,
+        /// Print the planned sequence and exit; no USB access at all.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Print our stage-1 loader as Intel HEX (for the emulator and review).
     #[command(hide = true)]
     Stage1Hex,
@@ -189,6 +207,11 @@ fn main() -> Result<()> {
         } => dark_read(lines as usize, out.as_deref(), dry_run),
         Command::DarkCal { out, dry_run } => dark_cal(out.as_deref(), dry_run),
         Command::LedCal { out, dry_run } => led_cal(out.as_deref(), dry_run),
+        Command::Scan {
+            out,
+            max_seconds,
+            dry_run,
+        } => scan(&out, max_seconds, dry_run),
         Command::DxDiag {
             set_thresholds,
             dry_run,
@@ -1830,6 +1853,386 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         bail!("the LED calibration did not converge");
     }
     Ok(())
+}
+
+fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
+    use session::scan::{self as sc, Planned, Progress};
+    let print_write = |i: &str, r: &session::Request| {
+        print_request(i, r);
+        if r.packet.addr() != session::FX2 {
+            println!(
+                "      {:<26} then STATUS polls until bit0 clears",
+                format!("03 01 {:02X} (repeated)", r.packet.addr())
+            );
+        }
+    };
+    let max_seconds = max_seconds.clamp(1, sc::MAX_SECONDS);
+    if dry_run {
+        // Example values: this unit's EEPROM backup (Base-16 offset 81, MotorSpeed 5780,
+        // MotorAdjust 1014) and run 5's film duties. At run time both come from the scanner.
+        let unit = sc::Unit {
+            offset: 81,
+            motor_speed: 5780,
+            motor_adjust: 1014,
+        };
+        let entry = unit.entry().map_err(anyhow::Error::msg)?;
+        let p = entry.exact_period(session::Model::Plus);
+        let film = [971.0, 953.0, 859.0].map(|on: f64| (on - 0.5) / p);
+        println!(
+            "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each; writes as in `init`.",
+            session::EP_OUT,
+            session::EP_IN,
+            session::TIMEOUT.as_millis()
+        );
+        println!(
+            "Before the init: the calibration EEPROM is read exactly as `eeprom-backup` does (vendor A4 select + A9 IN, read-only); section A +0x20 Base-16 Offset and MotorSpeed, section B +0x18 MotorAdjust. Example values below: Offset {}, MotorSpeed {}, MotorAdjust {} -> motor speed {} ({:#06x}); film duties R/G/B {:.4?} (colour negative, D = {:?}) -> scan on-times {:?} at period {:.4}.",
+            unit.offset,
+            unit.motor_speed,
+            unit.motor_adjust,
+            unit.speed(),
+            unit.speed(),
+            film,
+            session::ledcal::DENSITY,
+            sc::scan_on_times(session::Model::Plus, &entry, film),
+            p
+        );
+        println!(
+            "Limits: --max-seconds {max_seconds} (data flow), at most {} lines, no film within {} s -> stop, Enter -> stop; {} EP6 transfers of {:#x} bytes queued during the scan.",
+            sc::MAX_LINES,
+            sc::NO_FILM_SECONDS,
+            sc::QUEUE_DEPTH,
+            session::capture::TRANSFER_BYTES
+        );
+        println!("\nF-135 Plus only (another model: nothing sent after the init):");
+        for (i, p) in sc::plan(&unit, film).iter().enumerate() {
+            match p {
+                Planned::Init(m) => println!(
+                    "  {i:2}  the stage-2 init for {m} (see `pakon-fx35 init --dry-run`), including its probe"
+                ),
+                Planned::Guide => {
+                    println!("  {i:2}  the guide-threshold step (as `led-cal`):");
+                    print_guide_plan("      ", session::PIC_READS[0][3].packet.addr());
+                }
+                Planned::Ready => println!(
+                    "  {i:2}  lamp-ready wait as `led-cal` (poll ticks every {} ms, at most {} ticks)",
+                    session::ledcal::READY_INTERVAL_MS,
+                    session::ledcal::READY_TICKS
+                ),
+                Planned::Write(r) => print_write(&i.to_string(), r),
+                Planned::StartData(n) => println!(
+                    "  {i:2}  {:<26} queue {n} bulk IN transfers of {:#x} bytes",
+                    format!("EP {:#04x} IN", session::capture::EP_DATA),
+                    session::capture::TRANSFER_BYTES
+                ),
+                Planned::Note(s) => println!("  {i:2}  {s}"),
+                Planned::ForcedPass(m) => {
+                    let mi = if *m == session::Model::Plus { 0 } else { 1 };
+                    let r = &session::PIC_READS[mi];
+                    println!(
+                        "  {i:2}  forced poll pass (bBeforeScan -> bResetAllPicErrors), reads in the captured order; a pending interrupt is acknowledged with exactly the flags read:"
+                    );
+                    for (k, q) in [
+                        &r[3],
+                        &session::lamp::DX_READ[mi],
+                        &r[4],
+                        &r[5],
+                        &r[6],
+                        &session::FX2_STATUS,
+                        &r[2],
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        print_request(&format!("{}", (b'a' + k as u8) as char), q);
+                    }
+                }
+                Planned::StopData => println!(
+                    "  {i:2}  {:<26} cancel every queued transfer and wait for them",
+                    format!("EP {:#04x} IN", session::capture::EP_DATA)
+                ),
+                Planned::OffCheck(r) => print_off_check(&i.to_string(), r),
+                Planned::Tick => println!("  {i:2}  one poll tick"),
+                Planned::Probe(m) => {
+                    println!("  {i:2}  then the stage-1 probe:");
+                    for (j, r) in session::plan(*m).into_iter().enumerate() {
+                        print_request(&format!("{}", (b'a' + j as u8) as char), r);
+                    }
+                }
+            }
+        }
+        println!(
+            "\nThe stop path (acquire off, LEDs off confirmed, ResetFifos, motor stop, front LED) runs on every path once the init has completed, each step attempted even if one fails. Never sent: PicL 0x91, 0x92, 0x94, 0x0A, 0x08 or any of {}.",
+            session::init::FORBIDDEN_CMDS
+                .iter()
+                .map(|c| format!("{c:#04x}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        return Ok(());
+    }
+
+    // Output files are created before any USB access and never overwritten.
+    std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
+    let create = |n: &str| {
+        let p = out.join(n);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)
+            .with_context(|| format!("creating {} (existing files are never overwritten)", p.display()))
+    };
+    let raw_file = create("strip.raw")?;
+    let mut meta_file = create("scan.txt")?;
+    let png_file = create("strip.png")?;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            if matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+    }
+    println!(
+        "Film scan: the corrections run first and need an open gate (no film in the light path); have the strip at the film entry as for the original's Scan, the motor starts only after the corrections. Press Enter to stop (do not use Ctrl-C: it would skip the LED off and the motor stop)."
+    );
+    let (device, interface, mut ch) = open_command_channel()?;
+    let unit = {
+        let mut bus = NusbControl {
+            interface: &interface,
+        };
+        let copies = eeprom::read_all(&mut bus, |i| {
+            eprintln!("reading EEPROM {}", eeprom::COPIES[i].file)
+        })?;
+        sc::Unit::from_copies(&copies).map_err(anyhow::Error::msg)?
+    };
+    println!(
+        "EEPROM: Base-16 offset {}, MotorSpeed {}, MotorAdjust {} -> motor speed {}",
+        unit.offset,
+        unit.motor_speed,
+        unit.motor_adjust,
+        unit.speed()
+    );
+    let mut data = NusbData {
+        ep: interface
+            .endpoint::<Bulk, In>(session::capture::EP_DATA)
+            .context("opening EP 0x86 IN")?,
+        len: 0,
+    };
+    let limits = sc::Limits {
+        max_seconds: Duration::from_secs(max_seconds),
+        ..Default::default()
+    };
+    let mut raw = std::io::BufWriter::with_capacity(1 << 20, raw_file);
+    let mut last = Instant::now();
+    let t0 = Instant::now();
+    let progress = |p: Progress| match p {
+        Progress::Cal(session::ledcal::Progress::Dark(session::darkcal::Progress::Pass(p))) => {
+            println!("{}", pass_line(p))
+        }
+        Progress::Cal(session::ledcal::Progress::Duty(p)) => println!(
+            "duty round {} pass {:2}: on-times {:?} brightest {:?} done {:?}",
+            p.round, p.n, p.on_times, p.maxima, p.done
+        ),
+        Progress::Cal(session::ledcal::Progress::Current(p)) => println!(
+            "current pass {:2}: currents {:?} brightest {:?} states {:?}",
+            p.n, p.currents, p.maxima, p.states
+        ),
+        Progress::Cal(session::ledcal::Progress::Guide(g)) => {
+            for l in g.lines() {
+                println!("{l}");
+            }
+        }
+        Progress::Cal(_) => {}
+        Progress::Start { on_times, speed } => println!(
+            "corrections done; scan on-times R/G/B {on_times:?}, motor speed {speed}; motor starts"
+        ),
+        Progress::Scan(s) => {
+            if last.elapsed() >= Duration::from_secs(2) {
+                last = Instant::now();
+                println!(
+                    "{:6.1} s  lines {:6}  stored {:6}  film {:?}  markers {}  transfers {}  timeouts {}",
+                    s.elapsed.as_secs_f64(),
+                    s.lines,
+                    s.stored,
+                    s.film,
+                    if s.markers_ok { "ok" } else { "LOST" },
+                    s.transfers,
+                    s.timeouts
+                );
+            }
+        }
+    };
+    let result = sc::run(
+        &mut ch,
+        &mut data,
+        unit,
+        limits,
+        |_| {},
+        |_| {},
+        progress,
+        || stop.load(std::sync::atomic::Ordering::Relaxed),
+        |line: &[u16]| {
+            use std::io::Write;
+            let b: Vec<u8> = line.iter().flat_map(|s| s.to_le_bytes()).collect();
+            raw.write_all(&b).map_err(|e| e.to_string())
+        },
+    );
+    drop(data);
+    drop(ch);
+    drop(interface);
+    drop(device);
+    {
+        use std::io::Write;
+        raw.flush().context("writing strip.raw")?;
+    }
+    drop(raw);
+    let o = result?;
+
+    let s = &o.status;
+    let mut meta = String::new();
+    let mut line = |t: String| {
+        println!("{t}");
+        meta.push_str(&t);
+        meta.push('\n');
+    };
+    line(format!("model {}", o.model));
+    line(format!(
+        "EEPROM Base 16: offset {}, MotorSpeed {}, MotorAdjust {}",
+        o.unit.offset, o.unit.motor_speed, o.unit.motor_adjust
+    ));
+    line(format!(
+        "resolution Base 16: window reg4 {} / reg5 {}, {} px, period {} (integration {:#06x}); film colour negative, D {:?}",
+        o.unit.offset,
+        o.cal.dark.entry.cal_last_pixel(),
+        sc::PIXELS,
+        o.cal.dark.entry.period(o.model),
+        o.cal.dark.entry.integration(o.model),
+        session::ledcal::DENSITY
+    ));
+    line(format!(
+        "corrections: offsets R/G/B {:?}, gains {:?}, currents {:?}, open-gate duties {:.5?}, film duties {:?}, converged {}{}",
+        o.cal.dark.search.offsets,
+        o.cal.gains,
+        o.cal.currents,
+        o.cal.open_gate,
+        o.cal.film,
+        o.cal.converged,
+        o.cal.failed.as_ref().map(|f| format!(", failed: {f}")).unwrap_or_default()
+    ));
+    line(format!(
+        "scan on-times R/G/B {:?}, motor speed {} ({:#06x}), stagger G +{} / B +{} lines",
+        o.on_times,
+        o.speed,
+        o.speed,
+        sc::STAGGER,
+        2 * sc::STAGGER
+    ));
+    line(format!(
+        "end: {:?}; lines read {}, stored {} (strip.raw: {} bytes), film {:?}, thresholds white {:.0} / film {:.0}",
+        o.end,
+        s.lines,
+        s.stored,
+        s.stored * sc::LINE_BYTES,
+        s.film,
+        o.thresholds.0,
+        o.thresholds.1
+    ));
+    line(format!(
+        "data: {:.2} s, {} transfers, {} timeouts, markers {}; total run {:.1} s",
+        s.elapsed.as_secs_f64(),
+        s.transfers,
+        s.timeouts,
+        if s.markers_ok { "all ok" } else { "LOST" },
+        t0.elapsed().as_secs_f64()
+    ));
+    let lines_stored = s.stored;
+    if lines_stored > 2 * sc::STAGGER && o.tables.usable() {
+        let bin = if lines_stored <= 40_000 {
+            2
+        } else if lines_stored <= 100_000 {
+            4
+        } else {
+            8
+        };
+        let mut dev = sc::Developer::new(o.tables.clone(), bin);
+        let mut f = std::io::BufReader::new(
+            std::fs::File::open(out.join("strip.raw")).context("reading strip.raw back")?,
+        );
+        let mut buf = vec![0u8; sc::LINE_BYTES];
+        for _ in 0..lines_stored {
+            use std::io::Read;
+            f.read_exact(&mut buf).context("reading strip.raw back")?;
+            let l: Vec<u16> = buf
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            dev.push(&l);
+        }
+        let img = dev.finish();
+        write_png(png_file, img.width, img.height, &img.rgb).context("writing strip.png")?;
+        line(format!(
+            "strip.png: {} x {} (film travel left to right, 1/{bin} resolution), dark/bright corrected, registered, base-normalised negative inversion, gamma 1/{}",
+            img.width,
+            img.height,
+            sc::GAMMA
+        ));
+    } else {
+        line("strip.png: not written (too few lines or no correction tables)".into());
+    }
+    {
+        use std::io::Write;
+        meta_file
+            .write_all(meta.as_bytes())
+            .context("writing scan.txt")?;
+    }
+    match o.end {
+        sc::End::FilmEnd | sc::End::MaxLines | sc::End::TimeLimit | sc::End::UserStop => Ok(()),
+        e => bail!("scan ended: {e:?}"),
+    }
+}
+
+/// An 8-bit RGB PNG with stored (uncompressed) deflate blocks: no image dependency.
+fn write_png(f: std::fs::File, w: usize, h: usize, rgb: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut z = vec![0x78, 0x01];
+    let mut raw = Vec::with_capacity(h * (w * 3 + 1));
+    for y in 0..h {
+        raw.push(0);
+        raw.extend_from_slice(&rgb[y * w * 3..(y + 1) * w * 3]);
+    }
+    let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (i, b) in blocks.iter().enumerate() {
+        z.push(u8::from(i + 1 == blocks.len()));
+        let n = b.len() as u16;
+        z.extend(n.to_le_bytes());
+        z.extend((!n).to_le_bytes());
+        z.extend_from_slice(b);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for x in &raw {
+        a = (a + *x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    z.extend(((b << 16) | a).to_be_bytes());
+    let mut out = std::io::BufWriter::new(f);
+    out.write_all(b"\x89PNG\r\n\x1a\n")?;
+    let mut chunk = |kind: &[u8], data: &[u8]| -> std::io::Result<()> {
+        out.write_all(&(data.len() as u32).to_be_bytes())?;
+        let mut c = kind.to_vec();
+        c.extend_from_slice(data);
+        out.write_all(&c)?;
+        out.write_all(&eeprom::crc32(&c).to_be_bytes())
+    };
+    let mut ihdr = Vec::new();
+    ihdr.extend((w as u32).to_be_bytes());
+    ihdr.extend((h as u32).to_be_bytes());
+    ihdr.extend([8, 2, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr)?;
+    chunk(b"IDAT", &z)?;
+    chunk(b"IEND", &[])?;
+    out.flush()
 }
 
 fn pass_line(p: &session::darkcal::Pass) -> String {

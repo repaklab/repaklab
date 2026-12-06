@@ -23,6 +23,7 @@ pub mod dxdiag;
 pub mod init;
 pub mod lamp;
 pub mod ledcal;
+pub mod mode;
 pub mod scan;
 #[cfg(test)]
 mod replay;

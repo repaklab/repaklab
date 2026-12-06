@@ -411,6 +411,13 @@ pub(super) fn write<C: Channel>(
     req: &Request,
     report: &mut impl FnMut(&Step),
 ) -> Result<(), ProbeError<C::Error>> {
+    if let Err(reason) = super::lamp::lamp_write_gate(model, req) {
+        return Err(ProbeError::Stop {
+            what: req.name,
+            raw: String::new(),
+            reason,
+        });
+    }
     step(ch, req, report)?;
     let addr = req.packet.addr();
     if addr == FX2 {

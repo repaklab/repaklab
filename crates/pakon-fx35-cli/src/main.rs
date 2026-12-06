@@ -164,17 +164,29 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Stage-7 film scan of a loaded scanner (0F05:F135, F-135 Plus), v1: colour negative,
-    /// Base 16, one strip. Reads the unit's calibration EEPROM (read-only), runs the stage-2
-    /// init and the corrections at Base 16 (guide thresholds, dark, LEDs), then scans in the
+    /// Stage-7 film scan of a loaded scanner (0F05:F135, F-135 Plus), one strip, at Base 16 or
+    /// Base 8, for colour negative, positive, B&W or B&W C41 film. Reads the unit's calibration
+    /// EEPROM (read-only), runs the stage-2 init and the corrections at the scan's resolution
+    /// with the film's light config (guide thresholds, dark, LEDs), then scans in the
     /// original's order with the motor running; stops at film end, marker loss, the time limit
     /// or Enter; LEDs off and motor stopped on every path (docs/design/session.md §11).
     Scan {
-        /// Directory for strip.raw (u16 LE, lines × 2000 px × R,G,B, from film start),
-        /// scan.txt (settings and results) and strip.png (quick-look positive, half
-        /// resolution); created if missing, existing files are never overwritten.
+        /// Directory for strip.raw (u16 LE, lines × P px × R,G,B as received, from film start;
+        /// P = 2000 at Base 16, 1500 at Base 8), scan.txt (mode, settings and results) and
+        /// strip.png (quick-look picture); created if missing, existing files are never
+        /// overwritten.
         #[arg(long)]
         out: PathBuf,
+        /// Resolution: 16 (2000 px) or 8 (1500 px). 4 is refused until an XP capture of the
+        /// original's Base-4 scan exists.
+        #[arg(long, default_value = "16", value_parser = ["4", "8", "16"])]
+        res: String,
+        /// Film colour: neg (colour negative), pos (positive / slide), bw (B&W), bw-c41.
+        #[arg(long, default_value = "neg", value_parser = ["neg", "pos", "bw", "bw-c41"])]
+        film: String,
+        /// Scratch Removal (IR lane): refused until an XP capture with it exists.
+        #[arg(long)]
+        ir: bool,
         /// Wall-clock limit of the data flow, 1..=900 s.
         #[arg(long, default_value_t = session::scan::DEFAULT_SECONDS)]
         max_seconds: u64,
@@ -183,10 +195,12 @@ enum Command {
         dry_run: bool,
     },
     /// Find the frames of a scan directory's strip (offline, no USB) and write frames/:
-    /// frame_NN.tif (16-bit RGB positive, full resolution), frame_NN.png (8-bit preview) and
-    /// frames.txt (the rectangles). Framing follows the original's rules (docs/re/capture-scan.md
-    /// §10); colour follows TLB's colour-negative path with the unit's NegMatrix, then our
-    /// display step (docs/design/session.md §11.8).
+    /// frame_NN.tif (16-bit RGB, full resolution), frame_NN.png (8-bit preview) and
+    /// frames.txt (the rectangles). The resolution and film colour come from the scan's
+    /// scan.txt. Framing follows the original's rules (docs/re/capture-scan.md §10); colour
+    /// negative follows TLB's colour path with the unit's NegMatrix, then our display step
+    /// (docs/design/session.md §11.8); B&W the same, then grey; positive film is linear
+    /// transmission (TLB's positive path is not decoded).
     Frames {
         /// Scan directory with strip.raw (and the scan's dark_/bright_ tables and
         /// negmatrix.txt if it kept them).
@@ -235,9 +249,12 @@ fn main() -> Result<()> {
         Command::LedCal { out, dry_run } => led_cal(out.as_deref(), dry_run),
         Command::Scan {
             out,
+            res,
+            film,
+            ir,
             max_seconds,
             dry_run,
-        } => scan(&out, max_seconds, dry_run),
+        } => scan(&out, &res, &film, ir, max_seconds, dry_run),
         Command::DxDiag {
             set_thresholds,
             dry_run,
@@ -262,7 +279,6 @@ fn main() -> Result<()> {
                 out: out.as_deref(),
                 kodak12,
             },
-            &pakon_fx35::frames::BASE16,
         ),
         Command::Stage1Hex => {
             print!("{}", pakon_fx35::stage1::to_hex());
@@ -873,6 +889,33 @@ fn dx_diag(dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+/// A stop request from Enter on stdin or from Ctrl-C. Both only set the flag; the command's own
+/// loop sees it and takes its clean stop path (LEDs off, motor stop), so Ctrl-C never kills the
+/// process with the LEDs lit or the motor running. EOF on stdin (no console) does not stop.
+fn stop_flag() -> Result<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            if matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) {
+                stop.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+    {
+        let stop = stop.clone();
+        ctrlc::set_handler(move || {
+            if !stop.swap(true, Ordering::Relaxed) {
+                eprintln!("\nCtrl-C: stopping cleanly (LEDs off, motor stop)...");
+            }
+        })
+        .context("installing the Ctrl-C handler")?;
+    }
+    Ok(stop)
+}
+
 fn print_step(s: &session::Step) {
     if s.raw.is_empty() {
         println!("{:<44}    (nothing sent) {}", s.request.name, s.answer);
@@ -956,21 +999,8 @@ fn lamp_test(seconds: u64, dry_run: bool) -> Result<()> {
         return Ok(());
     }
 
-    // Enter on stdin stops the loop cleanly (Ctrl-C would end the process without the lamp off).
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    {
-        let stop = stop.clone();
-        std::thread::spawn(move || {
-            let mut line = String::new();
-            // EOF (no console, e.g. stdin from /dev/null) reads 0 bytes and must not stop the loop.
-            if matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) {
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        });
-    }
-    println!(
-        "lamp test, {seconds} s; press Enter to stop early (do not use Ctrl-C: it would skip the lamp off)"
-    );
+    let stop = stop_flag()?;
+    println!("lamp test, {seconds} s; press Enter or Ctrl-C to stop early (the lamp off still runs)");
     let (device, interface, mut ch) = open_command_channel()?;
     let started = Instant::now();
     let deg = |v: u16| v as f64 / 16.0;
@@ -1014,9 +1044,17 @@ fn lamp_test(seconds: u64, dry_run: bool) -> Result<()> {
         if out.stable_seen { "seen" } else { "not seen" }
     );
     if let Some(why) = out.stopped {
-        bail!("stopped early: {why}");
+        bail!("stopped early: {}", stop_text(&why));
     }
     Ok(())
+}
+
+/// A stop reason with the post-stop lamp status (thermal stops only).
+fn stop_text(why: &str) -> String {
+    match session::lamp::post_stop_note() {
+        Some(n) => format!("{why}; {n}"),
+        None => why.to_string(),
+    }
 }
 
 fn print_tick(t: &session::lamp::Tick) {
@@ -1041,6 +1079,12 @@ fn print_tick(t: &session::lamp::Tick) {
             ))
             .collect::<String>()
     );
+    for c in &t.ungated {
+        println!(
+            "   (outside band while the PIC is settling/regulated, not a TLB condition: {} ({:#x}))",
+            c.what, c.tlb_bit
+        );
+    }
 }
 
 fn dark_read(lines: usize, out: Option<&Path>, dry_run: bool) -> Result<()> {
@@ -1202,7 +1246,7 @@ fn dark_read(lines: usize, out: Option<&Path>, dry_run: bool) -> Result<()> {
         println!("raw stream: {} bytes written", o.raw.len());
     }
     if let Some(why) = o.stopped {
-        bail!("stopped early: {why}");
+        bail!("stopped early: {}", stop_text(&why));
     }
     if o.lines.len() < lines {
         bail!(
@@ -1456,7 +1500,7 @@ fn dark_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         ));
     }
     if let Some(why) = &o.stopped {
-        line(format!("stopped early: {why}"));
+        line(format!("stopped early: {}", stop_text(why)));
     }
     if let Some(f) = files.as_mut() {
         use std::io::Write;
@@ -1477,7 +1521,7 @@ fn dark_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         println!("written: {}", NAMES.join(", "));
     }
     if let Some(why) = o.stopped {
-        bail!("stopped early: {why}");
+        bail!("stopped early: {}", stop_text(&why));
     }
     if !o.search.converged() {
         bail!(
@@ -1693,20 +1737,9 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         }
         None => None,
     };
-    // Enter on stdin stops cleanly (LEDs off). Ctrl-C would end the process with the LEDs lit
-    // until the next command's init (0x87 = 0) or power-off.
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    {
-        let stop = stop.clone();
-        std::thread::spawn(move || {
-            let mut line = String::new();
-            if matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) {
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        });
-    }
+    let stop = stop_flag()?;
     println!(
-        "LED calibration, no motion, nothing in the film path; press Enter to stop early (do not use Ctrl-C: it would skip the LED off)"
+        "LED calibration, no motion, nothing in the film path; press Enter or Ctrl-C to stop early (the LED off still runs)"
     );
     let (device, interface, mut ch) = open_command_channel()?;
     let entry = base8_entry(&interface)?;
@@ -1859,7 +1892,7 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         line(format!("failed: {why}"));
     }
     if let Some(why) = &o.dark.stopped {
-        line(format!("stopped early: {why}"));
+        line(format!("stopped early: {}", stop_text(why)));
     }
     if let Some(f) = files.as_mut() {
         use std::io::Write;
@@ -1891,7 +1924,7 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         println!("written: {}", NAMES.join(", "));
     }
     if let Some(why) = o.dark.stopped {
-        bail!("stopped early: {why}");
+        bail!("stopped early: {}", stop_text(&why));
     }
     if let Some(why) = o.failed {
         bail!("LED calibration failed: {why}");
@@ -1902,8 +1935,19 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
+fn scan(out: &Path, res: &str, film: &str, ir: bool, max_seconds: u64, dry_run: bool) -> Result<()> {
+    use session::mode::{FilmType, Mode, Resolution};
     use session::scan::{self as sc, Planned, Progress};
+    // Unsupported modes are refused before anything else (no file, no USB).
+    if ir {
+        bail!("{}", session::mode::IR_REFUSED);
+    }
+    let mode = Mode {
+        res: Resolution::parse(res).context("--res")?,
+        film: FilmType::parse(film).context("--film")?,
+    };
+    mode.res.supported().map_err(anyhow::Error::msg)?;
+    let positive_note = "positive film: the quick-look picture and `frames` show linear transmission (ours); TLB's own positive colour path (PosMatrix, then Kodak's proprietary ColRev kernel) is not decoded and not reproduced";
     let print_write = |i: &str, r: &session::Request| {
         print_request(i, r);
         if r.packet.addr() != session::FX2 {
@@ -1915,39 +1959,100 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
     };
     let max_seconds = max_seconds.clamp(1, sc::MAX_SECONDS);
     if dry_run {
-        // Example values: this unit's EEPROM backup (Base-16 offset 81, MotorSpeed 5780,
-        // MotorAdjust 1014) and run 5's film duties. At run time both come from the scanner.
+        // Example values: this unit's EEPROM backup (Offsets 41 / 82 / 81, MotorSpeed 25207 /
+        // 11203 / 5780, MotorAdjust 1000 / 1000 / 1014) and open-gate duties reconstructed from
+        // run 5's film on-times (colour negative, Base 16). At run time all come from the
+        // scanner and the corrections.
         let unit = sc::EXAMPLE_UNIT;
-        let entry = unit.entry().map_err(anyhow::Error::msg)?;
-        let p = entry.exact_period(session::Model::Plus);
-        let film = [971.0, 953.0, 859.0].map(|on: f64| (on - 0.5) / p);
+        let entry = unit.entry_at(mode.res).map_err(anyhow::Error::msg)?;
+        let model = session::Model::Plus;
+        let p16 = unit.entry().map_err(anyhow::Error::msg)?.exact_period(model);
+        let neg = FilmType::Negative.density();
+        let open_gate: [f64; 3] =
+            std::array::from_fn(|c| ([971.0, 953.0, 859.0][c] - 0.5) / p16 / 10f64.powf(neg[c]));
+        let film_d = sc::film_duties(open_gate, mode.film);
+        let p = entry.exact_period(model);
         println!(
             "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each; writes as in `init`.",
             session::EP_OUT,
             session::EP_IN,
             session::TIMEOUT.as_millis()
         );
+        let k = mode.res.code();
         println!(
-            "Before the init: the calibration EEPROM is read exactly as `eeprom-backup` does (vendor A4 select + A9 IN, read-only); section A +0x20 Base-16 Offset and MotorSpeed, section B +0x18 MotorAdjust. Example values below: Offset {}, MotorSpeed {}, MotorAdjust {} -> motor speed {} ({:#06x}); film duties R/G/B {:.4?} (colour negative, D = {:?}) -> scan on-times {:?} at period {:.4}.",
-            unit.offset,
-            unit.motor_speed,
-            unit.motor_adjust,
-            unit.speed(),
-            unit.speed(),
-            film,
-            session::ledcal::DENSITY,
-            sc::scan_on_times(session::Model::Plus, &entry, film),
-            p
+            "Mode: {} ({} px per line), film {} ({} light config).",
+            mode.res.name(),
+            entry.p,
+            mode.film.name(),
+            mode.film.light_config()
         );
         println!(
-            "Limits: --max-seconds {max_seconds} (data flow), at most {} lines, no film within {} s -> stop, Enter -> stop; {} EP6 transfers of {:#x} bytes queued during the scan.",
-            sc::MAX_LINES,
-            sc::NO_FILM_SECONDS,
+            "Before the init: the calibration EEPROM is read exactly as `eeprom-backup` does (vendor A4 select + A9 IN, read-only); section A +{:#04x} {} Offset / MotorSpeed, section B +{:#04x} MotorAdjust.",
+            0x14 + 6 * k,
+            mode.res.name(),
+            0x08 + 8 * k
+        );
+        println!("Entry ({}, example unit):", mode.res.name());
+        println!(
+            "  calibration window: reg 6 integration {:#06x}{}, reg 4 = {}, reg 5 = H + O = {} ({:#06x}){}; calibration line {} px ({} before the scan pixels, black pixels {})",
+            entry.integration(model),
+            if entry.integration(model) == session::lamp::INTEGRATION { " (the set-up's, not re-sent)" } else { "" },
+            entry.cal_first(),
+            entry.cal_last_pixel(),
+            entry.cal_last_pixel(),
+            if entry.four_line { ", PicL 0x89 = 1 (four-line mode)" } else { "" },
+            entry.pixels(),
+            entry.image_first(),
+            entry.black_pixels()
+        );
+        println!(
+            "  scan window reg 4 = O = {} ({:#04x}); 0x82 period {} (exact {:.4}); motor speed {} x {} / 1000 = {} ({:#06x}); scan line {} samples; stagger G +{} / B +{}; frame length {} / pitch {} lines; at most {} lines",
+            entry.offset,
+            entry.offset,
+            entry.period(model),
+            p,
+            unit.bases[k][1],
+            unit.adjusts[k],
+            unit.speed_at(mode.res),
+            unit.speed_at(mode.res),
+            entry.p as usize * 3,
+            entry.stagger(),
+            2 * entry.stagger(),
+            mode.res.format().length,
+            mode.res.format().pitch,
+            mode.res.max_lines()
+        );
+        let (white, filmt) = mode.film.thresholds();
+        println!(
+            "Film ({}): D R/G/B {:?}, duty caps {:.4?}; example open-gate duties {:.4?} -> film duties {:.4?} -> scan on-times {:?}{}; DetectWhite_G {white} / DetectFilm_G {filmt}; framing statistic {:?}.",
+            mode.film.arg(),
+            mode.film.density(),
+            session::ledcal::caps_for(mode.film.density()),
+            open_gate,
+            film_d,
+            sc::scan_on_times(model, &entry, film_d),
+            if mode.film.open_gate_at_scan() {
+                format!(
+                    ", then a second 0x82 with the open-gate on-times {:?}",
+                    sc::scan_on_times(model, &entry, open_gate)
+                )
+            } else {
+                String::new()
+            },
+            mode.film.framing()
+        );
+        if mode.film == FilmType::Positive {
+            println!("Note: {positive_note}.");
+        }
+        println!(
+            "Limits: --max-seconds {max_seconds} (data flow, also bounds the wait for film), at most {} lines, Enter or Ctrl-C -> clean stop; {} EP6 transfers of {:#x} bytes queued during the scan.",
+            mode.res.max_lines(),
             sc::QUEUE_DEPTH,
             session::capture::TRANSFER_BYTES
         );
         println!("\nF-135 Plus only (another model: nothing sent after the init):");
-        for (i, p) in sc::plan(&unit, film).iter().enumerate() {
+        let plan = sc::plan(&unit, mode, open_gate).map_err(anyhow::Error::msg)?;
+        for (i, p) in plan.iter().enumerate() {
             match p {
                 Planned::Init(m) => println!(
                     "  {i:2}  the stage-2 init for {m} (see `pakon-fx35 init --dry-run`), including its probe"
@@ -2027,18 +2132,9 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
     let raw_file = create("strip.raw")?;
     let mut meta_file = create("scan.txt")?;
     let png_file = create("strip.png")?;
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    {
-        let stop = stop.clone();
-        std::thread::spawn(move || {
-            let mut line = String::new();
-            if matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) {
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        });
-    }
+    let stop = stop_flag()?;
     println!(
-        "Film scan: the corrections run first and need an open gate (no film in the light path); have the strip at the film entry as for the original's Scan, the motor starts only after the corrections. Press Enter to stop (do not use Ctrl-C: it would skip the LED off and the motor stop)."
+        "Film scan: the corrections run first and need an open gate (no film in the light path); have the strip at the film entry as for the original's Scan, the motor starts only after the corrections and waits for the film (up to --max-seconds). Press Enter or Ctrl-C to stop: the LED off and the motor stop still run."
     );
     let (device, interface, mut ch) = open_command_channel()?;
     let unit = {
@@ -2050,12 +2146,14 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
         })?;
         sc::Unit::from_copies(&copies).map_err(anyhow::Error::msg)?
     };
+    let k = mode.res.code();
     println!(
-        "EEPROM: Base-16 offset {}, MotorSpeed {}, MotorAdjust {} -> motor speed {}",
-        unit.offset,
-        unit.motor_speed,
-        unit.motor_adjust,
-        unit.speed()
+        "EEPROM: {} offset {}, MotorSpeed {}, MotorAdjust {} -> motor speed {}",
+        mode.res.name(),
+        unit.bases[k][0],
+        unit.bases[k][1],
+        unit.adjusts[k],
+        unit.speed_at(mode.res)
     );
     let mut data = NusbData {
         ep: interface
@@ -2065,7 +2163,7 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
     };
     let limits = sc::Limits {
         max_seconds: Duration::from_secs(max_seconds),
-        ..Default::default()
+        ..sc::Limits::for_res(mode.res)
     };
     let mut raw = std::io::BufWriter::with_capacity(1 << 20, raw_file);
     let mut last = Instant::now();
@@ -2088,8 +2186,15 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
             }
         }
         Progress::Cal(_) => {}
-        Progress::Start { on_times, speed } => println!(
-            "corrections done; scan on-times R/G/B {on_times:?}, motor speed {speed}; motor starts"
+        Progress::Start {
+            on_times,
+            open_gate,
+            speed,
+        } => println!(
+            "corrections done; scan on-times R/G/B {on_times:?}{}, motor speed {speed}; motor starts",
+            open_gate
+                .map(|o| format!(", then open-gate on-times {o:?} (positive film)"))
+                .unwrap_or_default()
         ),
         Progress::Scan(s) => {
             if last.elapsed() >= Duration::from_secs(2) {
@@ -2111,6 +2216,7 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
         &mut ch,
         &mut data,
         unit,
+        mode,
         limits,
         |_| {},
         |_| {},
@@ -2140,19 +2246,33 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
         meta.push_str(&t);
         meta.push('\n');
     };
+    let e = o.cal.dark.entry;
+    let k = o.mode.res.code();
     line(format!("model {}", o.model));
+    // The mode lines `frames` reads back (Mode::from_text).
+    for l in o.mode.to_text().lines() {
+        line(l.to_string());
+    }
     line(format!(
-        "EEPROM Base 16: offset {}, MotorSpeed {}, MotorAdjust {}",
-        o.unit.offset, o.unit.motor_speed, o.unit.motor_adjust
+        "EEPROM {}: offset {}, MotorSpeed {}, MotorAdjust {}",
+        o.mode.res.name(),
+        o.unit.bases[k][0],
+        o.unit.bases[k][1],
+        o.unit.adjusts[k]
     ));
     line(format!(
-        "resolution Base 16: window reg4 {} / reg5 {}, {} px, period {} (integration {:#06x}); film colour negative, D {:?}",
-        o.unit.offset,
-        o.cal.dark.entry.cal_last_pixel(),
-        sc::PIXELS,
-        o.cal.dark.entry.period(o.model),
-        o.cal.dark.entry.integration(o.model),
-        session::ledcal::DENSITY
+        "window {}: reg4 {} / reg5 {}{}, {} px, period {} (integration {:#06x}); film {} ({} light config), D {:?}, thresholds DetectWhite_G / DetectFilm_G {:?}",
+        e.name,
+        e.offset,
+        e.cal_last_pixel(),
+        if e.four_line { ", four-line mode" } else { "" },
+        e.p,
+        e.period(o.model),
+        e.integration(o.model),
+        o.mode.film.name(),
+        o.mode.film.light_config(),
+        o.cal.density,
+        o.mode.film.thresholds()
     ));
     line(format!(
         "corrections: offsets R/G/B {:?}, gains {:?}, currents {:?}, open-gate duties {:.5?}, film duties {:?}, converged {}{}",
@@ -2164,20 +2284,25 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
         o.cal.converged,
         o.cal.failed.as_ref().map(|f| format!(", failed: {f}")).unwrap_or_default()
     ));
+    let stagger = e.stagger();
+    let line_bytes = e.p as usize * 6;
     line(format!(
-        "scan on-times R/G/B {:?}, motor speed {} ({:#06x}), stagger G +{} / B +{} lines",
+        "scan on-times R/G/B {:?}{}, motor speed {} ({:#06x}), stagger G +{} / B +{} lines",
         o.on_times,
+        o.open_gate_on_times
+            .map(|g| format!(", then open-gate on-times {g:?} (positive film)"))
+            .unwrap_or_default(),
         o.speed,
         o.speed,
-        sc::STAGGER,
-        2 * sc::STAGGER
+        stagger,
+        2 * stagger
     ));
     line(format!(
         "end: {:?}; lines read {}, stored {} (strip.raw: {} bytes), film {:?}, thresholds white {:.0} / film {:.0}",
         o.end,
         s.lines,
         s.stored,
-        s.stored * sc::LINE_BYTES,
+        s.stored * line_bytes,
         s.film,
         o.thresholds.0,
         o.thresholds.1
@@ -2190,8 +2315,11 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
         if s.markers_ok { "all ok" } else { "LOST" },
         t0.elapsed().as_secs_f64()
     ));
+    if o.mode.film == FilmType::Positive {
+        line(format!("note: {positive_note}"));
+    }
     let lines_stored = s.stored;
-    if lines_stored > 2 * sc::STAGGER && o.tables.usable() {
+    if lines_stored > 2 * stagger && o.tables.usable() {
         let bin = if lines_stored <= 40_000 {
             2
         } else if lines_stored <= 100_000 {
@@ -2199,11 +2327,11 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
         } else {
             8
         };
-        let mut dev = sc::Developer::new(o.tables.clone(), o.unit.neg_matrix, bin);
+        let mut dev = sc::Developer::new(o.tables.clone(), o.unit.neg_matrix, o.mode.film, stagger, bin);
         let mut f = std::io::BufReader::new(
             std::fs::File::open(out.join("strip.raw")).context("reading strip.raw back")?,
         );
-        let mut buf = vec![0u8; sc::LINE_BYTES];
+        let mut buf = vec![0u8; line_bytes];
         for _ in 0..lines_stored {
             use std::io::Read;
             f.read_exact(&mut buf).context("reading strip.raw back")?;
@@ -2216,11 +2344,13 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
         let img = dev.finish();
         write_png(png_file, img.width, img.height, &img.rgb).context("writing strip.png")?;
         line(format!(
-            "strip.png: {} x {} (film travel left to right, 1/{bin} resolution), TLB colour path (14-bit correction, density LUT, NegMatrix, 12 bits), display: film base 12-bit {:?} subtracted, common span {}, gamma 1/{}",
+            "strip.png: {} x {} (film travel left to right, 1/{bin} resolution), {}{}, gamma 1/{}",
             img.width,
             img.height,
-            img.display.base,
-            img.display.span,
+            pakon_fx35::colour::Path::of(o.mode.film).describe(),
+            img.display
+                .map(|d| format!(" (film base 12-bit {:?} subtracted, common span {})", d.base, d.span))
+                .unwrap_or_default(),
             sc::GAMMA
         ));
     } else {
@@ -2235,7 +2365,10 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
             let b: Vec<u8> = o.tables.bright[c].iter().flat_map(|v| v.to_le_bytes()).collect();
             create(&format!("bright_{n}.u32"))?.write_all(&b)?;
         }
-        line("tables: dark_r/g/b.u16 and bright_r/g/b.u32 (the scan's corrections, 2000 px each)".into());
+        line(format!(
+            "tables: dark_r/g/b.u16 and bright_r/g/b.u32 (the scan's corrections, {} px each)",
+            o.tables.pixels()
+        ));
     }
     // The unit's colour-negative matrix, for `frames` on this directory later.
     {
@@ -2249,9 +2382,10 @@ fn scan(out: &Path, max_seconds: u64, dry_run: bool) -> Result<()> {
             .write_all(meta.as_bytes())
             .context("writing scan.txt")?;
     }
-    if lines_stored > 2 * sc::STAGGER + 8 && o.tables.usable() {
-        // Framing is offline work on the files just written; a failure here does not fail the scan.
-        if let Err(e) = frames::frames(out, &frames::Opts::default(), &pakon_fx35::frames::BASE16) {
+    if lines_stored > 2 * stagger + 8 && o.tables.usable() {
+        // Framing is offline work on the files just written (mode from scan.txt); a failure
+        // here does not fail the scan.
+        if let Err(e) = frames::frames(out, &frames::Opts::default()) {
             eprintln!("framing failed: {e:#} (run `pakon-fx35 frames {}` to retry)", out.display());
         }
     }

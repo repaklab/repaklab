@@ -310,9 +310,12 @@ host-stack §3.3 and §4 and were re-checked here:
   and skips samples until it finds one, else raises `EC_DRV_CannotFindStartOfScanLine`
   (`0x3E9`). A line then holds pixel-interleaved R,G,B (and a planar IR block for 4 channels).
 - **IR [C]:** FPGA reg 0 bit `0x100` selects IR mode; LED `0x80` bit1 enables the IR LED;
-  IR LED currents have their own limits (host-stack §3.3). TLB scans a dedicated IR pass with its own
-  `MotorSpeed_Ir`/`MotorAdjust_Ir` and offsets, **[I]** based on those separate settings
-  existing; whether visible and IR lines alternate within one pass is not established.
+  IR LED currents have their own limits (host-stack §3.3). ~~TLB scans a dedicated IR pass with its own
+  `MotorSpeed_Ir`/`MotorAdjust_Ir` and offsets [I]; whether visible and IR lines alternate within one pass is not
+  established.~~ **[Corrected, modes task]** With Scratch Removal the scan is one pass with the film's IR light
+  config (ColNegIr, BnWIr, BnW_C41Ir; IR integrations 0x9C2 / 0x850 / 0x4E2 at Base 16 / 8 / 4) at `Speed_Ir ×
+  Adjust_Ir`; each line holds P × 4 samples (RGB, then a planar IR block) [C, R], and the line period is two IR
+  integrations [I, strong]: docs/re/capture-scan.md §11.3.
 
 ---
 

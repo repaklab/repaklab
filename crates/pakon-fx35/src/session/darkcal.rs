@@ -22,6 +22,7 @@ use super::capture::{
 };
 use super::init::{self, all_safe, safe, write};
 use super::lamp::{Tick, tick};
+use super::mode::Resolution;
 use super::{Channel, Decode, Model, Packet, Request, Step, WRITE, run_with};
 
 /// FPGA reg 4 (first CCD pixel) during the calibration: `bCalibrateLEDs` passes offset 6 to
@@ -99,25 +100,32 @@ const OFFSET_NAMES: [&str; CHANNELS] = [
     "PicM AFE reg 7 (offset B)",
 ];
 
-/// A resolution entry of `CiConfigScan` as the run-time corrections use it: CCD height H,
-/// output pixels P, the unit's CCD start offset O (EEPROM section A), the integration time and
-/// whether the FPGA's four-line mode (PicL 0x89 = 1, 3 of 4 pixels) is on. The calibration
-/// window is FPGA reg 4 = 6, reg 5 = H + O; a calibration line holds `(O − 6) × P / H` pixels
-/// before the P scan pixels.
+/// A resolution entry of `CiConfigScan` (`sub_10011a60`) as the run-time corrections and the
+/// scan use it: CCD height H, output pixels P, the unit's CCD start offset O (EEPROM section
+/// A), the integration time, whether the FPGA's four-line mode (PicL 0x89 = 1, 3 of 4 pixels;
+/// Base 8) or binned mode (FPGA reg 0 value 2; Base 4) is on. The calibration window is FPGA
+/// reg 4 = [`Entry::cal_first`], reg 5 = H + O; a calibration line holds
+/// [`Entry::image_first`] pixels before the P scan pixels. Table: docs/re/capture-scan.md §11.1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry {
     pub name: &'static str,
+    pub res: Resolution,
     pub h: u16,
     pub p: u16,
     pub offset: u16,
     /// Per model index (Plus, F-135).
     pub integration: [u16; 2],
     pub four_line: bool,
+    /// Binned CCD readout (Base 4 only; FPGA reg 0 value 2). Never sent in phase A.
+    pub binned: bool,
 }
 
-/// Smallest and largest CCD start offset accepted for a run-time entry (the window must start
-/// after the 6 black pixels and end at or below 0x848, the bound the Base-8 window respects).
+/// Smallest and largest CCD start offset accepted for a run-time entry that is not binned (the
+/// window must start after the 6 black pixels and end at or below 0x848, the bound the Base-8
+/// window respects). TLB's own clamp is 6..=0x28A (`CiConfigDpi` 10010430).
 pub const OFFSET_RANGE: std::ops::RangeInclusive<u16> = 7..=120;
+/// The binned (Base 4) entry's offset range (TLB's clamp 3..=0x145, H + O ≤ 0x424).
+pub const OFFSET_RANGE_BINNED: std::ops::RangeInclusive<u16> = 4..=0x145;
 
 impl Entry {
     /// `DpiBase8_35` with this unit's Offset 82: the entry of the run-4 capture, the dry runs
@@ -125,11 +133,13 @@ impl Entry {
     /// Offset read from the scanner's EEPROM.
     pub const BASE8: Entry = Entry {
         name: "Base 8",
+        res: Resolution::Base8,
         h: CAL_H,
         p: CAL_P,
         offset: CAL_OFFSET,
         integration: CAL_INTEGRATION,
         four_line: true,
+        binned: false,
     };
 
     /// `DpiBase8_35` with the unit's Base-8 Offset (EEPROM section A +0x1A), as TLB takes it in
@@ -150,21 +160,66 @@ impl Entry {
     pub fn base16(offset: u16) -> Option<Entry> {
         OFFSET_RANGE.contains(&offset).then_some(Entry {
             name: "Base 16",
+            res: Resolution::Base16,
             h: 2000,
             p: 2000,
             offset,
             integration: [super::lamp::INTEGRATION; 2],
             four_line: false,
+            binned: false,
         })
     }
 
-    /// FPGA reg 5 of the calibration window: 6 + (H + O − 6).
+    /// `DpiBase4_35` with the unit's Base-4 Offset (section A +0x14): H = P = 1000 binned,
+    /// integration Plus 0x753 / F-135 0x913. For the values and their documentation only: its
+    /// window is refused ([`Entry::window`] panics) until a capture shows the binned packets
+    /// (`mode::BASE4_REFUSED`). `None` outside [`OFFSET_RANGE_BINNED`] or H + O > 0x424.
+    pub fn base4(offset: u16) -> Option<Entry> {
+        (OFFSET_RANGE_BINNED.contains(&offset) && 1000 + offset <= 0x424).then_some(Entry {
+            name: "Base 4",
+            res: Resolution::Base4,
+            h: 1000,
+            p: 1000,
+            offset,
+            integration: [0x0753, 0x0913],
+            four_line: false,
+            binned: true,
+        })
+    }
+
+    /// The entry of resolution `res` with the unit's Offset for it.
+    pub fn for_res(res: Resolution, offset: u16) -> Option<Entry> {
+        match res {
+            Resolution::Base4 => Entry::base4(offset),
+            Resolution::Base8 => Entry::base8(offset),
+            Resolution::Base16 => Entry::base16(offset),
+        }
+    }
+
+    /// FPGA reg 4 of the calibration window and the first CCD pixel of a calibration line: 3
+    /// when binned, else 6 (`bCalibrateLEDs` 10020dc0; `bDrvPutCcdFpgaSettings`' minimum).
+    pub fn cal_first(&self) -> u16 {
+        if self.binned { 3 } else { CAL_FIRST_PIXEL }
+    }
+    /// Pixels whose mean the dark-offset search and the fixed-pattern black level use: the first
+    /// 3 (binned) or 6 of the calibration line (`bCalibrateLEDs` local_54).
+    pub fn black_pixels(&self) -> usize {
+        self.cal_first() as usize
+    }
+    /// Channel stagger of the scan lines: 4 / 6 / 8.
+    pub fn stagger(&self) -> usize {
+        self.res.stagger()
+    }
+    /// FPGA reg 5 of the calibration window: first + (H + O − first) = H + O.
     pub fn cal_last_pixel(&self) -> u16 {
         self.h + self.offset
     }
-    /// Pixels before the scan pixels in a calibration line: (O − 6) × P / H.
+    /// Pixels before the scan pixels in a calibration line (`bCalibrateLEDs` local_6c):
+    /// (O − first) × 1500 / 2000 in four-line mode (the factor is hard-coded), else O − first.
+    /// Base 8 (O 82): 57; Base 16 (O 81): 75; Base 4 (O 41): 38.
     pub fn image_first(&self) -> usize {
-        (self.offset - CAL_FIRST_PIXEL) as usize * self.p as usize / self.h as usize
+        let n = (self.offset - self.cal_first()) as usize;
+        if self.four_line { n * 1500 / 2000 } else { n }
     }
     /// Pixels per calibration line.
     pub fn pixels(&self) -> usize {
@@ -189,6 +244,8 @@ impl Entry {
     /// (run 4): reg 6, reg 4 = 6, reg 5, PicL 0x89 = 1 ([`WINDOW`]). Base 16 (run 5, 313.92 s):
     /// reg 4 = 6 and reg 5 = H + O only.
     pub fn window(&self, model: Model) -> Vec<Request> {
+        // Phase A: the binned bit (FPGA reg 0 value 2) was never captured; nothing builds it.
+        assert!(!self.binned, "{}", super::mode::BASE4_REFUSED);
         if *self == Entry::BASE8 {
             return WINDOW[idx(model)].to_vec();
         }
@@ -573,7 +630,7 @@ pub(super) fn body<C: Channel, D: DataChannel>(
                 out.written[c] = v;
             }
         }
-        let n = out.entry.pixels();
+        let (n, black) = (out.entry.pixels(), out.entry.black_pixels());
         let Some(sums) = sum_lines(
             ch,
             data,
@@ -591,7 +648,7 @@ pub(super) fn body<C: Channel, D: DataChannel>(
             mean(
                 &sums[c * n..(c + 1) * n],
                 0,
-                BLACK_PIXELS,
+                black,
                 OFFSET_LINES as u64,
             )
         });
@@ -623,7 +680,7 @@ pub(super) fn body<C: Channel, D: DataChannel>(
     };
     let ch_sums = |c: usize| &sums[c * np..(c + 1) * np];
     out.black_sum_mean = Some(std::array::from_fn(|c| {
-        mean(ch_sums(c), 0, BLACK_PIXELS, 1)
+        mean(ch_sums(c), 0, out.entry.black_pixels(), 1)
     }));
     out.image_sum_mean = Some(std::array::from_fn(|c| {
         mean(ch_sums(c), first, np, 1)
@@ -1035,5 +1092,32 @@ mod tests {
             (CAL_LINE_BYTES, IMAGE_FIRST, IMAGE_PIXELS),
             (1557 * 6, 57, 1500)
         );
+    }
+
+    /// The three resolution entries of this unit (EEPROM Offsets 41 / 82 / 81) against TLB's
+    /// rules (capture-scan.md §11.1): calibration window (first pixel, H + O), calibration line
+    /// pixels (run 4: 1557, run 5: 2075; Base 4 1038 with the binned first pixel 3 and no 3/4
+    /// scaling), black pixels, stagger. Base 4's window is refused.
+    #[test]
+    fn resolution_entries() {
+        let e = |r, o| Entry::for_res(r, o).unwrap();
+        let (b4, b8, b16) = (
+            e(Resolution::Base4, 41),
+            e(Resolution::Base8, 82),
+            e(Resolution::Base16, 81),
+        );
+        let geo = |x: &Entry| {
+            (x.cal_first(), x.cal_last_pixel(), x.image_first(), x.pixels(), x.black_pixels(), x.stagger())
+        };
+        assert_eq!(geo(&b4), (3, 0x411, 38, 1038, 3, 4));
+        assert_eq!(geo(&b8), (6, 0x822, 57, 1557, 6, 6));
+        assert_eq!(geo(&b16), (6, 0x821, 75, 2075, 6, 8));
+        assert_eq!(b8, Entry::BASE8);
+        assert_eq!(b4.integration(Model::Plus), 0x753);
+        assert_eq!((b4.period(Model::Plus), b8.period(Model::Plus), b16.period(Model::Plus)), (450, 675, 982));
+        assert!(std::panic::catch_unwind(|| b4.window(Model::Plus)).is_err());
+        // Base 16's window is reg 4 and reg 5 only (run 5).
+        let w: Vec<String> = b16.window(Model::Plus).iter().map(|r| hex(r.packet.bytes())).collect();
+        assert_eq!(w, ["02 06 44 03 82 04 06 00", "02 06 44 03 82 05 21 08"]);
     }
 }

@@ -311,7 +311,7 @@ interleave. Forced pass at 1.04 s, LED reg 9 = 0x1C / 0x14.
 | t (s) | Packets | TLB |
 |---|---|---|
 | 3.597 | forced pass (reg 2, `90`, `83`, `84`, `88`, PicM reg 2) | `ForceCorrections` → `bResetAllPicErrors` |
-| 3.672 | PicL `02 06 40 03 91 07 01 01` | DX start (timing 0x0107, mode 1) |
+| 3.672 | PicL `02 06 40 03 91 07 01 01` | DX start (timing 0x0107, mode 1). **[Added, modes task]** 0x107 is the Base-4 visible word: `bCalibrateBefore` takes the word from the scanner's current entry (Base 4 after `bInit3`), not from the Base-8 entry being calibrated [C]; capture-scan.md §11 |
 | 3.849 | FPGA reg 9 = 0x0310 | front-panel LED |
 | 4.06-8.30 | idle ticks ×21, then PicL flag `0x02` (reg 2 = `88 02`), ack `06 00 02`, `90`, `84`, `88` | `bLampTemperatureStable` |
 | 8.377-8.420 | FPGA reg 6 = **0x0AFD**, reg 4 = **6**, reg 5 = **0x0822**, PicL **`89 01`** | `bCalibrateLEDs` → `bDrvPutCcdFpgaSettings` |

@@ -335,3 +335,38 @@ only on a line-sync edge from the CCD board, or the LED drive bypasses it when i
 **Switch the LEDs off with `0x81 {0, 0, 0, 0, 0}`** (path A, as the PIC's own fault and timeout paths do), then clear the
 enables with `0x80 = 0`, and confirm with READ `0x83`: byte 0 bit 4 set means `function_014` has latched all-zero
 currents. `0x80`/`0x87`/`0x82` alone are not a lamp-off. Packets and the hardware check: session.md §7.9.
+
+## 9. Temperature regulation, PicL NL050A (added 2026-12-06; from the lamp-thermal analysis) [C unless tagged]
+
+Temperatures are in 1/16 degC.
+
+- **Measurement.** The sensor is read bit-banged at 0x1A9E. A range check at 0x1ACE-0x1AF6 drops implausible samples and
+  sets an error flag; there is no smoothing. RAM 0x90/0x91 holds the light-board temperature (the word that READ 0x88
+  returns, handler 0x3FE4). 0x98/0x99 = temperature minus setpoint (0x94) (0x1B02-0x1B0E); 0x9C/0x9D = change since the
+  last tick.
+- **Mode flags (RAM 0xB3).** Power-up (init 0x2880-0x28A8): bit0 = 0, bit1 = 1 (the PIC switches the lamp off itself on a
+  fault), bit5 = 1 (regulation of the cooling element on), bits 3 and 4 = 1 (settling, first warm-up). Host 0xD0 sets or
+  clears bit0 (handler 0x4262: if set, flag 0x40 on every tick, 0x67C4); 0xD1 sets or clears bit1 (0x426E). Both are RAM
+  only. TLB writes D0 = 0, D1 = 1, equal to the defaults.
+- **Settling is re-armed by every lamp write.** Each 0x82 / 0x8A (main loop 0x6720-0x6738), each control-word write
+  0x80 / 0x87 / 0x89 (0x673A-0x6788) and each current write 0x81 (function_014 tail 0x100C-0x101A) sets bit3 of 0xB3,
+  clears status bits 1-3 (0x106) and zeroes the settle counter 0x8E/0x8F. [V] 0x83 reads in the run-5 capture: status
+  0x12 (ready) before the corrections, 0x00 12.5 s after the last 0x82, ready flag 0x02 17.6 s after the next one.
+- **While settling.** The band checks at 0x61A8 are skipped. The regulation path (0x5C98, with bit5) counts ticks: 0x22D
+  counts ticks with temperature minus target in -5..+4 (1/16 degC), 0x22E ticks with a small rate. Ready when
+  (0x22D > 10 and 0x22E > 15) or (0x22D > 20 and 0x22E > 5) (0x5EAC-0x5EC2): status bit1 set, flag 0x02, settling cleared
+  (0x5EC4-0x5F30). Otherwise 0x8E/0x8F counts up; past 0x13C (316) ticks a fault follows (function_026: currents zero,
+  lamp and cooling element off, status bit6, flag 0x01) if still in first warm-up (bit4) or the deviation is outside the
+  warning band (0x5F40-0x5FB8). The tick is every 8 Timer3 overflows; ready came 9.6 s after init with at least 16 ticks,
+  so a tick is at most about 0.6 s and the settle timeout at most about 190 s [I].
+- **Regulated (bit3 clear), every tick.** Deviation outside the fault band (0xAB..0xAE, written by host 0x8C): if bit1
+  of 0xB3, function_026, status bit3 set and bit1 clear, flag 0x10 (0x61BA-0x61FE). Otherwise outside the warning band
+  (0xA3..0xA6, host 0x8F) with enables on and a non-zero current: flag 0x08 (0x6200-0x6254). The mainboard fault (0x8D) /
+  warning (0x8B) checks (0x62AE-0x6346) run in both modes: flag 0x10 + status bit7 (+ lamp off), or flag 0x08 + bit7. So
+  once ready, the PIC itself switches the LEDs off on the same band, from the same reading; the host only learns of it
+  through the flags.
+- **function_026 is latched.** It zeroes the current RAM 0x68-0x6B (held until the host writes 0x81 again), clears bit5 of
+  0xB3 and CCPR1L, so the cooling element stays off until host 0xD2 is non-zero (0x41BA) or 0x8E is written (0x4018), and
+  sets status bit5 (0x106.5). Nothing clears it by itself. TLB sends D2 01 only after the film-track test.
+- Packets TLB sends at scan time (forced pass, ResetFifos, 0x82, motor set-up, 0x91 DX writes) change nothing thermal;
+  0x91 writes only DX RAM (handler 0x3B5A). PIC commands reload the inactivity counter, so our per-tick reads do too.

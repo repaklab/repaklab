@@ -26,8 +26,9 @@ use super::capture::{
     ACQUIRE_OFF, BodyError, CAPTURE, CHANNELS, DataChannel, fault, idx, reset_fifos, word,
 };
 use super::darkcal::{
-    self, BLACK_PIXELS, BodyErr, CAL_INTEGRATION, FP_LINES, OFFSET_LINES, mean, sum_lines,
+    self, BodyErr, CAL_INTEGRATION, FP_LINES, OFFSET_LINES, mean, sum_lines,
 };
+use super::mode::FilmType;
 use super::dxdiag;
 use super::init::{self, safe, write};
 use super::lamp::{self, LAMP_OFF, LAMP_ON, LAMP_STATUS_STABLE, SETUP, Tick, switch_off, tick};
@@ -127,9 +128,20 @@ pub fn max_currents(model: Model) -> [u32; CHANNELS] {
     }
 }
 
-/// Open-gate duty caps 10^−D (`sub_10020230(.., 1, ..)`: pow(10, D), then the reciprocal).
+/// Open-gate duty caps 10^−D (`sub_10020230(.., 1, ..)`: pow(10, D), then the reciprocal),
+/// colour negative.
 pub fn caps() -> [f64; CHANNELS] {
-    DENSITY.map(|d| 1.0 / 10f64.powf(d))
+    caps_for(DENSITY)
+}
+
+/// Open-gate duty caps 10^−D for the film densities `d` ([`FilmType::density`]).
+pub fn caps_for(d: [f64; CHANNELS]) -> [f64; CHANNELS] {
+    d.map(|d| 1.0 / 10f64.powf(d))
+}
+
+/// Film duties `DutyCycle_R/G/B` = min(1, open-gate × 10^D) (`bCalibrateFindLedDutyCycle`).
+pub fn film_duties(open_gate: [f64; CHANNELS], d: [f64; CHANNELS]) -> [f64; CHANNELS] {
+    std::array::from_fn(|c| (open_gate[c] * 10f64.powf(d[c])).min(1.0))
 }
 
 /// On-time for a duty at the Base-8 calibration period: `min(ceil(period × duty), period − 2)`,
@@ -435,11 +447,25 @@ pub struct Outcome {
     pub leak: [u32; CHANNELS],
     /// Lamp state at the end (before the LED-off packet).
     pub lamp: Lamp,
+    /// The film colour whose light config the corrections use (positive: colour negative's).
+    pub film_type: FilmType,
+    /// Its densities R, G, B ([`FilmType::density`]): the duty caps and the film duties.
+    pub density: [f64; CHANNELS],
 }
 
 impl Outcome {
+    /// Corrections for `film`'s light config: its densities and duty caps.
+    pub fn with_film(mut self, film: FilmType) -> Outcome {
+        self.film_type = film;
+        self.density = film.density();
+        self.open_gate = caps_for(self.density);
+        self
+    }
+
     pub(super) fn new(model: Model, entry: darkcal::Entry) -> Outcome {
         Outcome {
+            film_type: FilmType::Negative,
+            density: DENSITY,
             guide: None,
             dark: darkcal::Outcome::new(model, entry),
             ready_ticks: 0,
@@ -598,7 +624,7 @@ where
         out: &mut Outcome,
     ) -> Result<bool, BodyErr<C, D>> {
         let max = max_currents(self.model);
-        let caps = caps();
+        let caps = caps_for(out.density);
         self.lamp_on(ch, out, out.open_gate)
             .map_err(BodyError::Cmd)?;
         let mut state = [0u8; CHANNELS];
@@ -657,7 +683,7 @@ where
         out: &mut Outcome,
         round: usize,
     ) -> Result<Option<u8>, BodyErr<C, D>> {
-        let caps = caps();
+        let caps = caps_for(out.density);
         let mut duty = out.open_gate;
         let mut done = [false; CHANNELS];
         // On-times of the last two not-yet-done passes: a repeat ends the channel.
@@ -742,9 +768,7 @@ where
         }
         out.open_gate = duty;
         if flags == 0 {
-            out.film = Some(std::array::from_fn(|c| {
-                (duty[c] * 10f64.powf(DENSITY[c])).min(1.0)
-            }));
+            out.film = Some(film_duties(duty, out.density));
         }
         Ok(Some(flags))
     }
@@ -781,7 +805,7 @@ where
         for c in 0..CHANNELS {
             let b = &sums[c * np..(c + 1) * np];
             let d = &out.dark.dark_sums[c * np..(c + 1) * np];
-            let bb = mean(b, 0, BLACK_PIXELS, 1);
+            let bb = mean(b, 0, out.dark.entry.black_pixels(), 1);
             let bs = mean(b, first, np, 1);
             out.leak[c] = if ds[c] < bs {
                 let r = (bb as i64 - db[c] as i64) * 0x10000 / (bs - ds[c]) as i64;
@@ -861,7 +885,7 @@ where
         }
         // Light config gains = 13 (the AFE already has 13 from the dark search; no packet).
         let max = max_currents(self.model);
-        let caps = caps();
+        let caps = caps_for(out.density);
         let mut afe = [GAIN_START; CHANNELS];
         for round in 1..=MAX_ROUNDS {
             let Some(flags) = self.find_duty(ch, data, out, round)? else {
@@ -1491,5 +1515,27 @@ mod tests {
             (1.0 / 4.0 * 5000.0 * c[0]) as u64
         );
         assert_eq!(settle_ms(&off, false, [0; 3], [0.0; 3], [4, 20, 20]), 0);
+    }
+
+    /// Per-film light configs: duty caps and film duties (`sub_10020230` rule) for B&W and B&W
+    /// C41 from a fixed open-gate set, at the Base-8 calibration period; positive uses colour
+    /// negative's.
+    #[test]
+    fn film_caps_and_duties() {
+        let p = Model::Plus;
+        let og = [0.5, 0.3, 0.15];
+        let out = |f| Outcome::new(p, darkcal::Entry::BASE8).with_film(f);
+        // B&W: D 0 / .03 / 0: caps 1 / 0.933 / 1, film duties = open gate except G × 1.072.
+        let bw = out(FilmType::Bw);
+        assert_eq!(bw.open_gate.map(|d| on_time(p, d)), [673, 631, 673]);
+        let f = film_duties(og, bw.density);
+        assert_eq!(f.map(|d| on_time(p, d)), [338, 218, 102]);
+        // B&W C41: D .1 / .25 / .25: caps .794 / .562 / .562.
+        let c41 = out(FilmType::BwC41);
+        assert_eq!(c41.open_gate.map(|d| on_time(p, d)), [537, 380, 380]);
+        let f = film_duties(og, c41.density);
+        assert_eq!(f.map(|d| on_time(p, d)), [425, 361, 181]);
+        let pos = out(FilmType::Positive);
+        assert_eq!((pos.density, pos.open_gate), (DENSITY, caps()));
     }
 }

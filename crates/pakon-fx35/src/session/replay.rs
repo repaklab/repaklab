@@ -389,6 +389,86 @@ fn scan_fake_device_film_and_marker_loss() {
     }
 }
 
+/// Phase-A modes on the fake device: (a) Base 8 colour negative: scan window reg 4 = 0x52,
+/// motor `A5 C3 2B`, 4500-sample lines read and handed on, film found; (b) Base 16 positive:
+/// after the film on-times one more 0x82 with the open-gate on-times (TLB 1002e40a), at the
+/// end of the corrections and before the motor, and a quick-look picture without inversion.
+#[test]
+fn scan_fake_device_modes() {
+    let unit = scan::EXAMPLE_UNIT;
+    let film = [0.98, 0.96, 0.87];
+    // `px` pixels per line, lines 20-119 film (G 25000), else open gate (G 65000).
+    let stream = |px: usize| -> Vec<u8> {
+        let mut v = vec![0u8, 0];
+        for j in 0..200 {
+            let g: u16 = if (20..120).contains(&j) { 25000 } else { 65000 };
+            for p in 0..px {
+                for (c, x) in [30000u16, g, 30000].into_iter().enumerate() {
+                    let x = if p == 0 && c == 0 { x | 1 } else { x & !1 };
+                    v.extend(x.to_le_bytes());
+                }
+            }
+        }
+        v
+    };
+    let run = |cal: ledcal::Outcome, px: usize, dev: &mut scan::Developer| {
+        let mut s = scanner();
+        let mut d = Stream {
+            bytes: stream(px),
+            pos: 0,
+        };
+        let out = scan::scan_with(&mut s, &mut d, unit, scan::Limits::default(), cal, |_| {}, |_| {}, |_| {}, || false, |l: &[u16]| {
+            assert_eq!(l.len(), px * CHANNELS);
+            dev.push(l);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out.end, scan::End::FilmEnd);
+        assert_eq!(out.status.film, scan::Film::Ended { start: 20, end: 120 });
+        (out, writes(&s))
+    };
+
+    // (a) Base 8.
+    let mut cal = calibrated(film);
+    cal.dark.entry = super::darkcal::Entry::BASE8;
+    cal.dark.dark = std::array::from_fn(|_| vec![300; 1500]);
+    cal.bright = std::array::from_fn(|_| vec![0x10000; 1500]);
+    let tables = scan::tables_of(&cal).unwrap().0;
+    let mut dev = scan::Developer::new(tables, unit.neg_matrix, scan::FilmType::Negative, 6, 2);
+    let (out, w) = run(cal, 1500, &mut dev);
+    assert_eq!((out.mode.res, out.speed, out.open_gate_on_times), (scan::Resolution::Base8, 0x2BC3, None));
+    let pos = |w: &[String], h: &str| w.iter().position(|x| x == h).unwrap_or_else(|| panic!("{h} not sent"));
+    assert!(pos(&w, "02 06 44 03 82 04 52 00") < pos(&w, "02 05 44 02 A5 C3 2B"));
+    assert_eq!(dev.finish().height, 750);
+
+    // (b) Base 16 positive (colour negative's light config, so the same densities).
+    let mut cal = calibrated(film);
+    cal.film_type = scan::FilmType::Positive;
+    let og_on = cal.lamp.on_times;
+    let tables = scan::tables_of(&cal).unwrap().0;
+    let mut dev = scan::Developer::new(tables, unit.neg_matrix, scan::FilmType::Positive, 8, 2);
+    let (out, w) = run(cal, 2000, &mut dev);
+    assert_eq!(out.open_gate_on_times, Some(og_on));
+    let on = out.on_times.unwrap();
+    let t82 = |o: [u16; 3]| {
+        let b = [o[2], 0, o[0], 0, o[1], 982].map(|x| format!("{:02X} {:02X}", x & 0xFF, x >> 8));
+        format!("02 0F 40 0C 82 {}", b.join(" "))
+    };
+    let (f, g) = (t82(on), t82(og_on));
+    // End of the corrections: window, film 0x82, open-gate 0x82, LED ready.
+    let win = pos(&w, "02 06 44 03 82 04 51 00");
+    assert_eq!(&w[win + 1..win + 4], [f.clone(), g.clone(), "02 06 44 03 82 09 14 00".to_string()]);
+    // The scan proper: film 0x82 then open-gate 0x82, then the motor speed.
+    let a5 = pos(&w, "02 05 44 02 A5 E4 16");
+    assert_eq!(&w[a5 - 2..a5], [f, g]);
+    let img = dev.finish();
+    assert!(img.display.is_none());
+    // Linear transmission, no inversion: G raw 25000 − dark 300 at gain 1.0 is 6175 in 14 bits,
+    // 6175 / 16000 of the open gate, then the display gamma.
+    let want = ((6175.0f64 / 16000.0).powf(1.0 / scan::GAMMA) * 255.0).round() as u8;
+    assert_eq!(img.rgb[(500 * img.width + 10) * 3 + 1], want);
+}
+
 /// Our scan's writes against the original's scan 1 (run 5, capture-scan.md §3): from the end
 /// of the corrections (335.36 s) to the end of the stop sequence (409.27 s). Inputs: this
 /// unit's EEPROM backup (offset 81, speed 5780, adjust 1014 → window 0x51, `A5 E4 16`), the
@@ -452,7 +532,13 @@ fn scan_replays_run5_scan1() {
     };
     let mut kept = 0;
     let cal = calibrated(film);
-    let mut dev = scan::Developer::new(scan::tables_of(&cal).unwrap().0, unit.neg_matrix, 2);
+    let mut dev = scan::Developer::new(
+        scan::tables_of(&cal).unwrap().0,
+        unit.neg_matrix,
+        scan::FilmType::Negative,
+        scan::STAGGER,
+        2,
+    );
     let out = scan::scan_with(&mut s, &mut d, unit, limits, cal, |_| {}, |_| {}, |_| {}, || false, |l: &[u16]| {
         kept += 1;
         dev.push(l);

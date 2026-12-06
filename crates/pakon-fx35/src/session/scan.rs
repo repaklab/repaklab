@@ -1,8 +1,15 @@
-//! Stage 7 of the command session: a film scan (v1: colour negative, Base 16, one strip, F-135
-//! Plus only). The run-time corrections at the scan's resolution (stages 5 and 6 at the Base-16
-//! entry), then the scan exactly in the order the original software sent it in the run-5
-//! capture (docs/re/capture-scan.md §3), with the values derived by TLB's rules (§9). The
-//! design, the packets and their sources are docs/design/session.md §11.
+//! Stage 7 of the command session: a film scan of one strip, F-135 Plus only, at Base 16 or
+//! Base 8 and for colour negative, positive, B&W or B&W C41 film ([`Mode`]; Base 4 and the IR
+//! lane are refused until a capture shows their packets). The run-time corrections at the
+//! scan's resolution entry and with the film's light config (stages 5 and 6), then the scan
+//! exactly in the order the original software sent it in the run-5 capture
+//! (docs/re/capture-scan.md §3), with the values derived by TLB's rules (§9, §11). The design,
+//! the packets and their sources are docs/design/session.md §11.
+//!
+//! Per mode (capture-scan.md §11): the entry (window, integration, period, four-line mode,
+//! line length, stagger), the motor speed `Speed × Adjust / 1000` of that resolution, the
+//! film densities (duty caps, film duties), the film-detect thresholds, and for positive film
+//! one more 0x82 with the open-gate duties after the one with the film duties (TLB 1002e40a).
 //!
 //! Safety: only packets seen in the original's scans or already sent by the earlier stages. The
 //! motor speed (PicM 0xA5), run (0xA0), front-panel LED (FPGA reg 9), scan window (FPGA reg 4)
@@ -23,24 +30,27 @@ use super::capture::{
 use super::darkcal::{BodyErr, Entry, OFFSET_RANGE};
 use super::init::{self, safe, write};
 use super::lamp::{DX_READ, Tick, switch_off, tick};
-use super::ledcal::{self, DENSITY, on_time_at};
+use super::ledcal::{self, on_time_at};
+pub use super::mode::{FilmType, Mode, Resolution};
 use super::{
     Channel, FX2_STATUS, Model, PIC_READS, Packet, ProbeError, Reply, Request, Step, run_with,
     step,
 };
-use crate::colour::{Display, Kodak, NegMatrix, correct14};
+use crate::colour::{self, Display, NegMatrix, correct14};
 use crate::eeprom::{self, CopyResult};
 
-/// Scan pixels per line at Base 16 (FPGA reg 5 − reg 4 = H).
+/// Scan pixels per line at Base 16 (FPGA reg 5 − reg 4 = H). Other resolutions: the entry's P
+/// ([`Entry::p`], Base 8 1500).
 pub const PIXELS: usize = 2000;
-/// Samples per scan line (R, G, B per pixel).
+/// Samples per scan line at Base 16 (R, G, B per pixel).
 pub const LINE_SAMPLES: usize = PIXELS * CHANNELS;
-/// Bytes per scan line.
+/// Bytes per scan line at Base 16.
 pub const LINE_BYTES: usize = LINE_SAMPLES * 2;
 /// Channel stagger at Base 16 (DPI entry +0x88, `CiBufferStrip::bInit`): output line j takes R
-/// from strip line j, G from j + 8, B from j + 16.
+/// from strip line j, G from j + 8, B from j + 16. Base 8: 6 ([`Entry::stagger`]).
 pub const STAGGER: usize = 8;
-/// Colour-negative light config `DetectWhite_G` / `DetectFilm_G` defaults (`CiConfigDpi` ctor).
+/// Colour-negative light config `DetectWhite_G` / `DetectFilm_G` defaults (`CiConfigDpi` ctor);
+/// per film: [`FilmType::thresholds`].
 pub const DETECT_WHITE: f64 = 61000.0;
 pub const DETECT_FILM: f64 = 54000.0;
 /// Margin below the mean of the first three lines when the thresholds are re-based.
@@ -51,12 +61,10 @@ pub const QUEUE_DEPTH: usize = 16;
 /// A poll tick (FX2 status, interrupts, lamp reads, fault check) every this many transfers
 /// (≈ 0.24 s at 270 transfers/s).
 pub const POLL_EVERY: usize = 64;
-/// Strip capacity in lines (TLB's value, the strip buffer's line count, is not decoded): 150 000
-/// lines ≈ 1.76 m of film at ≈ 85 lines/mm, longer than a 36-exposure roll (≈ 1.6 m).
+/// Strip capacity in lines at Base 16 (TLB's value, the strip buffer's line count, is not
+/// decoded): 150 000 lines ≈ 1.76 m of film at ≈ 85 lines/mm, longer than a 36-exposure roll
+/// (≈ 1.6 m). Other resolutions: the same length ([`Resolution::max_lines`], Base 8 112 523).
 pub const MAX_LINES: usize = 150_000;
-/// `NoFilmTimeOut` (TLB's registry default not found): 10 s from acquire on; the run-5 scan saw
-/// film after ≈ 100 lines (0.2 s).
-pub const NO_FILM_SECONDS: u64 = 10;
 /// Default and upper bound of the scan's wall-clock limit (data flow only).
 pub const DEFAULT_SECONDS: u64 = 360;
 pub const MAX_SECONDS: u64 = 900;
@@ -87,15 +95,21 @@ const _: () = assert!(
 
 /// The per-unit values the driver takes from the calibration EEPROM (scanner-control.md §9.2):
 /// section A +0x20 Base-16 `{Offset, MotorSpeed}`, section B +0x18 Base-16 `MotorAdjust`, the
-/// three per-resolution triples (section A +0x14) and the colour-negative matrix (+0x26).
+/// three per-resolution triples (section A +0x14), the per-resolution `MotorAdjust` (section B
+/// +0x08 / +0x10 / +0x18) and the colour-negative matrix (+0x26).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Unit {
+    /// Base 16 (= `bases[2][0]`).
     pub offset: u16,
+    /// Base 16 (= `bases[2][1]`).
     pub motor_speed: u16,
-    /// As stored (before TLB's 900..=1100 clamp).
+    /// Base 16, as stored (before TLB's 900..=1100 clamp; = `adjusts[2]`).
     pub motor_adjust: u16,
     /// Section A +0x14: Base 4, Base 8, Base 16, each `{Offset, Speed, Speed_Ir}`.
     pub bases: [[u16; 3]; 3],
+    /// Section B +0x08 / +0x10 / +0x18: `MotorAdjust` of Base 4, Base 8, Base 16, as stored
+    /// (the first word of each resolution's four; the IR and drag words are not used).
+    pub adjusts: [u16; 3],
     /// Section A +0x26 (`NegMatrix`), for the colour-negative positive.
     pub neg_matrix: NegMatrix,
 }
@@ -107,6 +121,7 @@ pub const EXAMPLE_UNIT: Unit = Unit {
     motor_speed: 5780,
     motor_adjust: 1014,
     bases: [[41, 25207, 19225], [82, 11203, 7405], [81, 5780, 4739]],
+    adjusts: [1000, 1000, 1014],
     neg_matrix: NegMatrix::ZERO,
 };
 
@@ -145,6 +160,7 @@ impl Unit {
             motor_speed: w(&a.raw, 0x22)?,
             motor_adjust: w(&b.raw, 0x18)?,
             bases,
+            adjusts: [w(&b.raw, 0x08)?, w(&b.raw, 0x10)?, w(&b.raw, 0x18)?],
             neg_matrix: NegMatrix::from_section_a(&a.raw)
                 .ok_or("EEPROM section A too short for the NegMatrix")?,
         };
@@ -169,14 +185,30 @@ impl Unit {
         ))
     }
 
-    /// `bBeforeScan`: trunc(MotorSpeed × MotorAdjust / 1000), adjust clamped to 900..=1100,
-    /// then `bDriveMotorAdvanceFilm`'s clamp to 1000..=32766. This unit: 5780 × 1014 → 5860.
-    pub fn speed(&self) -> u16 {
-        let adj = self
-            .motor_adjust
-            .clamp(*ADJUST_RANGE.start(), *ADJUST_RANGE.end());
-        let s = self.motor_speed as u32 * adj as u32 / 1000;
+    /// The entry of resolution `res` with this unit's Offset for it; Base 4 is refused
+    /// ([`Resolution::supported`]).
+    pub fn entry_at(&self, res: Resolution) -> Result<Entry, String> {
+        res.supported()?;
+        match res {
+            Resolution::Base8 => self.base8_entry(),
+            _ => self.entry(),
+        }
+    }
+
+    /// `bBeforeScan` 1002e655: trunc(MotorSpeed × MotorAdjust / 1000) of the scan's
+    /// resolution, adjust clamped to 900..=1100, then `bDriveMotorAdvanceFilm`'s clamp to
+    /// 1000..=32766. This unit: Base 16 5780 × 1014 → 5860 (captured), Base 8 11203 × 1000 →
+    /// 11203 = 0x2BC3 (not captured).
+    pub fn speed_at(&self, res: Resolution) -> u16 {
+        let k = res.code();
+        let adj = self.adjusts[k].clamp(*ADJUST_RANGE.start(), *ADJUST_RANGE.end());
+        let s = self.bases[k][1] as u32 * adj as u32 / 1000;
         s.clamp(*SPEED_RANGE.start(), *SPEED_RANGE.end()) as u16
+    }
+
+    /// The Base-16 motor speed ([`Unit::speed_at`]).
+    pub fn speed(&self) -> u16 {
+        self.speed_at(Resolution::Base16)
     }
 }
 
@@ -187,9 +219,9 @@ pub fn scan_on_times(model: Model, entry: &Entry, film: [f64; CHANNELS]) -> [u16
     film.map(|d| on_time_at(p, d))
 }
 
-/// Film duties from open-gate duties, colour negative: min(1, open × 10^D).
-pub fn film_duties(open_gate: [f64; CHANNELS]) -> [f64; CHANNELS] {
-    std::array::from_fn(|c| (open_gate[c] * 10f64.powf(DENSITY[c])).min(1.0))
+/// Film duties from open-gate duties for `film`'s light config: min(1, open × 10^D).
+pub fn film_duties(open_gate: [f64; CHANNELS], film: FilmType) -> [f64; CHANNELS] {
+    ledcal::film_duties(open_gate, film.density())
 }
 
 fn checked(name: &'static str, packet: Packet, source: &'static str) -> Request {
@@ -241,7 +273,10 @@ pub fn window_request(model: Model, entry: &Entry) -> Request {
 pub struct Limits {
     pub max_lines: usize,
     pub max_seconds: Duration,
-    pub no_film: Duration,
+    /// Stop when no film arrived within this time (TLB's `NoFilmTimeOut`, default not decoded).
+    /// `None` (the default, user's choice 2026-12-06): wait for the film until `max_seconds` or a
+    /// user stop (Enter or Ctrl-C, both take the clean stop path).
+    pub no_film: Option<Duration>,
 }
 
 impl Default for Limits {
@@ -249,7 +284,17 @@ impl Default for Limits {
         Limits {
             max_lines: MAX_LINES,
             max_seconds: Duration::from_secs(DEFAULT_SECONDS),
-            no_film: Duration::from_secs(NO_FILM_SECONDS),
+            no_film: None,
+        }
+    }
+}
+
+impl Limits {
+    /// The defaults with the line bound of `res` ([`Resolution::max_lines`]).
+    pub fn for_res(res: Resolution) -> Limits {
+        Limits {
+            max_lines: res.max_lines(),
+            ..Default::default()
         }
     }
 }
@@ -279,18 +324,31 @@ pub struct Detector {
 }
 
 impl Default for Detector {
+    /// Colour negative's thresholds.
     fn default() -> Self {
+        Detector::new(DETECT_WHITE, DETECT_FILM)
+    }
+}
+
+impl Detector {
+    /// With the light config's `DetectWhite_G` / `DetectFilm_G`.
+    pub fn new(white: f64, film: f64) -> Detector {
         Detector {
-            white: DETECT_WHITE,
-            film: DETECT_FILM,
+            white,
+            film,
             state: Film::Gate,
             first: Vec::new(),
             n: 0,
         }
     }
-}
 
-impl Detector {
+    /// With `film`'s thresholds ([`FilmType::thresholds`]; the same rule for every film, only
+    /// the thresholds differ: `uiGetScanLines_5` reads no film-colour field).
+    pub fn for_film(film: FilmType) -> Detector {
+        let (w, f) = film.thresholds();
+        Detector::new(w, f)
+    }
+
     pub fn push(&mut self, mean_g: f64) -> Film {
         let j = self.n;
         self.n += 1;
@@ -334,15 +392,27 @@ pub struct Tables {
 }
 
 impl Tables {
-    pub fn usable(&self) -> bool {
-        self.dark.iter().all(|t| t.len() == PIXELS) && self.bright.iter().all(|t| t.len() == PIXELS)
+    /// Entries per table (the scan pixels P).
+    pub fn pixels(&self) -> usize {
+        self.dark[0].len()
     }
-    /// Mean of the corrected G channel of one line of [`LINE_SAMPLES`] samples.
+    /// All six tables hold one entry per scan pixel of a supported resolution (Base 8 1500,
+    /// Base 16 2000).
+    pub fn usable(&self) -> bool {
+        let n = self.pixels();
+        [Resolution::Base8, Resolution::Base16]
+            .iter()
+            .any(|r| r.pixels() == n)
+            && self.dark.iter().all(|t| t.len() == n)
+            && self.bright.iter().all(|t| t.len() == n)
+    }
+    /// Mean of the corrected G channel of one line of [`Tables::pixels`] × 3 samples.
     pub fn mean_g(&self, line: &[u16]) -> f64 {
-        let s: u64 = (0..PIXELS)
+        let n = self.pixels();
+        let s: u64 = (0..n)
             .map(|p| correct(line[p * 3 + 1], self.dark[1][p], self.bright[1][p]) as u64)
             .sum();
-        s as f64 / PIXELS as f64
+        s as f64 / n as f64
     }
 }
 
@@ -389,9 +459,11 @@ pub struct Status {
 #[derive(Debug)]
 pub enum Progress<'a> {
     Cal(ledcal::Progress<'a>),
-    /// Corrections done; the scan starts with these values.
+    /// Corrections done; the scan starts with these values (`open_gate`: positive film's
+    /// second 0x82).
     Start {
         on_times: [u16; CHANNELS],
+        open_gate: Option<[u16; CHANNELS]>,
         speed: u16,
     },
     Scan(&'a Status),
@@ -402,8 +474,14 @@ pub enum Progress<'a> {
 pub struct Outcome {
     pub model: Model,
     pub unit: Unit,
+    /// Resolution and film colour of the scan.
+    pub mode: Mode,
     pub cal: ledcal::Outcome,
+    /// On-times of the film duties (the first scan 0x82).
     pub on_times: Option<[u16; CHANNELS]>,
+    /// Positive film only: on-times of the open-gate duties (the second scan 0x82, the LEDs'
+    /// state while the film moves).
+    pub open_gate_on_times: Option<[u16; CHANNELS]>,
     pub speed: u16,
     pub end: End,
     pub status: Status,
@@ -416,6 +494,9 @@ pub struct Outcome {
 pub enum ScanError<E: std::error::Error + 'static, D: std::error::Error + 'static> {
     #[error("stage-2 init: {0}")]
     Init(ProbeError<E>),
+    /// The mode is not supported or the unit's entry for it is not valid; nothing was sent.
+    #[error("{0} (nothing sent)")]
+    Mode(String),
     #[error("the scan is implemented for the F-135 Plus only; {0} answered (nothing sent after the init)")]
     Model(Model),
     #[error(
@@ -518,8 +599,9 @@ where
             .map_err(BodyError::Cmd)
     }
 
-    /// `bDrvLampOn` with the film duties at the Base-16 period (80 01 only if the LEDs are
-    /// off; the settle wait follows TLB's rule).
+    /// `bDrvLampOn` with the film duties at the entry's period (80 01 only if the LEDs are
+    /// off; the settle wait follows TLB's rule); for positive film then `bDrvLampOn` again
+    /// with the open-gate duties (1002e40a: same currents, so one more 0x82 only).
     fn lamp<C: Channel>(
         &mut self,
         ch: &mut C,
@@ -528,7 +610,12 @@ where
     ) -> Result<(), ProbeError<C::Error>> {
         let exact = self.entry.exact_period(self.model);
         let cur = cal.currents;
-        ledcal::lamp_on(ch, self.model, exact, &mut cal.lamp, cur, film, self.report)
+        ledcal::lamp_on(ch, self.model, exact, &mut cal.lamp, cur, film, self.report)?;
+        if cal.film_type.open_gate_at_scan() {
+            let og = cal.open_gate;
+            ledcal::lamp_on(ch, self.model, exact, &mut cal.lamp, cur, og, self.report)?;
+        }
+        Ok(())
     }
 
     /// The scan proper (capture-scan.md §3): forced poll pass, ResetFifos, LampOn with the scan
@@ -576,11 +663,14 @@ where
         st: &mut Status,
     ) -> Result<End, BodyErr<C, D>> {
         let t0 = Instant::now();
+        // P × 3 samples per line: 6000 at Base 16, 4500 at Base 8.
+        let line_samples = self.entry.p as usize * CHANNELS;
+        let line_bytes = 2 * line_samples;
         let max_transfers =
-            ((self.limits.max_lines + 2) * LINE_BYTES).div_ceil(TRANSFER_BYTES) + QUEUE_DEPTH + 16;
-        let mut buf: Vec<u8> = Vec::with_capacity(TRANSFER_BYTES + LINE_BYTES);
+            ((self.limits.max_lines + 2) * line_bytes).div_ceil(TRANSFER_BYTES) + QUEUE_DEPTH + 16;
+        let mut buf: Vec<u8> = Vec::with_capacity(TRANSFER_BYTES + line_bytes);
         let mut synced = false;
-        let mut line = vec![0u16; LINE_SAMPLES];
+        let mut line = vec![0u16; line_samples];
         let mut n_tick = 0u64;
         let mut led_scanning = false;
         while st.transfers < max_transfers {
@@ -591,7 +681,7 @@ where
             if st.elapsed >= self.limits.max_seconds {
                 return Ok(End::TimeLimit);
             }
-            if det.state == Film::Gate && st.elapsed >= self.limits.no_film {
+            if det.state == Film::Gate && self.limits.no_film.is_some_and(|t| st.elapsed >= t) {
                 return Ok(End::NoFilm);
             }
             let got = data.next(DATA_TIMEOUT).map_err(BodyError::Data)?;
@@ -611,13 +701,13 @@ where
             };
             if !synced {
                 // The stream starts one sample before the first marker (run 5).
-                let n = (buf.len() / 2).min(LINE_SAMPLES);
+                let n = (buf.len() / 2).min(line_samples);
                 match (0..n).find(|&i| buf[2 * i] & 1 != 0) {
                     Some(i) => {
                         buf.drain(..2 * i);
                         synced = true;
                     }
-                    None if n == LINE_SAMPLES => {
+                    None if n == line_samples => {
                         st.markers_ok = false;
                         return Ok(End::MarkerLost { line: 0 });
                     }
@@ -625,8 +715,8 @@ where
                 }
             }
             let mut pos = 0;
-            while buf.len() - pos >= LINE_BYTES {
-                let b = &buf[pos..pos + LINE_BYTES];
+            while buf.len() - pos >= line_bytes {
+                let b = &buf[pos..pos + line_bytes];
                 if b[0] & 1 == 0 {
                     st.markers_ok = false;
                     return Ok(End::MarkerLost { line: st.lines });
@@ -634,7 +724,7 @@ where
                 for (s, x) in line.iter_mut().zip(b.chunks_exact(2)) {
                     *s = u16::from_le_bytes([x[0], x[1]]);
                 }
-                pos += LINE_BYTES;
+                pos += line_bytes;
                 st.film = det.push(tables.mean_g(&line));
                 st.lines += 1;
                 match st.film {
@@ -737,21 +827,25 @@ pub fn tables_of(cal: &ledcal::Outcome) -> Result<(Tables, [f64; CHANNELS]), Str
         dark: cal.dark.dark.clone(),
         bright: cal.bright.clone(),
     };
-    if !tables.usable() {
-        return Err("correction tables missing or not 2000 px".into());
+    let p = cal.dark.entry.p as usize;
+    if !tables.usable() || tables.pixels() != p {
+        return Err(format!("correction tables missing or not {p} px"));
     }
     Ok((tables, film))
 }
 
-/// The scan: stage-2 init, the corrections at the Base-16 entry of `unit` (`ledcal::calibrate`,
-/// guide-threshold step included), the end of the corrections, the scan, the stop path, one
-/// poll tick and the stage-1 probe. Lines from film start to film end are handed to `sink`
-/// (6000 raw samples each, marker bit included). `stop` is checked per pass and per transfer.
+/// The scan: stage-2 init, the corrections at `mode`'s resolution entry of `unit` with the
+/// film's light config (`ledcal::calibrate`, guide-threshold step included), the end of the
+/// corrections, the scan, the stop path, one poll tick and the stage-1 probe. Lines from film
+/// start to film end are handed to `sink` (P × 3 raw samples each, marker bit included: 6000
+/// at Base 16, 4500 at Base 8). `stop` is checked per pass and per transfer. An unsupported
+/// mode (Base 4) is refused before anything is sent.
 #[allow(clippy::too_many_arguments)]
 pub fn run<C: Channel, D: DataChannel>(
     ch: &mut C,
     data: &mut D,
     unit: Unit,
+    mode: Mode,
     limits: Limits,
     mut report: impl FnMut(&Step),
     mut on_tick: impl FnMut(&Tick),
@@ -759,12 +853,12 @@ pub fn run<C: Channel, D: DataChannel>(
     mut stop: impl FnMut() -> bool,
     mut sink: impl FnMut(&[u16]) -> Result<(), String>,
 ) -> Result<Outcome, ScanError<C::Error, D::Error>> {
-    let entry = unit.entry().expect("Unit::from_copies checked the offset");
+    let entry = unit.entry_at(mode.res).map_err(ScanError::Mode)?;
     let model = init::run(ch, &mut report).map_err(ScanError::Init)?;
     if model != Model::Plus {
         return Err(ScanError::Model(model));
     }
-    let mut cal = ledcal::Outcome::new(model, entry);
+    let mut cal = ledcal::Outcome::new(model, entry).with_film(mode.film);
     let mut started = false;
     let main = ledcal::calibrate(
         ch,
@@ -784,8 +878,9 @@ pub fn run<C: Channel, D: DataChannel>(
 
 /// The scan from calibration results already in the scanner (the corrections' AFE offsets,
 /// gains and LED currents in place, `cal.lamp` as the LEDs are): end of the corrections, the
-/// scan, the stop path, tick and probe. Used by [`run`]; the replay and fake-device tests call
-/// it directly with given calibration results.
+/// scan, the stop path, tick and probe. The mode is `cal`'s (its entry's resolution and its
+/// film colour). Used by [`run`]; the replay and fake-device tests call it directly with given
+/// calibration results.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_with<C: Channel, D: DataChannel>(
     ch: &mut C,
@@ -822,7 +917,11 @@ fn finish<C: Channel, D: DataChannel>(
 ) -> Result<Outcome, ScanError<C::Error, D::Error>> {
     let model = cal.model();
     let entry = cal.dark.entry;
-    let speed = unit.speed();
+    let mode = Mode {
+        res: entry.res,
+        film: cal.film_type,
+    };
+    let speed = unit.speed_at(entry.res);
     let mut run = Run {
         model,
         entry,
@@ -844,8 +943,9 @@ fn finish<C: Channel, D: DataChannel>(
         elapsed: Duration::ZERO,
         markers_ok: true,
     };
-    let mut det = Detector::default();
+    let mut det = Detector::for_film(mode.film);
     let mut on_times = None;
+    let mut og_on = None;
     let mut tables = Tables {
         dark: Default::default(),
         bright: Default::default(),
@@ -859,7 +959,15 @@ fn finish<C: Channel, D: DataChannel>(
                 tables = t;
                 let on = scan_on_times(model, &entry, film);
                 on_times = Some(on);
-                (run.progress)(Progress::Start { on_times: on, speed });
+                og_on = mode
+                    .film
+                    .open_gate_at_scan()
+                    .then(|| scan_on_times(model, &entry, cal.open_gate));
+                (run.progress)(Progress::Start {
+                    on_times: on,
+                    open_gate: og_on,
+                    speed,
+                });
                 main = run.end_corrections(ch, data, &mut cal, film);
                 if main.is_ok() {
                     match run.scan(ch, data, &mut cal, film, speed, &tables, &mut det, &mut st) {
@@ -894,8 +1002,10 @@ fn finish<C: Channel, D: DataChannel>(
     Ok(Outcome {
         model,
         unit,
+        mode,
         cal,
         on_times,
+        open_gate_on_times: og_on,
         speed,
         end,
         status: st,
@@ -904,17 +1014,21 @@ fn finish<C: Channel, D: DataChannel>(
     })
 }
 
-/// Quick-look positive of a colour-negative strip: per sample TLB's 14-bit correction
-/// ([`correct14`]), channel registration (G from line j + [`STAGGER`], B from j + 2 ×
-/// [`STAGGER`]), `bin × bin` averaging of the corrected values, then TLB's colour path
-/// ([`Kodak`]: density LUT and the unit's NegMatrix, 12-bit) and our display step
-/// ([`Display`]: film base removed per channel, one common span), gamma 1 / [`GAMMA`], 8 bits.
-/// Film travel runs along the image width.
+/// Quick-look picture of a strip: per sample TLB's 14-bit correction ([`correct14`]), channel
+/// registration (G from line j + stagger, B from j + 2 × stagger), `bin × bin` averaging of
+/// the corrected values, then the film colour's [`colour::Render`]: for colour negative TLB's
+/// colour path ([`colour::Kodak`]: density LUT and the unit's NegMatrix, 12-bit) and our display step
+/// ([`Display`]: film base removed per channel, one common span); B&W the same then grey;
+/// positive linear transmission (TLB's positive path is not decoded). Gamma 1 / [`GAMMA`], 8
+/// bits. Film travel runs along the image width.
 pub struct Developer {
     tables: Tables,
-    kodak: Kodak,
+    matrix: NegMatrix,
+    path: colour::Path,
+    stagger: usize,
+    pixels: usize,
     bin: usize,
-    /// The last 2 × STAGGER + 1 corrected lines.
+    /// The last 2 × stagger + 1 corrected lines.
     ring: Vec<Vec<u16>>,
     pushed: usize,
     /// Registered lines waiting for their bin.
@@ -932,36 +1046,42 @@ pub struct Image {
     pub width: usize,
     pub height: usize,
     pub rgb: Vec<u8>,
-    /// The display step's film base and span.
-    pub display: Display,
+    /// The display step's film base and span (none for positive film).
+    pub display: Option<Display>,
 }
 
 impl Developer {
-    pub fn new(tables: Tables, matrix: NegMatrix, bin: usize) -> Developer {
+    /// For `film` with the corrections' `tables` (P = their length) and the stagger of the
+    /// scan's resolution.
+    pub fn new(tables: Tables, matrix: NegMatrix, film: FilmType, stagger: usize, bin: usize) -> Developer {
         let bin = bin.clamp(1, 16);
+        let pixels = tables.pixels();
         Developer {
             tables,
-            kodak: Kodak::new(matrix),
+            matrix,
+            path: colour::Path::of(film),
+            stagger,
+            pixels,
             bin,
             ring: Vec::new(),
             pushed: 0,
-            acc: vec![0; PIXELS / bin * CHANNELS],
+            acc: vec![0; pixels / bin * CHANNELS],
             acc_n: 0,
             cols: Vec::new(),
         }
     }
 
     pub fn height(&self) -> usize {
-        PIXELS / self.bin
+        self.pixels / self.bin
     }
 
-    /// One strip line of [`LINE_SAMPLES`] raw samples.
+    /// One strip line of P × 3 raw samples.
     pub fn push(&mut self, raw: &[u16]) {
         let t = &self.tables;
-        let line: Vec<u16> = (0..LINE_SAMPLES)
+        let line: Vec<u16> = (0..self.pixels * CHANNELS)
             .map(|i| correct14(raw[i] & !1, t.dark[i % 3][i / 3], t.bright[i % 3][i / 3]))
             .collect();
-        let span = 2 * STAGGER + 1;
+        let span = 2 * self.stagger + 1;
         if self.ring.len() == span {
             self.ring.remove(0);
         }
@@ -970,11 +1090,11 @@ impl Developer {
         if self.ring.len() < span {
             return;
         }
-        // Registered line j = pushed − span: R from ring[0], G from ring[8], B from ring[16].
+        // Registered line j = pushed − span: R from ring[0], G from ring[s], B from ring[2s].
         let h = self.height();
         for y in 0..h {
             for c in 0..CHANNELS {
-                let src = &self.ring[c * STAGGER];
+                let src = &self.ring[c * self.stagger];
                 let s: u32 = (0..self.bin)
                     .map(|k| src[(y * self.bin + k) * 3 + c] as u32)
                     .sum();
@@ -998,12 +1118,12 @@ impl Developer {
             .chunks_exact(3)
             .map(|p| [p[0], p[1], p[2]])
             .collect();
-        let disp = Display::fit(&self.kodak, &px);
+        let render = colour::Render::fit(self.path, self.matrix, &px);
         let lut8 = display_lut8();
         let mut rgb = vec![0u8; width * h * 3];
         for x in 0..width {
             for y in 0..h {
-                let v = disp.x(self.kodak.pixel(px[x * h + y]));
+                let v = render.x(px[x * h + y]);
                 for c in 0..CHANNELS {
                     rgb[(y * width + x) * 3 + c] = lut8[(v[c] * 4095.0).round() as usize];
                 }
@@ -1013,7 +1133,7 @@ impl Developer {
             width,
             height: h,
             rgb,
-            display: disp,
+            display: render.display,
         }
     }
 }
@@ -1042,12 +1162,29 @@ pub enum Planned {
     Probe(Model),
 }
 
-/// The sequence for the F-135 Plus with `unit`'s values (the lamp packets of the scan show the
-/// on-times for the given film duties).
-pub fn plan(unit: &Unit, film: [f64; CHANNELS]) -> Vec<Planned> {
+/// The sequence for the F-135 Plus with `unit`'s values in `mode` (the lamp packets of the
+/// scan show the on-times for the film duties of the given open-gate duties; positive film adds
+/// the open-gate 0x82). `Err` for an unsupported mode (nothing would be sent).
+pub fn plan(unit: &Unit, mode: Mode, open_gate: [f64; CHANNELS]) -> Result<Vec<Planned>, String> {
     let model = Model::Plus;
-    let entry = unit.entry().expect("checked");
+    let entry = unit.entry_at(mode.res)?;
+    let film = film_duties(open_gate, mode.film);
     let cap = &CAPTURE[idx(model)];
+    let lamp = |v: &mut Vec<Planned>| {
+        let p = entry.period(model);
+        v.push(Planned::Write(ledcal::timings_request_at(
+            model,
+            p,
+            scan_on_times(model, &entry, film),
+        )));
+        if mode.film.open_gate_at_scan() {
+            v.push(Planned::Write(ledcal::timings_request_at(
+                model,
+                p,
+                scan_on_times(model, &entry, open_gate),
+            )));
+        }
+    };
     let rf = || reset_fifos(model).iter().map(|r| Planned::Write(*r));
     let mut v = vec![Planned::Init(model), Planned::Guide];
     v.extend(super::lamp::SETUP[idx(model)].iter().map(|r| Planned::Write(*r)));
@@ -1057,9 +1194,14 @@ pub fn plan(unit: &Unit, film: [f64; CHANNELS]) -> Vec<Planned> {
     v.push(Planned::StartData(super::capture::QUEUE_DEPTH));
     v.push(Planned::Write(cap[ACQUIRE_ON]));
     v.extend(cap[super::capture::GAINS].iter().map(|r| Planned::Write(*r)));
+    let d = mode.film.density();
     v.push(Planned::Note(format!(
-        "corrections as `led-cal`, at {}: dark-offset search, 2 fixed-pattern dark passes, LED current search, duty rounds, bright pass; lines of {} px ({} bytes), scan pixels {}..{}, 0x82 period {} (exact {:.4})",
+        "corrections as `led-cal`, at {} with the {} light config (D {:?}, duty caps {:.4?}): dark-offset search over the first {} pixels, 2 fixed-pattern dark passes, LED current search, duty rounds, bright pass; lines of {} px ({} bytes), scan pixels {}..{}, 0x82 period {} (exact {:.4})",
         entry.name,
+        mode.film.light_config(),
+        d,
+        ledcal::caps_for(d),
+        entry.black_pixels(),
         entry.pixels(),
         entry.line_bytes(),
         entry.image_first(),
@@ -1071,22 +1213,33 @@ pub fn plan(unit: &Unit, film: [f64; CHANNELS]) -> Vec<Planned> {
     v.push(Planned::Write(cap[ACQUIRE_OFF]));
     v.extend(rf());
     v.push(Planned::Write(window_request(model, &entry)));
-    let on = scan_on_times(model, &entry, film);
-    v.push(Planned::Write(ledcal::timings_request_at(model, entry.period(model), on)));
+    lamp(&mut v);
     v.push(Planned::Write(led_request(model, LED_READY)));
     v.push(Planned::ForcedPass(model));
     v.extend(rf());
-    v.push(Planned::Note(
-        "if the LEDs are off: PicL 0x80 = 1 (and 0x81 currents); then 0x82 as above; settle per bDrvLampOn (≈ 5 s after switching on)".into(),
-    ));
-    v.push(Planned::Write(ledcal::timings_request_at(model, entry.period(model), on)));
-    v.push(Planned::Write(motor_speed_request(model, unit.speed())));
+    v.push(Planned::Note(format!(
+        "if the LEDs are off: PicL 0x80 = 1 (and 0x81 currents); then 0x82 as above{}; settle per bDrvLampOn (≈ 5 s after switching on)",
+        if mode.film.open_gate_at_scan() {
+            " (film duties, then open-gate duties: positive film, TLB bBeforeScan 1002e40a)"
+        } else {
+            ""
+        }
+    )));
+    lamp(&mut v);
+    v.push(Planned::Write(motor_speed_request(model, unit.speed_at(mode.res))));
     v.push(Planned::Write(motor_run_request(model)));
     v.push(Planned::Write(led_request(model, LED_SCAN)));
     v.push(Planned::StartData(QUEUE_DEPTH));
     v.push(Planned::Write(cap[ACQUIRE_ON]));
+    let (white, film_t) = mode.film.thresholds();
     v.push(Planned::Note(format!(
-        "read loop: {LINE_SAMPLES} samples per line, marker (bit 0) checked on every line (miss: stop, report the line); a poll tick every {POLL_EVERY} transfers (first one followed by FPGA reg 9 = {LED_SCANNING:#06x}); film start/end from the corrected G mean"
+        "read loop: {} samples per line ({} px x R, G, B), marker (bit 0) checked on every line (miss: stop, report the line); a poll tick every {POLL_EVERY} transfers (first one followed by FPGA reg 9 = {LED_SCANNING:#06x}); film start/end from the corrected G mean, DetectWhite_G {white} / DetectFilm_G {film_t} ({} light config); stagger G +{} / B +{} lines; at most {} lines",
+        entry.p as usize * CHANNELS,
+        entry.p,
+        mode.film.light_config(),
+        entry.stagger(),
+        2 * entry.stagger(),
+        mode.res.max_lines()
     )));
     v.push(Planned::Write(led_request(model, LED_SCANNING)));
     v.push(Planned::StopData);
@@ -1105,5 +1258,59 @@ pub fn plan(unit: &Unit, film: [f64; CHANNELS]) -> Vec<Planned> {
     )));
     v.push(Planned::Tick);
     v.push(Planned::Probe(model));
-    v
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::hex;
+
+    fn writes(v: &[Planned]) -> Vec<String> {
+        v.iter()
+            .filter_map(|p| match p {
+                Planned::Write(r) => Some(hex(r.packet.bytes())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Base 8, colour negative, this unit (Offset 82, Speed 11203, Adjust 1000): TLB's values
+    /// (capture-scan.md §11.1): calibration window reg 6 0xAFD, reg 4 6, reg 5 0x822, four-line
+    /// mode on (run 4); scan window reg 4 = 0x52; on-times at period 675; motor `A5 C3 2B`;
+    /// 4500-sample lines. Base 4 is refused.
+    #[test]
+    fn base8_plan_values() {
+        let unit = EXAMPLE_UNIT;
+        let mode = Mode {
+            res: Resolution::Base8,
+            film: FilmType::Negative,
+        };
+        let og = ledcal::caps().map(|c| c * 0.9);
+        let v = plan(&unit, mode, og).unwrap();
+        let w = writes(&v);
+        let at = |h: &str| w.iter().position(|x| x == h).unwrap_or_else(|| panic!("{h} not planned"));
+        let cal = [
+            "02 06 44 03 82 06 FD 0A",
+            "02 06 44 03 82 04 06 00",
+            "02 06 44 03 82 05 22 08",
+            "02 04 40 01 89 01",
+        ];
+        let c: Vec<usize> = cal.iter().map(|h| at(h)).collect();
+        assert!(c.windows(2).all(|p| p[1] == p[0] + 1), "{c:?}");
+        // Scan window, then the film on-times at period 675 (0x2A3); motor speed 0x2BC3.
+        let win = at("02 06 44 03 82 04 52 00");
+        assert!(w[win + 1].starts_with("02 0F 40 0C 82") && w[win + 1].ends_with("A3 02"));
+        assert!(at("02 05 44 02 A5 C3 2B") < at("04 03 44 00 A0"));
+        assert_eq!(unit.speed_at(Resolution::Base8), 0x2BC3);
+        assert!(v.iter().any(|p| matches!(p, Planned::Note(s) if s.starts_with("read loop: 4500 samples"))));
+        // No 0x82 with another period, no reg 0 other than the acquire words.
+        assert!(w.iter().filter(|h| h.starts_with("02 0F 40 0C 82")).all(|h| h.ends_with("A3 02") || h.ends_with("00 00 00 00 00 00 00 00 00 00 D6 03")));
+        assert!(w.iter().filter(|h| h.starts_with("02 06 44 03 82 00")).all(|h| h.ends_with("60 00") || h.ends_with("61 00")));
+        let b4 = Mode {
+            res: Resolution::Base4,
+            ..mode
+        };
+        assert!(plan(&unit, b4, og).unwrap_err().contains("capture"));
+    }
 }

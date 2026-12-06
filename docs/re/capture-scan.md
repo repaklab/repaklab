@@ -361,11 +361,13 @@ resolution) [C].
 
 `bDrvCcdAcquireAndDxStart` (CiCmdComm 10009bf0) sends `91 {u16 word, u8 mode}` with word = `CiCmdComm+0x58`, set in
 `bBeforeScan` from DPI entry +0xAC (visible) or +0xB0 (IR) [C 1002e655]. +0xAC is computed at config load as
-q = round(clock × 237 / (integration × H)) [C 10011e2c-10011e8c, constants 237.0 and 0.5 read from the DLL]:
+q = round(clock × 237 / (integration × P)) [C 10011e2c-10011e8c, constants 237.0 and 0.5 read from the DLL], P = the
+entry's pixels per line (+0x68: 2000 / 1500 / 1000). **[Corrected, modes task]** This section first wrote H (the CCD
+height, +0x64); that is right only at Base 16 where H = P: Base 8's 117 needs P = 1500 (with H = 2000 it would be 88).
 Base 16: 2 083 333.3 × 237 / (4093 × 2000) = 60.3 → **60 = 0x3C** (= run 5 [V]); Base 8: 117 (0x75); Base 4: 263
-(0x107). The visible words agree with the table in the external reference pakon-reference (0x3C/0x75/0x107). (IR:
-the same with 118.5 and the IR integration; that reference lists IR words Base 4 0x00C5, Base 8 0x004D, Base 16 0x0031,
-which with this formula imply IR integrations of about 1253, 2137 and 2519 [I, back-computed].) So the word is a line-rate/film-speed timing for the PicL's
+(0x107, = run 4's `91 07 01 01` [V], §11). The visible words agree with the table in the external reference
+pakon-reference (0x3C/0x75/0x107). IR: the same with 118.5 and the IR integration (§11.3): 0xC5 / 0x4D / 0x31, the
+reference's IR words exactly. The word is 12.5 × the film speed in mm/s at every resolution [I]. So the word is a line-rate/film-speed timing for the PicL's
 DX (edge code) reader; with 0x92 it brackets DX reading. TLB's film detection (§9.5) does not use it. Our scan does
 not need it for image data (stage 4 streamed lines without it) [I]; leaving it out also keeps the 0x91/0x92 pair,
 whose 0x92 half we may not send, unused.
@@ -501,4 +503,91 @@ and frames shorter than 16 × d lines are stretched to that [C, not used by us].
 - If a scan kept no correction tables, `frames` derives per-pixel gains from the strip's own film base (99.5th
   percentile of each pixel, no dark subtraction); the thresholds are histogram-relative, so framing does not depend
   on the absolute scale.
+
+## 11. Scan modes: resolution, film colour, IR (modes task) [C unless tagged]
+
+`ScanPictures` takes iResolution (0 Base 4, 1 Base 8, 2 Base 16), iFilmColor (1 negative, 2 positive, 4 B&W, 8 B&W
+C41) and the scan-control flags (8 = Scratch Removal = the IR lane; 0x1000 film drag). The resolution picks a DPI
+entry (`CiConfigSave::sub_1000f330`, 35 mm only); the film colour and the IR flag pick one of the entry's six light
+configs (`CiConfigDpi::sub_100109f0`). The start-up entry is Base 4 (`bInit3` 1002e910); `bCalibrateBefore` takes the
+0x91 word from the scanner's *current* entry, which is why run 4 (a Base-8 Light Correction) sent the Base-4 word
+`91 07 01 01` [C+V]. Labels: [V] captured (run 4 = Base 8 corrections, run 5 = Base 16), [E] this unit's EEPROM,
+[R] external reference (cross-check only), [I] inferred.
+
+### 11.1 Per resolution (F-135 Plus; `CiConfigScan::sub_10011a60`, `bDrvPutCcdFpgaSettings` 1002c340)
+
+| value | Base 4 | Base 8 | Base 16 | evidence |
+|---|---|---|---|---|
+| H, CCD window height (+0x64) | 1000 (binned) | 2000 | 2000 | [C] |
+| P, pixels per scan line (+0x68) | 1000 | 1500 | 2000 | [C]; B16 [V run 5], B8 cal line [V run 4] |
+| binned (FPGA reg 0 value 2) | yes | no | no | [C] |
+| four-line mode (PicL 0x89 = 1) | no | yes | no | [C]; B8 [V run 4] |
+| integration, visible / IR | 0x753 / 0x4E2 | 0xAFD / 0x850 | 0xFFD / 0x9C2 | [C]; 0xAFD [V run 4], 0xFFD [V] |
+| 0x82 period (trunc) / on-time cap | 450 / 448 | 675 / 673 | 982 / 980 | [C]; 675 [V run 4], 982 [V run 5] |
+| calibration first pixel = black pixels | 3 | 6 | 6 | [C `bCalibrateLEDs` 10020dc0]; 6 [V] |
+| calibration reg 5 = H + O (this unit) | 0x411 | 0x822 | 0x821 | [C+E]; B8, B16 [V] |
+| calibration line, pixels | P + (O − 3) = 1038 | P + (O − 6) × 1500/2000 = 1557 | P + (O − 6) = 2075 | [C]; 1557 [V run 4], 2075 [V run 5] |
+| scan window reg 4 = O (this unit) | 41 | 82 = 0x52 | 81 = 0x51 | [C+E]; B16 [V]; reg 5 and 0x89 stay from the calibration |
+| scan line samples, no IR / IR | 3000 / 4000 | 4500 / 6000 | 6000 / 8000 | [C 10032d90]; B16 [V]; [R] |
+| stagger s (G +s, B +2s) | 4 | 6 | 8 | [C]; B16 [V] |
+| frame length / pitch (lines) | 1500 / 1603 | 2250 / 2405 | 3000 / 3206 | [C] |
+| motor speed (this unit) Speed × Adjust / 1000 | 25207 = 0x6277 | 11203 = 0x2BC3 | 5860 = 0x16E4 | [C 1002e655 + E]; B16 [V] |
+| motor speed IR (Speed_Ir × Adjust_Ir) | 0x4B19 | 0x1CED | 0x1283 | [C+E], not captured |
+| PicL 0x91 word visible / IR | 0x107 / 0xC5 | 0x75 / 0x4D | 0x3C / 0x31 | [C] §9.4; 0x107 [V run 4], 0x3C [V run 5]; all [R] |
+
+Window writes go through one routine in a fixed order, each only when its value changes: IR mode (reg 0 bit 0x100),
+reg 6, the binned bit, reg 4, reg 5, PicL 0x89. Limits: not binned H + O ≤ 0x848, offset ≥ 6, four-line mode needs
+(H + O − 6) % 4 = 0; binned H + O ≤ 0x424, offset ≥ 3. Acquire = control shadow | 1: 0x61 (Base 8/16), 0x63 (Base 4),
+0x161 / 0x163 with IR. **Rule:** the calibration's first pixel and black-pixel count are 3 when binned, else 6; the
+3/4 scaling of the pixels before the scan pixels applies only in four-line mode (Base 8). Section B per resolution:
++0x08 / +0x10 / +0x18 hold `MotorAdjust` first (scanner-control.md §9.2).
+
+### 11.2 Per film colour
+
+`bBeforeScan` maps positive (2) to colour negative (1) before choosing the light config (1002dd5b): positive film is
+corrected and detected exactly like colour negative.
+
+| value | negative (1) | positive (2) | B&W (4) | B&W C41 (8) |
+|---|---|---|---|---|
+| light config | ColNeg | ColNeg | BnW | BnW_C41 |
+| D R / G / B (/ IR) (`sub_10020230`) | .144 / .4 / .715 (/ 0) | as negative | 0 / .03 / 0 (/ .08) | .1 / .25 / .25 (/ .08) |
+| duty caps 10^−D | .718 / .398 / .193 | as negative | 1 / .933 / 1 | .794 / .562 / .562 |
+| scan on-times (first `bDrvLampOn`) | min(ceil(p × min(1, og × 10^D)), trunc(p) − 2) | same | same | same |
+| second `bDrvLampOn` at the scan | none | open-gate duties, same currents (1002e40a): one more 0x82 | none | none |
+| DetectWhite_G / DetectFilm_G | 61000 / 54000 | 61000 / 54000 | 63500 / 61500 | 61000 / 54000 |
+| framing statistic (`sub_10006870`) | 255 − mean | mean | 255 − mean | 255 − mean |
+| LUT / 3×10 matrix (jump table 1000dbd8) | +0x40 / NegMatrix | +0x44 (same formula) / PosMatrix (+0xC8) | +0x40 / NegMatrix | +0x40 / NegMatrix |
+| after the matrix | Ansel | PakonIma `ColRev` kernel | Ansel / B&W effect | same |
+
+No film colour changes the LEDs used, the line reader or the film start/end rule (only its thresholds); no film colour
+adds a packet kind. The PosMatrix (section A +0x9E) is a plain 0.25 diagonal on all five known units (no per-unit
+information). The `ColRev` kernel is in a proprietary Kodak DLL and is **not decoded**.
+
+### 11.3 IR (Scratch Removal, flag 8)
+
+Selects the *Ir light config of the film (own integration, currents, duties, thresholds = the visible twin's), the
+IR fields of the DPI entry (Speed_Ir, Adjust_Ir, 0x91 IR word) and FPGA reg 0 bit 0x100. LEDs: 0x80 = 3, IR in the
+second field of 0x81 / 0x82; IR-mode current ceilings R 8, G 24, B 24, IR 8. Corrections: dark-offset search with IR
+mode off, then IR on; LED search includes IR (target 39 968); then an IR-lag pass with 0x80 = 2 (visible off, IR on,
+128 lines) giving per-pixel IR-to-visible crosstalk tables. Line: P × 4 samples, RGB interleaved then a planar IR
+block [C, R]. Line period = 2 × the IR integration [I, strong]: the IR/visible motor-speed ratios 0.820 / 0.661 /
+0.749 equal the line-period ratios integ / (2 × integ_IR), and the IR 0x91 words follow from 118.5 = 237 / 2.
+
+### 11.4 Capture status and what our driver does
+
+Captured values: FPGA reg 6 0xFFD / 0xAFD; reg 0 0x60 / 0x61; reg 4 6 / 0x3E / 0x51; reg 5 0x80E / 0x821 / 0x822;
+PicL 89 00 / 89 01; 80 00 / 80 01; 91 {0x3C, 1} / {0x107, 1}; A5 0x16E4 and track-test values; 81 / 82 with IR
+fields 0. **Never captured:** the binned bit (reg 0 0x62 / 0x63), reg 6 0x753, the Base-4 window (3 / 0x411), period
+450, A5 0x6277 (above any captured speed), anything of the IR lane (reg 0 0x100, 0x80 = 2 / 3, IR currents, reg 6
+0x9C2 / 0x850 / 0x4E2, IR speeds). Not captured but made only of captured packet kinds: Base 8's scan window reg 4 =
+0x52 and A5 0x2BC3; the B&W / B&W C41 on-times; positive film's second 0x82.
+
+XP captures wanted (TLXClientDemo, fresh start so the corrections run, EP6 captured): (1) Base 4 colour negative,
+**required** before the driver sends the binned bit; (2) Base 8 colour negative, recommended (values 0x52, 0x2BC3,
+4500-sample lines); (3) Base 16 with Scratch Removal (needs DMLDICELib), **required** before any IR packet; (4)
+Base 16 positive (the second 0x82); (5) Base 16 B&W and B&W C41. Do not tick "Reset Motor Speed Adjust" (EEPROM
+write), "Set Film Track", the focus options or "Pre-Scan" in those runs.
+
+Our `scan` (phase A, docs/design/session.md §11.9): `--res 16|8`, `--film neg|pos|bw|bw-c41`; Base 4 and `--ir` are
+refused with the capture they need.
 

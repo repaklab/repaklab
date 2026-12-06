@@ -332,6 +332,7 @@ pub fn switch_off<C: Channel>(
     for n in 1..=OFF_READS {
         let (_, d) = data(step(ch, status, report).map_err(OffError::Write)?);
         last = d[0];
+        THERMAL.with(|t| t.borrow_mut().off_status = Some(last));
         if last & LAMP_STATUS_CURRENTS_ZERO != 0 {
             return Ok(n);
         }
@@ -440,8 +441,50 @@ pub struct Condition {
     pub what: &'static str,
 }
 
-/// TLB's lamp checks (`bDrvGetHardwareStatusLamp` 1000b890) with the limits stage 2 sent.
+/// TLB's lamp checks (`bDrvGetHardwareStatusLamp` 1000b890) with the limits stage 2 sent:
+/// the status bits and the temperature bands, ungated (see [`band_gated`] for when TLB
+/// applies the bands).
 pub fn assess(r: &LampReading) -> Vec<Condition> {
+    let mut v = assess_status(r);
+    v.extend(assess_band(r));
+    v
+}
+
+/// PicL interrupt flags TLB treats as "band event" (0x08 warning, 0x10 fault).
+pub const PICL_FLAGS_BAND: u8 = 0x18;
+/// Lamp status (0x83) bit 3: the PIC left the regulated band.
+pub const LAMP_STATUS_BAND: u8 = 0x08;
+
+/// Whether TLB compares the temperatures with the band this pass (`bDrvGetHardwareStatusLamp`
+/// 1000ba25-1000ba34): a poll pass that serviced a PicL interrupt with flag 0x08 or 0x10, or a
+/// forced pass with lamp status bit 3 set. A flag-0x02 ("ready") pass reads the temperatures
+/// and compares nothing.
+pub fn band_gated(model: Model, interrupts: &[(u8, u8)], status: u8, forced: bool) -> bool {
+    let event = interrupts
+        .iter()
+        .any(|&(a, f)| a == model.pic_l() && f & PICL_FLAGS_BAND != 0);
+    event || (forced && status & LAMP_STATUS_BAND != 0)
+}
+
+fn assess_status(r: &LampReading) -> Vec<Condition> {
+    let mut v = Vec::new();
+    for (bit, tlb, what) in [
+        (0x01, 0x4000, "lamp status bit0"),
+        (0x20, 0x40, "lamp status bit5"),
+        (0x40, 0x80, "lamp status bit6 (PIC stopped regulation)"),
+    ] {
+        if r.status & bit != 0 {
+            v.push(Condition {
+                tlb_bit: tlb,
+                fault: true,
+                what,
+            });
+        }
+    }
+    v
+}
+
+fn assess_band(r: &LampReading) -> Vec<Condition> {
     let mut v = Vec::new();
     let mut add = |tlb_bit, fault, what| {
         v.push(Condition {
@@ -450,15 +493,6 @@ pub fn assess(r: &LampReading) -> Vec<Condition> {
             what,
         })
     };
-    for (bit, tlb, what) in [
-        (0x01, 0x4000, "lamp status bit0"),
-        (0x20, 0x40, "lamp status bit5"),
-        (0x40, 0x80, "lamp status bit6 (PIC stopped regulation)"),
-    ] {
-        if r.status & bit != 0 {
-            add(tlb, true, what);
-        }
-    }
     let (sp, lamp, board) = (r.setpoint as i32, r.lamp as i32, r.board as i32);
     if lamp < sp - init::LAMP_FAULT_LOW as i32 {
         add(0x10000, true, "light board below setpoint - FaultLow");
@@ -491,7 +525,139 @@ pub struct Tick {
     /// Interrupt flags read (and acknowledged) this tick: (PIC address, flags).
     pub interrupts: Vec<(u8, u8)>,
     pub reading: LampReading,
+    /// Conditions TLB would act on this pass (status bits always; band checks only when
+    /// [`band_gated`]).
     pub conditions: Vec<Condition>,
+    /// Band conditions seen but not applied because TLB would not have compared (the PIC is
+    /// settling or regulating): logged only.
+    pub ungated: Vec<Condition>,
+}
+
+thread_local! {
+    static THERMAL: std::cell::RefCell<Thermal> = const { std::cell::RefCell::new(Thermal::new()) };
+}
+
+/// Per-run lamp/thermal bookkeeping (one run = one thread = one process in the CLI): when the
+/// lamp was last written, the last 0x83 read after a lamp-off, and the PIC fault latch.
+struct Thermal {
+    last_write: Option<std::time::Instant>,
+    off_status: Option<u8>,
+    latched: Option<String>,
+    stop_noted: bool,
+}
+
+impl Thermal {
+    const fn new() -> Thermal {
+        Thermal {
+            last_write: None,
+            off_status: None,
+            latched: None,
+            stop_noted: false,
+        }
+    }
+}
+
+/// Called for every PIC write the session sends: records the time of PicL lamp writes
+/// (0x80/0x81/0x82/0x87/0x89/0x8A) and, once a PIC fault has latched, refuses to turn the lamp
+/// on again (a non-zero 0x80 or 0x81); the lamp-off writes always pass.
+pub(super) fn lamp_write_gate(model: Model, req: &Request) -> Result<(), String> {
+    let p = &req.packet;
+    if p.kind() != 2 || p.addr() != model.pic_l() {
+        return Ok(());
+    }
+    let cmd = p.cmd();
+    if !matches!(cmd, 0x80 | 0x81 | 0x82 | 0x87 | 0x89 | 0x8A) {
+        return Ok(());
+    }
+    let b = p.bytes();
+    let lights = matches!(cmd, 0x80 | 0x81) && b.get(5..).is_some_and(|d| d.iter().any(|&x| x != 0));
+    THERMAL.with(|t| {
+        let mut t = t.borrow_mut();
+        if lights && let Some(why) = &t.latched {
+            return Err(format!(
+                "refused: the PicL latched a fault earlier in this run ({why}); no further lamp work until the scanner is power-cycled"
+            ));
+        }
+        t.last_write = Some(std::time::Instant::now());
+        Ok(())
+    })
+}
+
+/// Record a PIC fault indication from this tick (S5): 0x83 bit5, PicL flag 0x01, or flag 0x10
+/// with 0x83 bit3/bit6.
+fn note_pic_fault(model: Model, interrupts: &[(u8, u8)], status: u8) {
+    let flags = interrupts
+        .iter()
+        .filter(|&&(a, _)| a == model.pic_l())
+        .fold(0, |acc, &(_, f)| acc | f);
+    let why = if status & 0x20 != 0 {
+        "lamp status bit5"
+    } else if flags & PICL_FLAG_FAULT != 0 {
+        "PicL interrupt flag 0x01"
+    } else if flags & 0x10 != 0 && status & 0x48 != 0 {
+        "PicL interrupt flag 0x10 with lamp status bit3/bit6"
+    } else {
+        return;
+    };
+    THERMAL.with(|t| {
+        t.borrow_mut().latched.get_or_insert(why.into());
+    });
+}
+
+/// The PIC fault latch text, if a fault was seen in this run.
+pub fn pic_fault_latched() -> Option<String> {
+    THERMAL.with(|t| {
+        t.borrow().latched.as_ref().map(|w| {
+            format!(
+                "the PicL has latched a fault ({w}): LED currents zeroed, cooling element off until the scanner is power-cycled; power-cycle it before any further lamp work (this run refuses lamp-on writes)"
+            )
+        })
+    })
+}
+
+/// Text for a stop caused by a thermal reading: the reading, the setpoint and the time since
+/// the last lamp write (settle time), plus the PIC fault notice. The post-stop 0x83 status is
+/// added later by [`post_stop_note`].
+pub(super) fn thermal_stop_text(base: String, t: &Tick) -> String {
+    let r = &t.reading;
+    let deg = |v: u16| v as f64 / 16.0;
+    let since = THERMAL.with(|s| {
+        let mut s = s.borrow_mut();
+        s.stop_noted = true;
+        s.last_write.map(|i| i.elapsed().as_millis())
+    });
+    let mut out = format!(
+        "{base} [light board {:.2} degC, setpoint {:.2}, mainboard {:.2}, lamp status {:#04x}, {} since the last lamp write]",
+        deg(r.lamp),
+        deg(r.setpoint),
+        deg(r.board),
+        r.status,
+        since.map_or("no lamp write".to_string(), |ms| format!("{ms} ms")),
+    );
+    if let Some(n) = pic_fault_latched() {
+        out.push_str("; ");
+        out.push_str(&n);
+    }
+    out
+}
+
+/// After a thermal stop: the lamp status the switch-off confirmation read last (bit5 = cooling
+/// element off by a PIC fault), for the CLI to print with the stop reason.
+pub fn post_stop_note() -> Option<String> {
+    THERMAL.with(|t| {
+        let t = t.borrow();
+        if !t.stop_noted {
+            return None;
+        }
+        t.off_status.map(|s| {
+            format!(
+                "lamp status after the switch-off: {s:#04x} (bit5 {}, bit3 {}, bit4 currents zero {})",
+                s & 0x20 != 0,
+                s & 0x08 != 0,
+                s & 0x10 != 0
+            )
+        })
+    })
 }
 
 /// Result of a lamp test that ran to its end or was stopped cleanly.
@@ -575,6 +741,18 @@ pub(super) fn tick<C: Channel>(
     n: u64,
     report: &mut impl FnMut(&Step),
 ) -> Result<Tick, ProbeError<C::Error>> {
+    tick_with(ch, model, n, false, report)
+}
+
+/// [`tick`] with TLB's "forced pass" flag (`bResetAllPicErrors`): on a forced pass the band is
+/// compared when lamp status bit 3 is set, even without a PicL interrupt.
+pub(super) fn tick_with<C: Channel>(
+    ch: &mut C,
+    model: Model,
+    n: u64,
+    forced: bool,
+    report: &mut impl FnMut(&Step),
+) -> Result<Tick, ProbeError<C::Error>> {
     let (fx2_status, _) = data(step(ch, &FX2_STATUS, report)?);
     let mut interrupts = Vec::new();
     if fx2_status & 0x80 != 0 {
@@ -600,11 +778,33 @@ pub(super) fn tick<C: Channel>(
         lamp: u16::from_le_bytes([t[0], t[1]]),
         board: u16::from_le_bytes([t[2], t[3]]),
     };
+    let mut conditions = assess_status(&reading);
+    let band = assess_band(&reading);
+    let mut ungated = Vec::new();
+    if band_gated(model, &interrupts, reading.status, forced) {
+        conditions.extend(band);
+        let flags = interrupts
+            .iter()
+            .filter(|&&(a, _)| a == model.pic_l())
+            .fold(0, |acc, &(_, f)| acc | f);
+        if flags & 0x10 != 0 && reading.status & 0x88 != 0 && !conditions.iter().any(|c| c.fault)
+        {
+            conditions.push(Condition {
+                tlb_bit: 0,
+                fault: true,
+                what: "PicL flag 0x10 with lamp status bit3/bit7 (the PIC's own band fault)",
+            });
+        }
+    } else {
+        ungated = band;
+    }
+    note_pic_fault(model, &interrupts, reading.status);
     Ok(Tick {
         n,
         fx2_status,
         interrupts,
-        conditions: assess(&reading),
+        conditions,
+        ungated,
         reading,
     })
 }
@@ -635,15 +835,21 @@ fn body<C: Channel>(
             .iter()
             .any(|&(a, f)| a == model.pic_l() && f & PICL_FLAG_FAULT != 0);
         if pic_fault {
-            out.stopped = Some("PicL interrupt flag 0x01 (lamp temperature fault)".into());
+            out.stopped = Some(thermal_stop_text(
+                "PicL interrupt flag 0x01 (lamp temperature fault)".into(),
+                &t,
+            ));
             return Ok(());
         }
         if let Some(c) = t.conditions.first() {
-            out.stopped = Some(format!(
-                "{} {} (TLB status bit {:#x})",
-                if c.fault { "fault:" } else { "warning:" },
-                c.what,
-                c.tlb_bit
+            out.stopped = Some(thermal_stop_text(
+                format!(
+                    "{} {} (TLB status bit {:#x})",
+                    if c.fault { "fault:" } else { "warning:" },
+                    c.what,
+                    c.tlb_bit
+                ),
+                &t,
             ));
             return Ok(());
         }
@@ -794,6 +1000,8 @@ mod tests {
         currents_zero: bool,
         /// A broken light board: 0x81 is acknowledged but the currents do not change.
         ignore_81: bool,
+        /// The light board reads 4 degC above the setpoint.
+        hot: bool,
     }
 
     impl Scanner {
@@ -813,6 +1021,7 @@ mod tests {
                 delays: 0,
                 currents_zero: true,
                 ignore_81: false,
+                hot: false,
             }
         }
     }
@@ -864,7 +1073,11 @@ mod tests {
                             };
                         }
                         (0x40, 0x84) => d.copy_from_slice(&[0x80, 0x02]),
-                        (0x40, 0x88) => d.copy_from_slice(&[0x82, 0x02, 0x09, 0x02]),
+                        (0x40, 0x88) => {
+                            let lamp = if self.hot { 0x2C0u16 } else { 0x282 };
+                            d[..2].copy_from_slice(&lamp.to_le_bytes());
+                            d[2..].copy_from_slice(&[0x09, 0x02]);
+                        }
                         _ => {}
                     }
                     let mut v = vec![1, n as u8 + 2, a, 0x08 | irq(self)];
@@ -893,6 +1106,61 @@ mod tests {
                 .any(|k| k.bytes() == p)
             || p == [3, 1, 0x40]
             || p == [3, 1, 0x44]
+    }
+
+    /// TLB's gate (1000ba25-1000ba34): an out-of-band light board does not stop the run without
+    /// PicL flag 0x08/0x10; with flag 0x10 it does, and the stop text carries the diagnostics.
+    #[test]
+    fn band_check_is_gated_by_picl_events() {
+        let mut s = Scanner::new();
+        s.hot = true;
+        s.raise_at = 2;
+        s.raise = 0x02;
+        let out = run(&mut s, 1, || false, |_| {}, |_| {}).unwrap();
+        assert_eq!((out.ticks, out.stopped), (5, None), "flag 0x02 only");
+
+        let mut s = Scanner::new();
+        s.hot = true;
+        s.raise_at = 2;
+        s.raise = 0x10;
+        let out = run(&mut s, 1, || false, |_| {}, |_| {}).unwrap();
+        let why = out.stopped.unwrap();
+        assert!(why.contains("above setpoint") && why.contains("since the last lamp write"));
+        assert!(post_stop_note().unwrap().contains("0x12"));
+        assert_eq!(s.lamp, Some(0), "lamp off after the stop");
+    }
+
+    /// A forced pass compares only with lamp status bit 3; the PIC fault latch refuses lamp-on
+    /// writes but never the lamp-off ones.
+    #[test]
+    fn forced_pass_and_fault_latch() {
+        let mut s = Scanner::new();
+        s.hot = true;
+        s.fault_at = 1;
+        s.fault_status = 0x08;
+        let t = tick_with(&mut s, Model::Plus, 1, true, &mut |_| {}).unwrap();
+        assert!(t.conditions.iter().any(|c| c.tlb_bit == 0x800));
+        let mut s = Scanner::new();
+        s.hot = true;
+        s.fault_at = 1;
+        s.fault_status = 0x08;
+        let t = tick_with(&mut s, Model::Plus, 1, false, &mut |_| {}).unwrap();
+        assert!(t.conditions.is_empty() && !t.ungated.is_empty());
+        let mut s = Scanner::new();
+        s.hot = true;
+        let t = tick_with(&mut s, Model::Plus, 1, true, &mut |_| {}).unwrap();
+        assert!(t.conditions.is_empty(), "forced without bit 3");
+
+        assert!(pic_fault_latched().is_none());
+        let mut s = Scanner::new();
+        s.fault_at = 1;
+        s.fault_status = 0x20;
+        tick(&mut s, Model::Plus, 1, &mut |_| {}).unwrap();
+        assert!(pic_fault_latched().unwrap().contains("power-cycle"));
+        assert!(lamp_write_gate(Model::Plus, &LAMP_ON[0][0]).is_err());
+        assert!(lamp_write_gate(Model::Plus, &check_on_requests(Model::Plus, [1, 1, 1])[1]).is_err());
+        assert!(lamp_write_gate(Model::Plus, &LAMP_OFF[0][0]).is_ok());
+        assert!(lamp_write_gate(Model::Plus, &LAMP_OFF[0][2]).is_ok());
     }
 
     /// The full lamp test against the simulated scanner: TLB's set-up bytes, lamp on, five

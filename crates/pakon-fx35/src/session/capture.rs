@@ -326,12 +326,17 @@ pub(super) fn fault(model: Model, t: &Tick) -> Option<String> {
         .iter()
         .any(|&(a, f)| a == model.pic_l() && f & PICL_FLAG_FAULT != 0)
     {
-        return Some("PicL interrupt flag 0x01 (lamp temperature fault)".into());
+        return Some(super::lamp::thermal_stop_text(
+            "PicL interrupt flag 0x01 (lamp temperature fault)".into(),
+            t,
+        ));
     }
-    t.conditions
-        .iter()
-        .find(|c| c.fault)
-        .map(|c| format!("fault: {} (TLB status bit {:#x})", c.what, c.tlb_bit))
+    t.conditions.iter().find(|c| c.fault).map(|c| {
+        super::lamp::thermal_stop_text(
+            format!("fault: {} (TLB status bit {:#x})", c.what, c.tlb_bit),
+            t,
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -17,6 +17,11 @@
 //! the matrix constants put back, so a viewable positive needs the film base removed; we
 //! subtract the 12-bit value of the film base per channel and scale all three channels by the
 //! same span (no per-channel stretch).
+//!
+//! Per film colour ([`Path`], [`Render`]): B&W and B&W C41 take the same path (TLB uses the
+//! NegMatrix for them too) and then one grey value; positive film is shown as linear
+//! transmission (ours): TLB's positive path (its LUT, the PosMatrix, then Kodak's `ColRev`
+//! kernel) is not decoded.
 
 /// Largest corrected value TLB's line reader passes on (14 bits; MMX clamp constant 0xC000).
 pub const X_MAX: u16 = 0x3FFF;
@@ -213,6 +218,78 @@ impl Display {
     /// Display value 0..=1 of a 12-bit output pixel (linear in density).
     pub fn x(&self, out: [u16; 3]) -> [f32; 3] {
         std::array::from_fn(|c| ((out[c] as f32 - self.base[c] as f32) / self.span).clamp(0.0, 1.0))
+    }
+}
+
+/// The 14-bit corrected value of the open gate: the bright table brings it to 64000 counts,
+/// TLB's line reader keeps 14 bits (64000 / 4).
+pub const OPEN_GATE_X14: f32 = 16000.0;
+
+/// Which output a film colour gets (ours after TLB's steps 1-2; see the module text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Path {
+    /// Colour negative: LUT, NegMatrix, [`Display`].
+    Negative,
+    /// B&W and B&W C41: as colour negative (TLB uses the NegMatrix for them too, jump table at
+    /// 1000dbd8), then one grey value, the mean of the three display values. TLB's B&W effect
+    /// stage is not decoded.
+    Grey,
+    /// Positive (slide): linear transmission, corrected value / [`OPEN_GATE_X14`], no
+    /// inversion. TLB's own positive path (its +0x44 LUT, the PosMatrix, then the PakonIma
+    /// `ColRev` kernel, a proprietary Kodak DLL) is **not decoded and not reproduced**.
+    Slide,
+}
+
+impl Path {
+    pub fn of(film: crate::session::mode::FilmType) -> Path {
+        use crate::session::mode::FilmType as F;
+        match film {
+            F::Negative => Path::Negative,
+            F::Positive => Path::Slide,
+            F::Bw | F::BwC41 => Path::Grey,
+        }
+    }
+
+    /// One line for scan.txt / frames.txt.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Path::Negative => "TLB colour-negative path (14-bit correction, density LUT, NegMatrix, 12 bits), then our display step",
+            Path::Grey => "TLB path as colour negative (TLB uses the NegMatrix for B&W too), then our display step and one grey value (mean of R, G, B); TLB's B&W effect stage is not decoded",
+            Path::Slide => "positive film: ours, linear transmission (14-bit corrected / 16000, no inversion); TLB's positive path (PosMatrix, then Kodak's ColRev kernel) is not decoded and not reproduced",
+        }
+    }
+}
+
+/// A film colour's display transform from 14-bit corrected pixels to display values 0..=1.
+pub struct Render {
+    pub path: Path,
+    pub kodak: Kodak,
+    /// Fitted for [`Path::Negative`] and [`Path::Grey`]; `None` for [`Path::Slide`].
+    pub display: Option<Display>,
+}
+
+impl Render {
+    /// Fits the display step (if the path has one) on sampled 14-bit pixels.
+    pub fn fit(path: Path, matrix: NegMatrix, samples: &[[u16; 3]]) -> Render {
+        let kodak = Kodak::new(matrix);
+        let display = (path != Path::Slide).then(|| Display::fit(&kodak, samples));
+        Render {
+            path,
+            kodak,
+            display,
+        }
+    }
+
+    /// Display value 0..=1 per channel of one pixel of 14-bit corrected values.
+    pub fn x(&self, x14: [u16; 3]) -> [f32; 3] {
+        match (&self.display, self.path) {
+            (Some(d), Path::Grey) => {
+                let v = d.x(self.kodak.pixel(x14));
+                [(v[0] + v[1] + v[2]) / 3.0; 3]
+            }
+            (Some(d), _) => d.x(self.kodak.pixel(x14)),
+            (None, _) => x14.map(|v| (v as f32 / OPEN_GATE_X14).clamp(0.0, 1.0)),
+        }
     }
 }
 

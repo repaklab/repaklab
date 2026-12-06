@@ -15,3 +15,5 @@ pakon-fx35.workspace = true
 nusb.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+# Ctrl-C sets the stop flag, so the clean stop path (LEDs off, motor stop) always runs.
+ctrlc = "3.4"

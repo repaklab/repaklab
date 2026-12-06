@@ -251,9 +251,13 @@ NM0506 `10 06 05 00 00 31 32 33 34 35 00 00`. TLB uses `[1]` and `[2]` (`bUpdate
 
 ### 6.4 Deliberately different from TLB
 
+PicL 0xD0 = 0 and 0xD1 = 1 are NOT left out: init sends them right after the limits, as TLB does. Their meaning is now
+known (pic-firmware.md §9): 0xD0 sets or clears the PIC's mode flag that raises interrupt flag 0x40 on every regulation
+tick, 0xD1 sets or clears "the PIC switches the lamp off itself on a thermal fault". TLB's values (0 and 1) equal the
+power-up defaults, so the writes only make the state explicit.
+
 - No resends, no 0x07 fetch-retry: busy or an error stops the init and prints the reply.
-- Left out between TLB's steps: FX2 WRITE 0x8F (PA2), FX2 0x84 + PicL 0x8A (`bDrvResetFifos`), PicL 0xD0 = 0 / 0xD1 = 1
-  (always sent by TLB after the limits; meaning unknown), LampOn/LampOff (0x81/0x82/0x80), PicL 0x89, PicM FPGA 0x82
+- Left out between TLB's steps: FX2 WRITE 0x8F (PA2), FX2 0x84 + PicL 0x8A (`bDrvResetFifos`), LampOn/LampOff (0x81/0x82/0x80), PicL 0x89, PicM FPGA 0x82
   and AFE 0x84, the motor self-test (0xEF/0xA5/0xA0), PicL 0x90 (DX queue pop, part of TLB's forced interrupt poll),
   the lamp reads of that poll (the probe repeats them), and FX2 version (the probe repeats it).
 - TLB acknowledges a pending interrupt (header bit7) with mask 0xFF when the flag byte reads 0; we only send masks
@@ -359,8 +363,14 @@ everything; a normal pass:
 4. The lamp reading is turned into status-word bits: lamp status bit0 → 0x4000 (PicL firmware > 3), bit5 → 0x40,
    bit6 → 0x80; light board below setpoint − FaultLow → 0x10000, else below − WarningLow → 0x20000; above + FaultHigh →
    0x800, else above + WarningHigh → 0x400; mainboard below FaultLow → 0x40000, else below WarningLow → 0x80000; above
-   FaultHigh → 0x4000000, else above WarningHigh → 0x2000000 (limits as §6.2). [C; the guard before these compares
-   reads a stack slot that Ghidra could not name, so whether they run on every lamp read is [I].]
+   FaultHigh → 0x4000000, else above WarningHigh → 0x2000000 (limits as §6.2). [C] The compares run only when 0x83
+   was read in the same call and either the pass was not forced (so flags & 0x18) or 0x83 bit3 is set
+   (1000ba25-1000ba34). A pass for flag 0x02 ("ready") reads 0x84 and 0x88 but not 0x83 and compares nothing [V run 5:
+   no band compare ever ran in the whole capture]. Our `lamp::tick` does the same: the status bits always count, the
+   band checks only when the tick serviced a PicL interrupt with flag 0x08/0x10 (or on a forced pass with bit3);
+   otherwise an out-of-band reading is only logged. On a thermal stop we print the reading, the setpoint, the time
+   since the last lamp write and the 0x83 status after the switch-off; after a PIC fault indication (0x83 bit5, flag
+   0x01, or flag 0x10 with bit3/bit6) the run refuses lamp-on writes and tells the user to power-cycle.
 5. New bits: `EC_HardwareFault` is logged and client callback 13 carries the status word. Bits in the fault mask
    0x05F5FBFF (everything except the four warnings 0x400, 0x20000, 0x80000, 0x2000000) set the front-panel LED state
    to 4 (error) and, while a long operation in states 3-6 runs, abort it. **TLB does not switch the lamp off from the
@@ -371,7 +381,8 @@ calibration, not from init) [C]: waits until `CiCmdComm+0xD0` > 0. That field st
 bit1 or PicL flag 0x02 is seen and 1 on the next full lamp read, and never goes back, so the wait is once per process.
 It checks every 250 ms, sends progress callbacks (0x18), and fails with `EC_LampWarmUpFailure` after 300 000 ms or at
 once if any of 0x040548C0 is set. There is no separate LED warm-up; the only lamp settling is `bDrvLampOn`'s computed
-sleep when currents or duties rise (0 here).
+sleep when currents or duties rise (0 here). TLB has no temperature gate at scan time: the PicL re-enters its
+settling mode on every lamp write and suppresses its band checks until it signals ready (flag 0x02).
 
 **PicL interrupt flags** (who raises them in NL050A: every call site of the set routine 0x1478) [C for the sites, I
 for the names]:
@@ -732,7 +743,7 @@ whose +0x28 integration is 0xFFD, +0x8C/+0x90 not set) [C]:
 | reg 4 first pixel | 0x3E | **6** | yes (shadow differs) |
 | reg 5 last pixel | 2062 | 6 + 2056 = 2062 | no (offset + height unchanged) |
 | reg 6 integration | 0xFFD | 0xFFD | no (shadow equal) |
-| reg 0 bit 2 (binned), IR bit, PicL 0x89 | 0 | 0 | no |
+| reg 0 value 2 (bit 1, binned; corrected from "bit 2", modes task), IR bit, PicL 0x89 | 0 | 0 | no |
 
 So the only window packet is **`02 06 44 03 82 04 06 00`**; lines become **2056 px = 12336 bytes**. The offset
 search measures CCD pixels 6-11, the first pixels the FPGA allows (6 is `bDrvPutCcdFpgaSettings`' minimum,
@@ -1043,9 +1054,10 @@ after the acknowledge the first 0x90 byte 3 reads 0x00 instead of 0x30.
 
 ## 11. Stage 7: film scan (`scan`, v1)
 
-`pakon-fx35 scan --out <dir> [--max-seconds N] [--dry-run]`, module `session/scan.rs`. Version 1 covers one case:
-colour negative, Base 16 (2000 px across the frame), one strip, F-135 Plus (the scan was captured only on that model;
-another model stops after the init). Everything sent is either in the run-5 capture of the original's scans
+`pakon-fx35 scan --out <dir> [--res 16|8] [--film neg|pos|bw|bw-c41] [--max-seconds N] [--dry-run]`, module
+`session/scan.rs`. Version 1 covered one case: colour negative, Base 16 (2000 px across the frame), one strip, F-135
+Plus (the scan was captured only on that model; another model stops after the init). §11.1-§11.8 describe that case;
+§11.9 the other resolutions and film colours (phase A of the modes task). Everything sent is either in the run-5 capture of the original's scans
 (docs/re/capture-scan.md §2-§3) or already sent by the earlier stages. The values TLB computes at run time are
 computed the same way (capture-scan.md §9); none of them is copied from the capture.
 
@@ -1070,7 +1082,9 @@ The EEPROM is read before the init with the same A4/A9 reads as `eeprom-backup` 
 Offset from the EEPROM) is the one `dark-cal`/`led-cal` use, `Entry::base16(O)` the scan's (`Entry::BASE8` = this
 unit's O = 82, for dry runs and tests). At Base 16 the calibration window is FPGA reg 4 = 6 and reg 5 =
 H + O = 2081 only: the run-5 corrections send no reg 6 (the integration stays at the set-up's 0xFFD) and no PicL 0x89
-(no four-line mode). Calibration lines are P + (O − 6) × P / H = 2075 px (6225 samples), as the capture's markers
+(no four-line mode). Calibration lines are P + (O − 6) = 2075 px (6225 samples; **[corrected, modes task]** the rule
+is (O − first) × 1500 / 2000 only in four-line mode, else O − first, first = 3 when binned; the earlier "(O − 6) × P /
+H" gave the same at Base 8 and 16 but not at Base 4), as the capture's markers
 show; the scan pixels are 75..2075 of them, i.e. CCD pixels O..O + 2000, the scan window. Every 0x82 carries period
 982. The rest is `led-cal` unchanged (guide-threshold step, set-up, lamp-ready wait, dark-offset search, both
 fixed-pattern dark passes, LED current search, duty rounds, bright pass), run through `ledcal::calibrate`.
@@ -1206,3 +1220,44 @@ Checked on scan2 (no saved tables or matrix: `frames work/captures/scan2 --eepro
 work/captures/scan2/frames_tlb`): the same 38 frames as before (framing unchanged); against the earlier per-channel
 stretch, R is about 5 % lower and B about 4 % higher in the 8-bit previews, G unchanged, i.e. a slightly cooler
 rendering; the images are otherwise alike.
+
+### 11.9 Scan modes: `--res` and `--film` (phase A)
+
+Values and sources: docs/re/capture-scan.md §11. Code: `session/mode.rs` (`Resolution`, `FilmType`, `Mode`),
+`darkcal::Entry::for_res`, `Unit::entry_at` / `speed_at`, `ledcal::Outcome::with_film`, `colour::Path` / `Render`.
+
+| | Base 16 (default) | Base 8 | Base 4 |
+|---|---|---|---|
+| status | v1, captured | supported; values by TLB's rules, only 0x52 and 0x2BC3 not captured | **refused** (binned bit never captured) |
+| corrections window | reg 4 6, reg 5 H + O | reg 6 0xAFD, reg 4 6, reg 5 H + O, PicL 89 01 (= run 4) | — |
+| calibration line / scan pixels | P + (O − 6) / 75.. | P + (O − 6) × 3/4 / 57.. (O = 82) | — |
+| scan window | reg 4 = O (0x51 here) | reg 4 = O (0x52 here); reg 5, reg 6 and 0x89 stay from the corrections | — |
+| 0x82 period | 982 | 675 (the run-4 calibration period) | — |
+| motor speed | Speed[2] × Adjust (B +0x18) = 5860 | Speed[1] × Adjust (B +0x10) = 11203 = `A5 C3 2B` | — |
+| scan line | 6000 samples | 4500 samples | — |
+| stagger, frame length / pitch | 8, 3000 / 3206 | 6, 2250 / 2405 | — |
+| line bound | 150 000 | 112 523 (same film length) | — |
+
+| | neg (default) | pos | bw | bw-c41 |
+|---|---|---|---|---|
+| light config, D | ColNeg, .144 / .4 / .715 | ColNeg (same corrections) | BnW, 0 / .03 / 0 | BnW_C41, .1 / .25 / .25 |
+| scan 0x82 | film duties | film duties, then a second 0x82 with the open-gate duties (end of corrections and before the motor) | film duties | film duties |
+| film detect white / film | 61000 / 54000 | 61000 / 54000 | 63500 / 61500 | 61000 / 54000 |
+| framing statistic | 255 − mean | mean | 255 − mean | 255 − mean |
+| quick look / frames | TLB path + display step | **ours**: linear transmission (corrected / 16000, no inversion); TLB's PosMatrix + `ColRev` path is not decoded | as neg, then grey (mean of R, G, B) | as bw |
+
+`--ir` (Scratch Removal) and `--res 4` are refused before any file or USB access, with a message naming the XP
+capture they need (capture-scan.md §11.4). `scan` writes `resolution <4|8|16>` and `film <neg|pos|bw|bw-c41>` lines
+into scan.txt; `frames` reads them (a scan.txt without them is a v1 scan: Base 16, colour negative) and takes P,
+stagger, frame length, pitch, framing polarity and the colour path from them. `strip.raw` stays exactly as received
+(P × 3 samples per line).
+
+Tests (no hardware): `darkcal::resolution_entries` (B4/B8/B16 windows, line pixels, black pixels, stagger; Base 4's
+window refused), `ledcal::film_caps_and_duties` (B&W and B&W C41 caps and film duties), `scan::base8_plan_values`
+(Base-8 plan: run-4 calibration window, reg 4 = 0x52, period 675, `A5 C3 2B`, 4500-sample lines, Base 4 refused),
+`replay::scan_fake_device_modes` (Base 8 on the fake device; positive's two 0x82 at both places; linear quick look),
+`mode::film_values_and_scan_txt`. The run-4, run-5 and scan-1 replays are unchanged.
+
+Not verified on hardware [I]: everything of Base 8 after the corrections (scan window 0x52, motor 0x2BC3, 4500-sample
+lines, the film speed matching the line rate), the corrections and film detection for B&W / B&W C41, and positive
+film's second 0x82. Captures 2, 4 and 5 of capture-scan.md §11.4 would verify them 1:1.

@@ -1,14 +1,32 @@
 //! `frames`: find the frames of a scanned strip and export each one (offline: reads only the
 //! scan directory). Framing rules: `pakon_fx35::frames` (after the original's post-scan framing).
+//! The scan's resolution and film colour come from its scan.txt (`resolution` / `film` lines;
+//! a scan.txt without them is a v1 scan: Base 16, colour negative).
 
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use pakon_fx35::colour::{Display, Kodak, NegMatrix, correct14};
+use pakon_fx35::colour::{NegMatrix, Path as ColourPath, Render, correct14};
 use pakon_fx35::eeprom;
-use pakon_fx35::frames::{self as fr, Film, Format, Statistic};
-use pakon_fx35::session::scan::{self as sc, LINE_BYTES, LINE_SAMPLES, PIXELS, STAGGER, Tables, correct};
+use pakon_fx35::frames::{self as fr, Statistic};
+use pakon_fx35::session::mode::Mode;
+use pakon_fx35::session::scan::{self as sc, Tables, correct};
+
+/// The scan's mode from `dir/scan.txt` (v1 mode if the file or its mode lines are absent).
+pub fn read_mode(dir: &Path) -> Result<(Mode, String)> {
+    let p = dir.join("scan.txt");
+    match std::fs::read_to_string(&p) {
+        Ok(t) => {
+            let m = Mode::from_text(&t).map_err(anyhow::Error::msg)?;
+            Ok((m, format!("mode from {}", p.display())))
+        }
+        Err(_) => Ok((
+            Mode::default(),
+            format!("no {}: assuming Base 16, colour negative", p.display()),
+        )),
+    }
+}
 
 /// Lines per read in the streaming passes.
 const CHUNK: usize = 1024;
@@ -18,8 +36,8 @@ const SAMPLE_EVERY: usize = 8;
 const PREVIEW: usize = 4;
 
 /// The scan's correction tables if it kept them (`dark_r.u16`, `bright_r.u32`, ...), else those
-/// of `tables` (a `led-cal` output directory), else `None`.
-pub fn load_tables(dir: &Path, tables: Option<&Path>) -> Result<Option<(Tables, String)>> {
+/// of `tables` (a `led-cal` output directory), else `None`. They must hold `pixels` entries.
+pub fn load_tables(dir: &Path, tables: Option<&Path>, pixels: usize) -> Result<Option<(Tables, String)>> {
     for d in std::iter::once(dir).chain(tables) {
         let names = ["r", "g", "b"];
         if !names.iter().all(|c| d.join(format!("dark_{c}.u16")).exists()) {
@@ -43,34 +61,43 @@ pub fn load_tables(dir: &Path, tables: Option<&Path>) -> Result<Option<(Tables, 
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect();
         }
-        if !t.usable() {
-            bail!("{}: tables are not {PIXELS} entries each", d.display());
+        if !t.usable() || t.pixels() != pixels {
+            bail!("{}: tables are not {pixels} entries each (the scan's pixels per line)", d.display());
         }
         return Ok(Some((t, format!("tables from {}", d.display()))));
     }
     Ok(None)
 }
 
-/// Reads strip lines `[first, first + count)` (raw samples).
+/// Reads strip lines `[first, first + count)` (raw samples) of `px` pixels per line.
 struct Strip {
     f: BufReader<std::fs::File>,
     lines: usize,
+    px: usize,
+    stagger: usize,
 }
 
 impl Strip {
-    fn open(dir: &Path) -> Result<Strip> {
+    fn open(dir: &Path, px: usize, stagger: usize) -> Result<Strip> {
         let p = dir.join("strip.raw");
         let f = std::fs::File::open(&p).with_context(|| format!("opening {}", p.display()))?;
-        let lines = (f.metadata()?.len() / LINE_BYTES as u64) as usize;
+        let lines = (f.metadata()?.len() / (px * 6) as u64) as usize;
         Ok(Strip {
             f: BufReader::with_capacity(1 << 22, f),
             lines,
+            px,
+            stagger,
         })
     }
 
+    fn samples(&self) -> usize {
+        self.px * 3
+    }
+
     fn read(&mut self, first: usize, count: usize, out: &mut Vec<u16>) -> Result<()> {
-        self.f.seek(SeekFrom::Start((first * LINE_BYTES) as u64))?;
-        let mut b = vec![0u8; count * LINE_BYTES];
+        let lb = self.samples() * 2;
+        self.f.seek(SeekFrom::Start((first * lb) as u64))?;
+        let mut b = vec![0u8; count * lb];
         self.f.read_exact(&mut b).context("reading strip.raw")?;
         out.clear();
         out.extend(b.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]]) & !1));
@@ -78,19 +105,20 @@ impl Strip {
     }
 
     /// Calls `f(j, line)` for each registered line `j` in `[first, last]` of raw samples
-    /// (R from strip line j, G from j + STAGGER, B from j + 2 × STAGGER; marker bit cleared).
+    /// (R from strip line j, G from j + stagger, B from j + 2 × stagger; marker bit cleared).
     fn registered(&mut self, first: usize, last: usize, mut f: impl FnMut(usize, &[u16])) -> Result<()> {
-        let span = 2 * STAGGER;
+        let (s, ls) = (self.stagger, self.samples());
+        let span = 2 * s;
         let mut raw = Vec::new();
-        let mut line = vec![0u16; LINE_SAMPLES];
+        let mut line = vec![0u16; ls];
         let mut j = first;
         while j <= last {
             let n = CHUNK.min(last + 1 - j);
             self.read(j, n + span, &mut raw)?;
             for k in 0..n {
-                for p in 0..PIXELS {
+                for p in 0..self.px {
                     for c in 0..3 {
-                        line[p * 3 + c] = raw[(k + c * STAGGER) * LINE_SAMPLES + p * 3 + c];
+                        line[p * 3 + c] = raw[(k + c * s) * ls + p * 3 + c];
                     }
                 }
                 f(j + k, &line);
@@ -155,7 +183,8 @@ pub struct Opts<'a> {
 fn base_levels(strip: &mut Strip) -> Result<[Vec<u16>; 3]> {
     const SHIFT: u32 = 6;
     let bins = 65536 >> SHIFT;
-    let mut h = vec![0u32; LINE_SAMPLES * bins];
+    let ls = strip.samples();
+    let mut h = vec![0u32; ls * bins];
     let mut raw = Vec::new();
     let mut n = 0u64;
     let mut j = 0;
@@ -169,7 +198,7 @@ fn base_levels(strip: &mut Strip) -> Result<[Vec<u16>; 3]> {
     }
     let want = (n as f64 * 0.995) as u64;
     let mut out: [Vec<u16>; 3] = Default::default();
-    for i in 0..LINE_SAMPLES {
+    for i in 0..ls {
         let mut acc = 0u64;
         let mut lvl = bins - 1;
         for b in 0..bins {
@@ -184,20 +213,35 @@ fn base_levels(strip: &mut Strip) -> Result<[Vec<u16>; 3]> {
     Ok(out)
 }
 
-/// Runs the framing on `dir` (strip.raw [+ tables]) and writes `dir/frames/` (or `o.out`):
-/// frame_NN.tif (16-bit RGB, full resolution), frame_NN.png (8-bit preview, 1/4 size, gamma
-/// 1/[`sc::GAMMA`]) and frames.txt. Colour: TLB's colour-negative path to 12 bits
-/// (`pakon_fx35::colour::Kodak`), then our display step (`Display`: film base removed per
-/// channel, one common span); with `o.kodak12` the TIFFs hold TLB's 12-bit output × 16.
-pub fn frames(dir: &Path, o: &Opts, fmt: &Format) -> Result<()> {
-    let (matrix, matrix_src) = load_matrix(dir, o.eeprom)?;
-    let kodak = Kodak::new(matrix);
-    let mut strip = Strip::open(dir)?;
-    if strip.lines <= 2 * STAGGER + fmt.decimation {
+/// Runs the framing on `dir` (strip.raw [+ tables], the mode from scan.txt) and writes
+/// `dir/frames/` (or `o.out`): frame_NN.tif (16-bit RGB, full resolution), frame_NN.png (8-bit
+/// preview, 1/4 size, gamma 1/[`sc::GAMMA`]) and frames.txt. Framing constants and polarity
+/// from the scan's resolution and film colour. Colour per film (`pakon_fx35::colour::Path`):
+/// colour negative TLB's path to 12 bits, then our display step (film base removed per channel,
+/// one common span); B&W the same, then grey; positive linear transmission (TLB's positive path
+/// is not decoded). With `o.kodak12` the TIFFs hold TLB's 12-bit output × 16 (not for
+/// positive film).
+pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
+    let (mode, mode_src) = read_mode(dir)?;
+    let fmt = &mode.res.format();
+    let path = ColourPath::of(mode.film);
+    if o.kodak12 && path == ColourPath::Slide {
+        bail!("--kodak12: TLB's positive-film path (PosMatrix, then Kodak's ColRev kernel) is not decoded; there is no 12-bit TLB output to write");
+    }
+    let (matrix, matrix_src) = match load_matrix(dir, o.eeprom) {
+        Ok(m) => m,
+        Err(_) if path == ColourPath::Slide => (NegMatrix::ZERO, "no matrix (positive film)".into()),
+        Err(e) => return Err(e),
+    };
+    let stagger = fmt.decimation;
+    let mut strip = Strip::open(dir, fmt.pixels, stagger)?;
+    println!("{mode_src}: {}, {}", fmt.name, mode.film.name());
+    if strip.lines <= 2 * stagger + fmt.decimation {
         bail!("{}: strip too short ({} lines)", dir.display(), strip.lines);
     }
-    let reg_lines = strip.lines - 2 * STAGGER;
-    let (t, source) = match load_tables(dir, o.tables)? {
+    let reg_lines = strip.lines - 2 * stagger;
+    let px = fmt.pixels;
+    let (t, source) = match load_tables(dir, o.tables, px)? {
         Some(t) => t,
         None => {
             println!("no correction tables kept: deriving per-pixel film-base gains from the strip");
@@ -211,24 +255,24 @@ pub fn frames(dir: &Path, o: &Opts, fmt: &Format) -> Result<()> {
         }
     };
     println!("framing statistic over {reg_lines} registered lines");
-    let mut stat = Statistic::new(Film::Negative, fmt.decimation);
+    let mut stat = Statistic::new(mode.film.framing(), fmt.decimation);
     let mut samples: Vec<[u16; 3]> = Vec::new();
-    let mut line16 = vec![0u16; LINE_SAMPLES];
+    let mut line16 = vec![0u16; px * 3];
     strip.registered(0, reg_lines - 1, |j, raw| {
         // The framing statistic from the 16-bit correction (unchanged by the colour path).
-        for p in 0..PIXELS {
+        for p in 0..px {
             for c in 0..3 {
                 line16[p * 3 + c] = correct(raw[p * 3 + c], t.dark[c][p], t.bright[c][p]);
             }
         }
         stat.push(&line16);
         if j % SAMPLE_EVERY == 0 {
-            samples.extend((0..PIXELS).step_by(4).map(|p| x14(&t, raw, p)));
+            samples.extend((0..px).step_by(4).map(|p| x14(&t, raw, p)));
         }
     })?;
     let stat = stat.finish();
     let r = fr::find(&stat, reg_lines, fmt);
-    let disp = Display::fit(&kodak, &samples);
+    let render = Render::fit(path, matrix, &samples);
     drop(samples);
     let lut8 = sc::display_lut8();
 
@@ -236,20 +280,31 @@ pub fn frames(dir: &Path, o: &Opts, fmt: &Format) -> Result<()> {
     std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
     let mut txt = String::new();
     txt.push_str(&format!(
-        "framing ({}): nominal length {} lines, pitch {}, framing line = {} strip lines; {}; strip {} lines ({} registered)\n",
-        fmt.name, fmt.length, fmt.pitch, fmt.decimation, source, strip.lines, reg_lines
+        "{mode_src}: {}, film {} ({})\n",
+        fmt.name,
+        mode.film.arg(),
+        mode.film.name()
     ));
     txt.push_str(&format!(
-        "colour (TLB): 14-bit correction, density LUT 3500 log10(16383/x), {matrix_src}, 12-bit output\n"
+        "framing ({}): nominal length {} lines, pitch {}, framing line = {} strip lines, statistic {:?}; {}; strip {} lines ({} registered)\n",
+        fmt.name, fmt.length, fmt.pitch, fmt.decimation, mode.film.framing(), source, strip.lines, reg_lines
     ));
-    txt.push_str(&format!(
-        "display (ours): film base x14 R/G/B {:?} -> 12-bit {:?} subtracted, common span {} (99.5th percentile); TIFF {}; PNG gamma 1/{}\n",
-        disp.base_x14,
-        disp.base,
-        disp.span,
-        if o.kodak12 { "= TLB 12-bit output x 16 (no display step)" } else { "= display value, linear in density" },
-        sc::GAMMA
-    ));
+    txt.push_str(&format!("colour: {}; {matrix_src}\n", path.describe()));
+    match &render.display {
+        Some(disp) => txt.push_str(&format!(
+            "display (ours): film base x14 R/G/B {:?} -> 12-bit {:?} subtracted, common span {} (99.5th percentile); TIFF {}; PNG gamma 1/{}\n",
+            disp.base_x14,
+            disp.base,
+            disp.span,
+            if o.kodak12 { "= TLB 12-bit output x 16 (no display step)" } else { "= display value, linear in density" },
+            sc::GAMMA
+        )),
+        None => txt.push_str(&format!(
+            "display (ours): corrected / {} (open gate), linear in transmission; PNG gamma 1/{}\n",
+            pakon_fx35::colour::OPEN_GATE_X14,
+            sc::GAMMA
+        )),
+    }
     txt.push_str(&format!(
         "threshold {:?}, edge skip {} framing lines, {} picture runs; {} frames\n",
         r.threshold,
@@ -280,13 +335,14 @@ pub fn frames(dir: &Path, o: &Opts, fmt: &Format) -> Result<()> {
         strip.registered(f.first_line, f.last_line, |j, raw| {
             let x = j - f.first_line;
             for y in 0..h {
-                let out12 = kodak.pixel(x14(&t, raw, f.first_px + y));
-                let v = disp.x(out12);
+                let p14 = x14(&t, raw, f.first_px + y);
+                let v = render.x(p14);
                 let i = (y * w + x) * 3;
                 for c in 0..3 {
                     img16[i + c] = (v[c] * 65535.0).round() as u16;
                 }
                 if o.kodak12 {
+                    let out12 = render.kodak.pixel(p14);
                     for c in 0..3 {
                         k12[i + c] = out12[c] << 4;
                     }
@@ -295,7 +351,7 @@ pub fn frames(dir: &Path, o: &Opts, fmt: &Format) -> Result<()> {
         })?;
         let name = format!("frame_{:02}", k + 1);
         let tiff = if o.kodak12 { &k12 } else { &img16 };
-        write_tiff(&out.join(format!("{name}.tif")), w, h, tiff)?;
+        write_tiff(&out.join(format!("{name}.tif")), w, h, tiff, fmt.pixels)?;
         // Preview: PREVIEW × PREVIEW box average of the display values, then the display gamma.
         let (pw, ph) = (w / PREVIEW, h / PREVIEW);
         let mut rgb = vec![0u8; pw * ph * 3];
@@ -320,8 +376,9 @@ pub fn frames(dir: &Path, o: &Opts, fmt: &Format) -> Result<()> {
     Ok(())
 }
 
-/// Baseline TIFF, little-endian, uncompressed 16-bit RGB, one strip.
-fn write_tiff(path: &Path, w: usize, h: usize, rgb: &[u16]) -> Result<()> {
+/// Baseline TIFF, little-endian, uncompressed 16-bit RGB, one strip; `px` pixels across the
+/// 23.7 mm line set the resolution tag.
+fn write_tiff(path: &Path, w: usize, h: usize, rgb: &[u16], px: usize) -> Result<()> {
     let f = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut o = BufWriter::with_capacity(1 << 20, f);
     let data_len = (w * h * 6) as u32;
@@ -364,9 +421,10 @@ fn write_tiff(path: &Path, w: usize, h: usize, rgb: &[u16]) -> Result<()> {
     for _ in 0..3 {
         hdr.extend(16u16.to_le_bytes());
     }
-    // About 2143 pixels per inch at Base 16 (2000 px over 23.7 mm).
+    // Pixels per inch: 2143 at Base 16 (2000 px over 23.7 mm), 1607 at Base 8.
+    let ppi = (px * 25_400 / fr::LINE_HEIGHT_UM) as u32;
     for _ in 0..2 {
-        hdr.extend(2143u32.to_le_bytes());
+        hdr.extend(ppi.to_le_bytes());
         hdr.extend(1u32.to_le_bytes());
     }
     debug_assert_eq!(hdr.len() as u32, data_at);

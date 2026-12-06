@@ -10,5 +10,6 @@ pub mod frames;
 pub mod ids;
 pub mod ihex;
 pub mod loader;
+pub mod render;
 pub mod session;
 pub mod stage1;

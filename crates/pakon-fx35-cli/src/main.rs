@@ -190,6 +190,10 @@ enum Command {
         /// Wall-clock limit of the data flow, 1..=900 s.
         #[arg(long, default_value_t = session::scan::DEFAULT_SECONDS)]
         max_seconds: u64,
+        /// The user's Kodak install: the framing after the scan also writes the Kodak-style
+        /// rendering (as `frames --kodak-install`).
+        #[arg(long)]
+        kodak_install: Option<PathBuf>,
         /// Print the planned sequence and exit; no USB access at all.
         #[arg(long)]
         dry_run: bool,
@@ -219,10 +223,36 @@ enum Command {
         /// Write TLB's 12-bit colour output (x 16) to the TIFFs instead of the display values.
         #[arg(long)]
         kodak12: bool,
+        /// The user's Kodak install (e.g. original/iso/fx35install): also render each colour-
+        /// negative frame the way Kodak's software does (our implementation of its decoded
+        /// rules, docs/design/session.md §12) to frame_NN_kodak.png (8-bit sRGB), with the
+        /// roll's balance numbers in kodak.txt. Kodak's data files are read from there.
+        #[arg(long)]
+        kodak_install: Option<PathBuf>,
+        /// With --kodak-install: also run our decoded auto-tone stage (CNA, DRA, CITRAS/AST).
+        /// Off by default: compared with Kodak's real output it diverges (washed-out look).
+        #[arg(long, requires = "kodak_install")]
+        kodak_tone: bool,
+        /// With --kodak-install: balance only frames FIRST-LAST (1-based, inclusive) as one roll
+        /// and render only those, as the original software does with the frames of one scan.
+        #[arg(long, requires = "kodak_install", value_parser = parse_range)]
+        kodak_roll: Option<(usize, usize)>,
+        /// With --kodak-install: build the SCPLut from the roll's FOS line as decoded. Off by
+        /// default: Kodak's own output of the same film shows an identity SCPLut (the built
+        /// table gives a yellow cast).
+        #[arg(long, requires = "kodak_install")]
+        kodak_scplut: bool,
     },
     /// Print our stage-1 loader as Intel HEX (for the emulator and review).
     #[command(hide = true)]
     Stage1Hex,
+}
+
+/// `FIRST-LAST` (two 1-based frame numbers).
+fn parse_range(s: &str) -> std::result::Result<(usize, usize), String> {
+    let (a, b) = s.split_once('-').ok_or("expected FIRST-LAST, e.g. 19-26")?;
+    let n = |x: &str| x.trim().parse::<usize>().map_err(|e| format!("{x}: {e}"));
+    Ok((n(a)?, n(b)?))
 }
 
 fn main() -> Result<()> {
@@ -253,8 +283,9 @@ fn main() -> Result<()> {
             film,
             ir,
             max_seconds,
+            kodak_install,
             dry_run,
-        } => scan(&out, &res, &film, ir, max_seconds, dry_run),
+        } => scan(&out, &res, &film, ir, max_seconds, kodak_install.as_deref(), dry_run),
         Command::DxDiag {
             set_thresholds,
             dry_run,
@@ -271,6 +302,10 @@ fn main() -> Result<()> {
             eeprom,
             out,
             kodak12,
+            kodak_install,
+            kodak_tone,
+            kodak_roll,
+            kodak_scplut,
         } => frames::frames(
             &dir,
             &frames::Opts {
@@ -278,6 +313,10 @@ fn main() -> Result<()> {
                 eeprom: eeprom.as_deref(),
                 out: out.as_deref(),
                 kodak12,
+                kodak_install: kodak_install.as_deref(),
+                kodak_tone,
+                kodak_roll,
+                kodak_scplut,
             },
         ),
         Command::Stage1Hex => {
@@ -1935,7 +1974,15 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-fn scan(out: &Path, res: &str, film: &str, ir: bool, max_seconds: u64, dry_run: bool) -> Result<()> {
+fn scan(
+    out: &Path,
+    res: &str,
+    film: &str,
+    ir: bool,
+    max_seconds: u64,
+    kodak_install: Option<&Path>,
+    dry_run: bool,
+) -> Result<()> {
     use session::mode::{FilmType, Mode, Resolution};
     use session::scan::{self as sc, Planned, Progress};
     // Unsupported modes are refused before anything else (no file, no USB).
@@ -2385,7 +2432,11 @@ fn scan(out: &Path, res: &str, film: &str, ir: bool, max_seconds: u64, dry_run: 
     if lines_stored > 2 * stagger + 8 && o.tables.usable() {
         // Framing is offline work on the files just written (mode from scan.txt); a failure
         // here does not fail the scan.
-        if let Err(e) = frames::frames(out, &frames::Opts::default()) {
+        let fo = frames::Opts {
+            kodak_install,
+            ..Default::default()
+        };
+        if let Err(e) = frames::frames(out, &fo) {
             eprintln!("framing failed: {e:#} (run `pakon-fx35 frames {}` to retry)", out.display());
         }
     }

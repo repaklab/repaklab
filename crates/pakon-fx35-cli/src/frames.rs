@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use pakon_fx35::colour::{NegMatrix, Path as ColourPath, Render, correct14};
 use pakon_fx35::eeprom;
 use pakon_fx35::frames::{self as fr, Statistic};
+use pakon_fx35::render::{self, Image12};
 use pakon_fx35::session::mode::Mode;
 use pakon_fx35::session::scan::{self as sc, Tables, correct};
 
@@ -176,6 +177,61 @@ pub struct Opts<'a> {
     pub out: Option<&'a Path>,
     /// TIFFs hold TLB's 12-bit output × 16 instead of the display values.
     pub kodak12: bool,
+    /// The user's Kodak install: also write the Kodak-style 8-bit sRGB rendering
+    /// (`frame_NN_kodak.png`, `kodak.txt`; colour negative only).
+    pub kodak_install: Option<&'a Path>,
+    /// Also run our decoded auto-tone stage in the Kodak-style rendering (off by default: it
+    /// diverges from Kodak's real output, docs/re/ansel.md §11).
+    pub kodak_tone: bool,
+    /// Balance only frames `first..=last` (1-based) as one Ansel order, as the original
+    /// software does with the frames of one scan (default: all frames of the strip).
+    pub kodak_roll: Option<(usize, usize)>,
+    /// Build the SCPLut from the roll's FOS line as decoded instead of keeping it identity
+    /// (identity is what Kodak's own output shows, docs/re/ansel.md §13).
+    pub kodak_scplut: bool,
+}
+
+/// TLB's 12-bit output of frame `f` (film travel along the width, as the TIFFs).
+fn frame12(strip: &mut Strip, t: &Tables, render: &Render, f: &fr::Frame) -> Result<Image12> {
+    let w = f.last_line - f.first_line + 1;
+    let h = f.last_px - f.first_px + 1;
+    let mut data = vec![0u16; w * h * 3];
+    strip.registered(f.first_line, f.last_line, |j, raw| {
+        let x = j - f.first_line;
+        for y in 0..h {
+            let o = render.kodak.pixel(x14(t, raw, f.first_px + y));
+            data[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&o);
+        }
+    })?;
+    Ok(Image12 { w, h, data })
+}
+
+/// One line of kodak.txt per frame.
+fn kodak_line(name: &str, b: &render::FrameBalance) -> String {
+    let p = |r: Option<render::sba::PassResult>| match r {
+        Some(r) => format!("{:?}", r.shift),
+        None => "failed".into(),
+    };
+    let f = &b.flesh;
+    format!(
+        "{name} {} {} {:?} | {:4} {:5} {:.4} {:7.1} {:6.1} {:5} | {:?} | exposure {}\n",
+        p(b.pass_a),
+        p(b.pass_b),
+        b.t,
+        f.thr,
+        f.count,
+        f.frac,
+        f.nf,
+        f.d,
+        f.delta,
+        b.fin,
+        b.pass_a.map_or("-".into(), |a| format!(
+            "{:.1} (balance N {}, pass B {:?})",
+            a.exposure,
+            a.sba[0],
+            b.pass_b.map(|p| p.sba[0])
+        ))
+    )
 }
 
 /// The 99.5th percentile of every pixel's raw values (every `SAMPLE_EVERY`th line): the film
@@ -228,6 +284,13 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     if o.kodak12 && path == ColourPath::Slide {
         bail!("--kodak12: TLB's positive-film path (PosMatrix, then Kodak's ColRev kernel) is not decoded; there is no 12-bit TLB output to write");
     }
+    let kodak = match o.kodak_install {
+        Some(_) if path != ColourPath::Negative => {
+            bail!("--kodak-install: only the colour-negative rendering (Ansel CN-Enhanced) is implemented")
+        }
+        Some(p) => Some(render::Kodak::load(p).map_err(anyhow::Error::msg)?),
+        None => None,
+    };
     let (matrix, matrix_src) = match load_matrix(dir, o.eeprom) {
         Ok(m) => m,
         Err(_) if path == ColourPath::Slide => (NegMatrix::ZERO, "no matrix (positive film)".into()),
@@ -326,12 +389,14 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     }
     print!("{txt}");
     std::fs::write(out.join("frames.txt"), &txt).context("writing frames.txt")?;
+    let mut stats = Vec::new();
     for (k, f) in r.frames.iter().enumerate() {
         let w = f.last_line - f.first_line + 1;
         let h = f.last_px - f.first_px + 1;
         // Film travel along the width, pixel index down the height (as strip.png).
         let mut img16 = vec![0u16; w * h * 3];
-        let mut k12 = if o.kodak12 { vec![0u16; w * h * 3] } else { Vec::new() };
+        let want12 = o.kodak12 || kodak.is_some();
+        let mut k12 = if want12 { vec![0u16; w * h * 3] } else { Vec::new() };
         strip.registered(f.first_line, f.last_line, |j, raw| {
             let x = j - f.first_line;
             for y in 0..h {
@@ -341,17 +406,25 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
                 for c in 0..3 {
                     img16[i + c] = (v[c] * 65535.0).round() as u16;
                 }
-                if o.kodak12 {
+                if want12 {
                     let out12 = render.kodak.pixel(p14);
-                    for c in 0..3 {
-                        k12[i + c] = out12[c] << 4;
-                    }
+                    k12[i..i + 3].copy_from_slice(&out12);
                 }
             }
         })?;
         let name = format!("frame_{:02}", k + 1);
-        let tiff = if o.kodak12 { &k12 } else { &img16 };
-        write_tiff(&out.join(format!("{name}.tif")), w, h, tiff, fmt.pixels)?;
+        if let Some(kd) = &kodak {
+            let img = Image12 { w, h, data: k12 };
+            stats.push(kd.frame_stats(&img).map_err(|e| anyhow::anyhow!("{name}: {e}"))?);
+            k12 = img.data;
+        }
+        if o.kodak12 {
+            let x16: Vec<u16> = k12.iter().map(|v| v << 4).collect();
+            write_tiff(&out.join(format!("{name}.tif")), w, h, &x16, fmt.pixels)?;
+        } else {
+            write_tiff(&out.join(format!("{name}.tif")), w, h, &img16, fmt.pixels)?;
+        }
+        drop(k12);
         // Preview: PREVIEW × PREVIEW box average of the display values, then the display gamma.
         let (pw, ph) = (w / PREVIEW, h / PREVIEW);
         let mut rgb = vec![0u8; pw * ph * 3];
@@ -372,6 +445,50 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         let png = std::fs::File::create(out.join(format!("{name}.png")))?;
         crate::write_png(png, pw, ph, &rgb).context("writing preview")?;
         println!("{name}: lines {}..{} ({:?})", f.first_line, f.last_line, f.found);
+    }
+    if let (Some(kd), Some(disp)) = (&kodak, &render.display) {
+        let base = disp.base.map(|v| v as i64);
+        // The Ansel order (roll) the frames are balanced in: all frames, or the client's range.
+        let (first, last) = o.kodak_roll.unwrap_or((1, stats.len()));
+        if first < 1 || first > last || last > stats.len() {
+            bail!("--kodak-roll {first}-{last}: the scan has frames 1-{}", stats.len());
+        }
+        let scp_lut = if o.kodak_scplut { render::ScpLut::Built } else { render::ScpLut::Identity };
+        let roll = kd.analyse_roll(&stats[first - 1..last], base, scp_lut);
+        let fos = |p: &render::sba::Pass| match (&p.fos, &p.fos_error) {
+            (Some(r), _) => format!("{r:?}"),
+            (None, Some(e)) => format!("invalid ({e})"),
+            (None, None) => "not run (too few frames)".into(),
+        };
+        let mut kt = format!(
+            "Kodak-style rendering (ours, from the decoded Ansel CN-Enhanced rules; docs/re/ansel.md) with data from {}\n\
+             steps: balance LUT (film LUT identity -> SCPLut -> clamp(v + T + flesh delta)) -> lens falloff (only when the scene exposure level is within [{}, {}]) -> tone ({}{}) -> ICC rpd.pf -> srgb.pf (our trilinear evaluation) -> 8-bit sRGB; PNR noise reduction not reproduced\n\
+             film base (TLB 12-bit) {:?}\nFOS sba {}\nFOS afterSCPLutSba {}\nSCPLut {:?} (--kodak-scplut builds it), slopes {:?}\n\
+             frame    shift(sba)  afterSCP  T (setShifts) | flesh: thr count frac N_f d delta | final | scene exposure level\n",
+            kd.com.display(),
+            kd.falloff.exposure_min,
+            kd.falloff.exposure_max,
+            if o.kodak_tone { "on: " } else { "OFF (--kodak-tone to enable): " },
+            render::tone::DESCRIPTION,
+            base,
+            fos(&roll.pass_a),
+            fos(&roll.pass_b),
+            scp_lut,
+            roll.scp
+        );
+        for (k, f) in r.frames.iter().enumerate().take(last).skip(first - 1) {
+            let name = format!("frame_{:02}", k + 1);
+            let i = k + 1 - first;
+            kt.push_str(&kodak_line(&name, &roll.frames[i]));
+            let mut img = frame12(&mut strip, &t, &render, f)?;
+            let (rgb, op) = kd.render(&mut img, &roll, i, o.kodak_tone).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+            kt.push_str(&format!("{name} tone {}\n", op.name()));
+            let png = std::fs::File::create(out.join(format!("{name}_kodak.png")))?;
+            crate::write_png(png, img.w, img.h, &rgb).context("writing Kodak-style rendering")?;
+            println!("{name}_kodak.png: final shifts {:?}, tone {}", roll.frames[i].fin, op.name());
+        }
+        print!("{kt}");
+        std::fs::write(out.join("kodak.txt"), &kt).context("writing kodak.txt")?;
     }
     Ok(())
 }

@@ -1,0 +1,304 @@
+# Kodak Ansel: the colour-negative rendering path (CN-Enhanced)
+
+What the original software does to TLB's 12-bit colour-negative planes (`scanner-control.md` §9.5)
+before it saves an 8-bit picture, as decoded statically from `PakonIMAu.dll` and the Ansel data
+files in the install (`F-X35 COM SERVER/anselinstalldir/dataPathItems/`). Our own description;
+the implementation written from it is `crates/pakon-fx35/src/render/` (overview and what is ours:
+`docs/design/session.md` §12). Labels: [C] from code, [D] from the install's data files, [V]
+checked on our scan data, [I] inferred.
+
+## 1. Order and defaults [C]
+
+The path's export order fixes the steps; each capability is on or off by the path's declaration:
+
+1. PNR pyramid noise reduction (on; parameters by film speed) — **not decoded**.
+2. Balance LUT: film LUT (identity file) → SCPLut → shift LUT `clamp(v + T + flesh delta, 0, 4095)`.
+   Consecutive same-size LUT operands are cascaded as plain table lookups in export order, with
+   no clamping or rounding between stages.
+3. Lens falloff (on; gated by the scene exposure level, §10).
+4. Auto tone: CNA → DRA → ToneHelper → ContrastAdjust → CITRAS or AST (§11).
+5. User LUT (contrast/brightness/colour sliders; identity at defaults), unsharp mask (only if the
+   client sets a sharpness; off by default).
+6. One combined colour transform `rpd.pf` → saturation → B&W effect → `srgb.pf`, 12-bit in, 8-bit
+   out (§12).
+
+Off on this path: Fugc, Area, Asea, pedestal filter, adaptive sharpening, defect removal.
+
+## 2. Scene balance (SBA) over a roll [C]
+
+Inputs per frame: the 12-bit planes; per scene: source type 35 mm negative, metric PD12, the film
+base (TLB's 12-bit output of clear film) as Dmin, DX product/gen code (selects the dpi through
+`sba.map`; plain 35 mm uses `sba-CN-default.dpi`). TLB never sets the orientation, lighting or user
+balance keys: orientation unknown, neutral/colour mode 0.
+
+- **Blocks.** 24 × 36 blocks centred in the frame (H/24 × W/36 pixels each), integer means per
+  channel, plus the rotation N = (R+G+B)/√3, GM = (2G−R−B)/√6, ILL = (B−R)/√2, each computed as
+  `(x · 100000 ± d/2) / d` with d = 0x2A495, 0x3BCD5, 0x2286D (truncating division).
+- **Scene Dmin.** Start from the film base (a channel at or below `minDmin` is reset to 4095), then
+  the minimum with each frame's block minima, carried along the roll in scene order.
+- **Pass A.** Per frame the feature engine runs in mode 1 (fixed DLL table; busy-block flags,
+  frame mean colour, busy-block statistics). With at least `mff` (4) frames FOS computes the roll
+  statistics (§6) over the first `maxFramesToFos` (40). Then per frame mode 2 on the same record
+  (feature table 0 of the pcode header, selector 1), the pcode model (§3) gives the neutral
+  estimate (output 22), the SFS colour estimate along the FOS illuminant line (§5) gives GM/ILL,
+  and the shift conversion (§7) gives per-channel shifts S1.
+- **SCPLut** (§8) from pass A's FOS slopes; the scene Dmin is mapped through it (`modifyDmin`).
+- **Pass B** ("afterSCPLutSba"): the same on the **raw** block means with the mapped Dmin → S2.
+  (The SCPLut never touches the blocks: the analysis hands a null LUT to the block builder.)
+- **setShifts** (ntd = LUT first pass, ctd = second pass): N from `SCPLut(1550 − S1)`, GM and ILL
+  from `1550 − S2`, rotated back to RGB with the same integer rounding: T = 1550 − that.
+- **Flesh** (§9) adds one neutral delta to all three: final shifts = T + delta.
+
+## 3. Pcode model files [C]
+
+`sba/Pcode/pcode-dls_1.7`: 16-bit words, big-endian if the first word is 0xFB, else little-endian.
+A tagged header (tags 0x0B..0x0F: five 22-word feature-engine tables at struct offsets 0x00, 0x2C,
+0x58, 0x84, 0xB0; tags 0x10/0x21: a percentage v of the 864 blocks stored as round(v·864/100) and
+the remainder; tags 0x11..0x3B: scalars at offsets 0xE4.., 0x104.., 0x11A..), an 0xFA marker, then
+sections 0..7 (only section 7, the programs, is executed). Programs run once each in index order
+on a 733-entry input vector, sharing one variable array; programs of type 1 are outputs. The
+stack machine: push variable / 32-bit immediate / input; store; add, sub, mul (32-bit wrapping),
+truncating division, negate, tanh(x·0.001)·1000, sum/mean/max/min of n values, the six select
+comparisons, the (R,G,B) → (ILL, GM, N) rotation, −|x|, dup, swap, boolean comparisons and logic,
+and/or, `if` (jump past the first or second case marker) and `switch` (past the n-th case marker
+or to the end marker); markers are 9191 / 9292 bracketed by 0xFE.
+
+Inputs 720..732 (set by the SBA before the run): pcwf·10, orientation and film-info bytes (−1 =
+unknown), flash flag, ix_pcwf·10, nonFlashAdj·10, two header scalars, selector, two flash inputs.
+
+## 4. Feature engine [C]
+
+Driven by a 22-word table: per-region bit masks choose which of R, G, B, N, GM, ILL feed region
+min/max/sum/sum-of-squares statistics (region 0 whole frame; 1..5 from a per-block region-mask
+table; 6..9 horizontal and 10..13 vertical bands), 26 histograms (fixed bin counts, offsets and
+widths), percentiles (bin walk to round(count·p/100)), "occupied-bin means" (mean index of bins
+with more than one block; an empty one fails the frame, Kodak's 0x189D) and modes. Blocks with a
+non-zero weight byte (DLL table for orientation unknown; zero on the grid edge) are **busy** when
+the N range over their 3 × 3 neighbourhood exceeds a header threshold; in mode 0/2 non-busy
+weighted blocks in a hue window (hue class 1..120 in six 20-class sectors) and chroma ring with N
+above the mode-1 busy-mean N plus an offset are **candidates**. Busy and candidate blocks feed
+weighted-N statistics. The packer writes 34 values per region (mean, min, max, sum, sum of
+squares/32, extremes' colours) and the busy/candidate counts, percentiles, occupied-bin means,
+modes and the weighted busy mean into the 720 inputs. Mode 1 skips the candidate and colour parts.
+
+## 5. SFS colour estimate [C]
+
+`sba/Sfs/sfsTable35`: six rows `hue_start radius hue_end min_weight`. A 120-entry hue table holds
+(radius, minimum weight) over each row's hue range, gaps between rows interpolated with a sine
+weighting; a 50 × 83 grid over (GM, ILL) bins of 16 units gets weight
+max(100 − round(10·chroma/radius(hue)), min_weight) (integer square root as Kodak's Newton
+variant). The estimate: each block's colour relative to the reference (minus the FOS line at its
+N when FOS is valid; with |slope| > header limit the line is flat at the order colour) is weighted
+by its grid cell; busy blocks within 900 units of neutral and dense blocks within 175 are summed
+if at least 30 qualify, else all blocks; the rounded weighted mean plus the line value at the
+neutral estimate. Thin frames (many blocks below a density threshold near the roll Dmin) blend
+towards the frame mean colour and the Dmin colour with weight wf = round((thin − a)·1000/b).
+
+## 6. FOS roll statistics [C]
+
+fosDmin = per-channel minimum of the frames' Dmin. orderFpo = the roll's reference colour: the
+mean of the frames' mean colours (busy-block mean when a frame has more than 10 busy blocks) that
+lie within a radius of the Dmin colour, or a saturation-ramp weighted mean, blended with the Dmin
+colour; N = Dmin N + 1176. The illuminant line: busy blocks of the inner 22 × 34 grid within a
+radius of orderFpo, from frames with enough of them; the principal axis of their RGB scatter
+(smallest eigenvalue of the 3 × 3 matrix via the trigonometric cubic solution), expressed as
+GM and ILL slopes (×10⁴) and offsets against N. A cubic without three real roots invalidates FOS.
+
+## 7. Shift conversion [C][V]
+
+From the balance point (N, GM, ILL) and the dpi's fpo (aim), fpa, neu/neo (neutral slopes below/
+above the aim), cmm (colour gain ×1000), neutralButton and the neutral constraints: neutral
+error, slope-scaled correction, colour departure scaled by cmm, clamp of the neutral move, double
+inverse rotation, truncation. Verified against Kodak's own debug dump in the install (DC-Premium:
+balance point (3109, −2, 2) → shifts (0, 0, −1)).
+
+## 8. SCPLut [C]
+
+Per-channel film slopes from the FOS GM/ILL slopes (inverse rotation of (1, gm, ill)·√3); the
+spread is capped at `slopeDeltaThreshold` (0.30), 70 % of the deviation from 1 is corrected
+(`proportionalCorrection`), visual weighting (0.414 R, 0.507 G, 0.079 B) keeps the luminance; zero
+pivot: LUT_k[v] = clamp(trunc(c_k·v + 0.5), 0, 4095). Zero slopes give the identity.
+
+## 9. Flesh [C]
+
+CN default dpi (one-dimensional tables, no advanced region analysis). The 376-px analysis image
+(raw, not through the SCPLut) plus the setShifts shifts, clipped. Per pixel l = R+G+B, s = R−B,
+t = 2G−R−B are binned (offsets 1626/−85/−600, widths 189/17/30, 32 bins) into the three
+`condProbTbl-*.tbl` tables; belief = 255·T·S·L (0 below 0.001). Edge mask: Sobel |gx|+|gy| ≥ 400,
+4-neighbour clean-up. Threshold: first valley after a peak of the 15-bin-smoothed histogram of
+belief/4 over edge pixels (none: 256). Skin = cleaned belief > threshold. Within the central 70 %
+(clipAmount 0.30) skin pixels' R+G+B are averaged with a Gaussian centre weight (axialProb 0.25 at
+the crop edge): N_f = mean/1.732; delta = trunc(trunc(−(N_f − 2740)·0.69·0.85/1.732) − 0), the same
+on all three channels; 0 when the skin fraction is below 0.00625 or the exposure is below −4.
+
+## 10. Lens falloff [C]
+
+NEGATIVE_35, not single-use: scale 1250, max 4095, stops 0.70 (0.8 single-use). For a W × H frame
+f = trunc(√(W²+H²) / (2 tan(acos(0.5^(stops/4))))), corr[r] = trunc(1250 log10((f² + r²)/f²)),
+r = trunc(distance to (W/2, H/2)); out = in > max − corr ? max : in + corr, all channels. Applied
+only when the scene exposure level is within [exposure_min, exposure_max] = [−0.5, 7.0], both
+bounds inclusive (x87 compares at 102034b9..102034d1).
+
+**The scene exposure level** [C] (corrects the earlier "not decoded"): a float at CnContext +0x4bc.
+analyzeSceneSpecific (10069490) passes ctx +0x4ac to analyzePostBalance (100fdc40), which asks the
+"sba" capability (pass A) for it (101241a0): level = (float)(short at SBA impl +0x38fc) × 0.5
+(constant 0.5 at 105889b8). That short is slot 0x2d of the SBA output record (impl +0x38a2), filled
+in 102ae9d0 as round_half_away((balance N − reference N) × 1190 / 170000), reference N = the dpi
+fpo's N (1028b8d0; the FOS reference only with the DLL flag 106bc7d8, 0 in the image). Since
+balance N = out22 + reference N, level = 0.5 · round(out22 · 1190 / 170000). The same value goes
+to the flesh analysis (100fe37b, its `exposureLimit` −4) and to ToneHelper's EXPOSURE metric
+(100fc343 → 101dcc50 reads it into impl +0x128). The falloff analyze (100feade) runs later in
+the same 10069490, so it sees the current scene's value. AnsCalcExposureCapability belongs to the
+CP (slide) path only (declareCpCommon 100de810); the CN default exposure dpi would give −6 anyway.
+
+Check on Kodak's output of scan8-15v (§13) [V]: levels on our scan are f19 −1.0, f20 0.0, f21 1.0,
+f22 −1.5, f23 −1.5, f24 −1.0, f25 −0.5, f26 −1.0, so the rule gives falloff on 20, 21 (as Kodak) and
+off on 19, 22, 23, 24, 26 (as Kodak); frame 25 sits exactly on the inclusive −0.5 bound (balance N
+1918, out22 −111) and gets it, Kodak's does not. A balance N ≥ 104 units lower on Kodak's own scan
+of that frame would flip it; the output is nearly invariant to such a scan-level offset because
+the shifts absorb it [I].
+
+## 11. Auto tone [C]
+
+On the analysis image of the frame plus the final balance shifts, clipped (no film LUT, SCPLut or
+falloff), 376 px long side, separable linear resample with centre-aligned samples:
+
+- **CNA** (`cna/ansel-cna-default-default.dpi`): neutral N = (R+G+B+1)/3, 4-neighbour Laplacian;
+  the edge threshold from the peak of the smoothed Laplacian histogram's second difference
+  (×1.5), reduced by 0.949 until at least 10 % of the pixels are edges (below 4: identity tone).
+  The edge pixels' N histogram (5000 bins, buckets of 10, smoothed) is specified, separately
+  below and above the pivot 1550 (pivot moved to the 10th/90th percentile if outside), onto a
+  Gaussian target whose width grows the contrast by at most 1.33 (dark) / 2 (light) towards mean
+  sigmas 190/270, with slopes in [0.3, 2]; the coarse LUT is smoothed, expanded to 5000 entries
+  and shifted so the pivot maps to itself. **ELMO**: if the light half was compressed and more
+  than 5 % of the pixels are saturated dark reds/greens/blues, the tone mode is capped at AST.
+- **DRA** (`dra/ansel-dra-default-default.dpi`, TTC curves): low/high ends of the interior-neutral
+  and edge histograms through the CNA LUT (cumulative-percent points, quiet-bin search), averaged
+  with the lum/edge weights against the paper range; outside [lowFixed, highFixed] the LUT
+  compresses the scene ends into the paper range along the TTC curves, slope-1 tails beyond;
+  composed after CNA.
+- **ToneHelper**: CNA's edge search failing → AST; otherwise the AllOnTree1 decision tree's root
+  test (neutral standard deviation > 1) → CITRAS for any non-flat frame.
+- **ContrastAdjust** (`contrast/contrast-CNEnhanced.dpi`): segments of 20 code values above and
+  below the fixed index 1550; a segment whose 5-sample least-squares slope is outside the limits
+  (index 1 for CITRAS: upper 0.45..6.0, lower 0.15..6.0; index 0 otherwise: 0.8..1.5) is replaced
+  by the limit slope, the rest of the curve follows with the accumulated offset.
+- **CITRAS** (defaults: 8-pixel blocks, Gaussian sigma 8.25 blocks, minimum avoidance 70):
+  block means of N (mirror padding), Gaussian blur, rounded; per block an avoidance 70..100 from
+  the local gradient (cosine ramp); both upsampled with Kodak's integer linear upsampler; pedestal
+  = N − A·(N − Q)/100; every channel gets T[pedestal] − pedestal added, clipped to 0..4095.
+- **AST** (built-in defaults): n = ((R+G+B)·0x5555 + 0x8000) >> 16; out = T[n] +
+  ((S[n]·(c − n) + 0x2000) >> 14), S a Q14 chroma scale from the tone LUT's local slope (±10
+  samples, response 0.5 below and above slope 1).
+
+## 12. Colour transform [C]
+
+Profile 0 is `Config/ColorCorrection/rpd.pf` for negatives (romm.pf for slides and digital): an
+ICC lut16 A2B0 (4096-entry input curves, 31³ grid, 256-entry output curves) to Lab. Then
+saturation and B&W-effect profiles (unity.pf at defaults) and `srgb.pf` (matrix/TRC). KCMS
+(`kodakcms.dll`) combines the four into one transform and evaluates it on the 12-bit data with
+8-bit output; its composition grid and interpolation are not decoded.
+
+## 13. Ground truth: Kodak's own output of the same film [V]
+
+Eight frames saved by the original software (TLXClientDemo on XP, 15 V supply, colour negative,
+3000 × 2000 8-bit TIFF; one partial frame) compared with our rendering of our own scan of the same
+reel (scan8-15v; Kodak's files = our frames 19..26). Method: content match (gradient correlation),
+then Kodak's 8-bit values mapped back to 12-bit printing density through the inverse of our ICC
+evaluation (per-pixel Newton), compared with our 12-bit image before the tone stage, low-pass
+(Gaussian σ 64 px) and per channel.
+
+- **Orientation**: Kodak's saved image is our frame with the rows reversed (vertical mirror); crop
+  offset 0..12 px.
+- **ICC chain**: our rpd.pf → srgb.pf evaluation inverts Kodak's pixels consistently; no sign of
+  a different profile or intent.
+- **Falloff**: per-frame gate, see §10.
+- **Tone stage**: Kodak's low-pass transfer from our pre-tone image is close to linear
+  (slope 1.02..1.27 about 1550 after the falloff gate, no knee); our CNA → DRA → constrainSlope
+  curves are strongly non-linear on the same frames (light side up to ×1.8: 1750 → 1824..1892,
+  dark side lifted on some: 1150 → 1233), which gives the washed-out look. Our tone decode (§11)
+  does not reproduce what Kodak applied; cause not found. Our renderer therefore runs it only
+  on request (`frames --kodak-tone`).
+- **Colour**: Kodak's blue is +42..+98 (12-bit) relative to red/green against ours on every frame.
+  Our pixels without the SCPLut slopes (same shifts T) match Kodak's B − R within about 4 levels
+  of 8-bit on all eight frames; pass B on SCPLut'd blocks (§2, the older reading) gets half of the
+  difference. Which code path keeps the SCPLut slopes off Kodak's pixels is not decoded [I].
+- **Flesh**: the deltas on frames 20, 21, 22 (−76, −86, −49) are confirmed (removing them moves
+  those frames 10..12 levels away from Kodak); frame 24's +59 is not in Kodak's output.
+- **Roll context** [V]: Kodak's order held these eight frames, not the whole strip. Balanced as
+  one order of frames 19..26 (`frames --kodak-roll 19-26`), frame 24's flesh delta is 0 and frame
+  19's is +22, matching Kodak's per-frame offsets (f24 none, f19 +19 against the full-roll render).
+- **Orientation**: the shed lettering of frames 30/31 ("BEWARE SNAKES ...") reads mirrored in our
+  frames, so Kodak's rows-reversed files are the correct reading orientation [V, visual].
+- Numbers (mean |8-bit difference| over the overlap, eight frames): ours with tone 23.4, without
+  tone 18.5, without tone + Kodak's falloff pattern 13.1, + no SCPLut on pixels 11.4. With the
+  decoded exposure gate (no tone): 14.1 on the full-strip roll, 12.7 on the eight-frame roll
+  (diagnostic, SCPLut slopes off the pixels as well: 11.6).
+- **SCPLut** [C]: the SCPLut capability's analyze (101226c0) clears its export flag (+0xd) only
+  when the dpi's useSCPLut (dpi object +0x34) is false; CN sets it true, so the LUT (exported by
+  Ans3BandLutCapabilityImpl::export 101b3300 via vtable slot 6 → 100eccf0) is in Kodak's cascade.
+  No code path found that keeps it off the pixels; the blue match without it stays unexplained.
+- **SCPLut on this roll** [V] (scplut-fix, 2026-12-06): fitting Kodak's channel differences against our
+  raw planes (K_i − K_G = α(raw_i − raw_G) + β·raw_G + c; tone and falloff add equally to all
+  channels and cancel) gives c_R − c_G = −0.020 ± 0.013 and c_B − c_G = −0.005 ± 0.012 over the
+  eight frames; the same fit on our own render recovers our LUT (−0.018 / −0.076 against −0.016 /
+  −0.073). So Kodak's pixels carry no blue SCPLut slope (our −0.073 is about 5.6 σ away). The FOS
+  itself is valid in Kodak's run: without FOS (no illuminant line in the SFS) the match gets much
+  worse (15.5 against 12.7). Best match: SCPLut identity (zero slopes, so T from the identity LUT and
+  no Dmin remap) 9.9; SCPLut kept in setShifts but left off the pixels 11.6. The SCPLut build
+  (10287eb0, 102127d0/102128f0), its dpi fields, the caller's arguments (100fd190: FOS record [9..12],
+  [6..8], valid flag FOS impl +0x88, FOS taken from the order object), the inverse rotation
+  1028c4e0 and the FOS line fit (1028f570..10290400) were all re-read and agree with our
+  implementation [C]; what makes Kodak's LUT identity is not found. Film-base handling was also
+  checked: the Kodak path gets TLB's 12-bit planes and film base unchanged (no film-base subtraction
+  of ours), and once the SCPLut is identity the frame means match Kodak's to within a few levels
+  (no cast across the roll left over), so the evidence does not point to a Dmin error.
+- **How an identity SCPLut can coexist with a valid FOS** [C] (scplut-flat, 2026-12-06; which
+  trigger fired in Kodak's run is not verified):
+  - The SCPLut's table is created as an identity ("Default_Lut", 3 × 4096, v → v; 1026be20) and is
+    only replaced when the order-wide analysis reaches the per-scene SCPLut step (100fd190).
+  - FOS analyze (1023ff80) needs at least `mff` frames (sba dpi, 4 for CN; FOS impl +0x90; at most
+    `maxFramesToFos`, +0x8c); with fewer and `useHistory = 0` it returns OK without setting the valid
+    flag (+0x88). After a successful line fit it writes the roll into the install's
+    `fos/fos-history-srcType-<n>.dpi` (1023fd20 entry, 102429c0 add/write, 60/40 running average per
+    prod/gen); the valid flag is set even when that write fails, but the analyze then returns the
+    write's error status.
+  - `analyzeBalanceOrder` (10101220) returns as soon as the FOS analyze (or any scene's pass 2)
+    returns an error (10101a2c); `analyzeOrder` (10068bd0) then skips the per-scene SCPLut step and
+    the "afterSCPLut" pass (100691a0). The SCPLut stays identity, the order's "fos" stays valid.
+  - The per-frame render (TLB → PIAnselColorSceneBalancePlanar → path analyzeScene 1006bca0) runs
+    `analyzeSceneNoOrderWide` (1006a160) unless the scene context holds
+    `_AnselAnalyzeSceneNoOrderWide_ = 0`; no client or Ansel code writes that key (only the two
+    readers reference the string), so it is the default. That path does not rebuild the SCPLut: it
+    applies the scene's current table, reruns the SBA with the order's FOS objects and calls setShifts.
+  - The two analyzeBalanceOrder calls use different capabilities: "sba"/"fos" first,
+    "afterSCPLutSba"/"afterSCPLutFos" second; the SCPLut reads the valid flag of "fos".
+- **The error path does not explain Kodak's identity SCPLut** (scplut-trigger, 2026-12-06;
+  corrects the bullet above where it implies a failing history *file* write):
+  - [C] The FOS history "write" (102411e0) only puts the updated history into Ansel's in-memory
+    cache (AnsCache put by name, 1008aa40 → 10089590); the cache writes items to disk only when
+    swapping them out, to `<cache dir><name>-<pid>` (100883d0). The install's
+    `fos-history-srcType-<n>.dpi` is therefore never rewritten, whether the analysis succeeds or
+    not: an unchanged file on the XP machine says nothing about the error path. Reading the history
+    cannot fail either (the history object's status is set to OK after the read, whatever the read
+    returned; 10241820), and adding an entry always succeeds (10242200).
+  - [C] An error from analyzeOrder is not silent: PIAnselAnalyzeRoll (10002840) appends
+    "CiColorCorrectionAnsel::AnalyzeRoll Error" with the error's component, code, file, line and
+    message to `<COM server dir>\Logs\PakonErrorLogPI.txt` and returns 0; TLB's
+    bKcdfsCorrections then reports EC_PI_UNKNOWN and fails, and FuncScanPictures marks the scan
+    failed.
+  - [C] Per frame, analyzeSceneNoOrderWide (1006a160) runs SBA pass 2 twice: "sba" with "fos"
+    (1006af99) and "afterSCPLutSba" with "afterSCPLutFos" (1006b10c); pass 2 runs the SBA without
+    the illuminant line when its FOS is not valid (test of the valid flag at 10215ea0), and an error
+    from the second run aborts the scene analysis. setShifts takes the neutral from the first run
+    and the colour from the second (§2).
+  - [V] So after a failed order analysis the colour would come from an SBA without the FOS line.
+    Rendered that way (identity SCPLut, second pass without FOS), frames 19..26 move away from
+    Kodak's output (mean |8-bit difference| per frame f19 10.0, f20 13.4, f22 18.2, f23 32.0, f24
+    19.8, f25 15.3, f26 9.9) instead of towards it (identity SCPLut with FOS in both passes: 9.1,
+    6.6, 14.4, 9.7, 11.0, 14.9, 8.5). The cause of Kodak's identity SCPLut stays undecoded.
+  - Our renderer keeps the SCPLut identity by default (`render::ScpLut::Identity`, FOS used by both
+    passes) because that is what Kodak's output shows; `frames --kodak-scplut` builds it as §8.
+  - [V] Orientation per frame: Kodak's saved frames are our frames with the rows reversed (dx 2..12,
+    dy 0), except frame 21, which is our frame mirrored left-right (dx = dy = 0), i.e. turned by 180°
+    relative to the others (presumably the CN-Enhanced OrderOrientation capability [I]; not modelled).

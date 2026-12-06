@@ -194,9 +194,15 @@ host did not visibly slow down; the VM timestamps are reap times, not bus times)
 **For our driver.** Keep several transfers queued on EP 0x86 at all times (we already queue 4), check the marker on
 every line, and on a miss stop or resynchronise and report the line number; FX2 STATUS bit 1 cannot be relied on.
 
-### 5.5 Known hardware fault of this unit: red-LED line-to-line flicker [V data, C for TLB]
+### 5.5 Red-LED line-to-line flicker: caused by a wrong power supply (12 V instead of 15 V) [V data, C for TLB]
 
-- **What** (banding analysis, work/reports/banding.txt): the R channel has abrupt, multiplicative, common-mode steps
+- **Cause, verified 2026-12-06**: every scan and calibration up to then, ours and the original's XP runs 4/5, ran on
+  a 12 V 3 A supply; the scanner is rated 15 V 3 A. On 15 V the red flicker is gone (excess R-vs-G line rms over the
+  G-vs-B control: 0.60 % on 12 V (scan3) → 0.00 % on 15 V (scan8-15v), same reel, Base 16), and the red current
+  response is linear again (current 1 → 2 → 3: ×2.0, then saturated; on 12 V ×1.75, ×1.9, ceiling). The
+  constant-current red string had run out of headroom (pic-firmware.md §8.1). Not a fault of the unit. The
+  measurements below are kept as the record of the 12 V behaviour.
+- **What on 12 V** (banding analysis, work/reports/banding.txt): the R channel has abrupt, multiplicative, common-mode steps
   from one scan line to the next (all pixels together, step size proportional to the level, i.e. the red light),
   holding for a few lines and jumping back; G and B do not. Robust line-step sigma R/G/B: ours 0.52/0.22/0.20 %,
   the original's scan 1 0.57/0.19/0.16 %, scan 2 0.48/0.21/0.19 %; steps above 1 % per 1000 lines: ours 85, the
@@ -210,7 +216,7 @@ every line, and on a miss stop or resynchronise and report the line number; FX2 
 - **TLB does not correct it**: its line reader (`CiList::sub_100246d0`) applies per-pixel dark/bright tables only;
   there is no per-line light normalisation, and the scan window carries no reference pixels [C].
 - **Our rule**: `strip.raw` stays exactly what the scanner delivered, and `frames` follows TLB's own pipeline only;
-  we deliberately do **not** add a flicker correction that would mask this hardware fault. (An offline estimator
+  we deliberately do **not** add a flicker correction that would mask a hardware problem. (An offline estimator
   that reduces the bands exists as a prototype in work/agent_banding/, analysis only.)
 
 ### 5.4 Frames rebuilt (`work/captures/run5/frames/`) [V]

@@ -1198,8 +1198,9 @@ without a scanner.
 
 `strip.raw` is never altered: it holds exactly what the scanner delivered. The positive in `strip.png` and in
 `frames` follows TLB's own colour-negative path (docs/re/scanner-control.md §9.5) as far as it is decoded, then one
-small display step of ours. No correction that TLB does not make is added; in particular the red-LED line-to-line
-flicker of this unit (capture-scan.md §5.5) is left as it is.
+small display step of ours. No correction that TLB does not make is added; a hardware problem shows in the output
+as it is (e.g. the red-LED line-to-line flicker of capture-scan.md §5.5, which turned out to be a 12 V supply on a
+15 V scanner).
 
 | Step | Whose | What |
 |---|---|---|
@@ -1261,3 +1262,42 @@ window refused), `ledcal::film_caps_and_duties` (B&W and B&W C41 caps and film d
 Not verified on hardware [I]: everything of Base 8 after the corrections (scan window 0x52, motor 0x2BC3, 4500-sample
 lines, the film speed matching the line rate), the corrections and film detection for B&W / B&W C41, and positive
 film's second 0x82. Captures 2, 4 and 5 of capture-scan.md §11.4 would verify them 1:1.
+
+## 12. Rendering colour negatives: TLB, Kodak's Ansel, ours
+
+Three renderings of the same TLB 12-bit planes (§11.8 steps 1-3), kept apart:
+
+| Output | Whose | What |
+|---|---|---|
+| `frame_NN.tif` / `.png` | TLB steps 1-3, then **our display step** (§11.8) | film base removed, one common span; no balance |
+| `frame_NN.tif` with `--kodak12` | **TLB** | the 12-bit planes × 16, exactly what TLB hands to Ansel |
+| `frame_NN_kodak.png` with `--kodak-install <dir>` | **Kodak's Ansel rules, our implementation** (`crates/pakon-fx35/src/render/`) | 8-bit sRGB as the original software would save it, within the gaps below |
+
+`--kodak-install` (on `frames` and `scan`) names the user's own install (e.g. `original/iso/fx35install`); the
+Ansel data files (SBA model, SFS table, dpi files, flesh tables, TTC curves, `rpd.pf`, `srgb.pf`) and a few integer
+tables of the user's `PakonIMAu.dll` (refused unless its SHA-256 is the known build) are read from there at run
+time; nothing Kodak is in the repository. The rules are in docs/re/ansel.md.
+
+Order (docs/re/ansel.md §1): roll analysis over all frames (block planes, feature engine, FOS, SBA pass A,
+SCPLut, pass B, setShifts, flesh) → per frame balance LUT (SCPLut, then clamp(v + T + delta)) → lens falloff →
+auto tone (CNA, DRA, ToneHelper, ContrastAdjust, CITRAS or AST) → rpd.pf → srgb.pf → 8 bits. `kodak.txt` lists the
+roll's FOS records, SCPLut slopes and per frame the pass A/B shifts, T, flesh diagnostics, final shifts and tone mode.
+The auto-tone step runs only with `frames --kodak-tone`: against Kodak's own saved output of the same film
+(docs/re/ansel.md §13) our decoded tone curves diverge (washed-out look) while Kodak's transfer is close to linear,
+so the default rendering leaves it out (`scan` never runs it). Likewise the SCPLut stays identity by default:
+Kodak's saved output of the same film carries no SCPLut slope, and the table built from the FOS line as decoded
+gives a yellow cast; `frames --kodak-scplut` builds it (docs/re/ansel.md §8, §13).
+
+Ours, not Kodak's: the ICC evaluation (trilinear in rpd.pf's grid, linear output curves, exact Lab → XYZ →
+inverse matrix → inverse TRC, rounding to 8 bits; KCMS's combined-transform interpolation is not decoded and may
+differ by a few levels in saturated colours); the film base handed to the SBA as Dmin is our display step's film
+base (TLB's 12-bit output of the 99.5th-percentile clear film), which matches what TLB passes in kind.
+Not reproduced: PNR noise reduction (not decoded); the falloff exposure gate (falloff always applies); the
+splice-column crop of the SBA statistics; frames beyond the 40th get balanced with the FOS of the first 40 [I].
+Output is an uncompressed PNG (no image dependency).
+
+Verified [V] on work/captures/scan3 against the Python references (work/agent_flesh/balance.py and the
+scripts it builds on, work/agent_tone3): identical FOS records, SCPLut slopes and per-frame shifts, T, flesh
+thresholds/counts/deltas and final shifts for all 38 frames; rendered pixels identical on the sampled grid.
+Kodak's own output for this roll does not exist, so agreement with Kodak itself is verified only for the shift
+conversion (Kodak's debug dump in the install).

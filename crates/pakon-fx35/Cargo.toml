@@ -6,6 +6,12 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["usb"]
+# The nusb transports (`usb` module). Without it the library has no USB dependency.
+usb = ["dep:nusb"]
+
 [dependencies]
 thiserror.workspace = true
 sha2.workspace = true
+nusb = { workspace = true, optional = true }

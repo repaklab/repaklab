@@ -302,3 +302,39 @@ evaluation (per-pixel Newton), compared with our 12-bit image before the tone st
   - [V] Orientation per frame: Kodak's saved frames are our frames with the rows reversed (dx 2..12,
     dy 0), except frame 21, which is our frame mirrored left-right (dx = dy = 0), i.e. turned by 180°
     relative to the others (presumably the CN-Enhanced OrderOrientation capability [I]; not modelled).
+- **Remaining lightness gap** (kodak-lightness, 2026-12-06; default render: SCPLut identity, no tone,
+  exposure-gated falloff). Method: Kodak's frames through the inverse of our ICC evaluation to
+  12-bit, paired pixel by pixel with our pre-tone image, the difference binned by our own CITRAS
+  pedestal of that image (so a tone LUT applied by CITRAS shows up as T(p) − p).
+  - [V] Frame 25: Kodak minus ours goes from +20 (12-bit) at the centre to −130 at the corners, the
+    size of the falloff correction at the corner (§10, 131 codes). Kodak applied no falloff on this
+    frame; ours does because its level is exactly on the inclusive −0.5 bound. Without it frame 25
+    matches Kodak (8-bit means 91/88/79 against 90/90/80; mean |difference| 15.4 → 8.1). The gate
+    rule itself is re-checked [C]: level = 0.5 (fmul by the float 0.5 at 105889b8, 1012428e) ×
+    round_half_away((out[0] − ref[3]) × 1190 / 170000) (102aebd0..102aec07: ±85000 then the
+    magic divide by 170000); the dpi bound is exactly −0.5. So Kodak's own balance of frame 25 was
+    at least 104 N units lower relative to the aim than ours (a scan-level difference); a level
+    offset of −0.5 on every frame would agree with Kodak's gate on all eight frames, no offset
+    disagrees on frame 25 only. Not modelled (no code basis for an offset).
+  - [V] Frame 22: a near-neutral offset (12-bit −42/−41/−36, 8-bit means 104/96/95 against our
+    118/109/107) plus darker shadows. The neutral constraint cannot cause it (CN dpi:
+    neutralButton 130 × ±16 = ±2080, i.e. unconstrained; neu/neo 0.975/1.010 change a 366-unit
+    under-exposure by 9). Its size equals our flesh delta (−39) by coincidence or not; cause open.
+  - [V] Kodak's tone. Per frame Kodak's T(p) − p is a smooth two-slope curve (fit rms 0.5..4.3
+    codes): slope 1.31..1.49 below about 1550..1600 (1.16 and 1.09 on the two widest scenes, f20 and
+    f21), 1.00..1.23 above. Our decoded CNA → DRA → ContrastAdjust LUTs on the same frames are bumpy
+    (local slopes at the 0.3/2.0 limits) and lift the shadows on several frames; scored in the
+    pedestal domain (median |(K − O) − D(p)| over 25-code bins, eight frames) identity is 16.1,
+    our decoded tone 27.8, and none of the decode variants tried (index-0 slope limits, no DRA,
+    stronger coarse smoothing, 128/192/752-px analysis images) beats identity. Re-checked against
+    the code without finding a difference: the dark-side specification 1022c520 (asm), the target
+    moments and sigma clamp 1022ca80, the CNA dpi field offsets (reader: gains dpi +0x74/+0x78,
+    mean sigmas +0x7c/+0x80, upperSigma +0x84, sigmaSpread +0x88, min/max Gauss sigma
+    +0x8c/+0x90; CNA impl = dpi − 0x20), and the mode resolution 101049d0. The dark-side slope
+    matches darkMaxContrastGain (4/3) and its meanSigma cap; the light side does not show
+    lightMaxContrastGain 2. Cause open; the tone stays off by default.
+  - [V] The shadow difference is not a fixed function of the level: at the same pre-tone level
+    (1400) Kodak minus ours is −19 (f20), −53 (f19), −71 (f22). [C, profile data] rpd.pf has only
+    an A2B0 tag and srgb.pf is matrix/TRC with a zero black point, so all rendering intents use the
+    same tables; rpd.pf's black evaluates to Y = 0 (codes up to about 400), so black-point
+    compensation would be the identity. Neither intent nor BPC can explain the shadows.

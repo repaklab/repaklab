@@ -13,3 +13,5 @@ pub mod loader;
 pub mod render;
 pub mod session;
 pub mod stage1;
+#[cfg(feature = "usb")]
+pub mod usb;

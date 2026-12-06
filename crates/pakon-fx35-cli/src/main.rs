@@ -3,13 +3,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use nusb::MaybeFuture;
-use nusb::transfer::{Buffer, Bulk, In, Out};
 use pakon_fx35::eeprom;
 use pakon_fx35::ids::DeviceState;
 use pakon_fx35::ihex::{Image, parse_records};
-use pakon_fx35::loader::{self, Control, Started};
+use pakon_fx35::loader::{self, Started};
 use pakon_fx35::session;
+use pakon_fx35::usb;
 
 mod frames;
 
@@ -328,24 +327,19 @@ fn main() -> Result<()> {
 
 fn list() -> Result<()> {
     let mut found = 0;
-    for dev in nusb::list_devices()
-        .wait()
-        .context("enumerating USB devices")?
-    {
-        let Some(state) =
-            DeviceState::classify(dev.vendor_id(), dev.product_id(), dev.device_version())
-        else {
+    for dev in usb::enumerate()? {
+        let Some(state) = dev.state else {
             continue;
         };
         found += 1;
         println!(
             "{:04x}:{:04x} rev {:04x}  bus {} port {:?}  driver {}",
-            dev.vendor_id(),
-            dev.product_id(),
-            dev.device_version(),
-            dev.bus_id(),
-            dev.port_chain(),
-            dev.driver().unwrap_or("-"),
+            dev.vid,
+            dev.pid,
+            dev.bcd_device,
+            dev.bus_id,
+            dev.port_chain,
+            dev.driver.as_deref().unwrap_or("-"),
         );
         println!("    {state:?}");
     }
@@ -376,9 +370,6 @@ fn fw_info(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Per-transfer timeout. The original waits forever; every transfer here is a short control
-/// transfer the boot ROM or the stage-1 answers within milliseconds.
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long to wait for 0F05:F135 after the start. Pakon7 stays disconnected about 3 s
 /// (emulator), then the host enumerates it.
 const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -408,14 +399,13 @@ fn load_firmware(path: &Path, dry_run: bool, verify: bool) -> Result<()> {
         return Ok(());
     }
 
-    let waiting: Vec<_> = nusb::list_devices()
-        .wait()
-        .context("enumerating USB devices")?
+    let waiting: Vec<_> = usb::enumerate()?
+        .into_iter()
         .filter(|d| {
             matches!(
-                DeviceState::classify(d.vendor_id(), d.product_id(), d.device_version()),
+                d.state,
                 Some(DeviceState::Unloaded { .. } | DeviceState::BlankFx2)
-            ) || (d.vendor_id(), d.product_id()) == (0x0547, 0x1002)
+            ) || (d.vid, d.pid) == (0x0547, 0x1002)
         })
         .collect();
     let info = match waiting.as_slice() {
@@ -423,31 +413,14 @@ fn load_firmware(path: &Path, dry_run: bool, verify: bool) -> Result<()> {
         [] => bail!("no scanner waiting for firmware (run `pakon-fx35 list`)"),
         _ => bail!("more than one scanner waiting for firmware; connect only one"),
     };
-    let known = loader::select(
-        info.vendor_id(),
-        info.product_id(),
-        info.device_version(),
-        &image,
-    )?;
+    let known = loader::select(info.vid, info.pid, info.bcd_device, &image)?;
     println!(
         "loading {} into {:04x}:{:04x} rev {:04x}",
-        known.name,
-        info.vendor_id(),
-        info.product_id(),
-        info.device_version()
+        known.name, info.vid, info.pid, info.bcd_device
     );
 
-    let device = info
-        .open()
-        .wait()
-        .context("opening the scanner (on Windows it must be bound to WinUSB, e.g. with Zadig)")?;
-    let interface = device
-        .claim_interface(0)
-        .wait()
-        .context("claiming interface 0")?;
-    let mut ctl = NusbControl {
-        interface: &interface,
-    };
+    let link = info.open()?;
+    let mut ctl = link.control();
     let total = plan.steps.len();
     let started = loader::execute(&plan, &mut ctl, |i| {
         if i % 100 == 0 || i + 1 == total {
@@ -455,8 +428,7 @@ fn load_firmware(path: &Path, dry_run: bool, verify: bool) -> Result<()> {
         }
     });
     eprintln!();
-    drop(interface);
-    drop(device);
+    drop(link);
     match started? {
         Started::Acknowledged => println!("firmware started"),
         Started::Unconfirmed(e) => {
@@ -467,16 +439,15 @@ fn load_firmware(path: &Path, dry_run: bool, verify: bool) -> Result<()> {
     let t0 = Instant::now();
     while t0.elapsed() < ARRIVAL_TIMEOUT {
         std::thread::sleep(Duration::from_millis(250));
-        let arrived = nusb::list_devices()
-            .wait()
-            .context("enumerating USB devices")?
-            .find(|d| (d.vendor_id(), d.product_id()) == loader::ARRIVAL);
+        let arrived = usb::enumerate()?
+            .into_iter()
+            .find(|d| (d.vid, d.pid) == loader::ARRIVAL);
         if let Some(d) = arrived {
             println!(
                 "0f05:f135 rev {:04x} arrived after {:.1} s (driver {}); on Windows it needs its own WinUSB binding",
-                d.device_version(),
+                d.bcd_device,
                 t0.elapsed().as_secs_f32(),
-                d.driver().unwrap_or("-")
+                d.driver.as_deref().unwrap_or("-")
             );
             return Ok(());
         }
@@ -511,32 +482,12 @@ fn eeprom_backup(out: &Path, dry_run: bool) -> Result<()> {
         );
     }
 
-    let found: Vec<_> = nusb::list_devices()
-        .wait()
-        .context("enumerating USB devices")?
-        .filter(|d| (d.vendor_id(), d.product_id()) == loader::ARRIVAL)
-        .collect();
-    let info = match found.as_slice() {
-        [one] => one,
-        [] => bail!("no loaded scanner (0f05:f135) found; load the firmware first"),
-        _ => bail!("more than one 0f05:f135 scanner; connect only one"),
-    };
-    let device = info
-        .open()
-        .wait()
-        .context("opening the scanner (on Windows it must be bound to WinUSB, e.g. with Zadig)")?;
-    let interface = device
-        .claim_interface(0)
-        .wait()
-        .context("claiming interface 0")?;
-    let mut bus = NusbControl {
-        interface: &interface,
-    };
+    let link = usb::Link::open_loaded()?;
+    let mut bus = link.control();
     let results = eeprom::read_all(&mut bus, |i| {
         eprintln!("reading {}", eeprom::COPIES[i].file)
     })?;
-    drop(interface);
-    drop(device);
+    drop(link);
 
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let mut summary = String::new();
@@ -587,7 +538,7 @@ fn probe(dry_run: bool) -> Result<()> {
         return Ok(());
     }
 
-    let (device, interface, mut ch) = open_command_channel()?;
+    let (link, mut ch) = usb::open_command_channel()?;
     let result = session::run(&mut ch, |s| {
         println!(
             "{:<34} -> {:<16} <- {}",
@@ -598,42 +549,10 @@ fn probe(dry_run: bool) -> Result<()> {
         println!("{:<34}    {}", "", s.answer);
     });
     drop(ch);
-    drop(interface);
-    drop(device);
+    drop(link);
     let model = result?;
     println!("probe complete: {model}");
     Ok(())
-}
-
-/// Open the one loaded scanner (0F05:F135) and its EP1 command pipe pair.
-fn open_command_channel() -> Result<(nusb::Device, nusb::Interface, NusbChannel)> {
-    let found: Vec<_> = nusb::list_devices()
-        .wait()
-        .context("enumerating USB devices")?
-        .filter(|d| (d.vendor_id(), d.product_id()) == loader::ARRIVAL)
-        .collect();
-    let info = match found.as_slice() {
-        [one] => one,
-        [] => bail!("no loaded scanner (0f05:f135) found; load the firmware first"),
-        _ => bail!("more than one 0f05:f135 scanner; connect only one"),
-    };
-    let device = info
-        .open()
-        .wait()
-        .context("opening the scanner (on Windows it must be bound to WinUSB, e.g. with Zadig)")?;
-    let interface = device
-        .claim_interface(0)
-        .wait()
-        .context("claiming interface 0")?;
-    let ch = NusbChannel {
-        out: interface
-            .endpoint::<Bulk, Out>(session::EP_OUT)
-            .context("opening EP 0x01 OUT")?,
-        inp: interface
-            .endpoint::<Bulk, In>(session::EP_IN)
-            .context("opening EP 0x81 IN")?,
-    };
-    Ok((device, interface, ch))
 }
 
 fn print_request(prefix: &str, r: &session::Request) {
@@ -687,7 +606,7 @@ fn init(dry_run: bool) -> Result<()> {
         return Ok(());
     }
 
-    let (device, interface, mut ch) = open_command_channel()?;
+    let (link, mut ch) = usb::open_command_channel()?;
     let result = init::run(&mut ch, |s| {
         if s.raw.is_empty() {
             println!("{:<44}    (nothing sent) {}", s.request.name, s.answer);
@@ -703,8 +622,7 @@ fn init(dry_run: bool) -> Result<()> {
         println!("{:<44}    from {}", "", s.request.source);
     });
     drop(ch);
-    drop(interface);
-    drop(device);
+    drop(link);
     let model = result?;
     println!("init complete: {model}");
     Ok(())
@@ -781,11 +699,10 @@ fn lamp_off_cmd(dry_run: bool) -> Result<()> {
         lamp_cmd_dry_run(None);
         return Ok(());
     }
-    let (device, interface, mut ch) = open_command_channel()?;
+    let (link, mut ch) = usb::open_command_channel()?;
     let result = session::lamp::off_only(&mut ch, print_step);
     drop(ch);
-    drop(interface);
-    drop(device);
+    drop(link);
     let (model, reads) = result?;
     println!("lamp off: {model}, all LED currents zero (status bit 4 set at read {reads})");
     Ok(())
@@ -804,11 +721,10 @@ fn lamp_check_on_cmd(current: &[u32], dry_run: bool) -> Result<()> {
     println!(
         "lamp-check-on: the LEDs will be switched on dimly and LEFT ON when this command exits. Run `pakon-fx35 lamp-off` afterwards (or power-cycle the scanner)."
     );
-    let (device, interface, mut ch) = open_command_channel()?;
+    let (link, mut ch) = usb::open_command_channel()?;
     let result = session::lamp::check_on(&mut ch, currents, print_step);
     drop(ch);
-    drop(interface);
-    drop(device);
+    drop(link);
     let (model, status) = result?;
     println!(
         "lamp status (0x83) byte 0 = {status:#04x} ({model}); bit 4 (all currents zero) is {}",
@@ -876,11 +792,10 @@ fn dx_set_thresholds(dry_run: bool) -> Result<()> {
         print_guide_plan("", 0x40);
         return Ok(());
     }
-    let (device, interface, mut ch) = open_command_channel()?;
+    let (link, mut ch) = usb::open_command_channel()?;
     let result = dxdiag::run_set_thresholds(&mut ch, print_step);
     drop(ch);
-    drop(interface);
-    drop(device);
+    drop(link);
     let (model, g) = result?;
     println!("\n{model}:");
     for l in g.lines() {
@@ -904,11 +819,10 @@ fn dx_diag(dry_run: bool) -> Result<()> {
         print_request(&format!("{}x", dxdiag::SAMPLES), &dxdiag::live(0x40));
         return Ok(());
     }
-    let (device, interface, mut ch) = open_command_channel()?;
+    let (link, mut ch) = usb::open_command_channel()?;
     let result = dxdiag::run(&mut ch, print_step);
     drop(ch);
-    drop(interface);
-    drop(device);
+    drop(link);
     let d = result?;
     println!("\n{}: PicL data EEPROM, DX table:", d.model);
     for (a, v) in &d.table {
@@ -1040,7 +954,7 @@ fn lamp_test(seconds: u64, dry_run: bool) -> Result<()> {
 
     let stop = stop_flag()?;
     println!("lamp test, {seconds} s; press Enter or Ctrl-C to stop early (the lamp off still runs)");
-    let (device, interface, mut ch) = open_command_channel()?;
+    let (link, mut ch) = usb::open_command_channel()?;
     let started = Instant::now();
     let deg = |v: u16| v as f64 / 16.0;
     let result = lamp::run(
@@ -1073,8 +987,7 @@ fn lamp_test(seconds: u64, dry_run: bool) -> Result<()> {
         },
     );
     drop(ch);
-    drop(interface);
-    drop(device);
+    drop(link);
     let out = result?;
     println!(
         "lamp test complete: {}, {} ticks, lamp off; temperature-stable bit (status bit1) {}",
@@ -1239,18 +1152,12 @@ fn dark_read(lines: usize, out: Option<&Path>, dry_run: bool) -> Result<()> {
         None => None,
     };
     println!("dark read, {lines} lines, LEDs off, no motion");
-    let (device, interface, mut ch) = open_command_channel()?;
-    let mut data = NusbData {
-        ep: interface
-            .endpoint::<Bulk, In>(cap::EP_DATA)
-            .context("opening EP 0x86 IN")?,
-        len: 0,
-    };
+    let (link, mut ch) = usb::open_command_channel()?;
+    let mut data = link.data()?;
     let result = cap::run(&mut ch, &mut data, lines, print_step, print_tick);
     drop(data);
     drop(ch);
-    drop(interface);
-    drop(device);
+    drop(link);
     let o = result?;
     println!(
         "transfers {} ({} short), timeouts {}, discarded {} bytes, kept {} bytes, lines cut {}",
@@ -1470,14 +1377,9 @@ fn dark_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         None => None,
     };
     println!("dark calibration, LEDs off, no motion");
-    let (device, interface, mut ch) = open_command_channel()?;
-    let entry = base8_entry(&interface)?;
-    let mut data = NusbData {
-        ep: interface
-            .endpoint::<Bulk, In>(cap::EP_DATA)
-            .context("opening EP 0x86 IN")?,
-        len: 0,
-    };
+    let (link, mut ch) = usb::open_command_channel()?;
+    let entry = base8_entry(&link)?;
+    let mut data = link.data()?;
     let progress = |p: Progress| match p {
         Progress::Pass(p) => println!("{}", pass_line(p)),
         Progress::FixedPattern { n, lines } => {
@@ -1487,8 +1389,7 @@ fn dark_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
     let result = dc::run(&mut ch, &mut data, entry, print_step, print_tick, progress);
     drop(data);
     drop(ch);
-    drop(interface);
-    drop(device);
+    drop(link);
     let o = result?;
 
     let mut summary = String::new();
@@ -1780,14 +1681,9 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
     println!(
         "LED calibration, no motion, nothing in the film path; press Enter or Ctrl-C to stop early (the LED off still runs)"
     );
-    let (device, interface, mut ch) = open_command_channel()?;
-    let entry = base8_entry(&interface)?;
-    let mut data = NusbData {
-        ep: interface
-            .endpoint::<Bulk, In>(cap::EP_DATA)
-            .context("opening EP 0x86 IN")?,
-        len: 0,
-    };
+    let (link, mut ch) = usb::open_command_channel()?;
+    let entry = base8_entry(&link)?;
+    let mut data = link.data()?;
     let per = |v: [u32; 3]| format!("{}/{}/{}", v[0], v[1], v[2]);
     let progress = |p: Progress| match p {
         Progress::Guide(g) => {
@@ -1841,8 +1737,7 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
     });
     drop(data);
     drop(ch);
-    drop(interface);
-    drop(device);
+    drop(link);
     let o = result?;
 
     let mut summary = String::new();
@@ -2183,11 +2078,9 @@ fn scan(
     println!(
         "Film scan: the corrections run first and need an open gate (no film in the light path); have the strip at the film entry as for the original's Scan, the motor starts only after the corrections and waits for the film (up to --max-seconds). Press Enter or Ctrl-C to stop: the LED off and the motor stop still run."
     );
-    let (device, interface, mut ch) = open_command_channel()?;
+    let (link, mut ch) = usb::open_command_channel()?;
     let unit = {
-        let mut bus = NusbControl {
-            interface: &interface,
-        };
+        let mut bus = link.control();
         let copies = eeprom::read_all(&mut bus, |i| {
             eprintln!("reading EEPROM {}", eeprom::COPIES[i].file)
         })?;
@@ -2202,12 +2095,7 @@ fn scan(
         unit.adjusts[k],
         unit.speed_at(mode.res)
     );
-    let mut data = NusbData {
-        ep: interface
-            .endpoint::<Bulk, In>(session::capture::EP_DATA)
-            .context("opening EP 0x86 IN")?,
-        len: 0,
-    };
+    let mut data = link.data()?;
     let limits = sc::Limits {
         max_seconds: Duration::from_secs(max_seconds),
         ..sc::Limits::for_res(mode.res)
@@ -2277,8 +2165,7 @@ fn scan(
     );
     drop(data);
     drop(ch);
-    drop(interface);
-    drop(device);
+    drop(link);
     {
         use std::io::Write;
         raw.flush().context("writing strip.raw")?;
@@ -2450,8 +2337,8 @@ const BASE8_NOTE: &str = "Window and line sizes above are for this unit's Base-8
 
 /// The calibration EEPROM's per-unit values (read-only: vendor A4 select + A9 IN, as
 /// `eeprom-backup`), first CRC-good copy of each section.
-fn read_unit(interface: &nusb::Interface) -> Result<session::scan::Unit> {
-    let mut bus = NusbControl { interface };
+fn read_unit(link: &usb::Link) -> Result<session::scan::Unit> {
+    let mut bus = link.control();
     let copies = eeprom::read_all(&mut bus, |i| {
         eprintln!("reading EEPROM {}", eeprom::COPIES[i].file)
     })?;
@@ -2459,8 +2346,8 @@ fn read_unit(interface: &nusb::Interface) -> Result<session::scan::Unit> {
 }
 
 /// The Base-8 calibration entry with this unit's EEPROM Offset (`dark-cal`, `led-cal`).
-fn base8_entry(interface: &nusb::Interface) -> Result<session::darkcal::Entry> {
-    let e = read_unit(interface)?
+fn base8_entry(link: &usb::Link) -> Result<session::darkcal::Entry> {
+    let e = read_unit(link)?
         .base8_entry()
         .map_err(anyhow::Error::msg)?;
     println!(
@@ -2534,203 +2421,3 @@ fn pass_line(p: &session::darkcal::Pass) -> String {
     format!("pass {}: {}  {}  {}", p.n, ch(0), ch(1), ch(2))
 }
 
-/// EP 0x86 bulk IN. Every wait is bounded; `stop` cancels and waits at most [`CANCEL_WAIT`] per
-/// transfer.
-struct NusbData {
-    ep: nusb::Endpoint<Bulk, In>,
-    len: usize,
-}
-
-impl session::capture::DataChannel for NusbData {
-    type Error = std::io::Error;
-
-    fn start(&mut self, len: usize, depth: usize) -> std::io::Result<()> {
-        self.len = len;
-        for _ in 0..depth {
-            self.ep.submit(Buffer::new(len));
-        }
-        Ok(())
-    }
-
-    fn next(&mut self, timeout: Duration) -> std::io::Result<Option<Vec<u8>>> {
-        let Some(c) = self.ep.wait_next_complete(timeout) else {
-            return Ok(None);
-        };
-        c.status.map_err(std::io::Error::other)?;
-        let n = c.actual_len;
-        let mut v = c.buffer.into_vec();
-        v.truncate(n);
-        self.ep.submit(Buffer::new(self.len));
-        Ok(Some(v))
-    }
-
-    fn stop(&mut self) -> std::io::Result<()> {
-        self.ep.cancel_all();
-        for _ in 0..self.ep.pending() {
-            if self.ep.wait_next_complete(CANCEL_WAIT).is_none() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "EP 0x86 transfer did not return after cancel",
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-/// EP1 bulk pair. Every transfer has a timeout; a timed-out transfer is cancelled and waited
-/// for at most [`CANCEL_WAIT`] more.
-struct NusbChannel {
-    out: nusb::Endpoint<Bulk, Out>,
-    inp: nusb::Endpoint<Bulk, In>,
-}
-
-const CANCEL_WAIT: Duration = Duration::from_secs(3);
-
-fn bounded<D: nusb::transfer::EndpointDirection>(
-    ep: &mut nusb::Endpoint<Bulk, D>,
-    buf: Buffer,
-) -> std::io::Result<nusb::transfer::Completion> {
-    ep.submit(buf);
-    if let Some(c) = ep.wait_next_complete(session::TIMEOUT) {
-        return Ok(c);
-    }
-    ep.cancel_all();
-    match ep.wait_next_complete(CANCEL_WAIT) {
-        Some(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!(
-                "no completion within {} ms (transfer cancelled)",
-                session::TIMEOUT.as_millis()
-            ),
-        )),
-        None => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "transfer timed out and did not return after cancel",
-        )),
-    }
-}
-
-impl session::Channel for NusbChannel {
-    type Error = std::io::Error;
-
-    fn send(&mut self, packet: &session::Packet) -> std::io::Result<()> {
-        let c = bounded(&mut self.out, Buffer::from(packet.bytes()))?;
-        c.status.map_err(std::io::Error::other)?;
-        if c.actual_len != packet.bytes().len() {
-            return Err(std::io::Error::other(format!(
-                "short OUT: {} of {} bytes",
-                c.actual_len,
-                packet.bytes().len()
-            )));
-        }
-        Ok(())
-    }
-
-    fn receive(&mut self) -> std::io::Result<Vec<u8>> {
-        // nusb wants IN lengths in whole packets; the FX2 answers with one short packet.
-        let len = self.inp.max_packet_size();
-        let c = bounded(&mut self.inp, Buffer::new(len))?;
-        c.status.map_err(|e| {
-            if e == nusb::transfer::TransferError::Stall {
-                std::io::Error::other(
-                    "EP 0x81 stalled: the FX2 message engine is stuck (fx2-firmware.md §5.1); power-cycle the scanner and reload the firmware",
-                )
-            } else {
-                std::io::Error::other(e)
-            }
-        })?;
-        let n = c.actual_len;
-        let mut v = c.buffer.into_vec();
-        v.truncate(n);
-        Ok(v)
-    }
-}
-
-impl eeprom::Bus for NusbControl<'_> {
-    type Error = nusb::transfer::TransferError;
-
-    fn select(&mut self, request: u8, value: u16, index: u16) -> Result<(), Self::Error> {
-        use nusb::transfer::{ControlOut, ControlType, Recipient};
-        self.interface
-            .control_out(
-                ControlOut {
-                    control_type: ControlType::Vendor,
-                    recipient: Recipient::Device,
-                    request,
-                    value,
-                    index,
-                    data: &[],
-                },
-                TRANSFER_TIMEOUT,
-            )
-            .wait()
-    }
-
-    fn read(
-        &mut self,
-        request: u8,
-        value: u16,
-        index: u16,
-        len: u16,
-    ) -> Result<Vec<u8>, Self::Error> {
-        use nusb::transfer::{ControlIn, ControlType, Recipient};
-        self.interface
-            .control_in(
-                ControlIn {
-                    control_type: ControlType::Vendor,
-                    recipient: Recipient::Device,
-                    request,
-                    value,
-                    index,
-                    length: len,
-                },
-                TRANSFER_TIMEOUT,
-            )
-            .wait()
-    }
-}
-
-/// [`Control`] over an nusb interface. Windows only allows control transfers through a
-/// claimed interface (WinUSB), so this goes through `Interface` on every OS.
-struct NusbControl<'a> {
-    interface: &'a nusb::Interface,
-}
-
-impl Control for NusbControl<'_> {
-    type Error = nusb::transfer::TransferError;
-
-    fn vendor_out(&mut self, request: u8, value: u16, data: &[u8]) -> Result<(), Self::Error> {
-        use nusb::transfer::{ControlOut, ControlType, Recipient};
-        self.interface
-            .control_out(
-                ControlOut {
-                    control_type: ControlType::Vendor,
-                    recipient: Recipient::Device,
-                    request,
-                    value,
-                    index: 0,
-                    data,
-                },
-                TRANSFER_TIMEOUT,
-            )
-            .wait()
-    }
-
-    fn vendor_in(&mut self, request: u8, value: u16, len: u16) -> Result<Vec<u8>, Self::Error> {
-        use nusb::transfer::{ControlIn, ControlType, Recipient};
-        self.interface
-            .control_in(
-                ControlIn {
-                    control_type: ControlType::Vendor,
-                    recipient: Recipient::Device,
-                    request,
-                    value,
-                    index: 0,
-                    length: len,
-                },
-                TRANSFER_TIMEOUT,
-            )
-            .wait()
-    }
-}

@@ -19,6 +19,7 @@
 
 pub mod capture;
 pub mod darkcal;
+pub mod dxdiag;
 pub mod init;
 pub mod lamp;
 pub mod ledcal;
@@ -152,6 +153,8 @@ pub enum Decode {
     DevInfo,
     /// PicL 0x90 DX event buffer, 30 bytes (read to drain the queue, shown raw).
     DxEvents,
+    /// Data bytes shown as they are (diagnostic reads).
+    Raw,
 }
 
 /// One allow-listed request.
@@ -508,6 +511,7 @@ pub fn interpret(req: &Request, reply: &Reply) -> Result<String, String> {
             data[2],
             data[3]
         ),
+        Decode::Raw => format!("data [{}]; status {st}", hex(&data[..req.packet.count()])),
         Decode::Ping | Decode::Ack => unreachable!(),
     })
 }

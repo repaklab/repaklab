@@ -147,6 +147,14 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Read-only film-guide (DX) sensor diagnosis of a loaded scanner (0F05:F135): PicL
+    /// data-EEPROM bytes 2-13 (DX levels, guide thresholds, DX pots) via 0x0B/0x07, then ten
+    /// live sensor readings (0x93), 200 ms apart. Writes nothing.
+    DxDiag {
+        /// Print the packets and exit; no USB access at all.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Print our stage-1 loader as Intel HEX (for the emulator and review).
     #[command(hide = true)]
     Stage1Hex,
@@ -174,6 +182,7 @@ fn main() -> Result<()> {
         } => dark_read(lines as usize, out.as_deref(), dry_run),
         Command::DarkCal { out, dry_run } => dark_cal(out.as_deref(), dry_run),
         Command::LedCal { out, dry_run } => led_cal(out.as_deref(), dry_run),
+        Command::DxDiag { dry_run } => dx_diag(dry_run),
         Command::Stage1Hex => {
             print!("{}", pakon_fx35::stage1::to_hex());
             Ok(())
@@ -676,6 +685,42 @@ fn lamp_check_on_cmd(current: &[u32], dry_run: bool) -> Result<()> {
     println!(
         "THE LIGHT IS STILL ON and stays on until you run `pakon-fx35 lamp-off` or power-cycle the scanner."
     );
+    Ok(())
+}
+
+fn dx_diag(dry_run: bool) -> Result<()> {
+    use session::dxdiag;
+    if dry_run {
+        println!("dry run: no USB access. The PicM ping for the model (as init), then for PicL 0x40 (0x20 on an F-135):");
+        for a in dxdiag::TABLE {
+            print_request("", &dxdiag::ee_select(0x40, a));
+            println!("      {:<26} then STATUS polls until bit0 clears", "03 01 40 (repeated)");
+            print_request("", &dxdiag::ee_fetch(0x40));
+        }
+        print_request(&format!("{}x", dxdiag::SAMPLES), &dxdiag::live(0x40));
+        return Ok(());
+    }
+    let (device, interface, mut ch) = open_command_channel()?;
+    let result = dxdiag::run(&mut ch, print_step);
+    drop(ch);
+    drop(interface);
+    drop(device);
+    let d = result?;
+    println!("\n{}: PicL data EEPROM, DX table:", d.model);
+    for (a, v) in &d.table {
+        let what = match a {
+            2..=5 => "DX level",
+            6 => "guide threshold, channel 0",
+            8 => "guide threshold, channel 2",
+            7 | 9 => "threshold",
+            _ => "DX pot",
+        };
+        println!("  [{a:#04x}] = {v:#04x} ({v:3})  {what}");
+    }
+    println!("live readings, channels 0-3 (0 and 2 = guide sensors; 'film' while reading <= threshold):");
+    for s in &d.live {
+        println!("  {:3} {:3} {:3} {:3}", s[0], s[1], s[2], s[3]);
+    }
     Ok(())
 }
 

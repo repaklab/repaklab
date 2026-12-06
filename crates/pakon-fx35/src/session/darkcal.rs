@@ -28,19 +28,47 @@ use super::{Channel, Decode, Model, Packet, Request, Step, WRITE, run_with};
 /// `bDrvPutCcdFpgaSettings`, whose minimum is 6 ("uiCcdPixelOffset < uiCalibrationOffset",
 /// 1002c3c0; 3 when binned).
 pub const CAL_FIRST_PIXEL: u16 = 6;
-/// FPGA reg 4 of the stage-3 window (`bDrvInitCcd`), written back at the end.
+/// FPGA reg 4 of the stage-3 window (`bDrvInitCcd`).
 pub const SCAN_FIRST_PIXEL: u16 = 0x3E;
-/// Pixels per calibration line: `P + O − 6` = 2000 + 0x3E − 6 (`bCalibrateLEDs`, base-16
-/// `CiConfigScan` entry). FPGA reg 5 stays 2062, so the line ends where the scan line ends.
-pub const CAL_PIXELS: usize = 2056;
+
+// The calibration configuration is the one the original software used in the run-4 capture
+// (docs/re/capture-xp.md §8): the `DpiBase8_35` entry of `CiConfigScan` (sub_10011a60 with
+// resolution index 1): CCD height H = 2000, output pixels P = 1500 (the FPGA's four-line mode
+// keeps 3 of 4 pixels, PicL 0x89 = 1), integration 0xAFD, and the CCD start "Offset" O, which
+// `bReadEEPromToRegistry` takes from calibration-EEPROM section A (+0x1A for this entry).
+
+/// `CiConfigScan` H (+0x64) of the calibration entry.
+pub const CAL_H: u16 = 2000;
+/// `CiConfigScan` P (+0x68): output pixels after the four-line reduction.
+pub const CAL_P: u16 = 1500;
+/// CCD start offset O: **this scanner's** EEPROM section A Base-8 `Offset` (82, read from the
+/// backup in work/eeprom-backup; it gives exactly the captured window). Per scanner: a
+/// different unit needs its own value (follow-up: read it at run time with the `A4`/`A9`
+/// EEPROM reads TLB makes during init).
+pub const CAL_OFFSET: u16 = 82;
+/// FPGA window height `H + O − 6` (`bCalibrateLEDs` local_48): 2076, a multiple of 4 as the
+/// four-line mode requires.
+pub const CAL_HEIGHT: u16 = CAL_H + CAL_OFFSET - CAL_FIRST_PIXEL;
+/// FPGA reg 5 (last pixel) in the calibration: 6 + 2076 = 2082 = 0x822 (captured).
+pub const CAL_LAST_PIXEL: u16 = CAL_FIRST_PIXEL + CAL_HEIGHT;
+/// Integration (FPGA reg 6 and the `bDrvLampOn` period) of the calibration entry, per model
+/// index: Plus 0xAFD (captured), F-135 0xD9D (`CiConfigDpi::bSetF135` 10010760, not captured).
+pub const CAL_INTEGRATION: [u16; 2] = [0x0AFD, 0x0D9D];
+/// Pixels skipped before the scan pixels inside the calibration line: (O − 6) × 1500 / 2000
+/// (`bCalibrateLEDs` local_6c, four-line scaling) = 57.
+pub const IMAGE_FIRST: usize = ((CAL_OFFSET - CAL_FIRST_PIXEL) as usize * 1500) / 2000;
+/// Pixels per calibration line: P + `IMAGE_FIRST` = 1557 (`bCalibrateLEDs` local_60); the
+/// capture's line markers are exactly 1557 × 3 samples apart.
+pub const CAL_PIXELS: usize = CAL_P as usize + IMAGE_FIRST;
+
+const _: () = assert!(
+    CAL_HEIGHT % 4 == 0 && CAL_LAST_PIXEL <= 0x848 && CAL_PIXELS == 1557 && IMAGE_FIRST == 57
+);
 /// Bytes per calibration line (16-bit R, G, B per pixel).
 pub const CAL_LINE_BYTES: usize = CAL_PIXELS * CHANNELS * 2;
 /// Pixels whose mean the offset search measures: the first 6 of the calibration line, CCD
 /// pixels 6-11 (`bCalibrateLEDs` local 6, 3 when binned).
 pub const BLACK_PIXELS: usize = 6;
-/// First pixel of the scan window inside the calibration line (`O − 6` = 0x38): the dark table
-/// covers pixels `IMAGE_FIRST..CAL_PIXELS`, i.e. CCD pixels 0x3E..2062.
-pub const IMAGE_FIRST: usize = 0x3E - CAL_FIRST_PIXEL as usize;
 /// Entries per dark table (one per scan pixel).
 pub const IMAGE_PIXELS: usize = CAL_PIXELS - IMAGE_FIRST;
 /// Offset every channel starts with (1001e1e4).
@@ -61,8 +89,7 @@ pub const OFFSET_LIMIT: i32 = 255;
 /// AFE register of the R offset (G, B follow).
 pub const OFFSET_REG: u8 = 5;
 
-const SRC_WINDOW: &str = "CiScanner::bDrvPutCcdFpgaSettings 1002c340 (height 2056, offset 6), from bCalibrateLEDs 10020dc0";
-const SRC_RESTORE: &str = "stage-3 window (bDrvInitCcd 1002d5c0 → bDrvPutCcdFpgaSettings); TLB rewrites it at the next scan";
+const SRC_WINDOW: &str = "CiScanner::bDrvPutCcdFpgaSettings 1002c340 (height 2076, offset 6, four-line), from bCalibrateLEDs 10020dc0";
 const SRC_OFFSET: &str =
     "CiScanner::bDrvPutCcdAtoDOffsets 100299c0, from bCalibrateFindDarkOffset 1001e1c0";
 const OFFSET_NAMES: [&str; CHANNELS] = [
@@ -71,26 +98,42 @@ const OFFSET_NAMES: [&str; CHANNELS] = [
     "PicM AFE reg 7 (offset B)",
 ];
 
-const fn window(m: u8) -> [Request; 2] {
+/// Number of window packets.
+pub const WINDOW_LEN: usize = 4;
+
+const fn window(l: u8, m: u8, integration: u16) -> [Request; WINDOW_LEN] {
     [
+        ack(
+            "PicM FPGA reg 6 integration (calibration entry)",
+            word(m, 0x82, 6, integration),
+            SRC_WINDOW,
+        ),
         ack(
             "PicM FPGA reg 4 first pixel = 6 (calibration window)",
             word(m, 0x82, 4, CAL_FIRST_PIXEL),
             SRC_WINDOW,
         ),
         ack(
-            "PicM FPGA reg 4 first pixel = 0x3E (scan window)",
-            word(m, 0x82, 4, SCAN_FIRST_PIXEL),
-            SRC_RESTORE,
+            "PicM FPGA reg 5 last pixel = 6 + H + O − 6",
+            word(m, 0x82, 5, CAL_LAST_PIXEL),
+            SRC_WINDOW,
+        ),
+        ack(
+            "PicL four-line mode (0x89 = 1)",
+            Packet::write(l, 0x89, &[0x01]),
+            SRC_WINDOW,
         ),
     ]
 }
 
-const WINDOW_TABLE: [[Request; 2]; 2] = [window(0x44), window(0x24)];
-/// Per model: FPGA reg 4 = 6 (calibration window), reg 4 = 0x3E (back to the scan window).
-pub static WINDOW: [[Request; 2]; 2] = WINDOW_TABLE;
-pub(super) const CAL: usize = 0;
-pub(super) const RESTORE: usize = 1;
+const WINDOW_TABLE: [[Request; WINDOW_LEN]; 2] = [
+    window(0x40, 0x44, CAL_INTEGRATION[0]),
+    window(0x20, 0x24, CAL_INTEGRATION[1]),
+];
+/// Per model: the calibration window as `bCalibrateLEDs` → `bDrvPutCcdFpgaSettings` sends it
+/// (captured: `82 06 FD 0A`, `82 04 06 00`, `82 05 22 08`, PicL `89 01`). TLB leaves it in place
+/// after the calibration; so do we (every command's stage-3 set-up rewrites the stage-3 window).
+pub static WINDOW: [[Request; WINDOW_LEN]; 2] = WINDOW_TABLE;
 
 // Compile-time guard: no stage-5 fixed packet uses a forbidden command byte or a bootloader
 // address.
@@ -371,19 +414,20 @@ pub(super) fn body<C: Channel, D: DataChannel>(
     out: &mut Outcome,
 ) -> Result<(), BodyErr<C, D>> {
     let cap = &CAPTURE[idx(model)];
-    // Stage-3 set-up without the lamp, then bCalibrateStartDataFlow: ResetFifos, the ring
-    // ReadFile, acquire on.
-    let before: Vec<&Request> = dark_setup(model).chain(reset_fifos(model)).collect();
+    // The caller has sent the stage-2 init and the stage-3 set-up (TLB's bInit2/bInit3). As
+    // captured (run 4): the calibration window, then bCalibrateStartDataFlow (ResetFifos, the
+    // ring ReadFile, acquire on), then bCalibrateFindDarkOffset's gains 13.
+    let before: Vec<&Request> = WINDOW[idx(model)]
+        .iter()
+        .chain(reset_fifos(model))
+        .collect();
     for r in before {
         write(ch, model, r, report).map_err(BodyError::Cmd)?;
     }
     data.start(TRANSFER_BYTES, QUEUE_DEPTH)
         .map_err(BodyError::Data)?;
     *started = true;
-    // Acquire on; bCalibrateLEDs: window offset 6; bCalibrateFindDarkOffset: gains 13.
-    let setup = std::iter::once(&cap[ACQUIRE_ON])
-        .chain(std::iter::once(&WINDOW[idx(model)][CAL]))
-        .chain(&cap[GAINS]);
+    let setup = std::iter::once(&cap[ACQUIRE_ON]).chain(&cap[GAINS]);
     for r in setup {
         write(ch, model, r, report).map_err(BodyError::Cmd)?;
     }
@@ -479,30 +523,35 @@ pub fn run<C: Channel, D: DataChannel>(
     let model = init::run(ch, &mut *report).map_err(DarkError::Init)?;
     let mut out = Outcome::new(model);
     let mut started = false;
-    let main = body(
-        ch,
-        data,
-        model,
-        &mut started,
-        report,
-        &mut on_tick,
-        &mut progress,
-        &mut out,
-    );
-    // Always: bCalibrateEndDataFlow (cancel the read, acquire off), the scan window back, then
-    // ResetFifos so no partial packet stays in the EP6 FIFO.
+    // Stage-3 set-up without the LED enable pulse (this command never enables the LEDs).
+    let mut main = Ok(());
+    for r in dark_setup(model) {
+        if let Err(e) = write(ch, model, r, report) {
+            main = Err(BodyError::Cmd(e));
+            break;
+        }
+    }
+    if main.is_ok() {
+        main = body(
+            ch,
+            data,
+            model,
+            &mut started,
+            report,
+            &mut on_tick,
+            &mut progress,
+            &mut out,
+        );
+    }
+    // Always: bCalibrateEndDataFlow (cancel the read, acquire off), then ResetFifos so no
+    // partial packet stays in the EP6 FIFO. The window stays (TLB leaves it too).
     let mut clean = Vec::new();
     if started {
         if let Err(e) = data.stop() {
             clean.push(format!("EP 0x86 cancel: {e}"));
         }
     }
-    let tail = [
-        &CAPTURE[idx(model)][ACQUIRE_OFF],
-        &WINDOW[idx(model)][RESTORE],
-    ]
-    .into_iter()
-    .chain(reset_fifos(model));
+    let tail = std::iter::once(&CAPTURE[idx(model)][ACQUIRE_OFF]).chain(reset_fifos(model));
     for r in tail {
         if let Err(e) = write(ch, model, r, report) {
             clean.push(e.to_string());
@@ -555,23 +604,28 @@ pub enum Planned {
 /// The sequence for one model, as the dry run prints it.
 pub fn plan(model: Model) -> Vec<Planned> {
     let cap = &CAPTURE[idx(model)];
-    let win = &WINDOW[idx(model)];
     let mut v = vec![Planned::Init(model)];
     v.extend(dark_setup(model).map(Planned::Write));
+    v.extend(body_plan(model));
+    v.push(Planned::StopData);
+    v.push(Planned::Write(&cap[ACQUIRE_OFF]));
+    v.extend(reset_fifos(model).iter().map(Planned::Write));
+    v.push(Planned::Tick);
+    v.push(Planned::Probe(model));
+    v
+}
+
+/// [`body`]'s part of the plan: window, data flow start, gains, offset search, fixed pattern.
+pub fn body_plan(model: Model) -> Vec<Planned> {
+    let cap = &CAPTURE[idx(model)];
+    let mut v: Vec<Planned> = WINDOW[idx(model)].iter().map(Planned::Write).collect();
     v.extend(reset_fifos(model).iter().map(Planned::Write));
     v.push(Planned::StartData);
     v.push(Planned::Write(&cap[ACQUIRE_ON]));
-    v.push(Planned::Write(&win[CAL]));
     v.extend(cap[GAINS].iter().map(Planned::Write));
     v.push(Planned::Search);
     v.push(Planned::FixedPattern(1));
     v.push(Planned::FixedPattern(2));
-    v.push(Planned::StopData);
-    v.push(Planned::Write(&cap[ACQUIRE_OFF]));
-    v.push(Planned::Write(&win[RESTORE]));
-    v.extend(reset_fifos(model).iter().map(Planned::Write));
-    v.push(Planned::Tick);
-    v.push(Planned::Probe(model));
     v
 }
 
@@ -759,15 +813,23 @@ mod tests {
             .iter()
             .position(|h| h == "02 06 44 03 82 04 06 00")
             .unwrap();
-        let restore = hexes
+        let scan = hexes
             .iter()
-            .rposition(|h| h == "02 06 44 03 82 04 3E 00")
+            .position(|h| h == "02 06 44 03 82 04 3E 00")
             .unwrap();
         let off = hexes
             .iter()
             .rposition(|h| h == "02 06 44 03 82 00 60 00")
             .unwrap();
-        assert!(win < off && off < restore);
+        // Stage-3 window first, the calibration window after it; TLB leaves it in place.
+        assert!(scan < win && win < off);
+        assert_eq!(
+            hexes
+                .iter()
+                .filter(|h| *h == "02 06 44 03 82 04 3E 00")
+                .count(),
+            1
+        );
     }
 
     /// The allow-list: offsets only inside ±255 with TLB's encoding, the fixed tables free of
@@ -778,15 +840,26 @@ mod tests {
             let p = r.packet.bytes();
             assert!(!BOOTLOADER_ADDRS.contains(&p[2]), "{p:02X?}");
             if matches!(p[0], 2 | 4) {
-                assert!(!FORBIDDEN_CMDS.contains(&p[4]), "{p:02X?}");
+                assert!(
+                    !FORBIDDEN_CMDS.contains(&p[4])
+                        || (p[4] == 0x97 && init::PICM_ADDRS.contains(&p[2])),
+                    "{p:02X?}"
+                );
             }
         }
+        // The calibration window as captured (run 4).
+        let w: Vec<String> = WINDOW[0].iter().map(|r| hex(r.packet.bytes())).collect();
+        assert_eq!(
+            w,
+            [
+                "02 06 44 03 82 06 FD 0A",
+                "02 06 44 03 82 04 06 00",
+                "02 06 44 03 82 05 22 08",
+                "02 04 40 01 89 01"
+            ]
+        );
         for m in Model::ALL {
-            assert!(
-                SETUP[idx(m)]
-                    .iter()
-                    .any(|r| r.packet == WINDOW[idx(m)][RESTORE].packet)
-            );
+            assert!(!SETUP[idx(m)].is_empty());
             for c in 0..CHANNELS {
                 for v in [-1000, -255, -1, 0, 1, 10, 255, 1000] {
                     assert!(is_offset_packet(m, &offset_request(m, c, v).packet));
@@ -813,7 +886,7 @@ mod tests {
         assert!(accepted(268) && accepted(332) && !accepted(267) && !accepted(333));
         assert_eq!(
             (CAL_LINE_BYTES, IMAGE_FIRST, IMAGE_PIXELS),
-            (12336, 56, 2000)
+            (1557 * 6, 57, 1500)
         );
     }
 }

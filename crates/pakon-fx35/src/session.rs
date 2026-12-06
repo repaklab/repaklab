@@ -22,6 +22,8 @@ pub mod darkcal;
 pub mod init;
 pub mod lamp;
 pub mod ledcal;
+#[cfg(test)]
+mod replay;
 
 use std::fmt;
 use std::time::Duration;
@@ -212,7 +214,7 @@ pub static FX2_VERSION: Request = Request {
     decode: Decode::Fx2Version,
 };
 
-const fn ping(m: u8) -> Request {
+pub(super) const fn ping(m: u8) -> Request {
     Request {
         name: "PicM presence (command 0x00)",
         packet: Packet::command(m, 0x00),

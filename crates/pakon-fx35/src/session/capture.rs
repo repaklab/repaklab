@@ -164,9 +164,8 @@ pub fn allowed() -> impl Iterator<Item = &'static Request> {
     lamp::allowed().chain(CAPTURE.iter().flatten())
 }
 
-/// The stage-3 set-up without the LED enable and the 0x82 timings: FX2 0x84, PicL 0x8A, PicL
-/// 0x80 = 0 (LED enable off), 0x89, the FPGA window and AFE regs 0/1. The lamp is never switched
-/// on.
+/// The stage-3 set-up without the LED enable and the 0x82 timings: PicL 0x80 = 0 (LED enable
+/// off), 0x89, the FPGA window, AFE regs 0/1, motor stop. The lamp is never switched on.
 pub fn dark_setup(model: Model) -> impl Iterator<Item = &'static Request> {
     let on = &LAMP_ON[idx(model)];
     SETUP[idx(model)]
@@ -177,7 +176,7 @@ pub fn dark_setup(model: Model) -> impl Iterator<Item = &'static Request> {
 /// `CiCmdComm::bDrvResetFifos` 1000a730: FX2 0x84 = 2 (GPIF abort, FIFO reset, EP6 re-armed)
 /// and PicL 0x8A (re-send the pots and the control word, which is 0: LEDs stay off).
 pub fn reset_fifos(model: Model) -> &'static [Request] {
-    &SETUP[idx(model)][..2]
+    &lamp::RESET_FIFOS[idx(model)]
 }
 
 /// The EP 0x86 side. Only bulk IN on [`EP_DATA`]; nothing is ever sent on it.
@@ -798,7 +797,11 @@ mod tests {
             let p = r.packet.bytes();
             assert!(!BOOTLOADER_ADDRS.contains(&p[2]), "{p:02X?}");
             if matches!(p[0], 2 | 4) {
-                assert!(!FORBIDDEN_CMDS.contains(&p[4]), "{p:02X?}");
+                assert!(
+                    !FORBIDDEN_CMDS.contains(&p[4])
+                        || (p[4] == 0x97 && init::PICM_ADDRS.contains(&p[2])),
+                    "{p:02X?}"
+                );
             }
             assert!(safe(&r.packet));
         }

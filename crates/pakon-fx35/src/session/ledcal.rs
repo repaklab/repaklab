@@ -21,13 +21,11 @@ use super::capture::{
     ACQUIRE_OFF, BodyError, CAPTURE, CHANNELS, DataChannel, fault, idx, reset_fifos, word,
 };
 use super::darkcal::{
-    self, BLACK_PIXELS, BodyErr, CAL_PIXELS, FP_LINES, IMAGE_FIRST, IMAGE_PIXELS, OFFSET_LINES,
-    RESTORE, WINDOW, mean, sum_lines,
+    self, BLACK_PIXELS, BodyErr, CAL_INTEGRATION, CAL_PIXELS, FP_LINES, IMAGE_FIRST, IMAGE_PIXELS,
+    OFFSET_LINES, mean, sum_lines,
 };
 use super::init::{self, safe, write};
-use super::lamp::{
-    INTEGRATION, LAMP_OFF, LAMP_ON, LAMP_PERIOD, LAMP_STATUS_STABLE, Tick, switch_off, tick,
-};
+use super::lamp::{self, LAMP_OFF, LAMP_ON, LAMP_STATUS_STABLE, SETUP, Tick, switch_off, tick};
 use super::{
     Channel, Decode, Model, PIC_READS, Packet, ProbeError, Request, Step, WRITE, run_with,
 };
@@ -35,10 +33,22 @@ use super::{
 /// Film densities `sub_10020230` 10020230 applies for film type 1 (`CiScanner+0x374`, set to 1
 /// by `bInit3`), R, G, B: open-gate duty caps are 10^−D, film duties are open-gate × 10^D.
 pub const DENSITY: [f64; CHANNELS] = [0.144, 0.4, 0.715];
-/// `CiConfigMain` +0x450 (0x41296E6A9999999A): the lamp clock, 833333.3.
-pub const LAMP_CLOCK_BITS: u64 = 0x41296E6A9999999A;
+
+/// `bDrvLampOn`'s unrounded period during the calibration: the calibration integration × 1e6 /
+/// (2 × the model's clock), Plus 0xAFD → 675.12.
+pub fn exact_period(model: Model) -> f64 {
+    lamp::exact_period(model, CAL_INTEGRATION[idx(model)])
+}
+
+/// The 0x82 period word during the calibration (truncated): Plus **675 = 0x2A3** (captured).
+pub fn cal_period(model: Model) -> u16 {
+    exact_period(model) as u16
+}
+
 /// Maximum on-time `bDrvLampOn` sends: `period − 2`.
-pub const MAX_ON_TIME: u16 = LAMP_PERIOD - 2;
+pub fn max_on_time(model: Model) -> u16 {
+    cal_period(model) - 2
+}
 /// `bCalibrateFindLedCurrent`: a channel stops when its brightest scan pixel (32-line average)
 /// exceeds this (R, G: 0xFA00; B: 0xFFDC, 1001e8da/1001e92d/1001e97a).
 pub const SATURATION: [u32; CHANNELS] = [0xFA00, 0xFA00, 0xFFDC];
@@ -60,9 +70,11 @@ pub const GAIN_FAIL_ABOVE: u32 = 0x3E;
 pub const GAIN_LIMIT: u16 = 0x3F;
 /// `CiScanner+0x390` is set when any gain reaches this (`bCalibrateLEDs`).
 pub const HIGH_GAIN: u32 = 0x33;
-/// `WaitForLamp_R/G/B` (`CiConfigTest` +0x90/+0x98/+0xA0, constructor default 5.0 ms): the
-/// settle time `bDrvLampOn` scales by the rise in current and duty.
-pub const WAIT_FOR_LAMP_MS: f64 = 5.0;
+/// `WaitForLamp_R/G/B` (`CiConfigTest` +0x90/+0x98/+0xA0, constructor default 5.0) in ms: the
+/// value is in **seconds** (5 s), as the capture's timing shows (run 4: 0.93 s after the first
+/// lamp-on = R 1/4 × 5 s × 0.718; 1.27 s after an R current step of 1/4; 0.27 s after a G/B step
+/// of 1/20; docs/re/capture-xp.md §8.5). `bDrvLampOn` scales it by the rise in current and duty.
+pub const WAIT_FOR_LAMP_MS: f64 = 5000.0;
 /// `bLampTemperatureStable` 1002cf10: check every 250 ms, give up after 300 000 ms.
 pub const READY_INTERVAL_MS: u64 = 250;
 pub const READY_TICKS: u64 = 300_000 / READY_INTERVAL_MS;
@@ -112,15 +124,8 @@ pub fn caps() -> [f64; CHANNELS] {
     DENSITY.map(|d| 1.0 / 10f64.powf(d))
 }
 
-/// `bDrvLampOn`'s unrounded period: integration × 1e6 / (2 × 833333.3); truncated it is the
-/// 0x82 period word [`LAMP_PERIOD`].
-pub fn exact_period() -> f64 {
-    let clock = f64::from_bits(LAMP_CLOCK_BITS);
-    INTEGRATION as f64 * 1_000_000.0 / (clock + clock)
-}
-
 /// On-time for a duty: `min(ceil(period × duty), period − 2)`, duty clamped to 0..=1.
-pub fn on_time(duty: f64) -> u16 {
+pub fn on_time(model: Model, duty: f64) -> u16 {
     let d = if duty >= 1.0 {
         1.0
     } else if duty > 0.0 {
@@ -128,7 +133,7 @@ pub fn on_time(duty: f64) -> u16 {
     } else {
         0.0
     };
-    ((exact_period() * d).ceil() as u32).min(MAX_ON_TIME as u32) as u16
+    ((exact_period(model) * d).ceil() as u32).min(max_on_time(model) as u32) as u16
 }
 
 /// Duty after a current change (`sub_1001e020` 1001e020 and the end of
@@ -163,13 +168,14 @@ pub fn is_lamp_packet(model: Model, p: &Packet) -> bool {
         }
         (0x82, 12) => {
             let w = |i: usize| u16::from_le_bytes([d[2 * i], d[2 * i + 1]]);
+            let max_on = max_on_time(model);
             b[3] == 12
-                && w(0) <= MAX_ON_TIME
+                && w(0) <= max_on
                 && w(1) == 0
-                && w(2) <= MAX_ON_TIME
+                && w(2) <= max_on
                 && w(3) == 0
-                && w(4) <= MAX_ON_TIME
-                && w(5) == LAMP_PERIOD
+                && w(4) <= max_on
+                && w(5) == cal_period(model)
         }
         _ => false,
     };
@@ -195,9 +201,12 @@ pub fn currents_request(model: Model, currents: [u32; CHANNELS]) -> Request {
 /// PicL 0x82 with on-times R, G, B (`{B, IR, R, 0, G, period}`), each clamped to
 /// [`MAX_ON_TIME`]. Panics (before anything is sent) if the packet were not allow-listed.
 pub fn timings_request(model: Model, on: [u16; CHANNELS]) -> Request {
-    let o = on.map(|t| t.min(MAX_ON_TIME));
+    let o = on.map(|t| t.min(max_on_time(model)));
     let mut d = [0u8; 12];
-    for (i, w) in [o[2], 0, o[0], 0, o[1], LAMP_PERIOD].iter().enumerate() {
+    for (i, w) in [o[2], 0, o[0], 0, o[1], cal_period(model)]
+        .iter()
+        .enumerate()
+    {
         d[2 * i..2 * i + 2].copy_from_slice(&w.to_le_bytes());
     }
     let packet = Packet::write(model.pic_l(), 0x82, &d);
@@ -308,7 +317,7 @@ fn lamp_on<C: Channel>(
         st.currents = cur;
         write(ch, model, &currents_request(model, cur), report)?;
     }
-    let on = duty.map(on_time);
+    let on = duty.map(|d| on_time(model, d));
     write(ch, model, &timings_request(model, on), report)?;
     st.duties = duty;
     st.on_times = on;
@@ -863,6 +872,15 @@ pub fn run<C: Channel, D: DataChannel>(
     let model = init::run(ch, &mut report).map_err(LedError::Init)?;
     let mut out = Outcome::new(model);
     let mut started = false;
+    // TLB's bInit3 / bDrvInitCcd part (lamp enable pulse with the currents at 0, window, AFE,
+    // motor stop), exactly as captured.
+    let mut main = Ok(());
+    for r in &SETUP[idx(model)] {
+        if let Err(e) = write(ch, model, r, &mut report) {
+            main = Err(BodyError::Cmd(e));
+            break;
+        }
+    }
     let mut ctx = Ctx {
         model,
         report: &mut report,
@@ -871,7 +889,9 @@ pub fn run<C: Channel, D: DataChannel>(
         stop: &mut stop,
         n_tick: 0,
     };
-    let main = ctx.body(ch, data, &mut started, &mut out);
+    if main.is_ok() {
+        main = ctx.body(ch, data, &mut started, &mut out);
+    }
     let (report, on_tick) = (ctx.report, ctx.on_tick);
     let main_text = match &main {
         Ok(()) => String::new(),
@@ -892,12 +912,8 @@ pub fn run<C: Channel, D: DataChannel>(
             clean.push(format!("EP 0x86 cancel: {e}"));
         }
     }
-    let tail = [
-        &CAPTURE[idx(model)][ACQUIRE_OFF],
-        &WINDOW[idx(model)][RESTORE],
-    ]
-    .into_iter()
-    .chain(reset_fifos(model));
+    // TLB leaves the calibration window in place; so do we.
+    let tail = std::iter::once(&CAPTURE[idx(model)][ACQUIRE_OFF]).chain(reset_fifos(model));
     for r in tail {
         if let Err(e) = write(ch, model, r, report) {
             clean.push(e.to_string());
@@ -945,14 +961,10 @@ pub enum Planned {
 
 /// The sequence for one model, as the dry run prints it.
 pub fn plan(model: Model) -> Vec<Planned> {
-    let mut v = vec![Planned::Init(model), Planned::Ready];
-    v.extend(
-        darkcal::plan(model)
-            .into_iter()
-            .skip(1)
-            .take_while(|p| !matches!(p, darkcal::Planned::StopData))
-            .map(Planned::Dark),
-    );
+    let mut v = vec![Planned::Init(model)];
+    v.extend(SETUP[idx(model)].iter().map(Planned::Write));
+    v.push(Planned::Ready);
+    v.extend(darkcal::body_plan(model).into_iter().map(Planned::Dark));
     v.push(Planned::CurrentSearch);
     v.push(Planned::DutyRounds);
     v.push(Planned::Bright);
@@ -960,7 +972,6 @@ pub fn plan(model: Model) -> Vec<Planned> {
     v.push(Planned::OffCheck(&PIC_READS[idx(model)][4]));
     v.push(Planned::StopData);
     v.push(Planned::Write(&CAPTURE[idx(model)][ACQUIRE_OFF]));
-    v.push(Planned::Write(&WINDOW[idx(model)][RESTORE]));
     v.extend(reset_fifos(model).iter().map(Planned::Write));
     v.push(Planned::Tick);
     v.push(Planned::Probe(model));
@@ -1166,7 +1177,9 @@ mod tests {
     /// every packet is allow-listed and the LEDs end off.
     #[test]
     fn calibration_converges() {
-        let (mut s, mut d) = rig([8.508, 14.0, 10.0], None);
+        // Light per unit on-time scaled for the 675 period (old on-times 1763/978/474 → now
+        // 485/269/131 at the caps), so the first pass sees the same light as before.
+        let (mut s, mut d) = rig([30.927, 50.9, 36.183], None);
         let out = run(&mut s, &mut d, |_| {}, |_| {}, |_| {}, || false).unwrap();
         assert_eq!(out.dark.stopped, None);
         assert_eq!(out.failed, None);
@@ -1200,8 +1213,17 @@ mod tests {
             assert!(allowed(p), "not allow-listed: {p:02X?}");
         }
         let hexes: Vec<String> = s.sent.iter().map(|p| hex(p)).collect();
-        let on = hexes.iter().position(|h| h == "02 04 40 01 80 01").unwrap();
-        // The LEDs come on only after the dark part's last offset write.
+        // Light comes only with a non-zero current: the bDrvInitCcd enable pulse (80 01 with
+        // the currents at 0) is in the set-up; the LEDs light after the dark part's last offset
+        // write, with the 80 01 that precedes the first non-zero 0x81.
+        let first_current = hexes
+            .iter()
+            .position(|h| h.starts_with("02 08 40 05 81") && h != "02 08 40 05 81 00 00 00 00 00")
+            .unwrap();
+        let on = hexes[..first_current]
+            .iter()
+            .rposition(|h| h == "02 04 40 01 80 01")
+            .unwrap();
         let dark = hexes
             .iter()
             .rposition(|h| h.starts_with("02 06 44 03 84 07"))
@@ -1229,7 +1251,7 @@ mod tests {
         let j = h.iter().rposition(|x| x == "02 04 40 01 80 00").unwrap();
         // each PIC write is followed by its STATUS poll
         assert_eq!(h[j - 4], "02 08 40 05 81 00 00 00 00 00");
-        assert!(h[j - 2].starts_with("02 0F 40 0C 82 00 00 00 00 00 00 00 00 00 00 97 09"));
+        assert!(h[j - 2].starts_with("02 0F 40 0C 82 00 00 00 00 00 00 00 00 00 00 D6 03"));
         assert_eq!(h[j + 2], "01 03 40 01 83");
         assert!(!s.hw.borrow().enabled);
         assert_eq!(s.hw.borrow().current, [0; 3]);
@@ -1252,11 +1274,10 @@ mod tests {
             currents_request(Model::Plus, [4, 20, 1]).packet.bytes(),
             [2, 8, 0x40, 5, 0x81, 1, 0, 4, 0, 20]
         );
+        // The original's first calibration lamp-on, byte for byte (capture run 4, 10.613 s).
         assert_eq!(
-            hex(timings_request(Model::Plus, [1763, 978, 474])
-                .packet
-                .bytes()),
-            "02 0F 40 0C 82 DA 01 00 00 E3 06 00 00 D2 03 97 09"
+            hex(timings_request(Model::Plus, [485, 269, 131]).packet.bytes()),
+            "02 0F 40 0C 82 83 00 00 00 E5 01 00 00 0D 01 A3 02"
         );
         let bad = |b: &[u8]| !is_lamp_packet(Model::Plus, &packet(b));
         assert!(bad(&[2, 8, 0x40, 5, 0x81, 1, 0, 5, 0, 20]), "R 5 > 4");
@@ -1273,11 +1294,11 @@ mod tests {
             v.extend(w.iter().flat_map(|x| x.to_le_bytes()));
             v
         };
-        assert!(!bad(&t([2453, 0, 2453, 0, 2453, 2455])));
-        assert!(bad(&t([2454, 0, 0, 0, 0, 2455])), "on-time > period - 2");
-        assert!(bad(&t([0, 1, 0, 0, 0, 2455])), "IR on-time");
-        assert!(bad(&t([0, 0, 0, 1, 0, 2455])), "word 3");
-        assert!(bad(&t([0, 0, 0, 0, 0, 2456])), "period");
+        assert!(!bad(&t([673, 0, 673, 0, 673, 675])));
+        assert!(bad(&t([674, 0, 0, 0, 0, 675])), "on-time > period - 2");
+        assert!(bad(&t([0, 1, 0, 0, 0, 675])), "IR on-time");
+        assert!(bad(&t([0, 0, 0, 1, 0, 675])), "word 3");
+        assert!(bad(&t([0, 0, 0, 0, 0, 2455])), "period");
         let gbad = |b: &[u8]| !is_gain_packet(Model::Plus, &packet(b));
         assert!(gbad(&[2, 6, 0x44, 3, 0x84, 2, 0x40, 0]), "gain 64");
         assert!(gbad(&[2, 6, 0x44, 3, 0x84, 5, 0x0D, 0]), "offset reg");
@@ -1294,19 +1315,25 @@ mod tests {
             ));
         }
         // TLB's arithmetic: period, on-time rounding and cap, caps, back-off, settle.
-        assert_eq!(exact_period() as u16, LAMP_PERIOD);
+        // Captured: calibration period 675 (0x2A3), on-times at the caps R/G/B 485/269/131.
+        assert_eq!(cal_period(Model::Plus), 675);
+        let p = Model::Plus;
         assert_eq!(
-            (on_time(0.0), on_time(1.0), on_time(2.0)),
-            (0, MAX_ON_TIME, MAX_ON_TIME)
+            (on_time(p, 0.0), on_time(p, 1.0), on_time(p, 2.0)),
+            (0, 673, 673)
         );
         let c = caps();
-        assert_eq!(c.map(on_time), [1763, 978, 474]);
+        assert_eq!(c.map(|d| on_time(p, d)), [485, 269, 131]);
         assert_eq!(
             (back_off(1, 0.4), back_off(4, 0.4)),
             (0.2, 0.30000000000000004)
         );
+        // Settle wait (seconds × 1000): the capture waited 0.93 s after the first lamp-on.
         let off = Lamp::default();
-        assert_eq!(settle_ms(&off, true, [4, 20, 20], [1.0; 3], [4, 20, 20]), 5);
+        assert_eq!(
+            settle_ms(&off, true, [1, 1, 1], c, [4, 20, 20]),
+            (1.0 / 4.0 * 5000.0 * c[0]) as u64
+        );
         assert_eq!(settle_ms(&off, false, [0; 3], [0.0; 3], [4, 20, 20]), 0);
     }
 }

@@ -30,24 +30,56 @@ pub const DEFAULT_SECONDS: u64 = 20;
 
 /// Integration time `bDrvInitCcd` uses (FPGA reg 6 and the `bDrvLampOn` period), the maximum.
 pub const INTEGRATION: u16 = 0x0FFD;
-/// 0x82 period word: `trunc(INTEGRATION * 1e6 / (2 * 833333.3))` (`bDrvLampOn` 1002c5f0; the
-/// clock is the `CiConfigMain` constructor constant at +0x450). Equal to `INTEGRATION * 3 / 5`.
-pub const LAMP_PERIOD: u16 = 2455;
+/// CCD clock `g_pConfig+0x450` of the F-135 Plus: the `CiConfigMain` constructor 10012390 sets
+/// 2083333.3 (double 0x413FCA054CCCCCCD).
+pub const CLOCK_PLUS_BITS: u64 = 0x413F_CA05_4CCC_CCCD;
+/// CCD clock of the F-135: `CiConfigMain::bSetF135` 10011510 overwrites it with 833333.3
+/// (0x41296E6A9999999A); `bSetF135` runs only when the PicM answers at 0x24.
+pub const CLOCK_F135_BITS: u64 = 0x4129_6E6A_9999_999A;
+
+/// The model's CCD clock (Hz) as `bDrvLampOn` uses it.
+pub fn clock(model: Model) -> f64 {
+    f64::from_bits(match model {
+        Model::Plus => CLOCK_PLUS_BITS,
+        Model::F135 => CLOCK_F135_BITS,
+    })
+}
+
+/// `bDrvLampOn`'s unrounded period for an integration time: integration × 1e6 / (2 × clock).
+pub fn exact_period(model: Model, integration: u16) -> f64 {
+    let c = clock(model);
+    integration as f64 * 1_000_000.0 / (c + c)
+}
+
+/// 0x82 period word of `bDrvInitCcd` (integration [`INTEGRATION`]), per model index (Plus,
+/// F-135): trunc(0xFFD × 1e6 / (2 × clock)). Plus **982** (captured, run 2-4), F-135 2455.
+pub const INIT_PERIOD: [u16; 2] = [982, 2455];
+
 /// PicL 0x82 data: six LE words `{B, IR, R, 0, G, period}`, every on-time 0.
-pub const TIMINGS_82: [u8; 12] = [
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    LAMP_PERIOD as u8,
-    (LAMP_PERIOD >> 8) as u8,
-];
+pub const fn timings_82(period: u16) -> [u8; 12] {
+    [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        period as u8,
+        (period >> 8) as u8,
+    ]
+}
+
+const fn init_period_of(l: u8) -> u16 {
+    if l == 0x40 {
+        INIT_PERIOD[0]
+    } else {
+        INIT_PERIOD[1]
+    }
+}
 
 /// Lamp status bits TLB turns into hardware faults (`bDrvGetHardwareStatusLamp` 1000b890):
 /// bit0 -> 0x4000 (PicL firmware > 3), bit5 -> 0x40, bit6 -> 0x80.
@@ -87,8 +119,8 @@ const fn lamp_on(l: u8) -> [Request; 2] {
             decode: Decode::Ack,
         },
         Request {
-            name: "PicL lamp timings (0x82: on-times 0, period 2455)",
-            packet: Packet::write(l, 0x82, &TIMINGS_82),
+            name: "PicL lamp timings (0x82: on-times 0, bDrvInitCcd period)",
+            packet: Packet::write(l, 0x82, &timings_82(init_period_of(l))),
             source: "CiScanner::bDrvLampOn 1002c5f0 (bDrvPutRegister, 12 bytes), from bDrvInitCcd 1002d5c0",
             decode: Decode::Ack,
         },
@@ -111,8 +143,8 @@ const fn lamp_off(l: u8) -> [Request; 3] {
     [
         init::ZERO_CURRENTS_TABLE[if l == 0x40 { 0 } else { 1 }],
         Request {
-            name: "PicL LED on-times = 0 (0x82, period 2455)",
-            packet: Packet::write(l, 0x82, &TIMINGS_82),
+            name: "PicL LED on-times = 0 (0x82, bDrvInitCcd period)",
+            packet: Packet::write(l, 0x82, &timings_82(init_period_of(l))),
             source: "CiScanner::bDrvInitCcd 1002d5c0 (bDrvLampOn 1002c5f0, bDrvPutRegister 0x82, 12 bytes)",
             decode: Decode::Ack,
         },
@@ -121,23 +153,14 @@ const fn lamp_off(l: u8) -> [Request; 3] {
 }
 
 /// Number of stage-3 set-up requests per model.
-pub const SETUP_LEN: usize = 17;
+pub const SETUP_LEN: usize = 16;
 
+/// `bDrvInitCcd` as `bInit3` runs it, then `bInit3`'s motor stop: the order of the capture
+/// (docs/re/capture-xp.md §2, §8.1). The ResetFifos TLB sends before (from `bInit2`) is in
+/// stage 2.
 const fn setup(l: u8, m: u8) -> [Request; SETUP_LEN] {
     let on = lamp_on(l);
     [
-        Request {
-            name: "FX2 re-arm capture / reset FIFOs (0x84 = 2)",
-            packet: Packet::write(FX2, 0x84, &[0x02]),
-            source: "CiCmdComm::bDrvResetFifos 1000a730 (bDrvPutRegisterByteAlt), from CiScanner::bInit2",
-            decode: Decode::Ack,
-        },
-        Request {
-            name: "PicL re-send pots + control word (0x8A)",
-            packet: Packet::command(l, 0x8A),
-            source: "CiCmdComm::bDrvResetFifos 1000a730 (bDrvPutCommandAlt)",
-            decode: Decode::Ack,
-        },
         on[0],
         on[1],
         enable_off(l),
@@ -186,8 +209,30 @@ const fn setup(l: u8, m: u8) -> [Request; SETUP_LEN] {
             source: SRC_CCD,
             decode: Decode::Ack,
         },
+        init::motor_stop(m),
     ]
 }
+
+const fn reset_fifos(l: u8) -> [Request; 2] {
+    [
+        Request {
+            name: "FX2 re-arm capture / reset FIFOs (0x84 = 2)",
+            packet: Packet::write(FX2, 0x84, &[0x02]),
+            source: "CiCmdComm::bDrvResetFifos 1000a730 (bDrvPutRegisterByteAlt), from bCalibrateFlush 1001d0d0 / bCalibrateStartDataFlow 1001fe10",
+            decode: Decode::Ack,
+        },
+        Request {
+            name: "PicL re-send pots + control word (0x8A)",
+            packet: Packet::command(l, 0x8A),
+            source: "CiCmdComm::bDrvResetFifos 1000a730 (bDrvPutCommandAlt)",
+            decode: Decode::Ack,
+        },
+    ]
+}
+
+const RESET_FIFOS_TABLE: [[Request; 2]; 2] = [reset_fifos(0x40), reset_fifos(0x20)];
+/// ResetFifos per model: FX2 0x84 = 2, PicL COMMAND 0x8A.
+pub static RESET_FIFOS: [[Request; 2]; 2] = RESET_FIFOS_TABLE;
 
 const SETUP_TABLE: [[Request; SETUP_LEN]; 2] = [setup(0x40, 0x44), setup(0x20, 0x24)];
 const LAMP_ON_TABLE: [[Request; 2]; 2] = [lamp_on(0x40), lamp_on(0x20)];
@@ -222,6 +267,8 @@ const _: () = assert!(
         && all_safe(&LAMP_OFF_TABLE[0])
         && all_safe(&LAMP_OFF_TABLE[1])
         && all_safe(&DX_TABLE)
+        && all_safe(&RESET_FIFOS_TABLE[0])
+        && all_safe(&RESET_FIFOS_TABLE[1])
 );
 
 fn idx(model: Model) -> usize {
@@ -236,6 +283,7 @@ fn idx(model: Model) -> usize {
 pub fn allowed() -> impl Iterator<Item = &'static Request> {
     init::allowed()
         .chain(SETUP.iter().flatten())
+        .chain(RESET_FIFOS.iter().flatten())
         .chain(LAMP_ON.iter().flatten())
         .chain(LAMP_OFF.iter().flatten())
         .chain(DX_READ.iter())
@@ -329,18 +377,21 @@ pub fn off_only<C: Channel>(
 pub const CHECK_MAX_CURRENT: u32 = 2;
 
 /// TLB's first current-search packets (session.md §7.9 step 2): `80 01`, `81` with `currents`
-/// (R/G/B; TLB starts at 1/1/1), `82 DA 01 00 00 E3 06 00 00 D2 03 97 09` (on-times B 474,
-/// R 1763, G 978). Panics if a current is outside 1..=[`CHECK_MAX_CURRENT`]; callers check first.
+/// (R/G/B; TLB starts at 1/1/1), the 0x82 on-times at the open-gate caps with the calibration
+/// period: Plus `82 83 00 00 00 E5 01 00 00 0D 01 A3 02` (B 131, R 485, G 269, period 675:
+/// byte for byte the original's first calibration lamp-on, capture run 4). Panics if a current
+/// is outside 1..=[`CHECK_MAX_CURRENT`]; callers check first.
 pub fn check_on_requests(model: Model, currents: [u32; 3]) -> [Request; 3] {
     assert!(
         currents.iter().all(|c| (1..=CHECK_MAX_CURRENT).contains(c)),
         "check currents {currents:?}"
     );
     let l = model.pic_l();
+    let on = super::ledcal::caps().map(|d| super::ledcal::on_time(model, d));
     [
         lamp_on(l)[0],
         super::ledcal::currents_request(model, currents),
-        super::ledcal::timings_request(model, [1763, 978, 474]),
+        super::ledcal::timings_request(model, on),
     ]
 }
 
@@ -862,7 +913,7 @@ mod tests {
         let start = s
             .sent
             .iter()
-            .position(|p| p == &[2, 4, 0x10, 1, 0x84, 2])
+            .position(|p| p == &[2, 4, 0x40, 1, 0x80, 1])
             .unwrap();
         let setup: Vec<Vec<u8>> = s.sent[start..]
             .iter()
@@ -872,10 +923,8 @@ mod tests {
             .collect();
         let mut t82 = vec![2, 15, 0x40, 12, 0x82];
         t82.extend([0; 10]);
-        t82.extend([0x97, 0x09]);
+        t82.extend([0xD6, 0x03]); // period 982, as captured
         let expect: Vec<Vec<u8>> = vec![
-            vec![2, 4, 0x10, 1, 0x84, 2],
-            vec![4, 3, 0x40, 0, 0x8A],
             vec![2, 4, 0x40, 1, 0x80, 1],
             t82.clone(),
             vec![2, 4, 0x40, 1, 0x80, 0],
@@ -891,6 +940,7 @@ mod tests {
             vec![2, 6, 0x44, 3, 0x82, 0x0A, 0, 0x04],
             vec![2, 6, 0x44, 3, 0x84, 0, 0x78, 0],
             vec![2, 6, 0x44, 3, 0x84, 1, 0x80, 0],
+            vec![4, 3, 0x44, 0, 0xA2],
             vec![2, 4, 0x40, 1, 0x80, 1],
             t82,
         ];
@@ -920,7 +970,7 @@ mod tests {
         // lamp off: 0x81 zeros, 0x82 zeros, 0x80 = 0 (each followed by its STATUS poll), 0x83
         let mut zero82 = vec![2, 15, 0x40, 12, 0x82];
         zero82.extend([0; 10]);
-        zero82.extend([0x97, 0x09]);
+        zero82.extend([0xD6, 0x03]);
         assert_eq!(s.sent[k - 7], vec![2, 8, 0x40, 5, 0x81, 0, 0, 0, 0, 0]);
         assert_eq!(s.sent[k - 5], zero82);
         assert_eq!(s.sent[k - 3], vec![2, 4, 0x40, 1, 0x80, 0]);
@@ -936,7 +986,7 @@ mod tests {
     #[test]
     fn lamp_off_on_error_and_fault() {
         let mut s = Scanner::new();
-        s.nak_cmd = 0x8A;
+        s.nak_cmd = 0x89;
         let err = run(&mut s, 5, || false, |_| {}, |_| {}).unwrap_err();
         assert!(matches!(err, LampError::Stage3(_)), "{err}");
         assert_eq!(s.lamp, Some(0));
@@ -998,7 +1048,7 @@ mod tests {
         assert_eq!(h[on + 2], "02 08 40 05 81 01 00 01 00 01");
         assert_eq!(
             h[on + 4],
-            "02 0F 40 0C 82 DA 01 00 00 E3 06 00 00 D2 03 97 09"
+            "02 0F 40 0C 82 83 00 00 00 E5 01 00 00 0D 01 A3 02"
         );
         assert_eq!(h.last().unwrap(), "01 03 40 01 83");
         assert_eq!(s.lamp, Some(1));
@@ -1013,11 +1063,23 @@ mod tests {
             let p = r.packet.bytes();
             assert!(!BOOTLOADER_ADDRS.contains(&p[2]), "{p:02X?}");
             if matches!(p[0], 2 | 4) {
-                assert!(!FORBIDDEN_CMDS.contains(&p[4]), "{p:02X?}");
+                assert!(
+                    !FORBIDDEN_CMDS.contains(&p[4])
+                        || (p[4] == 0x97 && init::PICM_ADDRS.contains(&p[2])),
+                    "{p:02X?}"
+                );
             }
             assert!(safe(&r.packet));
         }
-        assert_eq!(LAMP_PERIOD, (INTEGRATION as u32 * 3 / 5) as u16);
+        // bDrvInitCcd's period: Plus 982 (captured `82 … D6 03`), F-135 2455.
+        assert_eq!(
+            [Model::Plus, Model::F135].map(|m| exact_period(m, INTEGRATION) as u16),
+            INIT_PERIOD
+        );
+        assert_eq!(
+            crate::session::hex(LAMP_ON[0][1].packet.bytes()),
+            "02 0F 40 0C 82 00 00 00 00 00 00 00 00 00 00 D6 03"
+        );
         let warm = LampReading {
             status: 0x12,
             setpoint: 0x280,

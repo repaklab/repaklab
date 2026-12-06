@@ -1379,7 +1379,10 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
                         );
                         print_write("", &session::lamp::LAMP_ON[m][0]);
                         print_write("", &lc::currents_request(model, [1, 1, 1]));
-                        print_write("", &lc::timings_request(model, caps.map(lc::on_time)));
+                        print_write(
+                            "",
+                            &lc::timings_request(model, caps.map(|d| lc::on_time(model, d))),
+                        );
                         println!(
                             "      then up to {} passes (TLB: no bound; at most max current + 1 needed): {}; per channel the brightest scan pixel; > {:#x} (R, G) / {:#x} (B) = saturated, stop; else current + 1 up to {:?} (R/G/B), at the limit stop; then 0x81 (only if a current changed) and 0x82 again",
                             lc::MAX_CURRENT_PASSES,
@@ -1391,8 +1394,11 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
                         println!(
                             "      when all three stopped: duty = cap x (c - 1)/c (cap/2 below current 3), 0x82 sent. Highest currents possible: {}; on-times always <= {} (period {})",
                             lc::currents_request(model, max).packet,
-                            lc::MAX_ON_TIME,
-                            session::lamp::LAMP_PERIOD
+                            lc::max_on_time(model),
+                            lc::cal_period(model)
+                        );
+                        println!(
+                            "      each lamp change waits for the LEDs: WaitForLamp 5 s scaled by the rise in current/max and duty (first lamp-on R: ~0.9 s)"
                         );
                     }
                     Planned::DutyRounds => {
@@ -1413,8 +1419,8 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
                         print_write("", &lc::gain_request(model, 0, lc::GAIN_START + 1));
                         println!(
                             "      LED packets in every pass: 0x82 (on-times = min(ceil({:.4} x duty), {})), 0x81 when a current changed; nothing else",
-                            lc::exact_period(),
-                            lc::MAX_ON_TIME
+                            lc::exact_period(model),
+                            lc::max_on_time(model)
                         );
                     }
                     Planned::Bright => println!(
@@ -1440,8 +1446,8 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         }
         println!(
             "\nRun-time packets: AFE offsets (as dark-cal), AFE gains (regs 2-4, <= 63), PicL 0x81 currents (R/G/B <= the model's limits, IR and byte 3 zero) and 0x82 on-times (<= {}, IR and word 3 zero, period {}), each checked before sending. No WRITE/COMMAND uses {}; no bootloader address is ever addressed.",
-            lc::MAX_ON_TIME,
-            session::lamp::LAMP_PERIOD,
+            lc::max_on_time(session::Model::Plus),
+            lc::cal_period(session::Model::Plus),
             session::init::FORBIDDEN_CMDS
                 .iter()
                 .map(|c| format!("{c:#04x}"))

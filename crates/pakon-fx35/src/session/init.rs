@@ -28,11 +28,13 @@ use super::{
 
 /// Command bytes never sent by this driver (host-stack.md §7 F1/F3/F9, pic-firmware.md §4):
 /// EEPROM writes (0x0A, 0x10, PicL 0x92/0x94/0x97/0xDC/0xDE/0xDF), soft reset 0x01, PicM jump to
-/// boot code 0x0D, the 0x25 bootloader request, and the track-test DX-pot writes 0x96/0xD2.
+/// boot code 0x0D, the 0x25 bootloader request, the track-test DX-pot writes 0x96/0xD2, and PicL
+/// 0x08 (self-test: drives the DX pots and writes EEPROM 0x13/0x14). PicL 0x95 (RAM only, see
+/// `dxdiag::set_levels`) is deliberately not in the list.
 /// The check is address-aware for 0x97: only `WRITE PicM 0x97 = 1` is let through (see
 /// [`PICM_ADDRS`]); 0x97 to any other address stays forbidden.
-pub const FORBIDDEN_CMDS: [u8; 13] = [
-    0x01, 0x0A, 0x0D, 0x10, 0x25, 0x92, 0x94, 0x96, 0x97, 0xD2, 0xDC, 0xDE, 0xDF,
+pub const FORBIDDEN_CMDS: [u8; 14] = [
+    0x01, 0x08, 0x0A, 0x0D, 0x10, 0x25, 0x92, 0x94, 0x96, 0x97, 0xD2, 0xDC, 0xDE, 0xDF,
 ];
 
 /// PIC bootloader addresses (host-stack.md §7 F2): never addressed at all.

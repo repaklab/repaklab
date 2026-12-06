@@ -16,6 +16,11 @@
 //! condition in TLB's fault mask or PicL flag 0x01. Once the stage-2 init has completed, the
 //! LEDs are switched off (0x80 = 0) first thing after the calibration, on every path, then
 //! stage 5's clean-up runs.
+//!
+//! Before anything is lit, right after the init, the run does the guide-threshold step
+//! ([`dxdiag::set_thresholds`], docs/design/session.md §10.11): it lowers the film-guide sensors'
+//! thresholds in the PicL's RAM if the empty gate reads clearly above them. Not applying it, or
+//! not confirming it, never stops the calibration; a transport failure there does (LEDs off).
 
 use super::capture::{
     ACQUIRE_OFF, BodyError, CAPTURE, CHANNELS, DataChannel, fault, idx, reset_fifos, word,
@@ -24,6 +29,7 @@ use super::darkcal::{
     self, BLACK_PIXELS, BodyErr, CAL_INTEGRATION, CAL_PIXELS, FP_LINES, IMAGE_FIRST, IMAGE_PIXELS,
     OFFSET_LINES, mean, sum_lines,
 };
+use super::dxdiag;
 use super::init::{self, safe, write};
 use super::lamp::{self, LAMP_OFF, LAMP_ON, LAMP_STATUS_STABLE, SETUP, Tick, switch_off, tick};
 use super::{
@@ -52,6 +58,9 @@ pub fn max_on_time(model: Model) -> u16 {
 /// `bCalibrateFindLedCurrent`: a channel stops when its brightest scan pixel (32-line average)
 /// exceeds this (R, G: 0xFA00; B: 0xFFDC, 1001e8da/1001e92d/1001e97a).
 pub const SATURATION: [u32; CHANNELS] = [0xFA00, 0xFA00, 0xFFDC];
+/// Our bright-pass clip check: a raw 128-line pixel average at or above this (0.8 % below the
+/// ADC's 65534 ceiling, above the target 63968 plus the dark level) means the ADC clipped.
+pub const CLIP_LEVEL: u32 = 0xFE00;
 /// `bCalibrateFindLedDutyCycle`: duty scale target (double at 10065d50).
 pub const TARGET: f64 = 63968.0;
 /// Accept window of the brightest scan pixel: 0xF9C0..=0xFA00 (1001ee68).
@@ -360,6 +369,8 @@ pub struct DutyPass {
 /// What the run reports besides the packets.
 #[derive(Debug, Clone)]
 pub enum Progress<'a> {
+    /// The guide-threshold step finished (applied or skipped).
+    Guide(&'a dxdiag::Guide),
     /// Lamp temperature ready after this many ticks.
     Ready(u64),
     Dark(darkcal::Progress<'a>),
@@ -377,6 +388,8 @@ pub enum Progress<'a> {
 /// Result of an LED calibration whose clean-up (LEDs off) and final probe succeeded.
 #[derive(Debug, Clone)]
 pub struct Outcome {
+    /// The guide-threshold step (always present once the init succeeded and the step ran).
+    pub guide: Option<dxdiag::Guide>,
     /// The stage-5 part (offsets, dark tables, counters, `stopped`).
     pub dark: darkcal::Outcome,
     pub ready_ticks: u64,
@@ -407,6 +420,7 @@ pub struct Outcome {
 impl Outcome {
     fn new(model: Model) -> Outcome {
         Outcome {
+            guide: None,
             dark: darkcal::Outcome::new(model),
             ready_ticks: 0,
             current_passes: Vec::new(),
@@ -768,6 +782,27 @@ where
                 .collect();
         }
         debug_assert!(out.bright.iter().all(|t| t.len() == IMAGE_PIXELS));
+        // Our check, not TLB's (TLB does not re-check channels already done): a channel whose
+        // brightest raw 128-line average (dark level included) is near the ADC's full scale was
+        // clipped, so its table is wrong (hardware 2026-12-06: R at 65534, flat table, leak 153).
+        let saturated: Vec<&str> = (0..CHANNELS)
+            .filter(|&c| {
+                let b = &sums[c * CAL_PIXELS..(c + 1) * CAL_PIXELS];
+                b[IMAGE_FIRST..CAL_PIXELS]
+                    .iter()
+                    .any(|&s| s / FP_LINES as u32 >= CLIP_LEVEL)
+            })
+            .map(|c| ["R", "G", "B"][c])
+            .collect();
+        if !saturated.is_empty() {
+            out.converged = false;
+            out.bright = Default::default();
+            out.failed = Some(format!(
+                "bright pass: {} saturated (128-line average above the saturation level); tables not usable",
+                saturated.join("/")
+            ));
+            return Ok(());
+        }
         (self.progress)(Progress::Bright);
         Ok(())
     }
@@ -875,10 +910,20 @@ pub fn run<C: Channel, D: DataChannel>(
     // TLB's bInit3 / bDrvInitCcd part (lamp enable pulse with the currents at 0, window, AFE,
     // motor stop), exactly as captured.
     let mut main = Ok(());
-    for r in &SETUP[idx(model)] {
-        if let Err(e) = write(ch, model, r, &mut report) {
-            main = Err(BodyError::Cmd(e));
-            break;
+    // Guide thresholds first: LEDs off, gate empty.
+    match dxdiag::set_thresholds(ch, model, &mut report) {
+        Ok(g) => {
+            progress(Progress::Guide(&g));
+            out.guide = Some(g);
+        }
+        Err(e) => main = Err(BodyError::Cmd(e)),
+    }
+    if main.is_ok() {
+        for r in &SETUP[idx(model)] {
+            if let Err(e) = write(ch, model, r, &mut report) {
+                main = Err(BodyError::Cmd(e));
+                break;
+            }
         }
     }
     let mut ctx = Ctx {
@@ -942,6 +987,8 @@ pub fn run<C: Channel, D: DataChannel>(
 pub enum Planned {
     /// Stage-2 init.
     Init(Model),
+    /// The guide-threshold step (`dxdiag::set_thresholds`), before the set-up.
+    Guide,
     /// `bLampTemperatureStable`: poll ticks every 250 ms until ready.
     Ready,
     /// A stage-5 step (`darkcal::plan` from its set-up to the second fixed-pattern pass).
@@ -961,7 +1008,7 @@ pub enum Planned {
 
 /// The sequence for one model, as the dry run prints it.
 pub fn plan(model: Model) -> Vec<Planned> {
-    let mut v = vec![Planned::Init(model)];
+    let mut v = vec![Planned::Init(model), Planned::Guide];
     v.extend(SETUP[idx(model)].iter().map(Planned::Write));
     v.push(Planned::Ready);
     v.extend(darkcal::body_plan(model).into_iter().map(Planned::Dark));
@@ -1051,7 +1098,12 @@ mod tests {
                     let n = b[3] as usize;
                     let mut d = vec![0u8; n];
                     match (a, b[4]) {
-                        (0x40, 0x07) => d.copy_from_slice(b"\x0F\x0A\x05\x00\x0012345\x00\x00"),
+                        (0x40, 0x07) if n == 12 => {
+                            d.copy_from_slice(b"\x0F\x0A\x05\x00\x0012345\x00\x00")
+                        }
+                        // guide step: every EEPROM byte 0xE6; empty-gate readings 164/174
+                        (0x40, 0x07) => d[0] = 0xE6,
+                        (0x40, 0x93) => d.copy_from_slice(&[164, 140, 174, 141]),
                         (0x44, 0x07) => d.copy_from_slice(b"\x10\x06\x05\x00\x0012345\x00\x00"),
                         (FX2, 0x03) => d.copy_from_slice(&[0x0F, 0x03]),
                         (0x40, 0x83) => {
@@ -1093,10 +1145,17 @@ mod tests {
         hw: Shared,
         k: [f64; CHANNELS],
         sample: usize,
+        /// From this sample on, R gives 50 % more light (the R wobble seen on hardware).
+        boost_from: usize,
     }
 
     impl Data {
         fn level(&self, c: usize, p: usize) -> u16 {
+            let boost = if c == 0 && self.sample >= self.boost_from {
+                1.5
+            } else {
+                1.0
+            };
             let hw = self.hw.borrow();
             let dark = (300 + 40 * (hw.offset[c] - 10)).max(0) as f64;
             let light = if hw.enabled && p >= IMAGE_FIRST {
@@ -1105,6 +1164,7 @@ mod tests {
                     * hw.on[c] as f64
                     * (pga(hw.gain[c]) / pga(13))
                     * (1.0 + 0.002 * (p % 4) as f64)
+                    * boost
             } else {
                 0.0
             };
@@ -1149,7 +1209,12 @@ mod tests {
                 n82: 0,
                 fail_82,
             },
-            Data { hw, k, sample: 0 },
+            Data {
+                hw,
+                k,
+                sample: 0,
+                boost_from: usize::MAX,
+            },
         )
     }
 
@@ -1165,6 +1230,11 @@ mod tests {
             || ack.iter().any(|k| k.bytes() == p)
             || p == [3, 1, 0x40]
             || p == [3, 1, 0x44]
+            || p == [3, 1, FX2]
+            // the guide-threshold step: EEPROM reads, 0x93 / 0x90 / reg 2 reads, the one 0x95
+            || (p[0] == WRITE && p[2] == 0x40 && p[4] == 0x0B && (2..=9).contains(&p[5]))
+            || (p[0] == WRITE && p[2] == 0x40 && p[4] == 0x95 && p.len() == 13)
+            || (p[0] == 1 && p[2] == 0x40 && [0x07, 0x93, 0x90, 0x02].contains(&p[4]))
             || (p[0] == WRITE
                 && (darkcal::is_offset_packet(Model::Plus, &packet(p))
                     || is_gain_packet(Model::Plus, &packet(p))
@@ -1184,6 +1254,17 @@ mod tests {
         assert_eq!(out.dark.stopped, None);
         assert_eq!(out.failed, None);
         assert!(out.converged && out.dark.search.converged());
+        // The guide step ran first: EEPROM 0xE6 everywhere, empty readings 164/174 -> 144/153.
+        let g = out.guide.as_ref().unwrap();
+        assert_eq!(g.thresholds(), Some(([230, 230], [144, 153])));
+        assert_eq!(g.confirmed, Some(true));
+        let i95 = s.sent.iter().position(|p| p.len() > 4 && p[4] == 0x95).unwrap();
+        let first_80 = s
+            .sent
+            .iter()
+            .position(|p| p[0] == 2 && p[4] == 0x80)
+            .unwrap();
+        assert!(i95 < first_80, "thresholds are set before any lamp packet");
         // Current search: G saturated at 5, B at 14, R at its limit 4.
         let last = out.current_passes.last().unwrap();
         assert_eq!(last.states, [1, 2, 2]);
@@ -1237,6 +1318,24 @@ mod tests {
             .rposition(|h| h == "02 06 44 03 82 00 60 00")
             .unwrap();
         assert!(dark < on && on < off && off < acq_off);
+        assert!(!s.hw.borrow().enabled);
+    }
+
+    /// R brightens during the bright pass and clips (as on hardware 2026-12-06): the run is not
+    /// converged, says R saturated, and leaves no bright tables; the LEDs still end off.
+    #[test]
+    fn saturated_bright_pass_fails() {
+        let k = [30.927, 50.9, 36.183];
+        let (mut s, mut d) = rig(k, None);
+        run(&mut s, &mut d, |_| {}, |_| {}, |_| {}, || false).unwrap();
+        // Same run again, with R boosted over the last 100 lines of the bright pass.
+        let end = d.sample;
+        let (mut s, mut d) = rig(k, None);
+        d.boost_from = end - 100 * CAL_PIXELS * CHANNELS;
+        let out = run(&mut s, &mut d, |_| {}, |_| {}, |_| {}, || false).unwrap();
+        assert!(!out.converged);
+        assert!(out.failed.as_deref().unwrap().contains("R saturated"), "{:?}", out.failed);
+        assert!(out.bright.iter().all(|t| t.is_empty()));
         assert!(!s.hw.borrow().enabled);
     }
 

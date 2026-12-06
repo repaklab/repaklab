@@ -11,13 +11,21 @@
 //!   track test reads them (also in the run-5 capture). The PIC answers with an error until it has
 //!   taken enough samples, so an error reply is reported and the read repeated, not fatal.
 //!
-//! Nothing here writes: 0x0B and 0x07 only read, and the compile-time check below refuses any
+//! [`run`] writes nothing: 0x0B and 0x07 only read, and the compile-time check below refuses any
 //! forbidden command byte or bootloader address.
+//!
+//! [`set_thresholds`] is the one write of this module: the guide-threshold step (docs/design/
+//! session.md §10.11). It reads the EEPROM bytes 2..9 and 16 live samples with the film path
+//! empty, computes new thresholds for the two guide channels, and sends PicL `WRITE 0x95` (8 bytes
+//! to the PIC's RAM, never to its EEPROM; NL050A handler 0x3E0E). [`set_levels`] is the only
+//! builder of that packet; the compile-time check below pins its command byte to 0x95 and shows
+//! that the EEPROM-writing relatives (0x92, 0x94, 0x0A, 0x08) stay forbidden.
 
-use super::init::{safe, write};
+use super::init::{ack_request, safe, write};
+use super::lamp::DX_READ;
 use super::{
-    Channel, Decode, Model, Packet, ProbeError, Reply, Request, Step, find_picm, interpret, step,
-    transact,
+    Channel, Decode, FX2_STATUS, Model, PIC_READS, Packet, ProbeError, Reply, Request, Step,
+    find_picm, interpret, step, transact,
 };
 
 /// The DX table in the PicL data EEPROM (capture-xp.md §4.2).
@@ -68,7 +76,365 @@ const _: () = {
     }
     assert!(safe(&ee_fetch(0x40).packet) && safe(&live(0x40).packet));
     assert!(safe(&ee_fetch(0x20).packet) && safe(&live(0x20).packet));
+    // The one write: set_levels builds exactly `WRITE PicL 0x95` with 8 data bytes, and the
+    // allow-list lets it through; the EEPROM-writing commands next to it stay refused.
+    let mut i = 0;
+    while i < 2 {
+        let l = [0x40, 0x20][i];
+        let p = set_levels(l, &[0; 8]).packet;
+        assert!(p.bytes[0] == super::WRITE && p.bytes[1] == 11 && p.bytes[3] == 8);
+        assert!(p.bytes[2] == l && p.bytes[4] == SET_LEVELS && SET_LEVELS == 0x95);
+        assert!(safe(&p));
+        let mut j = 0;
+        while j < 4 {
+            let cmd = [0x92, 0x94, 0x0A, 0x08][j];
+            assert!(!safe(&Packet::write(l, cmd, &[0; 8])));
+            assert!(!safe(&Packet::write(l, cmd, &[0])));
+            j += 1;
+        }
+        i += 1;
+    }
 };
+
+/// RAM-only write of the DX levels and guide thresholds (`WRITE PicL 0x95`, 8 bytes in the
+/// layout of EEPROM 2..9). The only place this packet is built.
+pub const fn set_levels(l: u8, levels: &[u8; 8]) -> Request {
+    Request {
+        name: "PicL DX levels + guide thresholds to RAM (WRITE 0x95, 8 bytes)",
+        packet: Packet::write(l, SET_LEVELS, levels),
+        source: "NL050A handler 0x3E0E (eight bytes to RAM 0x166..0x16D, no EEPROM); not sent by TLB",
+        decode: Decode::Ack,
+    }
+}
+
+const SET_LEVELS: u8 = 0x95;
+
+/// Guide-threshold step parameters (work/reports/dx-threshold-cal.txt item 4).
+pub const THRESH_SAMPLES: usize = 16;
+/// Attempts at those samples (an error reply "not enough samples yet" is not a sample).
+pub const THRESH_ATTEMPTS: usize = 32;
+pub const THRESH_GAP_MS: u64 = 20;
+/// Fewest usable samples for the step to run.
+pub const MIN_SAMPLES: usize = 8;
+/// A guide channel that spreads more than this over the samples: something moves in the gate.
+pub const SPREAD_MAX: u8 = 6;
+/// A guide channel whose minimum is lower: covered or a weak sensor.
+pub const EMPTY_MIN: u8 = 124;
+/// Lowest threshold ever set (the brightest film reading seen is 76; Kodak needs empty > film + 32).
+pub const THRESH_FLOOR: u8 = 108;
+/// Wait after the 0x95 write before reading reg 2, then the reg-2 read budget (one per 20 ms).
+pub const FOLLOW_MS: u64 = 50;
+pub const FLAG_POLLS: usize = 10;
+/// Most 0x90 reads to drain the DX event queue.
+pub const DRAIN_MAX: usize = 8;
+/// PicL interrupt flag "DX event queued" (reg 2 bit 5).
+pub const DX_FLAG: u8 = 0x20;
+/// Indexes of the guide thresholds (channel 0, channel 2) in the 8 levels bytes (EEPROM 6, 8).
+const THR_IDX: [usize; 2] = [4, 6];
+/// Guide channels in the live readings.
+const GUIDE_CH: [usize; 2] = [0, 2];
+
+/// `T = Emin - (Emin >> 3)`, at least [`THRESH_FLOOR`], at most `Emin - 8`.
+pub fn threshold_for(emin: u8) -> u8 {
+    let mut t = emin - (emin >> 3);
+    if t < THRESH_FLOOR {
+        t = THRESH_FLOOR;
+    }
+    let ceiling = emin.saturating_sub(8);
+    if t > ceiling {
+        t = ceiling;
+    }
+    t
+}
+
+/// What the step decided to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Leave the firmware's thresholds alone; the reason.
+    Skip(String),
+    /// Send these 8 bytes (EEPROM 2..9 with the new thresholds in [4] and [6]).
+    Apply { levels: [u8; 8] },
+}
+
+/// Decide from the EEPROM bytes 2..9 and the live samples (all four channels each).
+pub fn decide(ee: &[u8; 8], samples: &[[u8; 4]]) -> Decision {
+    if samples.len() < MIN_SAMPLES {
+        return Decision::Skip(format!(
+            "only {} usable 0x93 samples (need {MIN_SAMPLES})",
+            samples.len()
+        ));
+    }
+    if ee[0] == 0x00 || ee[0] == 0xFF {
+        return Decision::Skip(format!(
+            "EEPROM[2] = {:#04x}: the PIC would have loaded its defaults; something is odd",
+            ee[0]
+        ));
+    }
+    let mut levels = *ee;
+    let mut lowered = false;
+    for (n, c) in GUIDE_CH.into_iter().enumerate() {
+        let min = samples.iter().map(|s| s[c]).min().unwrap_or(0);
+        let max = samples.iter().map(|s| s[c]).max().unwrap_or(0);
+        if max - min > SPREAD_MAX {
+            return Decision::Skip(format!(
+                "guide channel {c} spreads {min}..{max} (more than {SPREAD_MAX}): something moves in the gate"
+            ));
+        }
+        if min < EMPTY_MIN {
+            return Decision::Skip(format!(
+                "guide channel {c} reads as low as {min} (below {EMPTY_MIN}): covered, or a weak sensor"
+            ));
+        }
+        let t = threshold_for(min);
+        if t < ee[THR_IDX[n]] {
+            levels[THR_IDX[n]] = t;
+            lowered = true;
+        }
+    }
+    if lowered {
+        Decision::Apply { levels }
+    } else {
+        Decision::Skip("the computed thresholds are not below the current ones".into())
+    }
+}
+
+/// Everything the step saw and did.
+#[derive(Debug, Clone)]
+pub struct Guide {
+    /// EEPROM bytes 2..9.
+    pub ee: [u8; 8],
+    pub readings: Vec<[u8; 4]>,
+    pub decision: Decision,
+    /// Reg 2 showed flag 0x20 after the write.
+    pub flag_seen: bool,
+    /// `(type byte, mask)` of each queued event drained from 0x90.
+    pub events: Vec<[u8; 2]>,
+    /// The reg-6 acknowledge was sent.
+    pub acked: bool,
+    /// 0x90 byte 3 after the acknowledge (bits 4/5 set = a guide sensor reads "film").
+    pub state: Option<u8>,
+    /// One 0x93 sample after the acknowledge.
+    pub check: Option<[u8; 4]>,
+    /// `None` unless the thresholds were applied.
+    pub confirmed: Option<bool>,
+}
+
+impl Guide {
+    /// Old and new thresholds of channels 0 and 2, if applied.
+    pub fn thresholds(&self) -> Option<([u8; 2], [u8; 2])> {
+        let Decision::Apply { levels } = &self.decision else {
+            return None;
+        };
+        Some((
+            THR_IDX.map(|i| self.ee[i]),
+            THR_IDX.map(|i| levels[i]),
+        ))
+    }
+
+    /// Human-readable lines for the console and summary.txt.
+    pub fn lines(&self) -> Vec<String> {
+        let range = |c: usize| {
+            let v = self.readings.iter().map(|s| s[c]);
+            format!("{}..{}", v.clone().min().unwrap_or(0), v.max().unwrap_or(0))
+        };
+        let mut v = vec![format!(
+            "guide thresholds: EEPROM 2..9 = {}; {} samples, channel 0 {}, channel 2 {}",
+            super::hex(&self.ee),
+            self.readings.len(),
+            range(0),
+            range(2)
+        )];
+        match (&self.decision, self.thresholds()) {
+            (Decision::Skip(why), _) => v.push(format!(
+                "guide thresholds: not changed ({why}); LED calibration continues"
+            )),
+            (Decision::Apply { levels }, Some((old, new))) => {
+                v.push(format!(
+                    "guide thresholds: channel 0 {} -> {}, channel 2 {} -> {} (RAM only): {}",
+                    old[0],
+                    new[0],
+                    old[1],
+                    new[1],
+                    set_levels(0x40, levels).packet
+                ));
+                let ev: Vec<String> = self
+                    .events
+                    .iter()
+                    .map(|e| format!("{:02X}/{:02X}", e[0], e[1]))
+                    .collect();
+                v.push(format!(
+                    "guide thresholds: reg 2 flag 0x20 {}, events [{}], acknowledge {}, 0x90 state {}, check reading {}",
+                    if self.flag_seen { "seen" } else { "NOT seen" },
+                    ev.join(" "),
+                    if self.acked { "sent" } else { "not sent" },
+                    self.state.map_or("-".into(), |s| format!("{s:#04x}")),
+                    self.check.map_or("-".into(), |c| format!("{}/{}", c[0], c[2]))
+                ));
+                v.push(if self.confirmed == Some(true) {
+                    "guide thresholds: CONFIRMED (no guide sensor reads film, readings above both thresholds)".into()
+                } else {
+                    "guide thresholds: NOT CONFIRMED (a guide sensor still reads covered, or the follow-up was incomplete); not retried, LED calibration continues".into()
+                });
+            }
+            _ => {}
+        }
+        v
+    }
+}
+
+/// `(header status, data)` of an answered read.
+type Answer = Option<(u8, Vec<u8>)>;
+/// `(byte 3, queued records, queue empty)` of one 0x90 read.
+type Events = Option<(u8, Vec<[u8; 2]>, bool)>;
+
+/// A read that tolerates the PIC's error reply: reported, `None`, not fatal.
+fn soft<C: Channel>(
+    ch: &mut C,
+    req: &Request,
+    report: &mut impl FnMut(&Step),
+) -> Result<Answer, ProbeError<C::Error>> {
+    let (raw, reply) = transact(ch, req)?;
+    let answer = interpret(req, &reply);
+    let ok = answer.is_ok();
+    report(&Step {
+        request: *req,
+        raw,
+        answer: answer.unwrap_or_else(|e| format!("not answered: {e}")),
+    });
+    Ok(match reply {
+        Reply::Data { status, data } if ok => Some((status, data)),
+        _ => None,
+    })
+}
+
+/// Up to `attempts` reads of 0x93, `gap` ms apart, until `want` usable samples.
+fn sample_live<C: Channel>(
+    ch: &mut C,
+    l: u8,
+    want: usize,
+    attempts: usize,
+    gap: u64,
+    report: &mut impl FnMut(&Step),
+) -> Result<Vec<[u8; 4]>, ProbeError<C::Error>> {
+    let req = live(l);
+    let mut v = Vec::new();
+    for _ in 0..attempts {
+        if v.len() >= want {
+            break;
+        }
+        if let Some((_, d)) = soft(ch, &req, report)? {
+            v.push([d[0], d[1], d[2], d[3]]);
+        }
+        ch.delay(gap);
+    }
+    Ok(v)
+}
+
+/// One 0x90 read: `(byte 3, records)`; empty queue = `d2 <= 1` and bytes 4..8 zero.
+fn read_events<C: Channel>(
+    ch: &mut C,
+    model: Model,
+    report: &mut impl FnMut(&Step),
+) -> Result<Events, ProbeError<C::Error>> {
+    let Some((_, d)) = soft(ch, &DX_READ[model.index()], report)? else {
+        return Ok(None);
+    };
+    let empty = d[2] <= 1 && d[4..8].iter().all(|b| *b == 0);
+    let mut recs = Vec::new();
+    if !empty {
+        for i in 0..(d[2] as usize).min(5) {
+            recs.push([d[3 + 5 * i], d[4 + 5 * i]]);
+        }
+    }
+    Ok(Some((d[3], recs, empty)))
+}
+
+/// The guide-threshold step; see the module docs. Run with the film path empty and the LEDs
+/// off. A transport or write failure is an error; an unconfirmed result is not.
+pub fn set_thresholds<C: Channel>(
+    ch: &mut C,
+    model: Model,
+    report: &mut impl FnMut(&Step),
+) -> Result<Guide, ProbeError<C::Error>> {
+    let l = model.pic_l();
+    let mut ee = [0u8; 8];
+    for (i, a) in (2..=9u8).enumerate() {
+        write(ch, model, &ee_select(l, a), report)?;
+        let Reply::Data { data, .. } = step(ch, &ee_fetch(l), report)? else {
+            unreachable!("interpret rejects host replies to a READ")
+        };
+        ee[i] = data[0];
+    }
+    let readings = sample_live(ch, l, THRESH_SAMPLES, THRESH_ATTEMPTS, THRESH_GAP_MS, report)?;
+    let decision = decide(&ee, &readings);
+    let mut g = Guide {
+        ee,
+        readings,
+        decision,
+        flag_seen: false,
+        events: Vec::new(),
+        acked: false,
+        state: None,
+        check: None,
+        confirmed: None,
+    };
+    let Decision::Apply { levels } = g.decision.clone() else {
+        return Ok(g);
+    };
+    write(ch, model, &set_levels(l, &levels), report)?;
+    ch.delay(FOLLOW_MS);
+    let reg2 = &PIC_READS[model.index()][3];
+    let mut flags = 0;
+    for n in 0..FLAG_POLLS {
+        if n > 0 {
+            ch.delay(20);
+        }
+        step(ch, &FX2_STATUS, report)?;
+        if let Some((_, d)) = soft(ch, reg2, report)? {
+            flags = d[0];
+        }
+        if flags & DX_FLAG != 0 {
+            break;
+        }
+    }
+    g.flag_seen = flags & DX_FLAG != 0;
+    for _ in 0..DRAIN_MAX {
+        match read_events(ch, model, report)? {
+            Some((_, recs, empty)) => {
+                g.events.extend(recs);
+                if empty {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    if g.flag_seen
+        && let Some(ack) = ack_request(model, l, flags, DX_FLAG)
+    {
+        write(ch, model, &ack, report)?;
+        g.acked = true;
+    }
+    g.state = read_events(ch, model, report)?.map(|(s, _, _)| s);
+    g.check = sample_live(ch, l, 1, 3, THRESH_GAP_MS, report)?.first().copied();
+    let new = THR_IDX.map(|i| levels[i]);
+    g.confirmed = Some(
+        g.state.is_some_and(|s| s & 0x30 == 0)
+            && g.check.is_some_and(|c| c[0] > new[0] && c[2] > new[1]),
+    );
+    Ok(g)
+}
+
+/// Standalone: find the model (PicM ping), then the step.
+pub fn run_set_thresholds<C: Channel>(
+    ch: &mut C,
+    mut report: impl FnMut(&Step),
+) -> Result<(Model, Guide), ProbeError<C::Error>> {
+    let report = &mut report;
+    let model = find_picm(ch, report)?;
+    let g = set_thresholds(ch, model, report)?;
+    Ok((model, g))
+}
 
 /// What the diagnosis read.
 #[derive(Debug, Clone)]
@@ -96,23 +462,7 @@ pub fn run<C: Channel>(
         };
         table.push((a, data[0]));
     }
-    let req = live(l);
-    let mut samples = Vec::new();
-    for _ in 0..SAMPLES {
-        let (raw, reply) = transact(ch, &req)?;
-        let answer = interpret(&req, &reply).unwrap_or_else(|e| format!("not answered: {e}"));
-        if let Reply::Data { data, .. } = &reply
-            && !answer.starts_with("not answered")
-        {
-            samples.push([data[0], data[1], data[2], data[3]]);
-        }
-        report(&Step {
-            request: req,
-            raw,
-            answer,
-        });
-        ch.delay(SAMPLE_GAP_MS);
-    }
+    let samples = sample_live(ch, l, SAMPLES as usize, SAMPLES as usize, SAMPLE_GAP_MS, report)?;
     Ok(Diag {
         model,
         table,
@@ -130,5 +480,149 @@ mod tests {
         assert_eq!(ee_select(0x40, 6).packet.bytes(), [0x02, 0x04, 0x40, 0x01, 0x0B, 0x06]);
         assert_eq!(ee_fetch(0x40).packet.bytes(), [0x01, 0x03, 0x40, 0x01, 0x07]);
         assert_eq!(live(0x40).packet.bytes(), [0x01, 0x03, 0x40, 0x04, 0x93]);
+    }
+
+    const TODAY: [u8; 8] = [0x83, 0x93, 0x58, 0x3F, 0xE6, 0xF3, 0xD3, 0xC7];
+
+    fn readings(ch0: u8, ch2: u8) -> Vec<[u8; 4]> {
+        (0..16u8).map(|i|[ch0 + (i % 2), 140, ch2 + (i % 3), 141]).collect()
+    }
+
+    /// Today's EEPROM and empty readings 164 / 174 give the packet from the analysis.
+    #[test]
+    fn packet_for_todays_values() {
+        let Decision::Apply { levels } = decide(&TODAY, &readings(164, 174)) else {
+            panic!("should apply")
+        };
+        assert_eq!(
+            super::super::hex(set_levels(0x40, &levels).packet.bytes()),
+            "02 0B 40 08 95 83 93 58 3F 90 F3 99 C7"
+        );
+        assert_eq!(threshold_for(164), 144);
+        assert_eq!(threshold_for(124), 109);
+        assert_eq!(threshold_for(120), 108, "floor");
+    }
+
+    #[test]
+    fn skip_rules() {
+        let skip = |d: Decision| matches!(d, Decision::Skip(_));
+        assert!(skip(decide(&TODAY, &readings(164, 174)[..4])), "too few samples");
+        let mut moving = readings(164, 174);
+        moving[5][2] = 190;
+        assert!(skip(decide(&TODAY, &moving)), "spread over 6");
+        assert!(skip(decide(&TODAY, &readings(164, 100))), "channel 2 covered");
+        let mut low = TODAY;
+        low[4] = 140;
+        low[6] = 150;
+        assert!(skip(decide(&low, &readings(164, 174))), "not lower than current");
+        let mut half = TODAY;
+        half[4] = 100;
+        let Decision::Apply { levels } = decide(&half, &readings(164, 174)) else {
+            panic!("channel 2 still lowers")
+        };
+        assert_eq!((levels[4], levels[6]), (100, 153), "a threshold is never raised");
+        let mut blank = TODAY;
+        blank[0] = 0xFF;
+        assert!(skip(decide(&blank, &readings(164, 174))));
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("scripted")]
+    struct ScriptErr;
+
+    /// A scripted PicL: EEPROM, empty-gate readings, a type-8 event pair after the 0x95 write,
+    /// flag 0x20 until acknowledged.
+    #[derive(Default)]
+    struct Pic {
+        sent: Vec<Vec<u8>>,
+        next: Vec<u8>,
+        select: usize,
+        wrote: bool,
+        flag: bool,
+        drained: bool,
+        acked: bool,
+    }
+
+    impl Channel for Pic {
+        type Error = ScriptErr;
+        fn send(&mut self, p: &Packet) -> Result<(), ScriptErr> {
+            let b = p.bytes().to_vec();
+            let a = b[2];
+            self.sent.push(b.clone());
+            self.next = match b[0] {
+                2 => {
+                    match b[4] {
+                        0x0B => self.select = b[5] as usize - 2,
+                        0x95 => {
+                            self.wrote = true;
+                            self.flag = true;
+                        }
+                        0x06 => {
+                            self.flag = false;
+                            self.acked = true;
+                        }
+                        _ => {}
+                    }
+                    vec![7, 2, a, 0]
+                }
+                3 => vec![3, 2, a, 0],
+                _ => {
+                    let n = b[3] as usize;
+                    let mut d = vec![0u8; n];
+                    match b[4] {
+                        0x07 => d[0] = TODAY[self.select],
+                        0x93 => d.copy_from_slice(&[164, 140, 174, 141]),
+                        0x02 => d[0] = if self.flag { 0x20 } else { 0 },
+                        0x90 if self.wrote && !self.drained => {
+                            self.drained = true;
+                            d[2] = 2;
+                            d[3..5].copy_from_slice(&[8, 1]);
+                            d[8..10].copy_from_slice(&[8, 2]);
+                        }
+                        0x90 => d[2] = 1,
+                        _ => {}
+                    }
+                    let mut v = vec![1, n as u8 + 2, a, 0x08];
+                    v.extend(d);
+                    v
+                }
+            };
+            Ok(())
+        }
+        fn receive(&mut self) -> Result<Vec<u8>, ScriptErr> {
+            Ok(std::mem::take(&mut self.next))
+        }
+        fn delay(&mut self, _ms: u64) {}
+    }
+
+    /// The whole step on a scripted PIC: only allowed packets, one 0x95 with the right bytes,
+    /// the events drained, the acknowledge the last write, the result confirmed.
+    #[test]
+    fn step_sequence() {
+        let mut pic = Pic::default();
+        let g = set_thresholds(&mut pic, Model::Plus, &mut |_| {}).unwrap();
+        assert_eq!(g.confirmed, Some(true), "{:?}", g.lines());
+        assert_eq!(g.thresholds(), Some(([230, 211], [144, 153])));
+        assert!(g.flag_seen && g.acked && pic.acked);
+        assert_eq!(g.events, [[8, 1], [8, 2]]);
+        let writes: Vec<String> = pic
+            .sent
+            .iter()
+            .filter(|p| p[0] == 2)
+            .map(|p| super::super::hex(p))
+            .collect();
+        assert_eq!(writes.iter().filter(|w| w.contains(" 95 ")).count(), 1);
+        assert_eq!(writes.last().unwrap(), "02 05 40 02 06 00 20");
+        assert!(writes.contains(&"02 0B 40 08 95 83 93 58 3F 90 F3 99 C7".to_string()));
+        for p in &pic.sent {
+            let ok = match p[0] {
+                3 => true,
+                1 => [0x07, 0x93, 0x02, 0x90].contains(&p[4]),
+                2 => [0x0B, 0x95, 0x06].contains(&p[4]),
+                _ => false,
+            };
+            assert!(ok, "unexpected packet {p:02X?}");
+            assert!(p[0] == 3 || ![0x92, 0x94, 0x0A, 0x08].contains(&p[4]));
+        }
     }
 }

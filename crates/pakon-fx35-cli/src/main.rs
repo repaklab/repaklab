@@ -149,8 +149,15 @@ enum Command {
     },
     /// Read-only film-guide (DX) sensor diagnosis of a loaded scanner (0F05:F135): PicL
     /// data-EEPROM bytes 2-13 (DX levels, guide thresholds, DX pots) via 0x0B/0x07, then ten
-    /// live sensor readings (0x93), 200 ms apart. Writes nothing.
+    /// live sensor readings (0x93), 200 ms apart. Writes nothing, unless `--set-thresholds`.
     DxDiag {
+        /// Instead of the diagnosis, run the guide-threshold step of `led-cal` on its own (film
+        /// path empty, LEDs off): read EEPROM 2-9 and 16 sensor samples, and if the empty gate
+        /// reads clearly above the thresholds, lower them in the PicL's RAM with `WRITE 0x95`
+        /// (not its EEPROM; they last until the PicL loses power), then acknowledge the
+        /// resulting events and confirm (docs/design/session.md §10.11).
+        #[arg(long)]
+        set_thresholds: bool,
         /// Print the packets and exit; no USB access at all.
         #[arg(long)]
         dry_run: bool,
@@ -182,7 +189,16 @@ fn main() -> Result<()> {
         } => dark_read(lines as usize, out.as_deref(), dry_run),
         Command::DarkCal { out, dry_run } => dark_cal(out.as_deref(), dry_run),
         Command::LedCal { out, dry_run } => led_cal(out.as_deref(), dry_run),
-        Command::DxDiag { dry_run } => dx_diag(dry_run),
+        Command::DxDiag {
+            set_thresholds,
+            dry_run,
+        } => {
+            if set_thresholds {
+                dx_set_thresholds(dry_run)
+            } else {
+                dx_diag(dry_run)
+            }
+        }
         Command::Stage1Hex => {
             print!("{}", pakon_fx35::stage1::to_hex());
             Ok(())
@@ -685,6 +701,74 @@ fn lamp_check_on_cmd(current: &[u32], dry_run: bool) -> Result<()> {
     println!(
         "THE LIGHT IS STILL ON and stays on until you run `pakon-fx35 lamp-off` or power-cycle the scanner."
     );
+    Ok(())
+}
+
+/// The packets of the guide-threshold step, for the dry runs (PicL address `l`).
+fn print_guide_plan(prefix: &str, l: u8) {
+    use session::dxdiag;
+    println!(
+        "{prefix}guide-threshold step (film path empty, LEDs off; docs/design/session.md §10.11):"
+    );
+    println!("{prefix}  EEPROM 2..9, each: WRITE select then STATUS polls, then READ 1 byte:");
+    print_request("", &dxdiag::ee_select(l, 2));
+    print_request("", &dxdiag::ee_fetch(l));
+    println!(
+        "{prefix}  then up to {} reads of 0x93 ({} usable samples wanted, {} ms apart; an error reply is retried):",
+        dxdiag::THRESH_ATTEMPTS,
+        dxdiag::THRESH_SAMPLES,
+        dxdiag::THRESH_GAP_MS
+    );
+    print_request("", &dxdiag::live(l));
+    println!(
+        "{prefix}  skipped (nothing more sent) if a guide channel (0, 2) spreads by more than {} or reads below {}, or if the new thresholds are not below the current ones; else per channel T = Emin - (Emin >> 3), within [{}, Emin - 8]:",
+        dxdiag::SPREAD_MAX,
+        dxdiag::EMPTY_MIN,
+        dxdiag::THRESH_FLOOR
+    );
+    print_request(
+        "",
+        &dxdiag::set_levels(l, &[0x83, 0x93, 0x58, 0x3F, 0x90, 0xF3, 0x99, 0xC7]),
+    );
+    println!(
+        "{prefix}      (example: EEPROM 83 93 58 3F E6 F3 D3 C7 and empty readings 164/174; only bytes 4 and 6 change; STATUS polls follow)"
+    );
+    println!(
+        "{prefix}  then {} ms, PicL reg 2 (up to {} reads, 20 ms apart, for flag 0x20), 0x90 reads until the queue is empty (at most {}), reg-6 acknowledge of 0x20 only if reg 2 showed it, one more 0x90 and one 0x93 to confirm:",
+        dxdiag::FOLLOW_MS,
+        dxdiag::FLAG_POLLS,
+        dxdiag::DRAIN_MAX
+    );
+    print_request("", &session::PIC_READS[0][3]);
+    print_request("", &session::lamp::DX_READ[0]);
+    println!(
+        "{prefix}      acknowledge: {}",
+        session::init::ack_request(session::Model::Plus, 0x40, 0x20, 0x20)
+            .map(|r| r.packet.to_string())
+            .unwrap_or_default()
+    );
+}
+
+fn dx_set_thresholds(dry_run: bool) -> Result<()> {
+    use session::dxdiag;
+    if dry_run {
+        println!("dry run: no USB access. The PicM ping for the model (as init), then, for PicL 0x40 (0x20 on an F-135):");
+        print_guide_plan("", 0x40);
+        return Ok(());
+    }
+    let (device, interface, mut ch) = open_command_channel()?;
+    let result = dxdiag::run_set_thresholds(&mut ch, print_step);
+    drop(ch);
+    drop(interface);
+    drop(device);
+    let (model, g) = result?;
+    println!("\n{model}:");
+    for l in g.lines() {
+        println!("{l}");
+    }
+    if g.confirmed == Some(false) {
+        bail!("thresholds written but not confirmed");
+    }
     Ok(())
 }
 
@@ -1391,6 +1475,10 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
                     Planned::Init(m) => println!(
                         "  {i:2}  the stage-2 init for {m} (see `pakon-fx35 init --dry-run`), including its probe"
                     ),
+                    Planned::Guide => {
+                        println!("  {i:2}  after the init, before the set-up and any LED:");
+                        print_guide_plan("      ", session::PIC_READS[m][3].packet.addr());
+                    }
                     Planned::Ready => println!(
                         "  {i:2}  lamp-ready wait (bLampTemperatureStable 1002cf10): a poll tick every {} ms until lamp status bit1 or PicL flag 0x02 has been seen and one more tick followed; at most {} ticks (300 s, then EC_LampWarmUpFailure); a fault stops",
                         lc::READY_INTERVAL_MS,
@@ -1560,6 +1648,11 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
     };
     let per = |v: [u32; 3]| format!("{}/{}/{}", v[0], v[1], v[2]);
     let progress = |p: Progress| match p {
+        Progress::Guide(g) => {
+            for l in g.lines() {
+                println!("{l}");
+            }
+        }
         Progress::Ready(n) => println!("lamp temperature ready after {n} ticks"),
         Progress::Dark(dc::Progress::Pass(p)) => println!("{}", pass_line(p)),
         Progress::Dark(dc::Progress::FixedPattern { n, lines }) => {
@@ -1617,6 +1710,11 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         summary.push('\n');
     };
     line(format!("model {}", o.model()));
+    if let Some(g) = &o.guide {
+        for l in g.lines() {
+            line(l);
+        }
+    }
     line(format!(
         "transfers {} ({} short), timeouts {}; lamp ready after {} ticks",
         o.dark.transfers, o.dark.short_transfers, o.dark.timeouts, o.ready_ticks

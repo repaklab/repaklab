@@ -1004,3 +1004,36 @@ bound) or did not converge.
 from `currents_request` / `timings_request` (checked by `is_lamp_packet`) and `gain_request` (checked by
 `is_gain_packet`), plus stage 5's `offset_request`. A `const` assertion checks the command bytes/addresses of the
 run-time packet shapes against the forbidden list and the bootloader addresses.
+
+### 10.11 Guide-threshold step (before any LED is lit)
+
+Why: the film-guide sensors (PicL ADC channels 0 and 2) are compared with thresholds the PicL loaded from its EEPROM at
+power-up; on this unit they are 230 / 211 while the empty gate reads 164 / 174, so the PIC reports "film in the
+guides" forever (analysis: pic-firmware.md §3.2, rows 0x92 / 0x95). The step lowers them in the PIC's RAM only; they
+last until the PicL loses power. Nothing is written to EEPROM, and TLB never does this (its 0x92 only lowers them after
+22 decoded DX frames).
+
+Sequence (`dxdiag::set_thresholds`; `led-cal` runs it right after the init, `dx-diag --set-thresholds` alone after the
+PicM ping; the film path must be empty, the LEDs are off):
+
+1. EEPROM bytes 2..9: `WRITE 0x0B = addr` + STATUS polls + `READ 0x07` (the existing diagnosis reads).
+2. 16 usable `READ 0x93` samples (at most 32 attempts, 20 ms apart; the not-ready error reply is reported and retried).
+3. Skip, reporting why (the LED calibration carries on), if fewer than 8 samples, EEPROM[2] is 0x00/0xFF, a guide
+   channel spreads by more than 6 between its samples, its minimum is below 124, or no new threshold is below the
+   current one.
+4. Per guide channel with minimum E: T = E - (E >> 3), kept within [108, E - 8]. A channel whose T is not below its
+   current threshold keeps it. (Kodak's own rule uses the brightest reading and 1/16, leaving about 10 counts; run 5
+   shows the empty level drifting by about 7, so the margin here is about 20.)
+5. One `WRITE PicL 0x95`, 8 bytes: EEPROM 2..9 with bytes 6 and 8 replaced, e.g. EEPROM `83 93 58 3F E6 F3 D3 C7` and
+   readings 164 / 174 give `02 0B 40 08 95 83 93 58 3F 90 F3 99 C7`, then STATUS polls. The only builder is
+   `dxdiag::set_levels`; a compile-time check pins it to command 0x95 on PicL, accepted by the allow-list, while 0x92,
+   0x94, 0x0A and 0x08 stay refused (0x08 joined the forbidden list: it drives the DX pots and writes EEPROM 0x13/0x14).
+6. 50 ms later PicL reg 2 (up to 10 reads, 20 ms apart) should show flag 0x20 (two type-8 "uncovered" events queued).
+   Drain `READ 0x90` (at most 8 reads, until the queue is empty), send the acknowledge `02 05 40 02 06 00 20` only if
+   reg 2 showed the flag (the usual reg-6 rule), STATUS polls, then one more 0x90 and one 0x93.
+7. Confirmed if 0x90 byte 3 & 0x30 == 0 and the 0x93 readings of channels 0 and 2 exceed the new thresholds. Not
+   confirmed is reported (console and `summary.txt`), not fatal, not retried. A transport or write failure ends the
+   run like any other command error (LEDs off path).
+
+Expected on hardware: [I] reply to the 0x95 write as for any write; flag 0x20 set within one sample round (a few ms);
+after the acknowledge the first 0x90 byte 3 reads 0x00 instead of 0x30.

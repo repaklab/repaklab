@@ -51,7 +51,11 @@ impl Channel for Scanner {
                 let n = b[3] as usize;
                 let mut d = vec![0u8; n];
                 match (a, b[4]) {
-                    (0x40, 0x07) => d.copy_from_slice(b"\x0F\x0A\x05\x00\x0012345\x00\x00"),
+                    (0x40, 0x07) if n == 12 => {
+                        d.copy_from_slice(b"\x0F\x0A\x05\x00\x0012345\x00\x00")
+                    }
+                    // the guide-threshold step's EEPROM reads (readings stay 0: step skipped)
+                    (0x40, 0x07) => d[0] = 0x0F,
                     (0x44, 0x07) => d.copy_from_slice(b"\x10\x06\x05\x00\x0012345\x00\x00"),
                     (FX2, 0x03) => d.copy_from_slice(&[0x0F, 0x03]),
                     (0x40, 0x83) => {
@@ -144,9 +148,12 @@ fn load_passes(raw: &[u8]) -> Vec<(usize, Vec<u32>)> {
 
 /// The writes that both sides send for the same reason: everything except STATUS polls, reads,
 /// interrupt acknowledges, the front-panel LED (FPGA reg 9), the DX start/stop (PicL 0x91 /
-/// 0x92, not sent by us) and our own zero-current safety writes.
+/// 0x92, not sent by us), our guide-threshold step (EEPROM selects 0x0B, 0x95) and our own
+/// zero-current safety writes.
 fn comparable(h: &str) -> bool {
     !(h.starts_with("02 05 40 02 06")
+        || h.starts_with("02 04 40 01 0B ")
+        || h.starts_with("02 0B 40 08 95 ")
         || h.starts_with("02 06 44 03 82 09")
         || h.starts_with("02 06 40 03 91")
         || h == "04 03 40 00 92"

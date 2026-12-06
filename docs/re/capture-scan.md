@@ -242,3 +242,136 @@ capture.
    `01 30`, capture-xp.md §4), so end-of-film detection (image-based, NoFilmTimeOut, or frame count) was not seen.
 4. Why the sync loss repeats for the rest of a scan once it starts (§5.3).
 5. What PicL 0x91's word 0x003C and mode 1 mean.
+
+**[Answered]** Questions 1, 2, 3 and (in part) 5 are answered in §9 (scan-params, 2026-12-06).
+
+---
+
+## 9. Scan parameters: where TLB gets them (scan-params) [C, checked against run 5]
+
+Tags as above; **[C]** = TLB code (addresses), **[V]** = this capture, **[E]** = this unit's EEPROM backup
+(`work/eeprom-backup/`, both copies CRC-good).
+
+### 9.1 Scan LED on-times (`82` at scan)
+
+The light config of each film/IR entry (`CiConfigLight`, registry `Scan\DpiBase*_35\ColNeg`, `\BnW`, ...) keeps two
+duty sets as fractions of the line period: `DutyCycleOpenGate_R/G/B/Ir` (+0x90..+0xA8) and `DutyCycle_R/G/B/Ir`
+(+0x70..+0x88) [C, registry names in `CiConfigLight` 1000fd80].
+
+- `bCalibrateFindLedDutyCycle` (1001ec90) ends with the open-gate duties: after the last pass it still rescales
+  every channel once more, duty × 63968 / (brightest 32-line average), and stores that (so the stored open-gate duty
+  is one step past the last `82` the scanner saw) [C, store at 1001f3ff].
+- If no channel was flagged, it then stores `DutyCycle_c = min(1, OpenGate_c × 10^D_c)` [C 1001f445 `sub_10020230`
+  with its "reciprocal" argument 0, stores from 1001f4ba].
+- `D` depends on the film colour (`CiScanner+0x374` = the `FILM_COLOR` of the scan) [C 10020230, constants read from
+  the DLL at 10065e80-10065eb8]:
+
+  | Film colour | D_R | D_G | D_B | D_Ir |
+  |---|---|---|---|---|
+  | 1 colour negative | 0.144 | 0.4 | 0.715 | 0 |
+  | 8 B&W C41 | 0.1 | 0.25 | 0.25 | 0.08 |
+  | any other (B&W 4) | 0 | 0.03 | 0 | 0.08 |
+
+  The same factors, inverted, are the open-gate duty caps during the search (10^−D; a channel above its cap is set
+  to cap + 0.001: the 707 R on-times in §2 are exactly that cap).
+- At scan time `bBeforeScan` (1002dbd0) calls `bDrvLampOn` with `DutyCycle_*` (through `sub_1002d7f0`); for
+  **positive** film (colour 2) the corrections run as colour 1 and a second `bDrvLampOn` then uses the open-gate
+  duties (no boost) [C: first LampOn 1002e137, second 1002e40a].
+- `bDrvLampOn` (1002c5f0): exact period p = integration × 10^6 / (2 × clock); each on-time =
+  `min(ceil(p × duty), trunc(p) − 2)` [C, scanner-control.md §5.3]. Base 16: integration 0xFFD, clock 2 083 333.3 →
+  p = 982.32, cap 980.
+
+Check against run 5 [V + C]: the last duty pass (334.79 s, after the `82` with B 165 / R 673 / G 380) measured,
+by our re-implementation of TLB's 32-line average (`work/agent_scan-params/dutypass.py`), maxima R ≈ 61 900-61 970,
+G ≈ 63 990, B ≈ 63 770. Rescaled open-gate on-time equivalents: R ≈ 694.7-696.0, G ≈ 379.9, B ≈ 165.5.
+× 10^D and ceil: **G → 953 (pass), B → 859 (pass, at the top of the interval), R → 968-970 vs 971 captured**: R
+needs a maximum of 61 675-61 831, 0.1-0.4 % below ours; R is the noisiest channel (its pass-to-pass maximum moves by
+±3 % at the same on-time), and we do not reproduce TLB's exact line window, so R is consistent but not reproduced to
+the count. The rule itself (×10^D, cap 1, ceil, cap p − 2) is verified on G and B and on the 707 caps.
+
+Our `ledcal.rs` already stores both sets the same way (`Outcome.open_gate`, `Outcome.film`); a scan sends
+`Outcome.film`, provided the corrections ran at the scan's integration time.
+
+### 9.2 Motor speed (`A5` at scan)
+
+`bBeforeScan` 1002e655-1002e6a0 [C]: speed = `MotorSpeed × Adjust / 1000` in 32-bit signed integers (truncating),
+where for a visible scan `MotorSpeed` = DPI entry +0x44 and `Adjust` = `MotorAdjust` (+0x24), or `MotorAdjustDrag`
+(+0x2C) when the scan control has `SCAN_HasFilmDrag` (0x1000); for an IR scan +0x48 with `MotorAdjust_Ir` (+0x28) or
+`MotorAdjustDrag_Ir` (+0x30). `bDriveMotorAdvanceFilm` then clamps to 1000..32766 (Plus) and sends `A5`, `A0`.
+
+The DPI entry is filled from the EEPROM at init (`CiConfigScan::sub_10011a60` lays out the section images:
+section A +0x14/+0x1A/+0x20 = Base 4/8/16 `{Offset, MotorSpeed, MotorSpeed_Ir}`, section B +0x08/+0x10/+0x18 =
+Base 4/8/16 `{MotorAdjust, MotorAdjustDrag, MotorAdjust_Ir, MotorAdjustDrag_Ir}`; this confirms the field order that
+scanner-control.md §9.2 marked [I]) [C]. Registry/compiled defaults, used only if the EEPROM is unusable:
+MotorAdjust 1000, MotorAdjustDrag 1008, MotorSpeed(Plus) = round(100 × q) with q as in §9.4 [C 10011e2c-10011e9d].
+
+This unit [E]:
+
+| Resolution | MotorSpeed | MotorAdjust | Speed sent | |
+|---|---|---|---|---|
+| Base 16 | 5780 (0x1694) | 1014 | 5780 × 1014 / 1000 = **5860 = 0x16E4** | = run 5 [V] |
+| Base 8 | 11203 (0x2BC3) | 1000 | **11203 = 0x2BC3** | not captured |
+| Base 4 | 25207 (0x6277) | 1000 | **25207 = 0x6277** | not captured |
+
+(Drag variants: 1008 everywhere → 5826 / 11292 / 25408. IR: Speed_Ir 4739 / 7405 / 19225 × 1000/1000.)
+
+### 9.3 Channel registration
+
+TLB stores each scan line as R, G, B planes of the same sensor line and registers the channels only when it copies a
+picture out of the strip (`CiBuffer::sub_100013b0` 100013b0, called from `CiBufferStrip::sub_10005600` and
+`CiBufferHiRes::bLoadImageFromFilm`) [C]: output R line j = strip line j, **G line j = strip line j + s, B line j =
+strip line j + 2s** (the first s output lines get R only, the next s R and G). The stagger s is a per-resolution
+constant of the DPI entry (+0x88), installed by `CiBufferStrip::bInit` (10004f35-10004f45) [C]:
+
+| Resolution | s (lines) | G lag | B lag |
+|---|---|---|---|
+| Base 16 | 8 | 8 | 16 |
+| Base 8 | 6 | 6 | 12 |
+| Base 4 | 4 | 4 | 8 |
+
+Base 16 matches the measured lag (G 7.9, B 15.8 lines, §5) [V]. The three values also fit a fixed RGB row spacing on
+the CCD: lag ∝ 1 / (motor speed × integration) gives 8 → 6.1 → 4.1 from Base 16 to 8 to 4 [I]. The same +0x88 is
+also the strip's line-chunk size and the decimation of its 250-pixel-wide framing image (H / +0x88 = 250 at every
+resolution) [C].
+
+### 9.4 PicL 0x91 at acquire
+
+`bDrvCcdAcquireAndDxStart` (CiCmdComm 10009bf0) sends `91 {u16 word, u8 mode}` with word = `CiCmdComm+0x58`, set in
+`bBeforeScan` from DPI entry +0xAC (visible) or +0xB0 (IR) [C 1002e655]. +0xAC is computed at config load as
+q = round(clock × 237 / (integration × H)) [C 10011e2c-10011e8c, constants 237.0 and 0.5 read from the DLL]:
+Base 16: 2 083 333.3 × 237 / (4093 × 2000) = 60.3 → **60 = 0x3C** (= run 5 [V]); Base 8: 117 (0x75); Base 4: 263
+(0x107). (IR: the same with 118.5 and the IR integration.) So the word is a line-rate/film-speed timing for the PicL's
+DX (edge code) reader; with 0x92 it brackets DX reading. TLB's film detection (§9.5) does not use it. Our scan does
+not need it for image data (stage 4 streamed lines without it) [I]; leaving it out also keeps the 0x91/0x92 pair,
+whose 0x92 half we may not send, unused.
+
+### 9.5 Film start, film end, frames (without guide sensors)
+
+The scan-line reader (`uiGetScanLines_5` 1002f550) decides from the image, not from the guide sensors [C]:
+
+- Per line, `CiList::sub_100246d0` (100246d0) returns a line mean (one channel accumulator of the corrected line,
+  ×4 / H; the G channel by the registry names below [I]).
+- Thresholds: light config `DetectWhite_G` (+0x44) and `DetectFilm_G` (+0x48); defaults colour negative 61 000 /
+  54 000, B&W 63 500 / 61 500 [C, CiConfigDpi 10010280]. At the third line, if that line is above the film
+  threshold, both are re-based on the first 3 lines: white = (sum of the 3 means) / 3 − 100, film = white − (old
+  white − old film).
+- **Film start**: the first line with mean < film threshold. Before it, nothing is stored; if none is found by
+  `NoFilmTimeOut` seconds → `EC_NoFilmTimeOut` (0xC6).
+- **Film end** (registry `Test\SenseFilm`, default 1): after film start, the first line with mean ≥ white threshold
+  (open gate again) ends the scan; a line counter equal to the strip capacity ends it with `SCANW_MAX_FILM_LENGTH_
+  EXCEEDED` (0x1000) instead.
+- Run 5 [V]: scan 1 starts with ~100 saturated open-gate lines (raw G 65 534), then film base (raw G ≈ 28 600), so
+  the start rule fires at about line 100; the end never came (sync loss first).
+- **Frames** are found after the scan, on the strip's decimated framing image (`CiBufferStrip::iFramePictures`
+  100079c0, `iFramingFindPictures` 10006e70, ...), with nominal frame length DPI +0x6C (Base 16: 3000 lines) and
+  pitch +0x70 (3206) [C names and inputs; the algorithm is not decoded].
+
+### 9.6 Rules for our `scan` (from 9.1-9.5)
+
+- On-times: `min(ceil(p × min(1, open_gate_c × 10^D_c)), trunc(p) − 2)`, D by film colour, open-gate duties from
+  corrections made at the scan's integration time.
+- Motor: `trunc(EEPROM Speed[res] × EEPROM MotorAdjust[res] / 1000)`, clamp 1000..32766.
+- Registration: delay G by s and B by 2s lines (s = 8/6/4 for Base 16/8/4).
+- Start/end of film from the per-line G mean against DetectFilm/DetectWhite (re-based on the first 3 lines); never
+  from the PicL guide sensors.
+- PicL 0x91 is optional; never 0x92.

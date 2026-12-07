@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pakon-fx35", "crates/pakon-fx35-cli"]
+members = ["crates/pakon-fx35", "crates/pakon-fx35-cli", "crates/pakon-fx35-gui"]
 
 [workspace.package]
 version = "0.1.0"

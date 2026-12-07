@@ -18,7 +18,8 @@
 //! session.md §10.11). It reads the EEPROM bytes 2..9 and 16 live samples with the film path
 //! empty, computes new thresholds for the two guide channels, and sends PicL `WRITE 0x95` (8 bytes
 //! to the PIC's RAM, never to its EEPROM; NL050A handler 0x3E0E). [`set_levels`] is the only
-//! builder of that packet; the compile-time check below pins its command byte to 0x95 and shows
+//! builder of that packet (it also sets the DX clock slicers, bytes 0 and 2, to 0.3125 x the
+//! empty-gate reading: work/reports/dx-read.txt 5.1; the data levels stay the EEPROM bytes); the compile-time check below pins its command byte to 0x95 and shows
 //! that the EEPROM-writing relatives (0x92, 0x94, 0x0A, 0x08) stay forbidden.
 
 use super::init::{ack_request, safe, write};
@@ -152,8 +153,32 @@ pub fn threshold_for(emin: u8) -> u8 {
 pub enum Decision {
     /// Leave the firmware's thresholds alone; the reason.
     Skip(String),
-    /// Send these 8 bytes (EEPROM 2..9 with the new thresholds in [4] and [6]).
-    Apply { levels: [u8; 8] },
+    /// Send these 8 bytes (EEPROM 2..9 with the new clock levels in [0] and [2] and the new
+    /// thresholds in [4] and [6]). `dx_off[n]` is set when the clock level of side `n` (0 top,
+    /// 1 bottom) was not valid and the EEPROM value is kept: DX cannot be read there.
+    /// `covered[n]` is set when guide channel `n` (0 = channel 0, 1 = channel 2) read covered
+    /// (film waiting at the entry lies over channel 2): its threshold and clock level keep the
+    /// EEPROM values; the other channel is still set.
+    Apply {
+        levels: [u8; 8],
+        dx_off: [bool; 2],
+        covered: [bool; 2],
+    },
+}
+
+/// Indexes of the clock levels (channel 0, channel 2) in the 8 levels bytes (EEPROM 2, 4).
+const CLOCK_IDX: [usize; 2] = [0, 2];
+/// Valid range of a computed clock level (docs: work/reports/dx-read.txt 5.1).
+pub const CLOCK_RANGE: std::ops::RangeInclusive<u8> = 24..=96;
+
+/// Clock slicer from the empty-gate minimum: 0.3125 x the reading, `(Emin * 5) >> 4`.
+pub fn clock_for(emin: u8) -> u8 {
+    ((emin as u16 * 5) >> 4) as u8
+}
+
+/// [`clock_for`] if it lies in [`CLOCK_RANGE`], else `None` (keep the EEPROM level).
+pub fn clock_checked(emin: u8) -> Option<u8> {
+    Some(clock_for(emin)).filter(|lc| CLOCK_RANGE.contains(lc))
 }
 
 /// Decide from the EEPROM bytes 2..9 and the live samples (all four channels each).
@@ -171,7 +196,9 @@ pub fn decide(ee: &[u8; 8], samples: &[[u8; 4]]) -> Decision {
         ));
     }
     let mut levels = *ee;
-    let mut lowered = false;
+    let mut changed = false;
+    let mut dx_off = [false; 2];
+    let mut covered = [false; 2];
     for (n, c) in GUIDE_CH.into_iter().enumerate() {
         let min = samples.iter().map(|s| s[c]).min().unwrap_or(0);
         let max = samples.iter().map(|s| s[c]).max().unwrap_or(0);
@@ -181,18 +208,39 @@ pub fn decide(ee: &[u8; 8], samples: &[[u8; 4]]) -> Decision {
             ));
         }
         if min < EMPTY_MIN {
-            return Decision::Skip(format!(
-                "guide channel {c} reads as low as {min} (below {EMPTY_MIN}): covered, or a weak sensor"
-            ));
+            // Covered (film waiting over it) or a weak sensor: keep this channel's EEPROM
+            // values, set the other one.
+            covered[n] = true;
+            dx_off[n] = true;
+            continue;
         }
         let t = threshold_for(min);
         if t < ee[THR_IDX[n]] {
             levels[THR_IDX[n]] = t;
-            lowered = true;
+            changed = true;
+        }
+        // The clock slicer (RAM 0x166 / 0x168): the one level we deliberately change besides the
+        // thresholds. Out of range: keep the EEPROM value, DX is not read on that side.
+        match clock_checked(min) {
+            Some(lc) => {
+                if lc != ee[CLOCK_IDX[n]] {
+                    levels[CLOCK_IDX[n]] = lc;
+                    changed = true;
+                }
+            }
+            None => dx_off[n] = true,
         }
     }
-    if lowered {
-        Decision::Apply { levels }
+    if covered == [true, true] {
+        Decision::Skip(format!(
+            "both guide channels read below {EMPTY_MIN}: covered, or weak sensors"
+        ))
+    } else if changed {
+        Decision::Apply {
+            levels,
+            dx_off,
+            covered,
+        }
     } else {
         Decision::Skip("the computed thresholds are not below the current ones".into())
     }
@@ -222,7 +270,7 @@ pub struct Guide {
 impl Guide {
     /// Old and new thresholds of channels 0 and 2, if applied.
     pub fn thresholds(&self) -> Option<([u8; 2], [u8; 2])> {
-        let Decision::Apply { levels } = &self.decision else {
+        let Decision::Apply { levels, .. } = &self.decision else {
             return None;
         };
         Some((
@@ -248,7 +296,30 @@ impl Guide {
             (Decision::Skip(why), _) => v.push(format!(
                 "guide thresholds: not changed ({why}); LED calibration continues"
             )),
-            (Decision::Apply { levels }, Some((old, new))) => {
+            (
+                Decision::Apply {
+                    levels,
+                    dx_off,
+                    covered,
+                },
+                Some((old, new)),
+            ) => {
+                v.push(format!(
+                    "DX clock levels: top {} -> {}, bottom {} -> {} (RAM only)",
+                    self.ee[0], levels[0], self.ee[2], levels[2]
+                ));
+                for (n, c) in GUIDE_CH.into_iter().enumerate() {
+                    if covered[n] {
+                        v.push(format!(
+                            "guide channel {c} read covered (below {EMPTY_MIN}): its EEPROM threshold and clock level are kept"
+                        ));
+                    }
+                }
+                for (n, side) in ["top", "bottom"].into_iter().enumerate() {
+                    if dx_off[n] {
+                        v.push(format!("DX reading disabled on {side}"));
+                    }
+                }
                 v.push(format!(
                     "guide thresholds: channel 0 {} -> {}, channel 2 {} -> {} (RAM only): {}",
                     old[0],
@@ -378,7 +449,10 @@ pub fn set_thresholds<C: Channel>(
         check: None,
         confirmed: None,
     };
-    let Decision::Apply { levels } = g.decision.clone() else {
+    let Decision::Apply {
+        levels, covered, ..
+    } = g.decision.clone()
+    else {
         return Ok(g);
     };
     write(ch, model, &set_levels(l, &levels), report)?;
@@ -418,9 +492,14 @@ pub fn set_thresholds<C: Channel>(
     g.state = read_events(ch, model, report)?.map(|(s, _, _)| s);
     g.check = sample_live(ch, l, 1, 3, THRESH_GAP_MS, report)?.first().copied();
     let new = THR_IDX.map(|i| levels[i]);
+    // A covered channel still reads "film" afterwards: check only the channels that were set
+    // (the state bits are tested only when neither is covered, their per-channel mapping is not
+    // decoded).
+    let clear = |n: usize, v: u8| covered[n] || v > new[n];
     g.confirmed = Some(
-        g.state.is_some_and(|s| s & 0x30 == 0)
-            && g.check.is_some_and(|c| c[0] > new[0] && c[2] > new[1]),
+        g.state
+            .is_some_and(|s| covered != [false, false] || s & 0x30 == 0)
+            && g.check.is_some_and(|c| clear(0, c[0]) && clear(1, c[2])),
     );
     Ok(g)
 }
@@ -444,6 +523,28 @@ pub struct Diag {
     pub table: Vec<(u8, u8)>,
     /// ADC channels 0-3 per successful sample.
     pub live: Vec<[u8; 4]>,
+}
+
+/// Gap between `watch` samples, ms (the original's Film Track Test polled 0x93 about every 7 ms).
+pub const WATCH_GAP_MS: u64 = 8;
+/// Longest `watch`, seconds.
+pub const WATCH_MAX_SECS: u32 = 120;
+
+/// The model and the samples (channels 0-3 each) of [`watch`].
+pub type Watch = (Model, Vec<[u8; 4]>);
+
+/// The PicM ping (for the model), then live readings (0x93 only, read-only) every
+/// [`WATCH_GAP_MS`] for `secs` seconds (at most [`WATCH_MAX_SECS`]), for moving the film by
+/// hand past the sensors. `report` sees only the ping; the samples are not reported one by one.
+pub fn watch<C: Channel>(
+    ch: &mut C,
+    secs: u32,
+    mut report: impl FnMut(&Step),
+) -> Result<Watch, ProbeError<C::Error>> {
+    let model = find_picm(ch, &mut report)?;
+    let n = (secs.min(WATCH_MAX_SECS) as u64 * 1000 / WATCH_GAP_MS) as usize;
+    let samples = sample_live(ch, model.pic_l(), n, n, WATCH_GAP_MS, &mut |_| {})?;
+    Ok((model, samples))
 }
 
 /// The PicM ping (for the model), the DX table, then [`SAMPLES`] live readings.
@@ -491,12 +592,19 @@ mod tests {
     /// Today's EEPROM and empty readings 164 / 174 give the packet from the analysis.
     #[test]
     fn packet_for_todays_values() {
-        let Decision::Apply { levels } = decide(&TODAY, &readings(164, 174)) else {
+        let Decision::Apply { levels, dx_off, .. } = decide(&TODAY, &readings(164, 174)) else {
             panic!("should apply")
         };
+        assert_eq!(dx_off, [false, false]);
         assert_eq!(
             super::super::hex(set_levels(0x40, &levels).packet.bytes()),
-            "02 0B 40 08 95 83 93 58 3F 90 F3 99 C7"
+            "02 0B 40 08 95 33 93 36 3F 90 F3 99 C7"
+        );
+        assert_eq!((clock_for(164), clock_for(174)), (51, 54));
+        // Validity: a computed clock level outside 24..=96 keeps the EEPROM value and disables DX.
+        assert_eq!(
+            (clock_checked(76), clock_checked(77), clock_checked(255), clock_checked(60)),
+            (None, Some(24), Some(79), None)
         );
         assert_eq!(threshold_for(164), 144);
         assert_eq!(threshold_for(124), 109);
@@ -510,14 +618,36 @@ mod tests {
         let mut moving = readings(164, 174);
         moving[5][2] = 190;
         assert!(skip(decide(&TODAY, &moving)), "spread over 6");
-        assert!(skip(decide(&TODAY, &readings(164, 100))), "channel 2 covered");
+        // Film waiting at the entry covers channel 2 (seen on hardware: 78): channel 0 is still
+        // set, channel 2 keeps its EEPROM threshold and clock level.
+        let Decision::Apply {
+            levels,
+            dx_off,
+            covered,
+        } = decide(&TODAY, &readings(163, 78))
+        else {
+            panic!("channel 0 still applies")
+        };
+        assert_eq!((covered, dx_off), ([false, true], [false, true]));
+        assert_eq!(
+            super::super::hex(set_levels(0x40, &levels).packet.bytes()),
+            "02 0B 40 08 95 32 93 58 3F 8F F3 D3 C7"
+        );
+        assert!(skip(decide(&TODAY, &readings(100, 78))), "both covered");
         let mut low = TODAY;
         low[4] = 140;
         low[6] = 150;
-        assert!(skip(decide(&low, &readings(164, 174))), "not lower than current");
+        let Decision::Apply { levels, .. } = decide(&low, &readings(164, 174)) else {
+            panic!("the clock levels still change")
+        };
+        assert_eq!((levels[4], levels[6]), (140, 150), "thresholds not lowered stay");
+        let mut same = low;
+        same[0] = 51;
+        same[2] = 54;
+        assert!(skip(decide(&same, &readings(164, 174))), "nothing to change");
         let mut half = TODAY;
         half[4] = 100;
-        let Decision::Apply { levels } = decide(&half, &readings(164, 174)) else {
+        let Decision::Apply { levels, .. } = decide(&half, &readings(164, 174)) else {
             panic!("channel 2 still lowers")
         };
         assert_eq!((levels[4], levels[6]), (100, 153), "a threshold is never raised");
@@ -613,7 +743,7 @@ mod tests {
             .collect();
         assert_eq!(writes.iter().filter(|w| w.contains(" 95 ")).count(), 1);
         assert_eq!(writes.last().unwrap(), "02 05 40 02 06 00 20");
-        assert!(writes.contains(&"02 0B 40 08 95 83 93 58 3F 90 F3 99 C7".to_string()));
+        assert!(writes.contains(&"02 0B 40 08 95 33 93 36 3F 90 F3 99 C7".to_string()));
         for p in &pic.sent {
             let ok = match p[0] {
                 3 => true,

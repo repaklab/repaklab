@@ -14,7 +14,9 @@
 //! Safety: only packets seen in the original's scans or already sent by the earlier stages. The
 //! motor speed (PicM 0xA5), run (0xA0), front-panel LED (FPGA reg 9), scan window (FPGA reg 4)
 //! and lamp packets are built only here and in `ledcal`, each checked before sending. PicL 0x91
-//! (DX start) and 0x92 (DX stop, may write the PicL EEPROM) are never sent. Every loop is
+//! (DX session start) is sent twice with the captured word of the resolution (Base 16 only; no
+//! capture of the others' words, so no DX there) and 0x92 (DX stop, may write the PicL EEPROM)
+//! is never built: the session is left running and re-armed by the next 0x91. Every loop is
 //! bounded: lines ([`Limits::max_lines`]), wall-clock time ([`Limits::max_seconds`]), the
 //! no-film timeout, completed transfers and data timeouts. Once the stage-2 init has completed,
 //! the stop path runs on every path: EP6 transfers cancelled, acquire off, LEDs off (currents 0,
@@ -29,7 +31,7 @@ use super::capture::{
 };
 use super::darkcal::{BodyErr, Entry, OFFSET_RANGE};
 use super::init::{self, safe, write};
-use super::lamp::{DX_READ, Tick, switch_off, tick};
+use super::lamp::{DX_DRAIN_MAX, DX_READ, Tick, dx_has_record, switch_off, tick};
 use super::ledcal::{self, on_time_at};
 pub use super::mode::{FilmType, Mode, Resolution};
 use super::{
@@ -80,6 +82,37 @@ pub const LED_SCANNING: u16 = 0x0215;
 pub const LED_STOPPED: u16 = 0x0217;
 pub const LED_ERROR: u16 = 0x011B;
 const LEDS: [u16; 5] = [LED_READY, LED_SCAN, LED_SCANNING, LED_STOPPED, LED_ERROR];
+
+/// PicL DX session start words per resolution: ONLY words seen on the wire. Base 16 0x003C (run 5,
+/// all three starts); Base 4 0x0107 (run 4, Light Correction at 3.672 s). Base 8 has no capture:
+/// no 0x91 is sent at Base 8 and DX is not read (docs/re work/reports/dx-read.txt §5.2).
+const DX_WORDS: [(Resolution, u16); 2] = [(Resolution::Base16, 0x003C), (Resolution::Base4, 0x0107)];
+
+/// The captured DX start word of a resolution, if there is one.
+pub fn dx_word(res: Resolution) -> Option<u16> {
+    DX_WORDS.iter().find(|(r, _)| *r == res).map(|&(_, w)| w)
+}
+
+/// PicL COMMAND/WRITE 0x91 `02 06 <PicL> 03 91 <word LE> 01`, the DX session start (captured
+/// `02 06 40 03 91 3C 00 01`, acknowledged `07 02 40 00`). The word must be one of [`DX_WORDS`].
+/// The matching stop, 0x92, may write the PicL EEPROM: it is never built (it is in
+/// `FORBIDDEN_CMDS`, so [`safe`] refuses it).
+pub fn dx_start_request(model: Model, word: u16) -> Request {
+    assert!(DX_WORDS.iter().any(|&(_, w)| w == word), "DX start word {word:#06x} was never captured");
+    let w = word.to_le_bytes();
+    checked(
+        "PicL DX session start (0x91)",
+        Packet::write(model.pic_l(), 0x91, &[w[0], w[1], 1]),
+        "CiCmdComm::bDrvDxStart 1000a7b0; run 5 at 313.89 s, 348.25 s, 433.48 s",
+    )
+}
+
+// 0x91 passes the allow-list, its stop 0x92 never does.
+const _: () = assert!(
+    safe(&Packet::write(0x40, 0x91, &[0x3C, 0, 1]))
+        && !safe(&Packet::write(0x40, 0x92, &[1]))
+        && !safe(&Packet::command(0x40, 0x92))
+);
 
 const SRC_MOTOR: &str =
     "CiScanner::bDriveMotorAdvanceFilm (speed = MotorSpeed x MotorAdjust / 1000), from bBeforeScan 1002e655";
@@ -460,11 +493,12 @@ pub struct Status {
 pub enum Progress<'a> {
     Cal(ledcal::Progress<'a>),
     /// Corrections done; the scan starts with these values (`open_gate`: positive film's
-    /// second 0x82).
+    /// second 0x82) and these correction tables (for correcting lines as they arrive).
     Start {
         on_times: [u16; CHANNELS],
         open_gate: Option<[u16; CHANNELS]>,
         speed: u16,
+        tables: &'a Tables,
     },
     Scan(&'a Status),
 }
@@ -485,6 +519,11 @@ pub struct Outcome {
     pub speed: u16,
     pub end: End,
     pub status: Status,
+    /// The DX session was started (PicL 0x91 sent; only at a resolution with a captured word).
+    pub dx_started: bool,
+    /// Raw data bytes of every PicL 0x90 reply read during the scan, in order
+    /// ([`super::dx::read`] decodes them).
+    pub dx_replies: Vec<Vec<u8>>,
     pub thresholds: (f64, f64),
     /// Correction tables of the calibration (empty if it did not get that far).
     pub tables: Tables,
@@ -526,6 +565,10 @@ struct Run<'a, R, T, P, S, K> {
     started: bool,
     /// The motor was started / the scan LED sequence began.
     scanning: bool,
+    /// The DX session (PicL 0x91) is running.
+    dx_on: bool,
+    /// Raw data bytes of every 0x90 reply read during the scan.
+    dx: Vec<Vec<u8>>,
 }
 
 fn data_of(r: Reply) -> (u8, Vec<u8>) {
@@ -649,7 +692,35 @@ where
         self.started = true;
         self.w(ch, &CAPTURE[idx(model)][ACQUIRE_ON])
             .map_err(BodyError::Cmd)?;
+        // Run 5, 348.25 s: the second DX start comes right after acquire on.
+        if let Some(w) = cal.dx_word {
+            self.w(ch, &dx_start_request(model, w))
+                .map_err(BodyError::Cmd)?;
+            self.dx_on = true;
+        }
         self.read(ch, data, tables, det, st)
+    }
+
+    /// The forced pass's 0x90 read at the end of the transport, drained (at most
+    /// [`DX_DRAIN_MAX`] reads, until a reply holds no record). Failures are not fatal here: the
+    /// stop path follows and reports a dead channel itself.
+    fn drain_dx<C: Channel>(&mut self, ch: &mut C) {
+        if !self.dx_on {
+            return;
+        }
+        for _ in 0..DX_DRAIN_MAX {
+            match step(ch, &DX_READ[idx(self.model)], self.report) {
+                Ok(r) => {
+                    let (_, d) = data_of(r);
+                    let more = dx_has_record(&d);
+                    self.dx.push(d);
+                    if !more {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
     }
 
     /// The scan-line reader: every line must start with its marker; film start/end from the
@@ -745,6 +816,7 @@ where
             if poll {
                 n_tick += 1;
                 let t = tick(ch, self.model, n_tick, self.report).map_err(BodyError::Cmd)?;
+                self.dx.extend(t.dx.iter().cloned());
                 (self.on_tick)(&t);
                 if let Some(why) = fault(self.model, &t) {
                     return Ok(End::Fault(why));
@@ -769,7 +841,6 @@ where
         data: &mut D,
         marker_lost: bool,
     ) -> Vec<String> {
-        let model = self.model;
         let mut errs = Vec::new();
         if self.started {
             if let Err(e) = data.stop() {
@@ -777,37 +848,74 @@ where
             }
             self.started = false;
         }
-        if let Err(e) = self.w(ch, &CAPTURE[idx(model)][ACQUIRE_OFF]) {
-            errs.push(format!("acquire off: {e}"));
+        let front = self.scanning.then_some(marker_lost);
+        errs.extend(stop_commands(ch, self.model, front, self.report));
+        errs
+    }
+}
+
+/// The command side of the stop path, every step attempted: acquire off, LEDs off (confirmed by
+/// lamp status bit 4), ResetFifos, motor stop, and with `front = Some(marker_lost)` the front
+/// LED (stopped, then error after a marker loss, else ready). Returns the failures.
+fn stop_commands<C: Channel>(
+    ch: &mut C,
+    model: Model,
+    front: Option<bool>,
+    report: &mut impl FnMut(&Step),
+) -> Vec<String> {
+    let mut errs = Vec::new();
+    if let Err(e) = write(ch, model, &CAPTURE[idx(model)][ACQUIRE_OFF], report) {
+        errs.push(format!("acquire off: {e}"));
+    }
+    if let Err(e) = switch_off(ch, model, report) {
+        errs.push(format!("LEDS NOT CONFIRMED OFF: {e}"));
+    }
+    for r in reset_fifos(model) {
+        if let Err(e) = write(ch, model, r, report) {
+            errs.push(format!("ResetFifos: {e}"));
+            break;
         }
-        if let Err(e) = switch_off(ch, model, self.report) {
-            errs.push(format!("LEDS NOT CONFIRMED OFF: {e}"));
-        }
-        for r in reset_fifos(model) {
-            if let Err(e) = self.w(ch, r) {
-                errs.push(format!("ResetFifos: {e}"));
+    }
+    if let Err(e) = write(ch, model, &init::motor_stop(model.pic_m()), report) {
+        errs.push(format!("MOTOR STOP FAILED: {e}"));
+    }
+    if let Some(marker_lost) = front {
+        // Stopped, then error after a marker loss (as TLB after LostSync) or back to ready
+        // (the idle value TLB sets after init and the corrections) otherwise; without the
+        // last write the panel stays on "scan stopped" (hardware 2026-12-06).
+        let leds = [
+            LED_STOPPED,
+            if marker_lost { LED_ERROR } else { LED_READY },
+        ];
+        for v in leds {
+            if let Err(e) = write(ch, model, &led_request(model, v), report) {
+                errs.push(format!("front LED: {e}"));
                 break;
             }
         }
-        if let Err(e) = self.w(ch, &init::motor_stop(model.pic_m())) {
-            errs.push(format!("MOTOR STOP FAILED: {e}"));
-        }
-        if self.scanning {
-            // Stopped, then error after a marker loss (as TLB after LostSync) or back to ready
-            // (the idle value TLB sets after init and the corrections) otherwise; without the
-            // last write the panel stays on "scan stopped" (hardware 2026-12-06).
-            let leds = vec![
-                LED_STOPPED,
-                if marker_lost { LED_ERROR } else { LED_READY },
-            ];
-            for v in leds {
-                if let Err(e) = self.w(ch, &led_request(model, v)) {
-                    errs.push(format!("front LED: {e}"));
-                    break;
-                }
-            }
-        }
-        errs
+    }
+    errs
+}
+
+/// The scan's stop path without the data side, for a clean-up after the session code could not
+/// finish (the worker after a panic, with the EP6 pipe already dropped): acquire off, LEDs off
+/// confirmed by lamp status bit 4, ResetFifos, motor stop, and if `scanning` (the motor had
+/// been started) the front LED stopped then ready. The same packets in the same order as the
+/// scan's own stop path (one shared routine); every step attempted even if one fails.
+pub fn emergency_stop<C: Channel>(
+    ch: &mut C,
+    model: Model,
+    scanning: bool,
+    mut report: impl FnMut(&Step),
+) -> Result<(), String> {
+    let errs = stop_commands(ch, model, scanning.then_some(false), &mut report);
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "STOP PATH FAILED: {}; check that the LEDs are dark and the motor stopped, power-cycle the scanner",
+            errs.join("; ")
+        ))
     }
 }
 
@@ -859,6 +967,7 @@ pub fn run<C: Channel, D: DataChannel>(
         return Err(ScanError::Model(model));
     }
     let mut cal = ledcal::Outcome::new(model, entry).with_film(mode.film);
+    cal.dx_word = dx_word(mode.res);
     let mut started = false;
     let main = ledcal::calibrate(
         ch,
@@ -933,6 +1042,8 @@ fn finish<C: Channel, D: DataChannel>(
         limits,
         started,
         scanning: false,
+        dx_on: cal.dx_started,
+        dx: Vec::new(),
     };
     let mut st = Status {
         lines: 0,
@@ -967,6 +1078,7 @@ fn finish<C: Channel, D: DataChannel>(
                     on_times: on,
                     open_gate: og_on,
                     speed,
+                    tables: &tables,
                 });
                 main = run.end_corrections(ch, data, &mut cal, film);
                 if main.is_ok() {
@@ -979,6 +1091,7 @@ fn finish<C: Channel, D: DataChannel>(
         }
     }
     let marker_lost = matches!(end, End::MarkerLost { .. });
+    run.drain_dx(ch);
     let errs = run.stop_path(ch, data, marker_lost);
     cal.lamp.enabled = false;
     let main_text = match &main {
@@ -1009,6 +1122,8 @@ fn finish<C: Channel, D: DataChannel>(
         speed,
         end,
         status: st,
+        dx_started: run.dx_on,
+        dx_replies: std::mem::take(&mut run.dx),
         thresholds: (det.white, det.film),
         tables,
     })
@@ -1188,6 +1303,14 @@ pub fn plan(unit: &Unit, mode: Mode, open_gate: [f64; CHANNELS]) -> Result<Vec<P
     let rf = || reset_fifos(model).iter().map(|r| Planned::Write(*r));
     let mut v = vec![Planned::Init(model), Planned::Guide];
     v.extend(super::lamp::SETUP[idx(model)].iter().map(|r| Planned::Write(*r)));
+    let dx = dx_word(mode.res);
+    match dx {
+        Some(w) => v.push(Planned::Write(dx_start_request(model, w))),
+        None => v.push(Planned::Note(format!(
+            "no DX start: no captured 0x91 word at {}; DX codes are not read",
+            entry.name
+        ))),
+    }
     v.push(Planned::Ready);
     v.extend(entry.window(model).into_iter().map(Planned::Write));
     v.extend(rf());
@@ -1231,6 +1354,12 @@ pub fn plan(unit: &Unit, mode: Mode, open_gate: [f64; CHANNELS]) -> Result<Vec<P
     v.push(Planned::Write(led_request(model, LED_SCAN)));
     v.push(Planned::StartData(QUEUE_DEPTH));
     v.push(Planned::Write(cap[ACQUIRE_ON]));
+    if let Some(w) = dx {
+        v.push(Planned::Write(dx_start_request(model, w)));
+        v.push(Planned::Note(format!(
+            "DX: a PicL 0x90 read on every poll tick that shows flags 0xA4, drained up to {DX_DRAIN_MAX} reads until no record is left, once more at the end of the transport; raw replies to dx.txt; 0x92 is never sent"
+        )));
+    }
     let (white, film_t) = mode.film.thresholds();
     v.push(Planned::Note(format!(
         "read loop: {} samples per line ({} px x R, G, B), marker (bit 0) checked on every line (miss: stop, report the line); a poll tick every {POLL_EVERY} transfers (first one followed by FPGA reg 9 = {LED_SCANNING:#06x}); film start/end from the corrected G mean, DetectWhite_G {white} / DetectFilm_G {film_t} ({} light config); stagger G +{} / B +{} lines; at most {} lines",
@@ -1279,6 +1408,33 @@ mod tests {
     /// (capture-scan.md §11.1): calibration window reg 6 0xAFD, reg 4 6, reg 5 0x822, four-line
     /// mode on (run 4); scan window reg 4 = 0x52; on-times at period 675; motor `A5 C3 2B`;
     /// 4500-sample lines. Base 4 is refused.
+    /// 0x91 per resolution: only captured words; Base 8 has none, so no DX start is planned
+    /// there; at Base 16 it is planned twice; 0x92 is refused by the allow-list.
+    #[test]
+    fn dx_start_words() {
+        assert_eq!(
+            hex(dx_start_request(Model::Plus, 0x003C).packet.bytes()),
+            "02 06 40 03 91 3C 00 01"
+        );
+        assert_eq!(
+            hex(dx_start_request(Model::Plus, 0x0107).packet.bytes()),
+            "02 06 40 03 91 07 01 01"
+        );
+        assert_eq!(dx_word(Resolution::Base8), None);
+        assert_eq!(dx_word(Resolution::Base16), Some(0x003C));
+        assert!(std::panic::catch_unwind(|| dx_start_request(Model::Plus, 0x0075)).is_err());
+        assert!(!safe(&Packet::command(0x40, 0x92)));
+        let og = ledcal::caps().map(|c| c * 0.9);
+        let count = |res| {
+            let mode = Mode { res, film: FilmType::Negative };
+            writes(&plan(&EXAMPLE_UNIT, mode, og).unwrap())
+                .iter()
+                .filter(|h| h.starts_with("02 06 40 03 91"))
+                .count()
+        };
+        assert_eq!((count(Resolution::Base16), count(Resolution::Base8)), (2, 0));
+    }
+
     #[test]
     fn base8_plan_values() {
         let unit = EXAMPLE_UNIT;

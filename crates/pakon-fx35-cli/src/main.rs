@@ -4,13 +4,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use pakon_fx35::eeprom;
-use pakon_fx35::ids::DeviceState;
 use pakon_fx35::ihex::{Image, parse_records};
-use pakon_fx35::loader::{self, Started};
+use pakon_fx35::job::{self, Event, Phase};
+use pakon_fx35::loader;
 use pakon_fx35::session;
 use pakon_fx35::usb;
 
 mod frames;
+mod kodak_data;
 
 #[derive(Parser)]
 #[command(version, about = "Kodak Pakon F-X35 (F-135) film scanner tool")]
@@ -159,6 +160,15 @@ enum Command {
         /// resulting events and confirm (docs/design/session.md §10.11).
         #[arg(long)]
         set_thresholds: bool,
+        /// Instead of the diagnosis, read the sensors (0x93 only) about every 8 ms for this
+        /// many seconds (at most 120) while the film is moved by hand past them, and write the
+        /// samples to `--out` (CSV) with a per-channel histogram on the console. Motor and LEDs
+        /// are not touched.
+        #[arg(long, value_name = "SECONDS")]
+        watch: Option<u32>,
+        /// CSV file for `--watch`.
+        #[arg(long, requires = "watch")]
+        out: Option<PathBuf>,
         /// Print the packets and exit; no USB access at all.
         #[arg(long)]
         dry_run: bool,
@@ -189,13 +199,27 @@ enum Command {
         /// Wall-clock limit of the data flow, 1..=900 s.
         #[arg(long, default_value_t = session::scan::DEFAULT_SECONDS)]
         max_seconds: u64,
-        /// The user's Kodak install: the framing after the scan also writes the Kodak-style
-        /// rendering (as `frames --kodak-install`).
+        /// The framing after the scan also writes the Kodak-style rendering (as `frames
+        /// --kodak`), with Kodak's bundled data.
+        #[arg(long)]
+        kodak: bool,
+        /// The same with Kodak's data read from this install instead of the bundle (as `frames
+        /// --kodak-install`; verification override).
         #[arg(long)]
         kodak_install: Option<PathBuf>,
         /// Print the planned sequence and exit; no USB access at all.
         #[arg(long)]
         dry_run: bool,
+        /// DEVELOPMENT ONLY (build feature `sim`): run this scan against the simulated scanner
+        /// that replays the stored scan in this directory (strip.raw, scan.txt, tables); no
+        /// USB access at all. Never selects a real device.
+        #[cfg(feature = "sim")]
+        #[arg(long, hide = true, value_name = "SCAN_DIR")]
+        simulate: Option<PathBuf>,
+        /// DEVELOPMENT ONLY: the eeprom-backup directory the simulator serves.
+        #[cfg(feature = "sim")]
+        #[arg(long, hide = true, default_value = "work/eeprom-backup")]
+        simulate_eeprom: PathBuf,
     },
     /// Find the frames of a scan directory's strip (offline, no USB) and write frames/:
     /// frame_NN.tif (16-bit RGB, full resolution), frame_NN.png (8-bit preview) and
@@ -222,25 +246,46 @@ enum Command {
         /// Write TLB's 12-bit colour output (x 16) to the TIFFs instead of the display values.
         #[arg(long)]
         kodak12: bool,
-        /// The user's Kodak install (e.g. original/iso/fx35install): also render each colour-
-        /// negative frame the way Kodak's software does (our implementation of its decoded
-        /// rules, docs/design/session.md §12) to frame_NN_kodak.png (8-bit sRGB), with the
-        /// roll's balance numbers in kodak.txt. Kodak's data files are read from there.
+        /// Also render each colour-negative frame the way Kodak's software does (our
+        /// implementation of its decoded rules, docs/design/session.md §12) to
+        /// frame_NN_kodak.png (8-bit sRGB), with the roll's balance numbers in kodak.txt.
+        /// Kodak's data files are bundled with the program.
+        #[arg(long)]
+        kodak: bool,
+        /// As --kodak, but read Kodak's data files from this install (e.g.
+        /// original/iso/fx35install) instead of the bundle (verification override).
         #[arg(long)]
         kodak_install: Option<PathBuf>,
-        /// With --kodak-install: also run our decoded auto-tone stage (CNA, DRA, CITRAS/AST).
+        /// With --kodak: also run our decoded auto-tone stage (CNA, DRA, CITRAS/AST).
         /// Off by default: compared with Kodak's real output it diverges (washed-out look).
-        #[arg(long, requires = "kodak_install")]
+        #[arg(long)]
         kodak_tone: bool,
-        /// With --kodak-install: balance only frames FIRST-LAST (1-based, inclusive) as one roll
+        /// With --kodak: balance only frames FIRST-LAST (1-based, inclusive) as one roll
         /// and render only those, as the original software does with the frames of one scan.
-        #[arg(long, requires = "kodak_install", value_parser = parse_range)]
+        #[arg(long, value_parser = parse_range)]
         kodak_roll: Option<(usize, usize)>,
-        /// With --kodak-install: build the SCPLut from the roll's FOS line as decoded. Off by
+        /// With --kodak: build the SCPLut from the roll's FOS line as decoded. Off by
         /// default: Kodak's own output of the same film shows an identity SCPLut (the built
         /// table gives a yellow cast).
-        #[arg(long, requires = "kodak_install")]
+        #[arg(long)]
         kodak_scplut: bool,
+        /// With --kodak: the film's DX code PRODUCT-GEN as the original software would
+        /// have read it. Default: none (our scans read no DX); Kodak then has no FOS (no
+        /// illuminant line, identity SCPLut), which is what its output of DX-less films shows.
+        #[arg(long, value_parser = parse_dx)]
+        kodak_dx: Option<(i16, i16)>,
+    },
+    /// Write the Kodak data bundle (crates/pakon-fx35/data/kodak) from a Kodak install:
+    /// the data files the renderer and the DX table read, plus the numbers taken from
+    /// PakonIMAu.dll as a text file, index.rs and NOTICE.md. Development only; offline.
+    #[command(hide = true)]
+    KodakData {
+        /// The install (e.g. original/iso/fx35install).
+        #[arg(long)]
+        install: PathBuf,
+        /// Output directory (crates/pakon-fx35/data/kodak).
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Print our stage-1 loader as Intel HEX (for the emulator and review).
     #[command(hide = true)]
@@ -251,6 +296,16 @@ enum Command {
 fn parse_range(s: &str) -> std::result::Result<(usize, usize), String> {
     let (a, b) = s.split_once('-').ok_or("expected FIRST-LAST, e.g. 19-26")?;
     let n = |x: &str| x.trim().parse::<usize>().map_err(|e| format!("{x}: {e}"));
+    Ok((n(a)?, n(b)?))
+}
+
+fn parse_dx(s: &str) -> std::result::Result<(i16, i16), String> {
+    let (a, b) = s.split_once('-').ok_or("expected PRODUCT-GEN, e.g. 43-1")?;
+    let n = |x: &str| match x.trim().parse::<i16>() {
+        Ok(v) if v >= 0 => Ok(v),
+        Ok(v) => Err(format!("{v}: a DX code is not negative (-1 means not read: leave the option out)")),
+        Err(e) => Err(format!("{x}: {e}")),
+    };
     Ok((n(a)?, n(b)?))
 }
 
@@ -282,14 +337,29 @@ fn main() -> Result<()> {
             film,
             ir,
             max_seconds,
+            kodak,
             kodak_install,
             dry_run,
-        } => scan(&out, &res, &film, ir, max_seconds, kodak_install.as_deref(), dry_run),
+            #[cfg(feature = "sim")]
+            simulate,
+            #[cfg(feature = "sim")]
+            simulate_eeprom,
+        } => {
+            #[cfg(feature = "sim")]
+            let simulated = simulate.map(|d| (d, simulate_eeprom));
+            #[cfg(not(feature = "sim"))]
+            let simulated: Option<(PathBuf, PathBuf)> = None;
+            scan(&out, &res, &film, ir, max_seconds, kodak, kodak_install.as_deref(), dry_run, simulated)
+        }
         Command::DxDiag {
             set_thresholds,
+            watch,
+            out,
             dry_run,
         } => {
-            if set_thresholds {
+            if let Some(secs) = watch {
+                dx_watch(secs, out.as_deref(), dry_run)
+            } else if set_thresholds {
                 dx_set_thresholds(dry_run)
             } else {
                 dx_diag(dry_run)
@@ -301,10 +371,12 @@ fn main() -> Result<()> {
             eeprom,
             out,
             kodak12,
+            kodak,
             kodak_install,
             kodak_tone,
             kodak_roll,
             kodak_scplut,
+            kodak_dx,
         } => frames::frames(
             &dir,
             &frames::Opts {
@@ -312,12 +384,15 @@ fn main() -> Result<()> {
                 eeprom: eeprom.as_deref(),
                 out: out.as_deref(),
                 kodak12,
+                kodak,
                 kodak_install: kodak_install.as_deref(),
                 kodak_tone,
                 kodak_roll,
                 kodak_scplut,
+                kodak_dx,
             },
         ),
+        Command::KodakData { install, out } => kodak_data::kodak_data(&install, &out),
         Command::Stage1Hex => {
             print!("{}", pakon_fx35::stage1::to_hex());
             Ok(())
@@ -370,10 +445,6 @@ fn fw_info(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// How long to wait for 0F05:F135 after the start. Pakon7 stays disconnected about 3 s
-/// (emulator), then the host enumerates it.
-const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(15);
-
 fn load_firmware(path: &Path, dry_run: bool, verify: bool) -> Result<()> {
     let (text, image) = read_image(path)?;
     let records = parse_records(&text).with_context(|| format!("parsing {}", path.display()))?;
@@ -399,63 +470,44 @@ fn load_firmware(path: &Path, dry_run: bool, verify: bool) -> Result<()> {
         return Ok(());
     }
 
-    let waiting: Vec<_> = usb::enumerate()?
-        .into_iter()
-        .filter(|d| {
-            matches!(
-                d.state,
-                Some(DeviceState::Unloaded { .. } | DeviceState::BlankFx2)
-            ) || (d.vid, d.pid) == (0x0547, 0x1002)
-        })
-        .collect();
-    let info = match waiting.as_slice() {
-        [one] => one,
-        [] => bail!("no scanner waiting for firmware (run `pakon-fx35 list`)"),
-        _ => bail!("more than one scanner waiting for firmware; connect only one"),
-    };
-    let known = loader::select(info.vid, info.pid, info.bcd_device, &image)?;
-    println!(
-        "loading {} into {:04x}:{:04x} rev {:04x}",
-        known.name, info.vid, info.pid, info.bcd_device
-    );
-
-    let link = info.open()?;
-    let mut ctl = link.control();
-    let total = plan.steps.len();
-    let started = loader::execute(&plan, &mut ctl, |i| {
-        if i % 100 == 0 || i + 1 == total {
-            eprint!("\r{}/{total} transfers", i + 1);
+    // The job prints nothing itself; `transfers` is set while the progress line is open.
+    let mut transfers = false;
+    let result = job::load_firmware(&image, &records, verify, &mut |e| match e {
+        Event::FirmwareLoading {
+            name,
+            vid,
+            pid,
+            bcd_device,
+        } => println!("loading {name} into {vid:04x}:{pid:04x} rev {bcd_device:04x}"),
+        Event::FirmwareProgress { done, total } => {
+            transfers = true;
+            if (done - 1) % 100 == 0 || done == total {
+                eprint!("\r{done}/{total} transfers");
+            }
         }
+        Event::FirmwareStarted { unconfirmed } => {
+            eprintln!();
+            transfers = false;
+            match unconfirmed {
+                None => println!("firmware started"),
+                Some(e) => {
+                    println!("firmware release not acknowledged ({e}); waiting for it anyway")
+                }
+            }
+        }
+        _ => {}
     });
-    eprintln!();
-    drop(link);
-    match started? {
-        Started::Acknowledged => println!("firmware started"),
-        Started::Unconfirmed(e) => {
-            println!("firmware release not acknowledged ({e}); waiting for it anyway")
-        }
+    if transfers {
+        eprintln!();
     }
-
-    let t0 = Instant::now();
-    while t0.elapsed() < ARRIVAL_TIMEOUT {
-        std::thread::sleep(Duration::from_millis(250));
-        let arrived = usb::enumerate()?
-            .into_iter()
-            .find(|d| (d.vid, d.pid) == loader::ARRIVAL);
-        if let Some(d) = arrived {
-            println!(
-                "0f05:f135 rev {:04x} arrived after {:.1} s (driver {}); on Windows it needs its own WinUSB binding",
-                d.bcd_device,
-                t0.elapsed().as_secs_f32(),
-                d.driver.as_deref().unwrap_or("-")
-            );
-            return Ok(());
-        }
-    }
-    bail!(
-        "0f05:f135 did not appear within {} s",
-        ARRIVAL_TIMEOUT.as_secs()
-    )
+    let d = result?;
+    println!(
+        "0f05:f135 rev {:04x} arrived after {:.1} s (driver {}); on Windows it needs its own WinUSB binding",
+        d.bcd_device,
+        d.after.as_secs_f32(),
+        d.driver.as_deref().unwrap_or("-")
+    );
+    Ok(())
 }
 
 fn eeprom_backup(out: &Path, dry_run: bool) -> Result<()> {
@@ -699,11 +751,14 @@ fn lamp_off_cmd(dry_run: bool) -> Result<()> {
         lamp_cmd_dry_run(None);
         return Ok(());
     }
-    let (link, mut ch) = usb::open_command_channel()?;
-    let result = session::lamp::off_only(&mut ch, print_step);
-    drop(ch);
-    drop(link);
-    let (model, reads) = result?;
+    let mut c = job::open_loaded()?;
+    let result = job::lamp_off(&mut c, &mut |e| {
+        if let Event::Step(s) = e {
+            print_step(&s)
+        }
+    });
+    drop(c);
+    let job::LampOff { model, reads } = result?;
     println!("lamp off: {model}, all LED currents zero (status bit 4 set at read {reads})");
     Ok(())
 }
@@ -764,10 +819,10 @@ fn print_guide_plan(prefix: &str, l: u8) {
     );
     print_request(
         "",
-        &dxdiag::set_levels(l, &[0x83, 0x93, 0x58, 0x3F, 0x90, 0xF3, 0x99, 0xC7]),
+        &dxdiag::set_levels(l, &[0x33, 0x93, 0x36, 0x3F, 0x90, 0xF3, 0x99, 0xC7]),
     );
     println!(
-        "{prefix}      (example: EEPROM 83 93 58 3F E6 F3 D3 C7 and empty readings 164/174; only bytes 4 and 6 change; STATUS polls follow)"
+        "{prefix}      (example: EEPROM 83 93 58 3F E6 F3 D3 C7 and empty readings 164/174; bytes 0 and 2 become 0.3125 x the empty reading (clock slicers), bytes 4 and 6 the guide thresholds; STATUS polls follow)"
     );
     println!(
         "{prefix}  then {} ms, PicL reg 2 (up to {} reads, 20 ms apart, for flag 0x20), 0x90 reads until the queue is empty (at most {}), reg-6 acknowledge of 0x20 only if reg 2 showed it, one more 0x90 and one 0x93 to confirm:",
@@ -842,25 +897,62 @@ fn dx_diag(dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+fn dx_watch(secs: u32, out: Option<&Path>, dry_run: bool) -> Result<()> {
+    use session::dxdiag;
+    if dry_run {
+        println!("dry run: no USB access. The PicM ping for the model (as init), then for PicL 0x40 (0x20 on an F-135), every {} ms for {} s:", dxdiag::WATCH_GAP_MS, secs.min(dxdiag::WATCH_MAX_SECS));
+        print_request("", &dxdiag::live(0x40));
+        return Ok(());
+    }
+    let (link, mut ch) = usb::open_command_channel()?;
+    println!(
+        "reading the sensors for {} s: move the strip by hand past them now",
+        secs.min(dxdiag::WATCH_MAX_SECS)
+    );
+    let result = dxdiag::watch(&mut ch, secs, print_step);
+    drop(ch);
+    drop(link);
+    let (model, s) = result?;
+    println!("{model}: {} samples", s.len());
+    if let Some(p) = out {
+        let mut t = String::from("ch0,ch1,ch2,ch3\n");
+        for v in &s {
+            t.push_str(&format!("{},{},{},{}\n", v[0], v[1], v[2], v[3]));
+        }
+        std::fs::write(p, t).with_context(|| format!("writing {}", p.display()))?;
+        println!("samples written to {}", p.display());
+    }
+    for c in 0..4 {
+        let mut h = [0usize; 16];
+        for v in &s {
+            h[(v[c] >> 4) as usize] += 1;
+        }
+        let min = s.iter().map(|v| v[c]).min().unwrap_or(0);
+        let max = s.iter().map(|v| v[c]).max().unwrap_or(0);
+        let bins: Vec<String> = h.iter().map(|n| format!("{n:5}")).collect();
+        println!("  ch{c} {min:3}..{max:3}  per 16: {}", bins.join(""));
+    }
+    Ok(())
+}
+
 /// A stop request from Enter on stdin or from Ctrl-C. Both only set the flag; the command's own
 /// loop sees it and takes its clean stop path (LEDs off, motor stop), so Ctrl-C never kills the
 /// process with the LEDs lit or the motor running. EOF on stdin (no console) does not stop.
-fn stop_flag() -> Result<std::sync::Arc<std::sync::atomic::AtomicBool>> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let stop = std::sync::Arc::new(AtomicBool::new(false));
+fn stop_flag() -> Result<job::StopToken> {
+    let stop = job::StopToken::new();
     {
         let stop = stop.clone();
         std::thread::spawn(move || {
             let mut line = String::new();
             if matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) {
-                stop.store(true, Ordering::Relaxed);
+                stop.request();
             }
         });
     }
     {
         let stop = stop.clone();
         ctrlc::set_handler(move || {
-            if !stop.swap(true, Ordering::Relaxed) {
+            if stop.request() {
                 eprintln!("\nCtrl-C: stopping cleanly (LEDs off, motor stop)...");
             }
         })
@@ -960,7 +1052,7 @@ fn lamp_test(seconds: u64, dry_run: bool) -> Result<()> {
     let result = lamp::run(
         &mut ch,
         seconds,
-        || stop.load(std::sync::atomic::Ordering::Relaxed),
+        || stop.is_requested(),
         print_step,
         |t| {
             let r = &t.reading;
@@ -1475,7 +1567,7 @@ fn dark_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
 fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
     use session::capture as cap;
     use session::darkcal as dc;
-    use session::ledcal::{self as lc, Planned, Progress};
+    use session::ledcal::{self as lc, Planned};
     const RGB: [&str; 3] = ["R", "G", "B"];
     let print_write = |i: &str, r: &session::Request| {
         print_request(i, r);
@@ -1681,22 +1773,22 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
     println!(
         "LED calibration, no motion, nothing in the film path; press Enter or Ctrl-C to stop early (the LED off still runs)"
     );
-    let (link, mut ch) = usb::open_command_channel()?;
-    let entry = base8_entry(&link)?;
-    let mut data = link.data()?;
+    let mut c = job::open_loaded()?;
+    let unit = job::read_unit(&mut c, &mut print_eeprom_event)?;
+    print_base8_entry(&unit)?;
     let per = |v: [u32; 3]| format!("{}/{}/{}", v[0], v[1], v[2]);
-    let progress = |p: Progress| match p {
-        Progress::Guide(g) => {
+    let progress = |p: Phase| match p {
+        Phase::Guide(g) => {
             for l in g.lines() {
                 println!("{l}");
             }
         }
-        Progress::Ready(n) => println!("lamp temperature ready after {n} ticks"),
-        Progress::Dark(dc::Progress::Pass(p)) => println!("{}", pass_line(p)),
-        Progress::Dark(dc::Progress::FixedPattern { n, lines }) => {
+        Phase::LampReady { ticks: n } => println!("lamp temperature ready after {n} ticks"),
+        Phase::DarkOffset(p) => println!("{}", pass_line(&p)),
+        Phase::FixedPattern { n, lines } => {
             println!("fixed-pattern dark pass {n}: {lines} lines read")
         }
-        Progress::Current(p) => println!(
+        Phase::Current(p) => println!(
             "current pass {:2}: currents R/G/B {}  on-times {:?}  brightest {}  states {:?}",
             p.n,
             per(p.currents),
@@ -1704,7 +1796,7 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
             per(p.maxima),
             p.states
         ),
-        Progress::Duty(p) => println!(
+        Phase::Duty(p) => println!(
             "duty round {} pass {:2}: currents {}  gains {}  duties {:.4?}  on-times {:?}  brightest {}  done {:?}  next {:.4?}",
             p.round,
             p.n,
@@ -1716,7 +1808,7 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
             p.done,
             p.next
         ),
-        Progress::Bump {
+        Phase::Bump {
             flags,
             currents,
             gains,
@@ -1730,14 +1822,20 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
             per(currents),
             per(gains)
         ),
-        Progress::Bright => println!("bright fixed-pattern pass: 128 lines read"),
+        Phase::Bright => println!("bright fixed-pattern pass: 128 lines read"),
     };
-    let result = lc::run_at(&mut ch, &mut data, entry, print_step, print_tick, progress, || {
-        stop.load(std::sync::atomic::Ordering::Relaxed)
-    });
-    drop(data);
-    drop(ch);
-    drop(link);
+    let result = job::calibrate(
+        &mut c,
+        session::mode::Resolution::Base8,
+        &stop,
+        &mut |e| match e {
+            Event::Step(s) => print_step(&s),
+            Event::Tick(t) => print_tick(&t),
+            Event::Phase(p) => progress(p),
+            _ => {}
+        },
+    );
+    drop(c);
     let o = result?;
 
     let mut summary = String::new();
@@ -1869,17 +1967,20 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan(
     out: &Path,
     res: &str,
     film: &str,
     ir: bool,
     max_seconds: u64,
+    kodak: bool,
     kodak_install: Option<&Path>,
     dry_run: bool,
+    simulated: Option<(PathBuf, PathBuf)>,
 ) -> Result<()> {
     use session::mode::{FilmType, Mode, Resolution};
-    use session::scan::{self as sc, Planned, Progress};
+    use session::scan::{self as sc, Planned};
     // Unsupported modes are refused before anything else (no file, no USB).
     if ir {
         bail!("{}", session::mode::IR_REFUSED);
@@ -1889,7 +1990,7 @@ fn scan(
         film: FilmType::parse(film).context("--film")?,
     };
     mode.res.supported().map_err(anyhow::Error::msg)?;
-    let positive_note = "positive film: the quick-look picture and `frames` show linear transmission (ours); TLB's own positive colour path (PosMatrix, then Kodak's proprietary ColRev kernel) is not decoded and not reproduced";
+    let positive_note = job::POSITIVE_NOTE;
     let print_write = |i: &str, r: &session::Request| {
         print_request(i, r);
         if r.packet.addr() != session::FX2 {
@@ -2051,7 +2152,7 @@ fn scan(
             }
         }
         println!(
-            "\nThe stop path (acquire off, LEDs off confirmed, ResetFifos, motor stop, front LED) runs on every path once the init has completed, each step attempted even if one fails. Never sent: PicL 0x91, 0x92, 0x94, 0x0A, 0x08 or any of {}.",
+            "\nThe stop path (acquire off, LEDs off confirmed, ResetFifos, motor stop, front LED) runs on every path once the init has completed, each step attempted even if one fails. PicL 0x91 (DX start) only at Base 16, with the captured word. Never sent: PicL 0x92, 0x94, 0x0A, 0x08 or any of {}.",
             session::init::FORBIDDEN_CMDS
                 .iter()
                 .map(|c| format!("{c:#04x}"))
@@ -2062,30 +2163,25 @@ fn scan(
     }
 
     // Output files are created before any USB access and never overwritten.
-    std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    let create = |n: &str| {
-        let p = out.join(n);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&p)
-            .with_context(|| format!("creating {} (existing files are never overwritten)", p.display()))
-    };
-    let raw_file = create("strip.raw")?;
-    let mut meta_file = create("scan.txt")?;
-    let png_file = create("strip.png")?;
+    let files = job::ScanFiles::create(out)?;
     let stop = stop_flag()?;
     println!(
         "Film scan: the corrections run first and need an open gate (no film in the light path); have the strip at the film entry as for the original's Scan, the motor starts only after the corrections and waits for the film (up to --max-seconds). Press Enter or Ctrl-C to stop: the LED off and the motor stop still run."
     );
-    let (link, mut ch) = usb::open_command_channel()?;
-    let unit = {
-        let mut bus = link.control();
-        let copies = eeprom::read_all(&mut bus, |i| {
-            eprintln!("reading EEPROM {}", eeprom::COPIES[i].file)
-        })?;
-        sc::Unit::from_copies(&copies).map_err(anyhow::Error::msg)?
+    let mut c = match simulated {
+        #[cfg(feature = "sim")]
+        Some((scan_dir, eeprom_dir)) => {
+            println!("SIMULATED scanner: replaying {} (no USB access)", scan_dir.display());
+            job::open_sim(session::sim::Sim::open(&session::sim::SimSource {
+                scan_dir,
+                eeprom_dir,
+                first_line: 0,
+                lines: None,
+            })?)
+        }
+        _ => job::open_loaded()?,
     };
+    let unit = job::read_unit(&mut c, &mut print_eeprom_event)?;
     let k = mode.res.code();
     println!(
         "EEPROM: {} offset {}, MotorSpeed {}, MotorAdjust {} -> motor speed {}",
@@ -2095,231 +2191,59 @@ fn scan(
         unit.adjusts[k],
         unit.speed_at(mode.res)
     );
-    let mut data = link.data()?;
     let limits = sc::Limits {
         max_seconds: Duration::from_secs(max_seconds),
         ..sc::Limits::for_res(mode.res)
     };
-    let mut raw = std::io::BufWriter::with_capacity(1 << 20, raw_file);
     let mut last = Instant::now();
-    let t0 = Instant::now();
-    let progress = |p: Progress| match p {
-        Progress::Cal(session::ledcal::Progress::Dark(session::darkcal::Progress::Pass(p))) => {
-            println!("{}", pass_line(p))
-        }
-        Progress::Cal(session::ledcal::Progress::Duty(p)) => println!(
+    let mut print = |e: Event| match e {
+        Event::Phase(Phase::DarkOffset(p)) => println!("{}", pass_line(&p)),
+        Event::Phase(Phase::Duty(p)) => println!(
             "duty round {} pass {:2}: on-times {:?} brightest {:?} done {:?}",
             p.round, p.n, p.on_times, p.maxima, p.done
         ),
-        Progress::Cal(session::ledcal::Progress::Current(p)) => println!(
+        Event::Phase(Phase::Current(p)) => println!(
             "current pass {:2}: currents {:?} brightest {:?} states {:?}",
             p.n, p.currents, p.maxima, p.states
         ),
-        Progress::Cal(session::ledcal::Progress::Guide(g)) => {
+        Event::Phase(Phase::Guide(g)) => {
             for l in g.lines() {
                 println!("{l}");
             }
         }
-        Progress::Cal(_) => {}
-        Progress::Start {
-            on_times,
-            open_gate,
-            speed,
-        } => println!(
-            "corrections done; scan on-times R/G/B {on_times:?}{}, motor speed {speed}; motor starts",
-            open_gate
+        Event::ScanStarted(s) => println!(
+            "corrections done; scan on-times R/G/B {:?}{}, motor speed {}; motor starts",
+            s.on_times,
+            s.open_gate
                 .map(|o| format!(", then open-gate on-times {o:?} (positive film)"))
-                .unwrap_or_default()
-        ),
-        Progress::Scan(s) => {
-            if last.elapsed() >= Duration::from_secs(2) {
-                last = Instant::now();
-                println!(
-                    "{:6.1} s  lines {:6}  stored {:6}  film {:?}  markers {}  transfers {}  timeouts {}",
-                    s.elapsed.as_secs_f64(),
-                    s.lines,
-                    s.stored,
-                    s.film,
-                    if s.markers_ok { "ok" } else { "LOST" },
-                    s.transfers,
-                    s.timeouts
-                );
-            }
-        }
-    };
-    let result = sc::run(
-        &mut ch,
-        &mut data,
-        unit,
-        mode,
-        limits,
-        |_| {},
-        |_| {},
-        progress,
-        || stop.load(std::sync::atomic::Ordering::Relaxed),
-        |line: &[u16]| {
-            use std::io::Write;
-            let b: Vec<u8> = line.iter().flat_map(|s| s.to_le_bytes()).collect();
-            raw.write_all(&b).map_err(|e| e.to_string())
-        },
-    );
-    drop(data);
-    drop(ch);
-    drop(link);
-    {
-        use std::io::Write;
-        raw.flush().context("writing strip.raw")?;
-    }
-    drop(raw);
-    let o = result?;
-
-    let s = &o.status;
-    let mut meta = String::new();
-    let mut line = |t: String| {
-        println!("{t}");
-        meta.push_str(&t);
-        meta.push('\n');
-    };
-    let e = o.cal.dark.entry;
-    let k = o.mode.res.code();
-    line(format!("model {}", o.model));
-    // The mode lines `frames` reads back (Mode::from_text).
-    for l in o.mode.to_text().lines() {
-        line(l.to_string());
-    }
-    line(format!(
-        "EEPROM {}: offset {}, MotorSpeed {}, MotorAdjust {}",
-        o.mode.res.name(),
-        o.unit.bases[k][0],
-        o.unit.bases[k][1],
-        o.unit.adjusts[k]
-    ));
-    line(format!(
-        "window {}: reg4 {} / reg5 {}{}, {} px, period {} (integration {:#06x}); film {} ({} light config), D {:?}, thresholds DetectWhite_G / DetectFilm_G {:?}",
-        e.name,
-        e.offset,
-        e.cal_last_pixel(),
-        if e.four_line { ", four-line mode" } else { "" },
-        e.p,
-        e.period(o.model),
-        e.integration(o.model),
-        o.mode.film.name(),
-        o.mode.film.light_config(),
-        o.cal.density,
-        o.mode.film.thresholds()
-    ));
-    line(format!(
-        "corrections: offsets R/G/B {:?}, gains {:?}, currents {:?}, open-gate duties {:.5?}, film duties {:?}, converged {}{}",
-        o.cal.dark.search.offsets,
-        o.cal.gains,
-        o.cal.currents,
-        o.cal.open_gate,
-        o.cal.film,
-        o.cal.converged,
-        o.cal.failed.as_ref().map(|f| format!(", failed: {f}")).unwrap_or_default()
-    ));
-    let stagger = e.stagger();
-    let line_bytes = e.p as usize * 6;
-    line(format!(
-        "scan on-times R/G/B {:?}{}, motor speed {} ({:#06x}), stagger G +{} / B +{} lines",
-        o.on_times,
-        o.open_gate_on_times
-            .map(|g| format!(", then open-gate on-times {g:?} (positive film)"))
-            .unwrap_or_default(),
-        o.speed,
-        o.speed,
-        stagger,
-        2 * stagger
-    ));
-    line(format!(
-        "end: {:?}; lines read {}, stored {} (strip.raw: {} bytes), film {:?}, thresholds white {:.0} / film {:.0}",
-        o.end,
-        s.lines,
-        s.stored,
-        s.stored * line_bytes,
-        s.film,
-        o.thresholds.0,
-        o.thresholds.1
-    ));
-    line(format!(
-        "data: {:.2} s, {} transfers, {} timeouts, markers {}; total run {:.1} s",
-        s.elapsed.as_secs_f64(),
-        s.transfers,
-        s.timeouts,
-        if s.markers_ok { "all ok" } else { "LOST" },
-        t0.elapsed().as_secs_f64()
-    ));
-    if o.mode.film == FilmType::Positive {
-        line(format!("note: {positive_note}"));
-    }
-    let lines_stored = s.stored;
-    if lines_stored > 2 * stagger && o.tables.usable() {
-        let bin = if lines_stored <= 40_000 {
-            2
-        } else if lines_stored <= 100_000 {
-            4
-        } else {
-            8
-        };
-        let mut dev = sc::Developer::new(o.tables.clone(), o.unit.neg_matrix, o.mode.film, stagger, bin);
-        let mut f = std::io::BufReader::new(
-            std::fs::File::open(out.join("strip.raw")).context("reading strip.raw back")?,
-        );
-        let mut buf = vec![0u8; line_bytes];
-        for _ in 0..lines_stored {
-            use std::io::Read;
-            f.read_exact(&mut buf).context("reading strip.raw back")?;
-            let l: Vec<u16> = buf
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                .collect();
-            dev.push(&l);
-        }
-        let img = dev.finish();
-        write_png(png_file, img.width, img.height, &img.rgb).context("writing strip.png")?;
-        line(format!(
-            "strip.png: {} x {} (film travel left to right, 1/{bin} resolution), {}{}, gamma 1/{}",
-            img.width,
-            img.height,
-            pakon_fx35::colour::Path::of(o.mode.film).describe(),
-            img.display
-                .map(|d| format!(" (film base 12-bit {:?} subtracted, common span {})", d.base, d.span))
                 .unwrap_or_default(),
-            sc::GAMMA
-        ));
-    } else {
-        line("strip.png: not written (too few lines or no correction tables)".into());
-    }
-    // The scan's own correction tables, for `frames` on this directory later.
-    if o.tables.usable() {
-        use std::io::Write;
-        for (c, n) in ["r", "g", "b"].iter().enumerate() {
-            let d: Vec<u8> = o.tables.dark[c].iter().flat_map(|v| v.to_le_bytes()).collect();
-            create(&format!("dark_{n}.u16"))?.write_all(&d)?;
-            let b: Vec<u8> = o.tables.bright[c].iter().flat_map(|v| v.to_le_bytes()).collect();
-            create(&format!("bright_{n}.u32"))?.write_all(&b)?;
+            s.speed
+        ),
+        Event::Note(t) => println!("{t}"),
+        Event::ScanProgress(s) if last.elapsed() >= Duration::from_secs(2) => {
+            last = Instant::now();
+            println!(
+                "{:6.1} s  lines {:6}  stored {:6}  film {:?}  markers {}  transfers {}  timeouts {}",
+                s.elapsed.as_secs_f64(),
+                s.lines,
+                s.stored,
+                s.film,
+                if s.markers_ok { "ok" } else { "LOST" },
+                s.transfers,
+                s.timeouts
+            );
         }
-        line(format!(
-            "tables: dark_r/g/b.u16 and bright_r/g/b.u32 (the scan's corrections, {} px each)",
-            o.tables.pixels()
-        ));
-    }
-    // The unit's colour-negative matrix, for `frames` on this directory later.
-    {
-        use std::io::Write;
-        create(frames::NEG_MATRIX_FILE)?.write_all(o.unit.neg_matrix.to_text().as_bytes())?;
-        line(format!("{}: the unit's NegMatrix (EEPROM section A +0x26)", frames::NEG_MATRIX_FILE));
-    }
-    {
-        use std::io::Write;
-        meta_file
-            .write_all(meta.as_bytes())
-            .context("writing scan.txt")?;
-    }
-    if lines_stored > 2 * stagger + 8 && o.tables.usable() {
+        _ => {}
+    };
+    let result = job::scan_to_dir(&mut c, files, &job::ScanOpts { mode, limits }, &stop, &mut print);
+    drop(c);
+    let done = result?;
+    print_dx(out, kodak_install);
+    if done.frameable {
         // Framing is offline work on the files just written (mode from scan.txt); a failure
         // here does not fail the scan.
         let fo = frames::Opts {
+            kodak,
             kodak_install,
             ..Default::default()
         };
@@ -2327,9 +2251,58 @@ fn scan(
             eprintln!("framing failed: {e:#} (run `pakon-fx35 frames {}` to retry)", out.display());
         }
     }
-    match o.end {
+    match done.end {
         sc::End::FilmEnd | sc::End::MaxLines | sc::End::TimeLimit | sc::End::UserStop => Ok(()),
         e => bail!("scan ended: {e:?}"),
+    }
+}
+
+/// After a scan: the film's DX code (product, generation, ISO, label) and the frame codes read,
+/// from the scan directory's dx.txt. ISO and label come from Kodak's common-ProdCodeTable.dpi
+/// (bundled; `--kodak-install` reads the user's copy instead).
+fn print_dx(dir: &Path, install: Option<&Path>) {
+    use session::dx;
+    let r = match dx::read_dir(dir) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            println!("DX: not read (see scan.txt)");
+            return;
+        }
+        Err(e) => {
+            eprintln!("DX: {e}");
+            return;
+        }
+    };
+    let Some(v) = r.vote else {
+        println!(
+            "DX: no valid code among {} read; raw 0x90 replies are in {}",
+            r.codes.len(),
+            dx::FILE
+        );
+        return;
+    };
+    print!(
+        "DX: product {} generation {} ({} of {} valid codes agree, {} read)",
+        v.product, v.generation, v.votes, v.valid, v.total
+    );
+    match install.map_or_else(dx::ProdTable::bundled, dx::ProdTable::load) {
+        Ok(t) => println!(
+            "; ISO {}; label {:?}",
+            t.iso(v.product, v.generation)
+                .map_or("unknown".to_string(), |i| i.to_string()),
+            t.label(v.product)
+        ),
+        Err(e) => println!("; film table: {e}"),
+    }
+    for c in r.codes.iter().filter(|c| c.valid && c.kind == 3) {
+        let (frame, half) = c.frame().unwrap_or((0, false));
+        println!(
+            "  {} sensor: frame field {:?} (frame {frame}{}), position {}",
+            if c.side == 1 { "top" } else { "bottom" },
+            c.field.unwrap_or(0),
+            if half { " A" } else { "" },
+            c.pos.map_or("-".to_string(), |p| format!("{p} TMR1 counts"))
+        );
     }
 }
 
@@ -2345,11 +2318,21 @@ fn read_unit(link: &usb::Link) -> Result<session::scan::Unit> {
     session::scan::Unit::from_copies(&copies).map_err(anyhow::Error::msg)
 }
 
-/// The Base-8 calibration entry with this unit's EEPROM Offset (`dark-cal`, `led-cal`).
+/// A job's EEPROM progress, as `read_unit` prints it.
+fn print_eeprom_event(e: Event) {
+    if let Event::Eeprom { copy } = e {
+        eprintln!("reading EEPROM {}", eeprom::COPIES[copy].file)
+    }
+}
+
+/// The Base-8 calibration entry with this unit's EEPROM Offset (`dark-cal`).
 fn base8_entry(link: &usb::Link) -> Result<session::darkcal::Entry> {
-    let e = read_unit(link)?
-        .base8_entry()
-        .map_err(anyhow::Error::msg)?;
+    print_base8_entry(&read_unit(link)?)
+}
+
+/// The unit's Base-8 calibration entry (`dark-cal`, `led-cal`), printed.
+fn print_base8_entry(unit: &session::scan::Unit) -> Result<session::darkcal::Entry> {
+    let e = unit.base8_entry().map_err(anyhow::Error::msg)?;
     println!(
         "EEPROM: Base-8 offset {} -> calibration window reg 5 = {}, {} px per line ({} before the scan pixels)",
         e.offset,
@@ -2358,48 +2341,6 @@ fn base8_entry(link: &usb::Link) -> Result<session::darkcal::Entry> {
         e.image_first()
     );
     Ok(e)
-}
-
-/// An 8-bit RGB PNG with stored (uncompressed) deflate blocks: no image dependency.
-fn write_png(f: std::fs::File, w: usize, h: usize, rgb: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut z = vec![0x78, 0x01];
-    let mut raw = Vec::with_capacity(h * (w * 3 + 1));
-    for y in 0..h {
-        raw.push(0);
-        raw.extend_from_slice(&rgb[y * w * 3..(y + 1) * w * 3]);
-    }
-    let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
-    for (i, b) in blocks.iter().enumerate() {
-        z.push(u8::from(i + 1 == blocks.len()));
-        let n = b.len() as u16;
-        z.extend(n.to_le_bytes());
-        z.extend((!n).to_le_bytes());
-        z.extend_from_slice(b);
-    }
-    let (mut a, mut b) = (1u32, 0u32);
-    for x in &raw {
-        a = (a + *x as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    z.extend(((b << 16) | a).to_be_bytes());
-    let mut out = std::io::BufWriter::new(f);
-    out.write_all(b"\x89PNG\r\n\x1a\n")?;
-    let mut chunk = |kind: &[u8], data: &[u8]| -> std::io::Result<()> {
-        out.write_all(&(data.len() as u32).to_be_bytes())?;
-        let mut c = kind.to_vec();
-        c.extend_from_slice(data);
-        out.write_all(&c)?;
-        out.write_all(&eeprom::crc32(&c).to_be_bytes())
-    };
-    let mut ihdr = Vec::new();
-    ihdr.extend((w as u32).to_be_bytes());
-    ihdr.extend((h as u32).to_be_bytes());
-    ihdr.extend([8, 2, 0, 0, 0]);
-    chunk(b"IHDR", &ihdr)?;
-    chunk(b"IDAT", &z)?;
-    chunk(b"IEND", &[])?;
-    out.flush()
 }
 
 fn pass_line(p: &session::darkcal::Pass) -> String {

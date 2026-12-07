@@ -1,0 +1,36 @@
+[package]
+name = "pakon-fx35-gui"
+description = "Desktop GUI for Kodak Pakon F-X35 film scanners (F-135, F-135 Plus)"
+version.workspace = true
+edition.workspace = true
+# Our code is MIT OR Apache-2.0; Slint is used under its Royalty-free 2.0 licence (About dialog:
+# AboutSlint, docs/design/gui.md §5.4).
+license.workspace = true
+# Slint 1.19's MSRV.
+rust-version = "1.95"
+build = "build.rs"
+
+[[bin]]
+name = "pakon-fx35-gui"
+path = "src/main.rs"
+
+[features]
+# Development only: the hidden `--simulate <scan dir>` option (the library's simulated scanner,
+# no USB access). Off by default.
+sim = ["pakon-fx35/sim"]
+
+[dependencies]
+pakon-fx35.workspace = true
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-femtovg",
+    "renderer-software",
+    "accessibility",
+    "compat-1-2",
+] }
+# The system's own folder picker (Open roll...), cross-platform.
+rfd = "0.15"
+
+[build-dependencies]
+slint-build = "1.19"

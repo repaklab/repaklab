@@ -1,0 +1,322 @@
+//! A roll's frame boxes and orientation choices, and the `edits.txt` file that keeps them
+//! (docs/design/gui.md §4.6). The auto framing's `frames.txt` is only ever read; `strip.raw` is
+//! never touched. Orientation is a display/output choice applied to the frame image when it is
+//! made.
+
+use std::fs;
+use std::path::Path;
+
+use super::RollError;
+use crate::frames::Framing;
+
+/// File name of the user's boxes and orientation in the roll folder.
+pub const EDITS_FILE: &str = "edits.txt";
+const HEADER: &str = "pakon-fx35 edits 1";
+
+/// How a frame image is turned for display and export: mirrored left-right first (if set), then
+/// rotated clockwise by `quarter_turns` (0-3). Frame images are made with the film travelling
+/// left to right and pixel 0 at the top (as the `frames` TIFFs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Orient {
+    pub quarter_turns: u8,
+    pub mirror: bool,
+}
+
+impl Orient {
+    /// The orientation after the user turns the displayed image a quarter turn.
+    pub fn rotated(self, clockwise: bool) -> Orient {
+        let d = if clockwise { 1 } else { 3 };
+        Orient {
+            quarter_turns: (self.quarter_turns + d) % 4,
+            mirror: self.mirror,
+        }
+    }
+
+    /// The orientation after the user mirrors the displayed image left-right.
+    pub fn mirrored(self) -> Orient {
+        Orient {
+            quarter_turns: (4 - self.quarter_turns % 4) % 4,
+            mirror: !self.mirror,
+        }
+    }
+
+    /// Turns a `w` x `h` image of 3-channel pixels (row-major, interleaved). Returns the new
+    /// width, height and data.
+    pub fn apply<T: Copy>(self, data: &[T], w: usize, h: usize) -> (usize, usize, Vec<T>) {
+        assert_eq!(data.len(), w * h * 3);
+        let mut cur: Vec<T> = if self.mirror {
+            let mut v = Vec::with_capacity(data.len());
+            for row in data.chunks_exact(w * 3) {
+                for px in row.chunks_exact(3).rev() {
+                    v.extend_from_slice(px);
+                }
+            }
+            v
+        } else {
+            data.to_vec()
+        };
+        let (mut cw, mut ch) = (w, h);
+        for _ in 0..self.quarter_turns % 4 {
+            // Clockwise: new (x', y') = old (y, ch - 1 - x'), new size ch x cw.
+            let mut v = Vec::with_capacity(cur.len());
+            for y2 in 0..cw {
+                for x2 in 0..ch {
+                    let i = ((ch - 1 - x2) * cw + y2) * 3;
+                    v.extend_from_slice(&cur[i..i + 3]);
+                }
+            }
+            cur = v;
+            std::mem::swap(&mut cw, &mut ch);
+        }
+        (cw, ch, cur)
+    }
+}
+
+/// Where a box came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// From the auto framing (geometry as `frames.txt` or the library's framing gives it).
+    Auto,
+    /// Made or changed by the user.
+    User,
+}
+
+/// One frame box: registered strip lines and pixels, inclusive, as in `frames.txt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameBox {
+    pub first_line: usize,
+    pub last_line: usize,
+    pub first_px: usize,
+    pub last_px: usize,
+    pub origin: Origin,
+    /// This frame's own orientation; `None` = the roll's.
+    pub orient: Option<Orient>,
+    pub include: bool,
+}
+
+impl FrameBox {
+    pub fn lines(&self) -> usize {
+        self.last_line + 1 - self.first_line
+    }
+    pub fn pixels(&self) -> usize {
+        self.last_px + 1 - self.first_px
+    }
+    /// Same geometry (lines and pixels).
+    pub fn same_geometry(&self, o: &FrameBox) -> bool {
+        (self.first_line, self.last_line, self.first_px, self.last_px)
+            == (o.first_line, o.last_line, o.first_px, o.last_px)
+    }
+}
+
+/// The user's boxes and the roll's orientation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Edits {
+    pub roll_orient: Orient,
+    pub boxes: Vec<FrameBox>,
+}
+
+impl Edits {
+    /// Boxes from the auto framing, all included, roll orientation as is.
+    pub fn from_framing(f: &Framing) -> Edits {
+        Edits {
+            roll_orient: Orient::default(),
+            boxes: f.frames.iter().map(|fr| auto_box(fr.first_line, fr.last_line, fr.first_px, fr.last_px)).collect(),
+        }
+    }
+
+    /// The orientation box `i` is shown and exported with.
+    pub fn orient_of(&self, i: usize) -> Orient {
+        self.boxes[i].orient.unwrap_or(self.roll_orient)
+    }
+
+    /// Keeps the boxes in film order.
+    pub fn sort(&mut self) {
+        self.boxes.sort_by_key(|b| (b.first_line, b.first_px));
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut t = format!("{HEADER}\nroll_orient {} {}\n", self.roll_orient.quarter_turns, self.roll_orient.mirror as u8);
+        for (k, b) in self.boxes.iter().enumerate() {
+            let o = match b.orient {
+                None => "default".to_string(),
+                Some(o) => format!("{} {}", o.quarter_turns, o.mirror as u8),
+            };
+            t.push_str(&format!(
+                "box {:02} {} {} {} {} {} include {} orient {o}\n",
+                k + 1,
+                if b.origin == Origin::Auto { "auto" } else { "user" },
+                b.first_line,
+                b.last_line,
+                b.first_px,
+                b.last_px,
+                b.include as u8
+            ));
+        }
+        t
+    }
+
+    pub fn from_text(t: &str) -> Result<Edits, String> {
+        let mut lines = t.lines();
+        if lines.next().map(str::trim) != Some(HEADER) {
+            return Err(format!("not an edits file (first line must be {HEADER:?})"));
+        }
+        let mut e = Edits::default();
+        for (n, l) in lines.enumerate() {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let bad = || format!("line {}: cannot read {l:?}", n + 2);
+            let num = |s: &str| s.parse::<usize>().map_err(|_| bad());
+            let orient = |q: &str, m: &str| -> Result<Orient, String> {
+                let q = num(q)?;
+                if q > 3 {
+                    return Err(bad());
+                }
+                Ok(Orient { quarter_turns: q as u8, mirror: num(m)? != 0 })
+            };
+            match f.as_slice() {
+                [] => {}
+                ["roll_orient", q, m] => e.roll_orient = orient(q, m)?,
+                ["box", _id, org, a, b, c, d, "include", inc, "orient", rest @ ..] => {
+                    let origin = match *org {
+                        "auto" => Origin::Auto,
+                        "user" => Origin::User,
+                        _ => return Err(bad()),
+                    };
+                    let orient = match rest {
+                        ["default"] => None,
+                        [q, m] => Some(orient(q, m)?),
+                        _ => return Err(bad()),
+                    };
+                    let bx = FrameBox {
+                        first_line: num(a)?,
+                        last_line: num(b)?,
+                        first_px: num(c)?,
+                        last_px: num(d)?,
+                        origin,
+                        orient,
+                        include: num(inc)? != 0,
+                    };
+                    if bx.last_line < bx.first_line || bx.last_px < bx.first_px {
+                        return Err(bad());
+                    }
+                    e.boxes.push(bx);
+                }
+                _ => return Err(bad()),
+            }
+        }
+        Ok(e)
+    }
+}
+
+fn auto_box(first_line: usize, last_line: usize, first_px: usize, last_px: usize) -> FrameBox {
+    FrameBox {
+        first_line,
+        last_line,
+        first_px,
+        last_px,
+        origin: Origin::Auto,
+        orient: None,
+        include: true,
+    }
+}
+
+/// `dir/edits.txt` if there is one.
+pub fn read_edits(dir: &Path) -> Result<Option<Edits>, RollError> {
+    let p = dir.join(EDITS_FILE);
+    if !p.exists() {
+        return Ok(None);
+    }
+    let t = fs::read_to_string(&p).map_err(|e| RollError::io(format!("reading {}", p.display()), e))?;
+    Edits::from_text(&t).map(Some).map_err(|e| RollError::Bad(format!("{}: {e}", p.display())))
+}
+
+/// Writes `dir/edits.txt` (as `.part`, then renamed over the old file).
+pub fn write_edits(dir: &Path, e: &Edits) -> Result<(), RollError> {
+    let p = dir.join(EDITS_FILE);
+    let part = dir.join(format!("{EDITS_FILE}.part"));
+    fs::write(&part, e.to_text()).map_err(|x| RollError::io(format!("writing {}", part.display()), x))?;
+    fs::rename(&part, &p).map_err(|x| RollError::io(format!("renaming to {}", p.display()), x))
+}
+
+/// The rows of a `frames.txt` as the `frames` command writes it (after the header line
+/// `frame first_line last_line first_px last_px found`).
+pub fn parse_frames_txt(t: &str) -> Vec<FrameBox> {
+    t.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < 5 || f[0].parse::<usize>().is_err() {
+                return None;
+            }
+            let n: Vec<usize> = f[1..5].iter().map(|s| s.parse().ok()).collect::<Option<_>>()?;
+            Some(auto_box(n[0], n[1], n[2], n[3]))
+        })
+        .collect()
+}
+
+/// The auto framing the `frames` command saved: `dir/frames/frames.txt`, else `dir/frames.txt`.
+pub fn read_frames_txt(dir: &Path) -> Option<Vec<FrameBox>> {
+    for p in [dir.join("frames").join("frames.txt"), dir.join("frames.txt")] {
+        if let Ok(t) = fs::read_to_string(&p) {
+            let v = parse_frames_txt(&t);
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_round_trip_and_orientation() {
+        let dir = std::env::temp_dir().join(format!("pakon-edits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = Edits::from_framing(&Framing {
+            frames: vec![crate::frames::Frame {
+                first_line: 8,
+                last_line: 3007,
+                first_px: 0,
+                last_px: 1999,
+                found: crate::frames::Found::Picture,
+            }],
+            threshold: None,
+            skip: 0,
+            runs: vec![],
+        });
+        e.roll_orient = Orient::default().rotated(true).mirrored();
+        let mut b = e.boxes[0];
+        b.first_line = 3300;
+        b.last_line = 6299;
+        b.origin = Origin::User;
+        b.orient = Some(Orient { quarter_turns: 2, mirror: false });
+        b.include = false;
+        e.boxes.push(b);
+        write_edits(&dir, &e).unwrap();
+        assert!(!dir.join("edits.txt.part").exists());
+        assert_eq!(read_edits(&dir).unwrap().unwrap(), e);
+        assert_eq!(read_edits(&dir.join("none")).unwrap(), None);
+        std::fs::remove_dir_all(&dir).ok();
+
+        // 2 x 1 image, pixels a b: quarter turn clockwise puts a above b; mirror swaps them.
+        let img = [1u8, 1, 1, 2, 2, 2];
+        assert_eq!(Orient::default().rotated(true).apply(&img, 2, 1), (1, 2, vec![1, 1, 1, 2, 2, 2]));
+        assert_eq!(Orient::default().mirrored().apply(&img, 2, 1).2, vec![2, 2, 2, 1, 1, 1]);
+        let o = Orient { quarter_turns: 1, mirror: true };
+        // mirrored() is "flip the displayed result".
+        let (w, h, shown) = o.apply(&img, 2, 1);
+        let (w2, h2, flipped) = Orient::default().mirrored().apply(&shown, w, h);
+        assert_eq!((w2, h2, flipped), o.mirrored().apply(&img, 2, 1));
+        let four = Orient::default().rotated(true).rotated(true).rotated(true).rotated(true);
+        assert_eq!(four, Orient::default());
+    }
+
+    #[test]
+    fn frames_txt_rows_parse() {
+        let t = "mode ...\nthreshold Some(140), 4 frames\nframe first_line last_line first_px last_px found\n01 8 3007 0 1999 Beginning\n02 3192 6191 0 1999 Picture\n";
+        let v = parse_frames_txt(t);
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[1].first_line, v[1].last_line, v[1].last_px), (3192, 6191, 1999));
+    }
+}

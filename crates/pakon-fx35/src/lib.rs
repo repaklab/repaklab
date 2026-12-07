@@ -9,9 +9,14 @@ pub mod firmware;
 pub mod frames;
 pub mod ids;
 pub mod ihex;
+#[cfg(feature = "usb")]
+pub mod job;
 pub mod loader;
 pub mod render;
+pub mod roll;
 pub mod session;
 pub mod stage1;
 #[cfg(feature = "usb")]
 pub mod usb;
+#[cfg(feature = "usb")]
+pub mod worker;

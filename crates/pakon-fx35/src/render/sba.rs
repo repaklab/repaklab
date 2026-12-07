@@ -2,24 +2,16 @@
 //! (feature engine mode 1, FOS, mode 2 with the pcode model, SFS colour, shift conversion),
 //! the SCPLut built from the FOS illuminant line, pass B ("afterSCPLutSba": the same on the raw
 //! blocks with the scene Dmin mapped through the SCPLut), then setShifts (neutral of pass A
-//! through the SCPLut, colour of pass B). Our own code from `docs/re/ansel.md` §2-§8; data
-//! read from the user's install at run time.
+//! through the SCPLut, colour of pass B). Our own code from `docs/re/ansel.md` §2-§8; Kodak's
+//! data from the bundle or an install (`data::Source`).
 
-use std::path::Path;
-
-use super::data::{Dpi, Pe};
+use super::data::{Dpi, Source};
 use super::features::{self, NB, Tabs};
 use super::fos;
 use super::pcode::Pcode;
 use super::sfs::Sfs;
 use super::{GM_D, ILL_D, N_D, Result, cdiv, rdiv, rot, rot_div};
 
-/// Known `PakonIMAu.dll` build (sha256): the table addresses below belong to it.
-pub const DLL_SHA256: &str = "0ede8d9813af4ee95dddd85e5adc495a27f014a8fd4817cfbc3b3b1e107f511f";
-/// Mode-1 feature table (22 words) in that build.
-const MODE1_TABLE_VA: u64 = 0x1069_d0f0;
-/// Weight bytes and region masks for orientation "unknown" (TLB's path never sets one).
-const TABS_UNKNOWN_VA: (u64, u64) = (0x105a_9b90, 0x1069_f320);
 /// Film-info orientation byte on TLB's path (no "orientation" key: unknown).
 const ORIENT: i64 = -2;
 
@@ -178,18 +170,16 @@ pub struct Sba {
 }
 
 impl Sba {
-    pub fn load(com: &Path, dll: &Pe) -> Result<Sba> {
-        let dp = com.join("anselinstalldir").join("dataPathItems");
-        let dpi = Dpi::read(&dp.join("sba").join("SbaDPI").join("sba-CN-default.dpi"))?;
-        let pc = Pcode::read(&dp.join("sba").join("Pcode").join(dpi.str("pcode")?))?;
-        let sfs = Sfs::read(&dp.join("sba").join("Sfs").join(dpi.str("sfsTable")?))?;
-        let t = dll.read(MODE1_TABLE_VA, 44)?;
-        let mode1 = std::array::from_fn(|i| u16::from_le_bytes([t[2 * i], t[2 * i + 1]]));
-        let wb = dll.read(TABS_UNKNOWN_VA.0, NB)?;
-        let mb = dll.read(TABS_UNKNOWN_VA.1, NB * 4)?;
+    pub fn load(src: &Source) -> Result<Sba> {
+        let dp = "dataPathItems";
+        let dpi = Dpi::read(src, &format!("{dp}/sba/SbaDPI/sba-CN-default.dpi"))?;
+        let pc = Pcode::read(src, &format!("{dp}/sba/Pcode/{}", dpi.str("pcode")?))?;
+        let sfs = Sfs::read(src, &format!("{dp}/sba/Sfs/{}", dpi.str("sfsTable")?))?;
+        let tb = src.tables()?;
+        let mode1 = tb.mode1;
         let tabs = Tabs {
-            weight: wb.iter().map(|&b| b as i8 as i64).collect(),
-            mask: mb.chunks_exact(4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect(),
+            weight: tb.weight.iter().map(|&b| b as i64).collect(),
+            mask: tb.mask,
         };
         let fpo = dpi.triple("fpo")?;
         let (n, g, i) = rot(fpo[0], fpo[1], fpo[2]);
@@ -228,7 +218,7 @@ impl Sba {
             dpi.num("neutralUnderConstraint")?,
             dpi.num("neutralOverConstraint")?,
         );
-        let sd = Dpi::read(&dp.join("SCPLut").join("SCPLut-scanner-prod-gen-default-default-default.dpi"))?;
+        let sd = Dpi::read(src, &format!("{dp}/SCPLut/SCPLut-scanner-prod-gen-default-default-default.dpi"))?;
         for (k, want) in [("offsetOption", "ANS_SCPLUT_ZERO_PIVOT"), ("ntdChoice", "ANS_LUT_FIRST_PASS"), ("ctdChoice", "ANS_SECOND_PASS")] {
             if !sd.str(k)?.eq_ignore_ascii_case(want) {
                 return Err(format!("SCPLut dpi {k} = {}: only {want} is implemented", sd.str(k)?));
@@ -453,7 +443,9 @@ pub struct Pass {
 }
 
 impl Sba {
-    pub fn pass_refs(&self, frames: &[&FrameAnalysis], base: [i64; 3]) -> Pass {
+    /// `dx_known`: the scene context holds a DX product and generation code. Without them
+    /// Kodak's FOS analyze stops before the line fit and leaves FOS invalid (docs/re/ansel.md §6).
+    pub fn pass_refs(&self, frames: &[&FrameAnalysis], base: [i64; 3], dx_known: bool) -> Pass {
         // Scene Dmin: the film base (reset to 4095 when at or below minDmin), lowered by each
         // frame's block minima in scene order.
         let mut run = base;
@@ -469,7 +461,7 @@ impl Sba {
         }
         let nfos = frames.len().min(self.max_fos);
         let (mut fosrec, mut fos_error) = (None, None);
-        if self.fos_on && nfos >= self.mff {
+        if self.fos_on && dx_known && nfos >= self.mff {
             let fin: Vec<fos::FrameIn> = frames[..nfos]
                 .iter()
                 .zip(&dmin)
@@ -486,6 +478,9 @@ impl Sba {
                 Ok(r) => fosrec = Some(r),
                 Err(e) => fos_error = Some(e),
             }
+        }
+        if self.fos_on && !dx_known && nfos >= self.mff {
+            fos_error = Some("no DX product/generation code in the scene context".into());
         }
         let res = frames
             .iter()

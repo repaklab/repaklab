@@ -1,0 +1,409 @@
+// The Pakon F-X35 window (docs/design/gui.md §4.3 and "Visual design system"):
+//   top bar (scanner state, the one action the state calls for, Lamp off, Settings, Help, About)
+//   optional left panel | main frame | right panel        (sections chosen by the context)
+//   film reel
+//   status line
+// All scanner traffic goes through Rust callbacks to the worker. Built only from components.slint.
+import { AboutSlint, Palette } from "std-widgets.slint";
+import { Button, ButtonKind, Canvas, Dialog, DialogFooter, EmptyState, FormField, Label, MessageLine, PanelHandle, ProgressBar, Section, Segmented, SidePanel, SliderRow, StatusChip, TextField, Theme, Tone, Toolbar } from "components.slint";
+import { BoxItem, FilmReel, FrameItem, FrameSection, MainFrameView, RollSection, RollState, TileItem } from "roll.slint";
+export { RollState, TileItem, BoxItem, FrameItem }
+
+export component AppWindow inherits Window {
+    title: "Pakon F-X35";
+    min-width: 900px;
+    min-height: 560px;
+    preferred-width: 1100px;
+    preferred-height: 860px;
+    background: Theme.background;
+    default-font-size: Theme.font-body;
+    // Our surfaces are dark: the std widgets (text fields, scroll bars) follow.
+    init => { Palette.color-scheme = ColorScheme.dark; }
+
+    // device
+    in property <string> state-label;
+    // 0 neutral, 1 busy, 2 ready, 3 needs attention, 4 problem (state.rs State::kind)
+    in property <int> state-kind;
+    in property <string> model-text;
+    in property <string> firmware-text;
+    in property <bool> connected;
+    in property <bool> can-load;
+    in property <bool> can-connect;
+    in property <bool> can-disconnect;
+    in property <bool> can-lamp-off;
+    in property <bool> can-stop;
+    // job
+    in property <string> activity;
+    in property <string> message;
+    in property <string> status-text;
+    in property <float> fw-progress: -1;
+    in property <string> modal-text;
+    // settings
+    in-out property <string> kodak-install;
+    in-out property <string> firmware-file;
+    in-out property <string> output-root;
+    in property <string> kodak-check;
+    in property <string> firmware-check;
+    in property <string> settings-note;
+    // help
+    in property <string> driver-help;
+    in property <string> licence-text;
+    // 0 none, 1 settings, 2 driver help, 3 about
+    in-out property <int> overlay: 0;
+    // The context the user chose: 0 scan, 1 roll (2, the former Export screen, is the roll
+    // context; export lives in its right panel).
+    in-out property <int> screen: 0;
+    // Side panels the user hid with their edge handles, per context.
+    in-out property <bool> scan-left-open: true;
+    in-out property <bool> roll-left-open: true;
+    in-out property <bool> right-open: true;
+
+    callback load-firmware();
+    callback connect();
+    callback disconnect();
+    callback lamp-off();
+    callback stop();
+    callback settings-edited();
+    callback settings-save();
+    callback dismiss-modal();
+
+    // The context decides what the panels hold: a running scan or calibration is always the scan
+    // context.
+    property <int> context: root.can-stop ? 0 : root.screen == 0 ? 0 : 1;
+    property <bool> left-open: context == 0 ? scan-left-open : roll-left-open;
+    property <Tone> state-tone: state-kind == 1 ? Tone.busy : state-kind == 2 ? Tone.success
+        : state-kind == 3 ? Tone.warning : state-kind == 4 ? Tone.danger : Tone.neutral;
+    // The one device action the state calls for (automatic start and connect make it rare).
+    property <string> action-text: can-stop ? "Stop" : can-load ? "Start scanner" : can-connect ? "Connect"
+        : can-disconnect ? "Disconnect" : "";
+
+    VerticalLayout {
+        // ---- top bar ----
+        Toolbar {
+            StatusChip {
+                text: root.state-label;
+                tone: root.state-tone;
+            }
+            Label {
+                text: root.model-text;
+                secondary: true;
+                wrap: TextWrap.no-wrap;
+                overflow: TextOverflow.elide;
+                min-width: 0;
+                horizontal-stretch: 1;
+            }
+            Segmented {
+                items: ["Scan", "Roll"];
+                current: root.context;
+                enabled: !root.can-stop;
+                selected(i) => { root.screen = i; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if root.action-text != "": Button {
+                text: root.action-text;
+                kind: root.can-stop ? ButtonKind.danger : root.can-disconnect ? ButtonKind.quiet : ButtonKind.secondary;
+                clicked => {
+                    if (root.can-stop) { root.stop(); }
+                    else if (root.can-load) { root.load-firmware(); }
+                    else if (root.can-connect) { root.connect(); }
+                    else if (root.can-disconnect) { root.disconnect(); }
+                }
+            }
+            if root.connected && !root.can-stop: Button {
+                text: "Lamp off";
+                kind: ButtonKind.danger;
+                enabled: root.can-lamp-off;
+                clicked => { root.lamp-off(); }
+            }
+            Button {
+                text: "Settings";
+                kind: ButtonKind.quiet;
+                clicked => { root.overlay = 1; }
+            }
+            Button {
+                text: "Help";
+                kind: ButtonKind.quiet;
+                clicked => { root.overlay = 2; }
+            }
+            Button {
+                text: "About";
+                kind: ButtonKind.quiet;
+                clicked => { root.overlay = 3; }
+            }
+        }
+
+        // ---- left panel | main frame | right panel ----
+        HorizontalLayout {
+            vertical-stretch: 1;
+            // scan context, left: the scanner and what to scan
+            if root.context == 0 && root.left-open: SidePanel {
+                panel-width: Theme.left-panel-width;
+                Section {
+                    title: "Scanner";
+                    Label {
+                        text: root.connected ? root.model-text : "When the scanner is switched on, it is started and connected by itself.";
+                        secondary: !root.connected;
+                        small: !root.connected;
+                    }
+                    if root.can-load || root.can-connect || root.can-disconnect: HorizontalLayout {
+                        alignment: start;
+                        spacing: Theme.space-1;
+                        if root.can-load: Button {
+                            text: "Start scanner";
+                            clicked => { root.load-firmware(); }
+                        }
+                        if root.can-connect: Button {
+                            text: "Connect";
+                            clicked => { root.connect(); }
+                        }
+                        if root.can-disconnect: Button {
+                            text: "Disconnect";
+                            kind: ButtonKind.quiet;
+                            clicked => { root.disconnect(); }
+                        }
+                    }
+                }
+                Section {
+                    title: "Scan settings";
+                    badge: "Coming later";
+                    FormField {
+                        label: "Film";
+                        Segmented {
+                            items: ["Colour", "Slide", "B&W"];
+                            current: 0;
+                            enabled: false;
+                        }
+                    }
+                    FormField {
+                        label: "Resolution";
+                        help: "Base 16 is 3000 x 2000 pixels per frame, Base 8 is 1500 x 1000.";
+                        Segmented {
+                            items: ["Base 16", "Base 8"];
+                            current: 0;
+                            enabled: false;
+                        }
+                    }
+                    Label {
+                        text: "Scanning from this window arrives in a later version.";
+                        dim: true;
+                        small: true;
+                    }
+                }
+            }
+            // roll context, left: the roll
+            if root.context == 1 && root.left-open: SidePanel {
+                panel-width: Theme.left-panel-width;
+                RollSection { }
+            }
+            PanelHandle {
+                left: true;
+                open: root.left-open;
+                toggled => {
+                    if (root.context == 0) { root.scan-left-open = !root.scan-left-open; }
+                    else { root.roll-left-open = !root.roll-left-open; }
+                }
+            }
+
+            // ---- main frame ----
+            if root.context == 0: Canvas {
+                horizontal-stretch: 1;
+                EmptyState {
+                    title: root.can-stop ? root.activity : "Live view";
+                    note: "The film appears here while it is scanned.";
+                }
+            }
+            if root.context == 1: MainFrameView {
+                horizontal-stretch: 1;
+            }
+
+            PanelHandle {
+                left: false;
+                open: root.right-open;
+                toggled => { root.right-open = !root.right-open; }
+            }
+            // scan context, right: run and watch the scan
+            if root.context == 0 && root.right-open: SidePanel {
+                panel-width: Theme.right-panel-width;
+                Section {
+                    title: "Scan";
+                    collapsible: false;
+                    Button {
+                        text: "Start scan";
+                        kind: ButtonKind.primary;
+                        large: true;
+                        enabled: false;
+                    }
+                    Button {
+                        text: "Stop";
+                        kind: ButtonKind.danger;
+                        large: true;
+                        enabled: root.can-stop;
+                        clicked => { root.stop(); }
+                    }
+                    Label {
+                        text: root.can-stop ? root.activity : "Stop turns the lamp off and stops the film at any time during a scan.";
+                        secondary: true;
+                        small: true;
+                    }
+                }
+                Section {
+                    title: "Scanner status";
+                    Label {
+                        text: root.status-text != "" ? root.status-text : "Readings appear when the scanner is connected.";
+                        secondary: true;
+                        small: true;
+                    }
+                }
+            }
+            // roll context, right: the selected frame, adjustments, export
+            if root.context == 1 && root.right-open: SidePanel {
+                panel-width: Theme.right-panel-width;
+                FrameSection { }
+                Section {
+                    title: "Adjustments";
+                    badge: "Coming later";
+                    expanded: false;
+                    SliderRow { label: "Exposure"; enabled: false; }
+                    SliderRow { label: "Contrast"; enabled: false; }
+                    SliderRow { label: "Temperature"; enabled: false; }
+                    SliderRow { label: "Tint"; enabled: false; }
+                    SliderRow { label: "Saturation"; enabled: false; }
+                }
+                Section {
+                    title: "Export";
+                    badge: "Coming later";
+                    Label {
+                        text: "Save the frames marked Use as TIFF, JPEG or PNG files.";
+                        secondary: true;
+                        small: true;
+                    }
+                    Button {
+                        text: "Export...";
+                        enabled: false;
+                    }
+                }
+            }
+        }
+
+        // ---- film reel ----
+        FilmReel { }
+
+        // ---- status line ----
+        Rectangle {
+            height: Theme.status-height;
+            background: Theme.panel;
+            HorizontalLayout {
+                padding-left: Theme.space-3;
+                padding-right: Theme.space-3;
+                spacing: Theme.space-3;
+                Text {
+                    text: root.activity != "" ? root.activity : root.message;
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                if root.fw-progress >= 0: VerticalLayout {
+                    alignment: center;
+                    ProgressBar {
+                        width: 140px;
+                        value: root.fw-progress;
+                    }
+                }
+                Text {
+                    text: RollState.status;
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-small;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                    max-width: 360px;
+                }
+            }
+        }
+    }
+
+    // ---- dialogs ----
+    if root.overlay == 1: Dialog {
+        title: "Settings";
+        close => { root.overlay = 0; }
+        FormField {
+            label: "Save scans in";
+            help: "Each scan gets its own new folder here; nothing is overwritten.";
+            TextField {
+                text <=> root.output-root;
+                edited => { root.settings-edited(); }
+            }
+        }
+        Section {
+            title: "Advanced";
+            expanded: true;
+            Label {
+                text: "Only needed until the app brings its own scanner program and colour data.";
+                dim: true;
+                small: true;
+            }
+            FormField {
+                label: "Kodak software folder (your own copy of the original driver; nothing is copied)";
+                help: root.kodak-check;
+                TextField {
+                    text <=> root.kodak-install;
+                    edited => { root.settings-edited(); }
+                }
+            }
+            FormField {
+                label: "Scanner program file (optional; found in the Kodak folder if empty)";
+                help: root.firmware-check;
+                TextField {
+                    text <=> root.firmware-file;
+                    edited => { root.settings-edited(); }
+                }
+            }
+        }
+        DialogFooter {
+            note: root.settings-note;
+            Button {
+                text: "Close";
+                kind: ButtonKind.quiet;
+                clicked => { root.overlay = 0; }
+            }
+            Button {
+                text: "Save";
+                kind: ButtonKind.primary;
+                clicked => { root.settings-save(); }
+            }
+        }
+    }
+    if root.overlay == 2: Dialog {
+        title: "Connecting the scanner";
+        close => { root.overlay = 0; }
+        Label { text: root.driver-help; }
+    }
+    if root.overlay == 3: Dialog {
+        title: "About Pakon F-X35";
+        close => { root.overlay = 0; }
+        Label { text: root.licence-text; }
+        HorizontalLayout {
+            alignment: start;
+            AboutSlint {
+                max-width: 160px;
+                max-height: 96px;
+            }
+        }
+    }
+    // The stop path failed: stays until the user confirms the check.
+    if root.modal-text != "": Dialog {
+        title: "Check the scanner";
+        closable: false;
+        danger: true;
+        Label { text: root.modal-text; }
+        DialogFooter {
+            Button {
+                text: "I have checked the scanner";
+                kind: ButtonKind.danger;
+                clicked => { root.dismiss-modal(); }
+            }
+        }
+    }
+}

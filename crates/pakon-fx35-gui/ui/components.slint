@@ -1,0 +1,708 @@
+// The fixed component set (docs/design/gui.md "Visual design system"). Screens (app.slint,
+// roll.slint) compose only these plus layouts and, inside a Canvas, Image elements. Every value
+// comes from theme.slint.
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+export { Theme }
+
+export enum ButtonKind { primary, secondary, quiet, danger }
+
+// Tone of a chip, message or help text.
+export enum Tone { neutral, busy, success, warning, danger }
+
+global Tones {
+    public pure function color(t: Tone) -> color {
+        if (t == Tone.busy) { return Theme.accent; }
+        if (t == Tone.success) { return Theme.success; }
+        if (t == Tone.warning) { return Theme.warning; }
+        if (t == Tone.danger) { return Theme.danger; }
+        return Theme.text-secondary;
+    }
+}
+
+// ---- text ----
+
+// Plain text on a panel. `secondary` for supporting text, `small` for captions.
+export component Label inherits Text {
+    in property <bool> secondary;
+    in property <bool> small;
+    in property <bool> strong;
+    in property <bool> dim;
+    color: dim ? Theme.text-disabled : secondary ? Theme.text-secondary : Theme.text;
+    font-size: small ? Theme.font-small : Theme.font-body;
+    font-weight: strong ? Theme.weight-strong : Theme.weight-normal;
+    vertical-alignment: center;
+    wrap: word-wrap;
+}
+
+// One line of feedback: neutral text, or a tone dot in front for success/warning/danger/busy.
+export component MessageLine inherits HorizontalLayout {
+    in property <string> text;
+    in property <Tone> tone: Tone.neutral;
+    in property <bool> small: true;
+    spacing: Theme.space-2;
+    visible: text != "";
+    if root.tone != Tone.neutral: VerticalLayout {
+        alignment: center;
+        Rectangle {
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: Tones.color(root.tone);
+        }
+    }
+    Text {
+        text: root.text;
+        color: root.tone == Tone.danger ? Theme.danger : Theme.text-secondary;
+        font-size: root.small ? Theme.font-small : Theme.font-body;
+        vertical-alignment: center;
+        wrap: word-wrap;
+        horizontal-stretch: 1;
+    }
+}
+
+// ---- buttons ----
+
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <ButtonKind> kind: ButtonKind.secondary;
+    in property <bool> enabled: true;
+    // A larger version for a panel's main action.
+    in property <bool> large;
+    callback clicked();
+
+    property <bool> fill: kind == ButtonKind.primary || kind == ButtonKind.danger;
+    property <bool> hover: ta.has-hover && enabled;
+    property <bool> down: ta.pressed && enabled;
+
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (enabled) { clicked(); } }
+
+    height: large ? Theme.control-large : Theme.control-height;
+    min-width: lay.preferred-width;
+    horizontal-stretch: 0;
+    border-radius: Theme.radius-small;
+    background: !enabled ? (fill ? Theme.raised : (kind == ButtonKind.quiet ? transparent : Theme.raised))
+        : kind == ButtonKind.primary ? (down ? Theme.accent-pressed : hover ? Theme.accent-hover : Theme.accent)
+        : kind == ButtonKind.danger ? (down ? Theme.danger-fill-pressed : hover ? Theme.danger-fill-hover : Theme.danger-fill)
+        : kind == ButtonKind.quiet ? (down ? Theme.raised-pressed : hover ? Theme.raised : transparent)
+        : (down ? Theme.raised-pressed : hover ? Theme.raised-hover : Theme.raised);
+    border-width: fs.has-focus ? Theme.focus-width : 0;
+    border-color: Theme.focus;
+
+    lay := HorizontalLayout {
+        padding-left: Theme.space-3;
+        padding-right: Theme.space-3;
+        Text {
+            text: root.text;
+            color: !root.enabled ? Theme.text-disabled : root.fill ? Theme.text-on-fill : Theme.text;
+            font-size: root.large ? Theme.font-strong : Theme.font-body;
+            font-weight: root.fill || root.large ? Theme.weight-strong : Theme.weight-normal;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    fs := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        ta := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+// A square button with one glyph (dialog close).
+export component IconButton inherits Button {
+    kind: ButtonKind.quiet;
+    min-width: Theme.control-height;
+    max-width: Theme.control-height;
+}
+
+// One choice out of a few, side by side (navigation, "This frame / Whole roll", "Fit / 100 %").
+export component Segmented inherits Rectangle {
+    in property <[string]> items;
+    in property <int> current;
+    in property <bool> enabled: true;
+    callback selected(int);
+    height: Theme.control-height;
+    min-width: row.preferred-width;
+    horizontal-stretch: 0;
+    border-radius: Theme.radius;
+    background: Theme.raised-pressed;
+    border-width: Theme.border-width;
+    border-color: Theme.border;
+    row := HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        for it[i] in root.items: Rectangle {
+            horizontal-stretch: 1;
+            min-width: t.preferred-width + 2 * Theme.space-3;
+            border-radius: Theme.radius-small;
+            background: i == root.current ? (root.enabled ? Theme.raised-hover : Theme.raised) : s-ta.has-hover && root.enabled ? Theme.raised : transparent;
+            accessible-role: tab;
+            accessible-label: it;
+            accessible-item-selected: i == root.current;
+            t := Text {
+                text: it;
+                font-size: Theme.font-body;
+                font-weight: i == root.current ? Theme.weight-strong : Theme.weight-normal;
+                color: !root.enabled ? Theme.text-disabled : i == root.current ? Theme.text : Theme.text-secondary;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            s-ta := TouchArea {
+                enabled: root.enabled;
+                clicked => { root.selected(i); }
+            }
+        }
+    }
+}
+
+// ---- containers ----
+
+// A slim horizontal bar (top bar, view header).
+export component Toolbar inherits Rectangle {
+    in property <bool> line-below: true;
+    in property <color> surface: Theme.panel;
+    in property <length> bar: Theme.bar-height;
+    background: surface;
+    height: bar;
+    HorizontalLayout {
+        padding-left: Theme.space-2;
+        padding-right: Theme.space-2;
+        padding-top: (root.bar - Theme.control-height) / 2;
+        padding-bottom: (root.bar - Theme.control-height) / 2;
+        spacing: Theme.space-2;
+        @children
+    }
+    if root.line-below: Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.divider;
+    }
+}
+
+// The scanner's state: a dot in the state's tone and a short plain label.
+export component StatusChip inherits Rectangle {
+    in property <string> text;
+    in property <Tone> tone;
+    height: Theme.control-height;
+    min-width: row.preferred-width;
+    max-width: row.preferred-width;
+    border-radius: Theme.control-height / 2;
+    background: tone == Tone.danger ? Theme.danger-fill : Theme.raised;
+    accessible-role: AccessibleRole.text;
+    accessible-label: "Scanner: " + root.text;
+    row := HorizontalLayout {
+        padding-left: Theme.space-3;
+        padding-right: Theme.space-3;
+        spacing: Theme.space-2;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: root.tone == Tone.danger ? Theme.text-on-fill : Tones.color(root.tone);
+            }
+        }
+        Text {
+            text: root.text;
+            color: root.tone == Tone.danger ? Theme.text-on-fill : Theme.text;
+            font-size: Theme.font-body;
+            font-weight: Theme.weight-strong;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// A collapsible section of a side panel: header row (chevron, title, optional badge), then the
+// body. `collapsible: false` for sections that must stay open (Stop).
+export component Section inherits VerticalLayout {
+    in property <string> title;
+    in property <string> badge;
+    in property <bool> collapsible: true;
+    in-out property <bool> expanded: true;
+    Rectangle {
+        height: Theme.section-header;
+        background: h-ta.has-hover && root.collapsible ? Theme.raised : Theme.header;
+        accessible-role: button;
+        accessible-label: root.title;
+        accessible-expanded: root.expanded;
+        accessible-expandable: root.collapsible;
+        accessible-action-expand => { root.expanded = !root.expanded; }
+        HorizontalLayout {
+            padding-left: Theme.space-2;
+            padding-right: Theme.space-3;
+            spacing: Theme.space-1;
+            // chevron: down when open, right when closed
+            Rectangle {
+                width: 12px;
+                if root.collapsible && root.expanded: Path {
+                    width: 8px;
+                    height: 5px;
+                    viewbox-width: 8;
+                    viewbox-height: 5;
+                    commands: "M 0.5 0.5 L 4 4.5 L 7.5 0.5";
+                    stroke: Theme.text-secondary;
+                    stroke-width: 1.5px;
+                }
+                if root.collapsible && !root.expanded: Path {
+                    width: 5px;
+                    height: 8px;
+                    viewbox-width: 5;
+                    viewbox-height: 8;
+                    commands: "M 0.5 0.5 L 4.5 4 L 0.5 7.5";
+                    stroke: Theme.text-secondary;
+                    stroke-width: 1.5px;
+                }
+            }
+            Text {
+                text: root.title;
+                color: Theme.text;
+                font-size: Theme.font-body;
+                font-weight: Theme.weight-strong;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: root.badge;
+                color: Theme.text-secondary;
+                font-size: Theme.font-small;
+                vertical-alignment: center;
+            }
+        }
+        h-ta := TouchArea {
+            enabled: root.collapsible;
+            clicked => { root.expanded = !root.expanded; }
+        }
+    }
+    // Collapsed: the body keeps its elements but takes no height.
+    Rectangle {
+        clip: true;
+        height: root.expanded ? body.preferred-height : 0px;
+        visible: root.expanded;
+        body := VerticalLayout {
+            y: 0;
+            height: self.preferred-height;
+            padding: Theme.space-3;
+            spacing: Theme.space-2;
+            @children
+        }
+    }
+    Rectangle {
+        height: 1px;
+        background: Theme.divider;
+    }
+}
+
+// A side panel: a fixed-width, scrollable column of Sections.
+export component SidePanel inherits Rectangle {
+    in property <length> panel-width;
+    width: panel-width;
+    background: Theme.panel;
+    sv := ScrollView {
+        col := VerticalLayout {
+            width: sv.visible-width;
+            alignment: start;
+            @children
+        }
+    }
+}
+
+// The thin strip at a side panel's edge that hides or shows it.
+export component PanelHandle inherits Rectangle {
+    in property <bool> open;
+    // true: handle of the left panel (points left when open).
+    in property <bool> left;
+    callback toggled();
+    width: Theme.panel-handle;
+    background: ta.has-hover ? Theme.raised : Theme.background;
+    accessible-role: button;
+    accessible-label: open ? "Hide panel" : "Show panel";
+    accessible-action-default => { toggled(); }
+    Text {
+        text: (root.left == root.open) ? "\u{2039}" : "\u{203A}";
+        color: ta.has-hover ? Theme.text : Theme.text-secondary;
+        font-size: Theme.font-strong;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+// A dark well for images (main frame, strip, film reel).
+export component Canvas inherits Rectangle {
+    background: Theme.canvas;
+    clip: true;
+}
+
+// Centred title and note on an empty canvas.
+export component EmptyState inherits VerticalLayout {
+    in property <string> title;
+    in property <string> note;
+    alignment: center;
+    spacing: Theme.space-2;
+    padding: Theme.space-6;
+    Text {
+        text: root.title;
+        color: Theme.text-secondary;
+        font-size: Theme.font-title;
+        horizontal-alignment: center;
+    }
+    Text {
+        text: root.note;
+        color: Theme.text-disabled;
+        font-size: Theme.font-body;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    // An optional action under the text (e.g. a centred button).
+    HorizontalLayout {
+        alignment: center;
+        @children
+    }
+}
+
+// ---- inputs ----
+
+// Label, input, help or validation text.
+export component FormField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> help;
+    in property <Tone> help-tone: Tone.neutral;
+    spacing: Theme.space-1;
+    Text {
+        text: root.label;
+        color: Theme.text;
+        font-size: Theme.font-body;
+        wrap: word-wrap;
+    }
+    @children
+    if root.help != "": Text {
+        text: root.help;
+        color: root.help-tone == Tone.neutral ? Theme.text-secondary : Tones.color(root.help-tone);
+        font-size: Theme.font-small;
+        wrap: word-wrap;
+    }
+}
+
+export component TextField inherits LineEdit {
+    height: Theme.control-height + 4px;
+    font-size: Theme.font-body;
+}
+
+// A check box with a label.
+export component Check inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    height: 18px;
+    min-width: row.preferred-width;
+    accessible-role: checkbox;
+    accessible-label: text;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-action-default => { if (enabled) { checked = !checked; toggled(checked); } }
+    row := HorizontalLayout {
+        spacing: Theme.space-1;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: Theme.radius-small;
+                background: root.checked ? (root.enabled ? Theme.accent : Theme.raised-hover) : Theme.raised-pressed;
+                border-width: root.checked ? 0 : Theme.border-width;
+                border-color: ta.has-hover ? Theme.text-secondary : Theme.border;
+                Text {
+                    text: root.checked ? "\u{2713}" : "";
+                    color: Theme.text-on-fill;
+                    font-size: Theme.font-small;
+                    font-weight: Theme.weight-strong;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        if root.text != "": Text {
+            text: root.text;
+            color: root.enabled ? Theme.text-secondary : Theme.text-disabled;
+            font-size: Theme.font-small;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+// A compact horizontal slider. Double-click resets to `default-value`.
+export component Slider inherits Rectangle {
+    in property <float> minimum: -100;
+    in property <float> maximum: 100;
+    in property <float> default-value: 0;
+    in-out property <float> value;
+    in property <bool> enabled: true;
+    callback changed(float);
+    height: 16px;
+    min-width: 60px;
+    property <float> frac: (value - minimum) / max(0.0001, maximum - minimum);
+    property <float> base: (clamp(default-value, minimum, maximum) - minimum) / max(0.0001, maximum - minimum);
+    accessible-role: slider;
+    accessible-value: round(value);
+    accessible-value-minimum: minimum;
+    accessible-value-maximum: maximum;
+    accessible-enabled: enabled;
+    // track
+    Rectangle {
+        y: (parent.height - 3px) / 2;
+        height: 3px;
+        border-radius: 1.5px;
+        background: Theme.raised-hover;
+    }
+    // fill from the default to the value
+    Rectangle {
+        y: (parent.height - 3px) / 2;
+        height: 3px;
+        x: min(root.frac, root.base) * (parent.width - 10px) + 5px;
+        width: abs(root.frac - root.base) * (parent.width - 10px);
+        background: root.enabled ? Theme.accent : Theme.text-disabled;
+    }
+    // knob
+    Rectangle {
+        x: root.frac * (parent.width - 10px);
+        y: (parent.height - 10px) / 2;
+        width: 10px;
+        height: 10px;
+        border-radius: 5px;
+        background: !root.enabled ? Theme.raised-hover : ta.pressed || ta.has-hover ? Theme.text : Theme.text-secondary;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        moved => {
+            if (self.pressed) {
+                root.value = clamp(root.minimum + (self.mouse-x - 5px) / (self.width - 10px) * (root.maximum - root.minimum), root.minimum, root.maximum);
+                root.changed(root.value);
+            }
+        }
+        double-clicked => {
+            root.value = root.default-value;
+            root.changed(root.value);
+        }
+    }
+}
+
+// Label, value readout and a slider in one compact row (adjustment panels).
+export component SliderRow inherits VerticalLayout {
+    in property <string> label;
+    in property <float> minimum: -100;
+    in property <float> maximum: 100;
+    in property <float> default-value: 0;
+    in-out property <float> value;
+    in property <bool> enabled: true;
+    callback changed(float);
+    spacing: 2px;
+    HorizontalLayout {
+        Text {
+            text: root.label;
+            color: root.enabled ? Theme.text-secondary : Theme.text-disabled;
+            font-size: Theme.font-small;
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: (root.value > 0 ? "+" : "") + round(root.value);
+            color: root.enabled ? Theme.text : Theme.text-disabled;
+            font-size: Theme.font-small;
+            horizontal-alignment: right;
+        }
+    }
+    Slider {
+        minimum: root.minimum;
+        maximum: root.maximum;
+        default-value: root.default-value;
+        value <=> root.value;
+        enabled: root.enabled;
+        changed(v) => { root.changed(v); }
+    }
+}
+
+export component ProgressBar inherits Rectangle {
+    // 0..1
+    in property <float> value;
+    height: 4px;
+    border-radius: 2px;
+    background: Theme.raised-hover;
+    accessible-role: progress-indicator;
+    accessible-value: round(value * 100) + " %";
+    Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.value, 0, 1);
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+}
+
+// ---- images ----
+
+// A frame thumbnail in the film reel: image, number, "Use" check, selection ring.
+export component Tile inherits Rectangle {
+    in property <image> image;
+    in property <bool> has-image;
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> include: true;
+    callback clicked();
+    callback include-toggled(bool);
+    width: Theme.tile-width;
+    border-radius: Theme.radius;
+    background: selected ? Theme.raised-hover : ta.has-hover ? Theme.raised : Theme.panel;
+    border-width: selected ? Theme.focus-width : Theme.border-width;
+    border-color: selected ? Theme.accent : Theme.border;
+    accessible-role: list-item;
+    accessible-label: "Frame " + label;
+    accessible-item-selected: selected;
+    accessible-action-default => { clicked(); }
+    VerticalLayout {
+        padding: Theme.space-1;
+        spacing: Theme.space-1;
+        Rectangle {
+            vertical-stretch: 1;
+            background: Theme.canvas;
+            Image {
+                width: parent.width;
+                height: parent.height;
+                source: root.image;
+                image-fit: contain;
+                opacity: root.include ? 1 : 0.35;
+            }
+            ta := TouchArea {
+                clicked => { root.clicked(); }
+            }
+        }
+        HorizontalLayout {
+            height: 16px;
+            padding-left: 2px;
+            Text {
+                text: root.label;
+                color: root.selected ? Theme.text : Theme.text-secondary;
+                font-size: Theme.font-small;
+                font-weight: root.selected ? Theme.weight-strong : Theme.weight-normal;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Check {
+                text: "Use";
+                height: 16px;
+                checked: root.include;
+                toggled(on) => { root.include-toggled(on); }
+            }
+        }
+    }
+}
+
+// ---- dialogs ----
+
+// A modal dialog: scrim, a card that sizes to its content (up to the window), header with title
+// and close button, the body (children; end it with a DialogFooter for actions). Escape closes it
+// unless `closable` is false (the stop-failed message stays until its button is used).
+export component Dialog inherits Rectangle {
+    in property <string> title;
+    in property <bool> closable: true;
+    in property <bool> danger;
+    in property <length> max-card-width: 560px;
+    callback close();
+    background: Theme.scrim;
+    TouchArea { }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape && root.closable) {
+                root.close();
+                return accept;
+            }
+            reject
+        }
+        Rectangle {
+            width: min(root.width - 2 * Theme.space-6, root.max-card-width);
+            height: min(root.height - 2 * Theme.space-6, card.preferred-height);
+            background: Theme.overlay;
+            border-radius: Theme.radius-large;
+            border-width: Theme.border-width;
+            border-color: root.danger ? Theme.danger : Theme.border;
+            clip: true;
+            accessible-role: groupbox;
+            accessible-label: root.title;
+            card := VerticalLayout {
+                alignment: start;
+                Rectangle {
+                    height: Theme.bar-height;
+                    HorizontalLayout {
+                        padding-left: Theme.space-4;
+                        padding-right: Theme.space-2;
+                        padding-top: (Theme.bar-height - Theme.control-height) / 2;
+                        padding-bottom: (Theme.bar-height - Theme.control-height) / 2;
+                        Text {
+                            text: root.title;
+                            color: root.danger ? Theme.danger : Theme.text;
+                            font-size: Theme.font-title;
+                            font-weight: Theme.weight-strong;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        if root.closable: IconButton {
+                            text: "\u{00D7}";
+                            accessible-label: "Close";
+                            clicked => { root.close(); }
+                        }
+                    }
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: Theme.divider;
+                    }
+                }
+                VerticalLayout {
+                    padding: Theme.space-4;
+                    spacing: Theme.space-3;
+                    @children
+                }
+            }
+        }
+    }
+    init => { keys.focus(); }
+}
+
+// The action row at the end of a dialog body: optional note on the left, buttons on the right.
+export component DialogFooter inherits HorizontalLayout {
+    in property <string> note;
+    in property <Tone> note-tone: Tone.neutral;
+    padding-top: Theme.space-2;
+    spacing: Theme.space-2;
+    MessageLine {
+        text: root.note;
+        tone: root.note-tone;
+        horizontal-stretch: 1;
+    }
+    if root.note == "": Rectangle { horizontal-stretch: 1; }
+    @children
+}

@@ -3,10 +3,8 @@
 //! and moves their centre-weighted neutral part of the way to a fixed aim, as one neutral delta
 //! added to all three balance shifts. Rules in our words: `docs/re/ansel.md` §9.
 
-use std::path::Path;
-
 use super::Result;
-use super::data::Dpi;
+use super::data::{Dpi, Source};
 
 /// 1/1.732 as Kodak stores it.
 const K3: f64 = 0.5773672055427251;
@@ -31,9 +29,9 @@ pub struct Params {
     pub t: Vec<f64>,
 }
 
-fn read_tbl(path: &Path) -> Result<Vec<f64>> {
-    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let txt: String = b.iter().map(|&c| c as char).collect();
+fn read_tbl(src: &Source, rel: &str) -> Result<Vec<f64>> {
+    let txt = src.text(rel)?;
+    let path = std::path::Path::new(rel);
     let after = |key: &str, s: &str| -> Option<String> { s.split_once(key).map(|(_, r)| r.to_string()) };
     let size: usize = after("size", &txt)
         .and_then(|r| r.split_once('=').map(|(_, v)| v.to_string()))
@@ -52,13 +50,13 @@ fn read_tbl(path: &Path) -> Result<Vec<f64>> {
 }
 
 impl Params {
-    pub fn load(com: &Path) -> Result<Params> {
-        let base = com.join("anselinstalldir").join("dataPathItems").join("flesh");
-        let d = Dpi::read(&base.join("FleshDPI").join("flesh-srcType-metric-default-default.dpi"))?;
+    pub fn load(src: &Source) -> Result<Params> {
+        let base = "dataPathItems/flesh".to_string();
+        let d = Dpi::read(src, &format!("{base}/FleshDPI/flesh-srcType-metric-default-default.dpi"))?;
         if d.int("oneDTable")? != 1 || d.int("useAdvanced")? != 0 || d.int("tSpace")? != 1 {
             return Err("flesh dpi: only oneDTable 1, useAdvanced 0, tSpace 1 is implemented".into());
         }
-        let cp = base.join("CondProbTables");
+        let cp = format!("{base}/CondProbTables");
         Ok(Params {
             axial: d.num("axialProb")?,
             clip: d.num("clipAmount")?,
@@ -73,9 +71,9 @@ impl Params {
             pct: d.num("percentFleshAdj")?,
             exp_limit: d.num("exposureLimit")?,
             darken_only: d.int("darkenOnly")? != 0,
-            l: read_tbl(&cp.join(d.str("lCondProbKey")?))?,
-            s: read_tbl(&cp.join(d.str("sCondProbKey")?))?,
-            t: read_tbl(&cp.join(d.str("tCondProbKey")?))?,
+            l: read_tbl(src, &format!("{cp}/{}", d.str("lCondProbKey")?))?,
+            s: read_tbl(src, &format!("{cp}/{}", d.str("sCondProbKey")?))?,
+            t: read_tbl(src, &format!("{cp}/{}", d.str("tCondProbKey")?))?,
         })
     }
 }

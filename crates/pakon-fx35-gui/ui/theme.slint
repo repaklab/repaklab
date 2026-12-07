@@ -1,0 +1,89 @@
+// Design tokens (docs/design/gui.md "Visual design system"). Every colour, size and spacing value
+// a screen uses comes from here; components.slint is the only file that turns them into controls.
+//
+// Neutral dark theme: the greys carry no tint, so the interface does not bias colour judgement of
+// the frames; the chrome stays darker and quieter than any image. One accent colour; the semantic
+// colours are muted so they inform without shouting.
+
+export global Theme {
+    // ---- surfaces, darkest to lightest ----
+    // Behind images (main frame, strip, film reel): the darkest neutral.
+    out property <color> canvas: #161616;
+    // Window background and gaps between panels.
+    out property <color> background: #1e1e1e;
+    // Side panels, top bar, status line.
+    out property <color> panel: #262626;
+    // Controls resting on a panel (buttons, segments, tiles, inputs).
+    out property <color> raised: #333333;
+    out property <color> raised-hover: #3c3c3c;
+    out property <color> raised-pressed: #2c2c2c;
+    // Section headers inside a panel.
+    out property <color> header: #2c2c2c;
+    // Dialogs.
+    out property <color> overlay: #2a2a2a;
+    // Behind a dialog.
+    out property <color> scrim: #000000b0;
+
+    // ---- lines ----
+    out property <color> border: #3a3a3a;
+    out property <color> divider: #303030;
+    out property <length> border-width: 1px;
+
+    // ---- text ----
+    out property <color> text: #e3e3e3;
+    out property <color> text-secondary: #a3a3a3;
+    out property <color> text-disabled: #646464;
+    // Text on the accent and on danger fills.
+    out property <color> text-on-fill: #ffffff;
+
+    // ---- the one accent (selection, primary action, focus, progress) ----
+    out property <color> accent: #4c8bd0;
+    out property <color> accent-hover: #5b98dc;
+    out property <color> accent-pressed: #3f7abd;
+    out property <color> accent-subtle: #4c8bd033;
+
+    // ---- semantic (muted) ----
+    out property <color> success: #6aa874;
+    out property <color> warning: #c8a050;
+    out property <color> danger: #d0645c;
+    // Fills for danger buttons and the danger chip; text on them is text-on-fill.
+    out property <color> danger-fill: #a5433c;
+    out property <color> danger-fill-hover: #b54d45;
+    out property <color> danger-fill-pressed: #933a34;
+
+    // ---- type: one font (the system UI font), four sizes ----
+    out property <length> font-small: 11px;   // captions, help text, tile labels
+    out property <length> font-body: 12px;    // everything else
+    out property <length> font-strong: 13px;  // section headers, dialog body emphasis
+    out property <length> font-title: 15px;   // dialog titles
+    out property <int> weight-normal: 400;
+    out property <int> weight-strong: 600;
+
+    // ---- spacing: 4 px grid ----
+    out property <length> space-1: 4px;
+    out property <length> space-2: 8px;
+    out property <length> space-3: 12px;
+    out property <length> space-4: 16px;
+    out property <length> space-6: 24px;
+
+    // ---- sizes ----
+    out property <length> control-height: 26px;   // buttons, segments, inputs
+    out property <length> control-large: 36px;    // the panel's main action (Stop)
+    out property <length> bar-height: 40px;       // top bar
+    out property <length> status-height: 24px;    // status line
+    out property <length> section-header: 28px;
+    out property <length> left-panel-width: 232px;
+    out property <length> right-panel-width: 264px;
+    out property <length> panel-handle: 12px;
+    out property <length> reel-height: 112px;
+    out property <length> tile-width: 116px;
+
+    // ---- radii ----
+    out property <length> radius-small: 3px;  // buttons, inputs, chips' inner parts
+    out property <length> radius: 4px;        // tiles, segments
+    out property <length> radius-large: 6px;  // dialogs
+
+    // ---- focus ring ----
+    out property <color> focus: #7fb0e6;
+    out property <length> focus-width: 2px;
+}

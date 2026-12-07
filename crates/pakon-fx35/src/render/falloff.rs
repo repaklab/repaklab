@@ -2,7 +2,6 @@
 //! centre following a cos⁴ lens model whose corner loses `stops`; additive in the 12-bit
 //! density metric, clipped at `max`. Rules in our words: `docs/re/ansel.md` §10.
 
-use std::path::Path;
 
 use super::Result;
 use super::data::Dpi;
@@ -18,10 +17,8 @@ pub struct Falloff {
 
 impl Falloff {
     /// `anselinstalldir/dataPathItems/falloff/falloff-srcType-SUC-NEGATIVE_35-NO.dpi`.
-    pub fn load(com: &Path) -> Result<Falloff> {
-        let d = Dpi::read(
-            &com.join("anselinstalldir").join("dataPathItems").join("falloff").join("falloff-srcType-SUC-NEGATIVE_35-NO.dpi"),
-        )?;
+    pub fn load(src: &super::data::Source) -> Result<Falloff> {
+        let d = Dpi::read(src, "dataPathItems/falloff/falloff-srcType-SUC-NEGATIVE_35-NO.dpi")?;
         Ok(Falloff {
             scale: d.num("scale")?,
             max: d.int("max")?,

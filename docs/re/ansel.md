@@ -37,7 +37,7 @@ balance keys: orientation unknown, neutral/colour mode 0.
 - **Scene Dmin.** Start from the film base (a channel at or below `minDmin` is reset to 4095), then
   the minimum with each frame's block minima, carried along the roll in scene order.
 - **Pass A.** Per frame the feature engine runs in mode 1 (fixed DLL table; busy-block flags,
-  frame mean colour, busy-block statistics). With at least `mff` (4) frames FOS computes the roll
+  frame mean colour, busy-block statistics). With a DX code (§6) and at least `mff` (4) frames FOS computes the roll
   statistics (§6) over the first `maxFramesToFos` (40). Then per frame mode 2 on the same record
   (feature table 0 of the pcode header, selector 1), the pcode model (§3) gives the neutral
   estimate (output 22), the SFS colour estimate along the FOS illuminant line (§5) gives GM/ILL,
@@ -103,6 +103,18 @@ colour; N = Dmin N + 1176. The illuminant line: busy blocks of the inner 22 × 3
 radius of orderFpo, from frames with enough of them; the principal axis of their RGB scatter
 (smallest eigenvalue of the 3 × 3 matrix via the trigonometric cubic solution), expressed as
 GM and ILL slopes (×10⁴) and offsets against N. A cubic without three real roots invalidates FOS.
+
+**FOS needs a DX code** [C] (kodak-bali, 2026-12-06). TLB fills the scene record's product and
+generation code from the strip's DX getters (TLB `bKcdfsCorrections` 10034a60, the same two calls
+that write "Product = …, Specifier = …" to `DxCode.txt`); the scene setup (PakonIMAu 10002290) puts
+`productCode` / `genCode` into the scene context only when they are not −1 (−1 = DX not read). The
+FOS analyze (1023ff80) looks up `sourceType`, `productCode` and `genCode` before anything else; a
+missing key is logged internally and the analyze returns OK with the valid flag (+0x88) clear (the
+line fit and the history are never reached). So on a film without a readable DX code the whole order
+has no FOS: both SBA passes run without the illuminant line or the thin-frame blend, the SCPLut is
+never built (identity), and nothing reaches `PakonErrorLogPI.txt`. [V] Kodak's clean-run output of a
+4-frame strip without DX (§13) matches this and not the FOS model. Our renderer follows it: no FOS
+unless a DX code is given (`frames --kodak-dx PRODUCT-GEN`).
 
 ## 7. Shift conversion [C][V]
 
@@ -338,3 +350,21 @@ evaluation (per-pixel Newton), compared with our 12-bit image before the tone st
     an A2B0 tag and srgb.pf is matrix/TRC with a zero black point, so all rendering intents use the
     same tables; rpd.pf's black evaluates to Y = 0 (codes up to about 400), so black-point
     compensation would be the identity. Neither intent nor BPC can explain the shadows.
+- **Second reference: a clean 4-frame run without DX** (kodak-bali, 2026-12-06). Kodak's saved frames
+  of a 4-frame strip (no LostSync in Kodak's logs, `DxCode.txt` Product −1, Specifier −1; saved with
+  Colour Correction, Scene Balance and centred colour sliders) against our scan of it (`scan9-bali`;
+  Kodak's frames are ours mirrored left-right, crop offset 18..44 px). Kodak's frames have a strong
+  green-cyan cast (8-bit means e.g. 84/120/75) that a FOS-balanced render does not (92/86/86).
+  - [V] Rendered without FOS (§6, the DX rule): the cast is reproduced on all four frames; mean
+    |8-bit difference| 21.1 → 12.9 (per frame 18.0 → 7.6, 23.6 → 12.6, 23.4 → 23.7, 19.5 → 7.5).
+    "FOS valid, line flat at orderFpo" (our illuminant slope −1443 is near the ±1500 limit) gives 18.0.
+    The frame count is not the cause: the analyze's test is `frames < mff`, so 4 frames with mff 4 run
+    the fit.
+  - [V] The bushwalk frames above, by contrast, fit a valid FOS (no-FOS render 17.7 against 9.9). Their
+    session is not a clean run (EC_DRV_LostSync and FuncScanPictures EC_PreviousError one second before
+    its only `DxCode.txt` entry), and TLB has a single `bKcdfsCorrections` call site in
+    FuncScanPictures; how those frames reached Ansel, with a valid FOS but no SCPLut build, is not
+    traced [I]. The clean run is taken as Kodak's normal behaviour.
+  - Remaining on the clean run: per-frame neutral offsets (frame with people: Kodak about 20 levels
+    lighter; our flesh step finds no skin under the no-FOS colours, with FOS it adds +128; another frame
+    about 15 levels darker in Kodak), not explained.

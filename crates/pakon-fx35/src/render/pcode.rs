@@ -22,9 +22,8 @@ pub struct Pcode {
 }
 
 impl Pcode {
-    pub fn read(path: &std::path::Path) -> Result<Pcode> {
-        let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Pcode::parse(&b)
+    pub fn read(src: &super::data::Source, rel: &str) -> Result<Pcode> {
+        Pcode::parse(&src.read(rel)?)
     }
 
     /// Header scalar at struct offset `off` (0 if the file does not set it).

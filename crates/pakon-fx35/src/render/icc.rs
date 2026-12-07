@@ -9,7 +9,6 @@
 //! and B&W-effect placeholders at default settings) is skipped. Kodak's own result may differ by
 //! a few levels in saturated colours.
 
-use std::path::Path;
 
 use super::Result;
 
@@ -146,9 +145,8 @@ fn inv3(m: [[f64; 3]; 3]) -> Result<[[f64; 3]; 3]> {
 
 impl Chain {
     /// From `Config/ColorCorrection/rpd.pf` and `srgb.pf` under the COM server directory.
-    pub fn load(com: &Path) -> Result<Chain> {
-        let cc = com.join("Config").join("ColorCorrection");
-        let read = |n: &str| std::fs::read(cc.join(n)).map_err(|e| format!("{}: {e}", cc.join(n).display()));
+    pub fn load(src: &super::data::Source) -> Result<Chain> {
+        let read = |n: &str| src.read(&format!("Config/ColorCorrection/{n}"));
         let rpd = read("rpd.pf")?;
         let rpd = Lut16::parse(tag(&rpd, b"A2B0")?)?;
         let s = read("srgb.pf")?;

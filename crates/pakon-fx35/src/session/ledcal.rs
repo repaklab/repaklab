@@ -451,6 +451,12 @@ pub struct Outcome {
     pub film_type: FilmType,
     /// Its densities R, G, B ([`FilmType::density`]): the duty caps and the film duties.
     pub density: [f64; CHANNELS],
+    /// The scan sets this to the entry's captured DX start word ([`scan::dx_word`]); the
+    /// corrections then begin with the PicL 0x91 the original sends there (run 5). `led-cal`
+    /// leaves it `None`.
+    pub dx_word: Option<u16>,
+    /// The 0x91 was sent.
+    pub dx_started: bool,
 }
 
 impl Outcome {
@@ -481,6 +487,8 @@ impl Outcome {
             bright: Default::default(),
             leak: [0; CHANNELS],
             lamp: Lamp::default(),
+            dx_word: None,
+            dx_started: false,
         }
     }
     pub fn model(&self) -> Model {
@@ -1038,6 +1046,13 @@ pub(super) fn calibrate<C: Channel, D: DataChannel>(
     out.guide = Some(g);
     for r in &SETUP[idx(model)] {
         write(ch, model, r, report).map_err(BodyError::Cmd)?;
+    }
+    // Run 5: the DX session start comes right before the corrections' window writes. Only a
+    // scan asks for it, and only with a captured word.
+    if let Some(w) = out.dx_word {
+        write(ch, model, &super::scan::dx_start_request(model, w), report)
+            .map_err(BodyError::Cmd)?;
+        out.dx_started = true;
     }
     let mut ctx = Ctx {
         model,

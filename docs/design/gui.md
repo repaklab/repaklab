@@ -1,6 +1,6 @@
 # Native GUI v1 and the session API behind it
 
-Status: design (2026-12-06), nothing implemented. Toolkit: **Slint** (Rust), native desktop on Windows 11, Linux and
+Status: design (2026-12-06); milestones 1-3 (`usb`, `roll`, `job`) implemented, see §2.10 for how `job` differs. Toolkit: **Slint** (Rust), native desktop on Windows 11, Linux and
 macOS. Scope v1: connect, firmware load, calibration status, live device status, scan (Base 16 / Base 8, film type)
 with a live strip preview and a Stop that always takes the clean stop path, auto-framed boxes the user can edit,
 rotate/mirror, Kodak-style per-frame preview, export of 16-bit TIFF plus JPEG/PNG per roll. Not in v1: look
@@ -278,6 +278,37 @@ frames output files must stay byte-identical (2.9).
 - CLI behaviour: every `--dry-run` output identical before and after the moves (diff), `frames` outputs byte-identical
   on a stored scan directory.
 
+### 2.10 As built: milestone 3 (`job`, 2026-12-06)
+
+Where the code differs from 2.3/2.4, and why (everything else as designed):
+
+- `Event` also carries what the CLI prints, so its output stays the same: `Step` (every transaction), `Tick` (every
+  session poll tick), `Eeprom { copy }`, `FirmwareLoading`, `FirmwareStarted { unconfirmed }`, `Note` (one line of a
+  job's summary; for a scan, the scan.txt lines). `Phase` variants carry owned copies of the session's pass reports
+  (`DarkOffset(Pass)`, `Current(CurrentPass)`, `Duty(DutyPass)`, `Guide(Guide)`, `Bump`, `LampReady`,
+  `FixedPattern`, `Bright`). Not yet: `Devices`, `Connected`/`Disconnected`, `JobStarted`/`JobFinished`, `Status`,
+  `Calibration`, `Lines`, and the phases `Init`/`WaitingForFilm`/`Scanning`/`Stopping` (worker and live-scan
+  milestones).
+- `JobError` keeps the session's own error as its source (`Refused`/`Failed`/`StopFailed` are transparent), so the
+  text is unchanged; `File { what, source }` covers output files. Mapping: `ScanError::Mode`/`Model` → `Refused`,
+  `ScanError::Stop` → `StopFailed`; `LedError::LedOff`/`Cleanup` → `StopFailed`; `lamp::CmdError::Off` (write failed
+  or bit 4 never set) → `StopFailed`; everything else → `Failed`. A user stop is not an error: the scan returns
+  `End::UserStop` (or `End::Calibration("corrections stopped: stop requested")` during the corrections), the
+  calibration its `Outcome` with `dark.stopped` set.
+- No `connect` yet: `open_loaded()` (open + claim, no traffic) and `read_unit()` (EEPROM, read-only); each job then
+  runs its own init exactly as the CLI did. `connect` with probe + init is the worker milestone's, with a hardware
+  check.
+- Scan files: `ScanFiles::create(dir)` is separate from `scan_to_dir(c, files, &ScanOpts { mode, limits }, stop,
+  ev)`, so the files exist before the USB device is opened (as the CLI always did). The framing stays with the
+  caller (`ScanDone::frameable`), because the framing writer is still CLI code.
+- `calibrate` returns `ledcal::Outcome` (the CLI writes light.txt etc. from it); `CalSummary` comes with the GUI.
+- `load_firmware(image, records, verify, ev)` takes the parsed file (the CLI parses it for its dry run anyway);
+  `load_firmware_file(path, ..)` wraps it. The arrival is in the result (`FirmwareLoaded`), not an event.
+- `scan::emergency_stop(ch, model, scanning, report)`: `scanning` = the motor had been started (front LED stopped,
+  then ready, as the scan's own stop path). The scan's `stop_path` and `emergency_stop` call one shared routine,
+  and a test checks that both send the same writes in the same order.
+- `DeviceStatus` has no `guide` field yet (`poll_tick` does not expose the 0x90 byte).
+
 ## 3. Large images in Slint
 
 Sizes: Base 16 strip line = 2000 px; a 36-exposure roll ≈ 120 000 lines (strip.raw ≈ 1.5 GB); a frame is
@@ -329,9 +360,10 @@ upload each image as one texture, so no image may exceed 4096 px on a side (safe
 crates/pakon-fx35-gui/            license MIT OR Apache-2.0, rust-version 1.95 (Slint 1.19's MSRV)
   Cargo.toml                       pakon-fx35 (features usb, sim optional), slint, slint-build
   build.rs                         slint_build::compile("ui/app.slint")
-  ui/app.slint                     AppWindow, DevicePanel, ScanPanel, StatusPanel, StripView,
-                                   FrameList, FrameView, ExportDialog, SettingsDialog, AboutDialog,
-                                   DriverHelp
+  ui/theme.slint                   design tokens (global Theme), §7
+  ui/components.slint              the fixed component set, §7
+  ui/app.slint                     AppWindow: top bar, side panels per context, dialogs
+  ui/roll.slint                    RollState, main frame view + strip band, film reel, roll/frame sections
   src/main.rs                      window, wiring, close handling
   src/state.rs                     AppState machine (pure Rust, unit-tested)
   src/bridge.rs                    Worker events -> UI (invoke_from_event_loop, coalescing)
@@ -366,6 +398,11 @@ NoDevice ──F235 seen──> Unloaded ──Load──> Loading ──F135 ar
   firmware reloaded).
 
 ### 4.3 Screens
+
+**As built (2026-12-07), replacing the separate screens below:** one window, Lightroom-like (§7.3): slim top bar,
+optional left panel | main frame | right panel, film reel along the bottom, status line. What the side panels hold
+is chosen by a context (scan or roll), not by separate screens; Export is a right-panel section of the roll
+context. The list below is the original scope; its content is kept, its placement is §7.3.
 
 1. **Device bar** (always on top): state chip, model, firmware, Load firmware, Connect/Disconnect, Lamp off, Settings.
 2. **Scan** screen: mode (Base 16 / Base 8; Base 4 shown disabled with "not captured yet"), film (neg, pos, B&W,
@@ -507,3 +544,97 @@ One agent per milestone; "HW" milestones run in the main session with the user p
 Open points carried into the milestones: whether TLB's idle poll at 200 ms with our every-tick lamp reads is fine
 over long idle periods (milestone 10); Kodak render time per frame on typical machines (measure in 8, adjust the
 debounce and priorities); the Windows PnP query's exact API (milestone 6, read-only).
+
+## 7. Visual design system
+
+One design system for the whole GUI (2026-12-07). Decisions from the user: a **neutral dark theme** (a photo tool:
+neutral greys so the interface does not bias colour judgement, chrome recedes behind the images) and **compact
+density** (as much room as possible for the frame, the strip and the reel).
+
+### 7.1 Tokens (`ui/theme.slint`, global `Theme`)
+
+| Group | Tokens | Values |
+|---|---|---|
+| Surfaces (dark to light) | `canvas` (behind images), `background` (window, gaps), `panel` (side panels, bars), `header` (section headers), `raised` / `raised-hover` / `raised-pressed` (controls), `overlay` (dialogs), `scrim` | #161616, #1e1e1e, #262626, #2c2c2c, #333333 / #3c3c3c / #2c2c2c, #2a2a2a, #000000b0. Pure greys (R = G = B), no tint |
+| Lines | `border`, `divider`, `border-width` | #3a3a3a, #303030, 1 px |
+| Text | `text`, `text-secondary`, `text-disabled`, `text-on-fill` | #e3e3e3, #a3a3a3, #646464, white |
+| Accent (one) | `accent` (+ `-hover`, `-pressed`, `-subtle`) | #4c8bd0: selection, primary action, progress, focus |
+| Semantic (muted) | `success`, `warning`, `danger`, `danger-fill` (+ hover/pressed) | #6aa874, #c8a050, #d0645c, #a5433c |
+| Type | one font (the system UI font); `font-small` 11, `font-body` 12, `font-strong` 13, `font-title` 15 px; weights 400 / 600 | |
+| Spacing | `space-1..6`: 4, 8, 12, 16, 24 px (4 px grid) | |
+| Sizes | `control-height` 26, `control-large` 36, `bar-height` 40, `status-height` 24, `section-header` 28, `left-panel-width` 232, `right-panel-width` 264, `panel-handle` 12, `reel-height` 112, `tile-width` 116 px | |
+| Radii | `radius-small` 3, `radius` 4, `radius-large` 6 px | |
+| Focus | `focus` #7fb0e6, `focus-width` 2 px | |
+
+`Palette.color-scheme` is set to dark at start so the std widgets we still use (`LineEdit` inside `TextField`,
+`ScrollView`, `AboutSlint`) match.
+
+### 7.2 Components (`ui/components.slint`)
+
+The fixed set; screens use nothing else (plus layouts, and `Image` elements inside a `Canvas`):
+
+- `Label` (text on a panel: `secondary`, `small`, `strong`, `dim`), `MessageLine` (text with a tone dot).
+- `Button` with `kind`: `primary` (accent fill, one per area at most), `secondary` (raised), `quiet` (no fill
+  until hovered: top-bar links, low-weight actions), `danger` (red fill: Stop, Lamp off, the stop-failed
+  confirmation); compact height, `large` for a panel's main action; disabled state; keyboard focus ring (Tab),
+  Space/Enter activate; accessible role button. `IconButton` (square, one glyph: dialog close).
+- `Segmented` (one of a few choices: Scan / Roll, This frame / Whole roll, Fit / 100 %, film, resolution).
+- `Toolbar` (slim horizontal bar), `StatusChip` (scanner state: tone dot + plain label; the problem tone fills red).
+- `Section` (side-panel section: header with chevron, title and an optional badge such as "Coming later";
+  collapsible, `collapsible: false` for the Scan section with Stop), `SidePanel` (fixed-width scrollable column of
+  sections), `PanelHandle` (12 px edge strip that hides or shows a side panel).
+- `Canvas` (dark image well), `EmptyState` (centred title + note on a canvas).
+- `FormField` (label, input, help or validation text with a tone), `TextField`, `Check`.
+- `Slider` (compact, double-click resets to the default) and `SliderRow` (label, value readout, slider) for the
+  adjustments that will come; today they appear only disabled in the "Adjustments" section, wired to nothing.
+- `ProgressBar` (thin, accent), `Tile` (film-reel thumbnail: image, number, "Use" check, accent ring when
+  selected; excluded frames dimmed).
+- `Dialog` (scrim, card sized to its content up to the window, header with title and close button, Escape closes
+  unless `closable: false`) and `DialogFooter` (note left, actions right; primary action rightmost).
+
+### 7.3 Layout and context
+
+```
+top bar:   [state chip] [scanner name] .. [Scan | Roll] .. [device action] [Lamp off] Settings Help About
+middle:    [left panel] < | main frame | > [right panel]
+bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes in export)
+           status line (last activity or message, firmware progress, roll status)
+```
+
+- **Context**, chosen from the app state, not a docking system: `context = scan` while a scan or calibration runs
+  (Stop reachable), else the user's choice in the top bar (`screen` 0 = scan, 1 or 2 = roll).
+- **Scan context**: left = Scanner (name, manual Start scanner / Connect / Disconnect, shown only when possible),
+  Scan settings (film, resolution; disabled, "Coming later"); main = live view (empty state until milestone 9);
+  right = Scan (Start scan, large red Stop, not collapsible), Scanner status (lamp state and temperatures in
+  plain words).
+- **Roll context**: left = Roll (scan folder, Open, summary, Reset frames to automatic); main = header (frame
+  name and size, Show strip, Fit / 100 %), the strip band with the frame boxes (drag, resize, add, keys), the
+  selected frame; right = Frame (rotate left / right, flip, apply to this frame or the whole roll, add / remove
+  box), Adjustments (collapsed, "Coming later"), Export ("Coming later").
+- A side panel is absent when its context has nothing for it, and the user can hide either with its edge handle
+  (left remembered per context), giving the frame the space. Panel widths are fixed (resizable later).
+- The device bar holds one device action that follows the state: Stop (danger) while a job runs, else Start
+  scanner / Connect (secondary) or Disconnect (quiet), hidden when none applies; firmware load and connect are
+  automatic (`state.rs` `auto_step`), so these rarely show. Lamp off (danger) shows while connected and idle.
+
+### 7.4 Rules
+
+- Screens (`app.slint`, `roll.slint`) use only `components.slint` and layouts; every colour, size and spacing
+  value comes from `Theme`. A new need gets a new component or token, not an ad-hoc rectangle.
+- Greys stay neutral; colour appears only as the accent (selection, primary, focus, progress) and the muted
+  semantic tones. Images sit on `canvas`, never on a coloured or light surface.
+- One primary button per area; danger is only for actions that turn the lamp off or stop the film, and for
+  confirming the stop-failed check.
+- **Wording**: plain words for ordinary users. No register addresses, hex, USB IDs, protocol or file-format
+  terms (FX2, EEPROM, LED currents, 0x83, F135, edits.txt, lines) anywhere in the window; those go to the log
+  (stderr). "Scanner program" not "firmware" in settings; "lamp" not "LEDs".
+- **One source of truth for the scanner state**: the top-bar chip (`State::label`, `state.rs`). Nothing else
+  restates it (the old "Firmware: ..." line is gone). Labels: Scanner off or not found, Driver needed, Not
+  started, Starting scanner..., Not connected, Connecting..., Ready, Calibrating..., Scanning, Turning lamp
+  off..., Stopping..., Problem: restart scanner. Tones: neutral (off / not connected), busy (accent: anything
+  in progress), ready (green), needs attention (amber: driver, not started), problem (red fill).
+  `state_words_are_plain` (state.rs test) checks the labels and readings for technical terms.
+- Activity and results go to the status line; the stop-failed text is the only modal that stays until
+  dismissed.
+- Screenshots for review: `pakon-fx35-gui --roll <scan dir> [--roll-select N] [--size WxH] --shot <png> <s>`,
+  `--show settings|help|about|stop-failed`; check 1100 x 860 (default) and 900 x 560 (minimum).

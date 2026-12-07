@@ -1,0 +1,950 @@
+//! Jobs: the hardware-proven session sequences of the CLI as synchronous functions over one
+//! claimed scanner, reporting through [`Event`]s and cancelled through a [`StopToken`]
+//! (docs/design/gui.md §2.3-2.4). Feature `usb`.
+//!
+//! Each job runs on the caller's thread and calls the same `session` functions the CLI called
+//! before, with the same arguments and in the same order: no new packets, no changed sequence.
+//! The stop token only feeds the session's own `stop` callback, so a stop request always ends
+//! in that session's clean stop path (scan: EP6 cancelled, acquire off, LEDs off confirmed by
+//! 0x83 bit 4, ResetFifos, motor stop, front LED). All session calls for one device must run on
+//! one thread: the lamp fault latch is per thread (`session::lamp`).
+
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::colour::NegMatrix;
+use crate::eeprom;
+use crate::ids::DeviceState;
+use crate::ihex::{Image, Record, parse_records};
+use crate::loader::{self, Started};
+use crate::roll;
+use crate::session::capture::DataChannel;
+use crate::session::lamp::{self, Condition, LampReading, Tick};
+use crate::session::mode::{FilmType, Mode, Resolution};
+use crate::session::{Channel, Model, Step, darkcal, dxdiag, ledcal, scan};
+use crate::usb;
+
+type Source = Box<dyn std::error::Error + Send + Sync>;
+
+/// A stop request shared between the thread running a job and whoever may ask it to stop (the
+/// CLI's Enter/Ctrl-C handlers, the GUI's Stop button). Setting it never blocks; the job sees
+/// it at its session's next stop check and takes that session's clean stop path.
+#[derive(Debug, Clone, Default)]
+pub struct StopToken(Arc<AtomicBool>);
+
+impl StopToken {
+    pub fn new() -> StopToken {
+        StopToken::default()
+    }
+    /// Request the stop. Returns `true` if this call set it (it was not requested before).
+    pub fn request(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+    pub fn is_requested(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+    /// Clear a request (between jobs only).
+    pub fn clear(&self) {
+        self.0.store(false, Ordering::SeqCst)
+    }
+}
+
+/// Where a calibration is (owned copies of the session's progress reports).
+#[derive(Debug, Clone)]
+pub enum Phase {
+    /// The guide-threshold step finished (applied or skipped).
+    Guide(dxdiag::Guide),
+    /// Lamp temperature ready after this many ticks.
+    LampReady { ticks: u64 },
+    /// One dark-offset search pass.
+    DarkOffset(darkcal::Pass),
+    /// A fixed-pattern dark pass done.
+    FixedPattern { n: usize, lines: usize },
+    /// One LED current-search pass.
+    Current(ledcal::CurrentPass),
+    /// One duty-cycle pass.
+    Duty(ledcal::DutyPass),
+    /// A duty round ended short of light on `flags` (bit 0 = R): new currents and gains.
+    Bump {
+        flags: u8,
+        currents: [u32; 3],
+        gains: [u32; 3],
+    },
+    /// The bright fixed-pattern pass done.
+    Bright,
+}
+
+impl Phase {
+    fn of(p: ledcal::Progress) -> Phase {
+        use ledcal::Progress as P;
+        match p {
+            P::Guide(g) => Phase::Guide(g.clone()),
+            P::Ready(ticks) => Phase::LampReady { ticks },
+            P::Dark(darkcal::Progress::Pass(p)) => Phase::DarkOffset(*p),
+            P::Dark(darkcal::Progress::FixedPattern { n, lines }) => {
+                Phase::FixedPattern { n, lines }
+            }
+            P::Current(p) => Phase::Current(p.clone()),
+            P::Duty(p) => Phase::Duty(p.clone()),
+            P::Bump {
+                flags,
+                currents,
+                gains,
+            } => Phase::Bump {
+                flags,
+                currents,
+                gains,
+            },
+            P::Bright => Phase::Bright,
+        }
+    }
+}
+
+/// The corrections are done and the motor is about to start: everything a live preview needs
+/// to correct, register and render the lines that follow.
+#[derive(Debug, Clone)]
+pub struct ScanStart {
+    pub mode: Mode,
+    /// Scan pixels per line (P).
+    pub pixels: usize,
+    /// G lines lag R by `stagger`, B by `2 × stagger`.
+    pub stagger: usize,
+    /// Scan on-times R/G/B (film duties), positive film's open-gate on-times, motor speed.
+    pub on_times: [u16; 3],
+    pub open_gate: Option<[u16; 3]>,
+    pub speed: u16,
+    pub tables: Arc<scan::Tables>,
+    pub matrix: NegMatrix,
+}
+
+/// What a job reports while it runs. Delivered on the job's thread; a sink must not block.
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// One command transaction (request, raw reply, interpretation).
+    Step(Step),
+    /// One poll tick of the session (lamp status, temperatures, interrupts, conditions).
+    Tick(Tick),
+    /// Reading copy `copy` of `eeprom::COPIES` (read-only).
+    Eeprom { copy: usize },
+    /// The firmware load starts: the known image `name` into this device.
+    FirmwareLoading {
+        name: &'static str,
+        vid: u16,
+        pid: u16,
+        bcd_device: u16,
+    },
+    FirmwareProgress { done: usize, total: usize },
+    /// The last transfer (8051 release) was sent; `unconfirmed` holds its error if it was not
+    /// acknowledged (the firmware may have started anyway).
+    FirmwareStarted { unconfirmed: Option<String> },
+    Phase(Phase),
+    ScanStarted(ScanStart),
+    /// Data flow status, every poll tick of the scan.
+    ScanProgress(scan::Status),
+    /// One line of a job's result summary (for a scan: the lines of scan.txt).
+    Note(String),
+    Warning(String),
+    /// Raw strip lines for a live preview (only when [`scan_to_dir_live`] was asked for them).
+    Lines(LineBlock),
+}
+
+/// Lines per [`Event::Lines`] block (design §2.6).
+pub const LINES_PER_BLOCK: usize = 64;
+
+/// Up to [`LINES_PER_BLOCK`] stored strip lines, exactly as written to strip.raw (u16 samples,
+/// `pixels × 3` per line). A copy: dropping it never affects strip.raw.
+#[derive(Debug, Clone)]
+pub struct LineBlock {
+    /// Index of the first line in strip.raw.
+    pub first: usize,
+    pub data: Arc<[u16]>,
+}
+
+/// A job's failure, in the classes a UI must treat differently. The text is the session's own.
+#[derive(Debug, thiserror::Error)]
+pub enum JobError {
+    /// Refused before anything was sent (mode not supported, wrong model, no device waiting).
+    #[error(transparent)]
+    Refused(Source),
+    /// Failed; the session's clean-up / stop path ran and succeeded.
+    #[error(transparent)]
+    Failed(Source),
+    /// The stop path itself failed (LEDs not confirmed off, motor stop failed): the UI must
+    /// say "check that the LEDs are dark and the motor stopped, power-cycle the scanner".
+    #[error(transparent)]
+    StopFailed(Source),
+    #[error(transparent)]
+    Usb(#[from] usb::UsbError),
+    /// A file could not be created, written or read (output files are created before any USB
+    /// traffic, so a refusal there sends nothing).
+    #[error("{what}")]
+    File {
+        what: String,
+        #[source]
+        source: Source,
+    },
+}
+
+fn file_err(what: String) -> impl FnOnce(std::io::Error) -> JobError {
+    move |e| JobError::File {
+        what,
+        source: Box::new(e),
+    }
+}
+
+/// One claimed, loaded scanner (0F05:F135) with its EP1 command pipe, and what the jobs learned
+/// about it so far.
+pub struct Connected {
+    backend: Backend,
+    /// The calibration EEPROM's per-unit values, once [`read_unit`] ran.
+    pub unit: Option<scan::Unit>,
+    /// The model PicM answered as, once a job ran the init or the lamp-off.
+    pub model: Option<Model>,
+}
+
+/// What a [`Connected`] talks to: the claimed scanner, or (feature `sim`, constructed only by
+/// [`open_sim`]) the simulator.
+enum Backend {
+    Usb {
+        // Declared first: dropped before the link.
+        ch: usb::UsbChannel,
+        link: usb::Link,
+    },
+    #[cfg(feature = "sim")]
+    Sim(crate::session::sim::Sim),
+}
+
+/// Open the one loaded scanner and its command pipe (no USB traffic beyond opening and claiming
+/// interface 0).
+pub fn open_loaded() -> Result<Connected, JobError> {
+    let (link, ch) = usb::open_command_channel()?;
+    Ok(Connected {
+        backend: Backend::Usb { ch, link },
+        unit: None,
+        model: None,
+    })
+}
+
+/// A [`Connected`] backed by the simulated scanner: every job runs its real session code
+/// against it (feature `sim`; nothing here can select it for a real device).
+#[cfg(feature = "sim")]
+pub fn open_sim(sim: crate::session::sim::Sim) -> Connected {
+    Connected {
+        backend: Backend::Sim(sim),
+        unit: None,
+        model: None,
+    }
+}
+
+/// Read the calibration EEPROM (read-only: vendor A4 select + A9 IN, as `eeprom-backup`) and
+/// keep the unit's values (first CRC-good copy of each section).
+pub fn read_unit(c: &mut Connected, ev: &mut dyn FnMut(Event)) -> Result<scan::Unit, JobError> {
+    let copies = match &c.backend {
+        Backend::Usb { link, .. } => eeprom::read_all(&mut link.control(), |i| ev(Event::Eeprom { copy: i }))
+            .map_err(|e| JobError::Failed(Box::new(e)))?,
+        #[cfg(feature = "sim")]
+        Backend::Sim(s) => eeprom::read_all(&mut s.bus(), |i| ev(Event::Eeprom { copy: i }))
+            .map_err(|e| JobError::Failed(Box::new(e)))?,
+    };
+    let unit = scan::Unit::from_copies(&copies).map_err(|e| JobError::Failed(e.into()))?;
+    c.unit = Some(unit);
+    Ok(unit)
+}
+
+fn unit_of(c: &mut Connected, ev: &mut dyn FnMut(Event)) -> Result<scan::Unit, JobError> {
+    match c.unit {
+        Some(u) => Ok(u),
+        None => read_unit(c, ev),
+    }
+}
+
+/// How long [`load_firmware`] waits for 0F05:F135 after the start. Pakon7 stays disconnected
+/// about 3 s (emulator), then the host enumerates it.
+pub const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A completed firmware load.
+#[derive(Debug, Clone)]
+pub struct FirmwareLoaded {
+    pub name: &'static str,
+    /// 0F05:F135 appeared this long after the start.
+    pub after: Duration,
+    pub bcd_device: u16,
+    /// Its bound driver (on Windows it needs its own WinUSB binding).
+    pub driver: Option<String>,
+}
+
+/// [`load_firmware`] from a .hex file (only known images are accepted).
+pub fn load_firmware_file(
+    path: &Path,
+    verify: bool,
+    ev: &mut dyn FnMut(Event),
+) -> Result<FirmwareLoaded, JobError> {
+    let text = std::fs::read_to_string(path).map_err(file_err(format!("reading {}", path.display())))?;
+    let parsing = |e| JobError::File {
+        what: format!("parsing {}", path.display()),
+        source: Box::new(e),
+    };
+    let image = Image::parse(&text).map_err(parsing)?;
+    let records = parse_records(&text).map_err(parsing)?;
+    load_firmware(&image, &records, verify, ev)
+}
+
+/// Load firmware into the one scanner waiting for it (0F05:F235), into RAM only, as the original
+/// loader does (docs/design/loader.md): select the image for its board, the load plan, execute,
+/// then watch for 0F05:F135 for at most [`ARRIVAL_TIMEOUT`].
+pub fn load_firmware(
+    image: &Image,
+    records: &[Record],
+    verify: bool,
+    ev: &mut dyn FnMut(Event),
+) -> Result<FirmwareLoaded, JobError> {
+    let plan = loader::plan(records, verify);
+    let waiting: Vec<_> = usb::enumerate()?
+        .into_iter()
+        .filter(|d| {
+            matches!(
+                d.state,
+                Some(DeviceState::Unloaded { .. } | DeviceState::BlankFx2)
+            ) || (d.vid, d.pid) == (0x0547, 0x1002)
+        })
+        .collect();
+    let info = match waiting.as_slice() {
+        [one] => one,
+        [] => {
+            return Err(JobError::Refused(
+                "no scanner waiting for firmware (run `pakon-fx35 list`)".into(),
+            ));
+        }
+        _ => {
+            return Err(JobError::Refused(
+                "more than one scanner waiting for firmware; connect only one".into(),
+            ));
+        }
+    };
+    let known = loader::select(info.vid, info.pid, info.bcd_device, image)
+        .map_err(|e| JobError::Refused(Box::new(e)))?;
+    ev(Event::FirmwareLoading {
+        name: known.name,
+        vid: info.vid,
+        pid: info.pid,
+        bcd_device: info.bcd_device,
+    });
+    let link = info.open()?;
+    let total = plan.steps.len();
+    let started = loader::execute(&plan, &mut link.control(), |i| {
+        ev(Event::FirmwareProgress { done: i + 1, total })
+    });
+    drop(link);
+    let unconfirmed = match started.map_err(|e| JobError::Failed(Box::new(e)))? {
+        Started::Acknowledged => None,
+        Started::Unconfirmed(e) => Some(e.to_string()),
+    };
+    ev(Event::FirmwareStarted { unconfirmed });
+    let t0 = Instant::now();
+    while t0.elapsed() < ARRIVAL_TIMEOUT {
+        std::thread::sleep(Duration::from_millis(250));
+        let arrived = usb::enumerate()?
+            .into_iter()
+            .find(|d| (d.vid, d.pid) == loader::ARRIVAL);
+        if let Some(d) = arrived {
+            return Ok(FirmwareLoaded {
+                name: known.name,
+                after: t0.elapsed(),
+                bcd_device: d.bcd_device,
+                driver: d.driver,
+            });
+        }
+    }
+    Err(JobError::Failed(
+        format!(
+            "0f05:f135 did not appear within {} s",
+            ARRIVAL_TIMEOUT.as_secs()
+        )
+        .into(),
+    ))
+}
+
+/// A completed lamp-off.
+#[derive(Debug, Clone, Copy)]
+pub struct LampOff {
+    pub model: Model,
+    /// The 0x83 read at which bit 4 (all LED currents zero) was set.
+    pub reads: u32,
+}
+
+/// `lamp-off`: the PicM ping for the model, then the lamp-off writes confirmed by 0x83 bit 4
+/// (`session::lamp::off_only`, nothing else is sent).
+pub fn lamp_off(c: &mut Connected, ev: &mut dyn FnMut(Event)) -> Result<LampOff, JobError> {
+    let r = match &mut c.backend {
+        Backend::Usb { ch, .. } => lamp_off_core(ch, ev)?,
+        #[cfg(feature = "sim")]
+        Backend::Sim(s) => lamp_off_core(&mut s.channel(), ev)?,
+    };
+    c.model = Some(r.model);
+    Ok(r)
+}
+
+fn lamp_off_core<C: Channel>(ch: &mut C, ev: &mut dyn FnMut(Event)) -> Result<LampOff, JobError>
+where
+    C::Error: Send + Sync,
+{
+    match lamp::off_only(ch, |s| ev(Event::Step(s.clone()))) {
+        Ok((model, reads)) => Ok(LampOff { model, reads }),
+        Err(e @ lamp::CmdError::Off(_)) => Err(JobError::StopFailed(Box::new(e))),
+        Err(e) => Err(JobError::Failed(Box::new(e))),
+    }
+}
+
+/// The scan's stop path without its session (`session::scan::emergency_stop`: acquire off, LEDs
+/// off confirmed by 0x83 bit 4, ResetFifos, motor stop, and with `scanning` the front LED), for
+/// after a job unwound. Needs the model (known once `connect`/any job ran).
+pub fn emergency_stop(
+    c: &mut Connected,
+    scanning: bool,
+    ev: &mut dyn FnMut(Event),
+) -> Result<(), JobError> {
+    let Some(model) = c.model else {
+        return Err(JobError::Refused("the model is not known (nothing was initialised)".into()));
+    };
+    let mut report = |s: &Step| ev(Event::Step(s.clone()));
+    let r = match &mut c.backend {
+        Backend::Usb { ch, .. } => scan::emergency_stop(ch, model, scanning, &mut report),
+        #[cfg(feature = "sim")]
+        Backend::Sim(s) => scan::emergency_stop(&mut s.channel(), model, scanning, &mut report),
+    };
+    r.map_err(|e| JobError::StopFailed(e.into()))
+}
+
+/// The idle status of a connected scanner, from one poll tick.
+#[derive(Debug, Clone)]
+pub struct DeviceStatus {
+    pub fx2_status: u8,
+    pub lamp: LampReading,
+    /// 0x83 bit 4 (all LED currents zero): the PIC's own word that the LEDs are off.
+    pub leds_off_confirmed: bool,
+    /// What TLB would act on this pass (warnings and faults).
+    pub conditions: Vec<Condition>,
+    /// `session::lamp::pic_fault_latched()` (this thread's latch).
+    pub fault_latched: Option<String>,
+}
+
+/// One poll tick (`session::lamp::poll_tick`: the same reads and acknowledges as every
+/// session's poll tick). Refused until a job has learned the model.
+pub fn poll(c: &mut Connected, n: u64) -> Result<DeviceStatus, JobError> {
+    let Some(model) = c.model else {
+        return Err(JobError::Refused(
+            "the model is not known yet (no init or lamp-off has run)".into(),
+        ));
+    };
+    let t = match &mut c.backend {
+        Backend::Usb { ch, .. } => lamp::poll_tick(ch, model, n, |_| {}).map_err(|e| JobError::Failed(Box::new(e)))?,
+        #[cfg(feature = "sim")]
+        Backend::Sim(s) => {
+            lamp::poll_tick(&mut s.channel(), model, n, |_| {}).map_err(|e| JobError::Failed(Box::new(e)))?
+        }
+    };
+    Ok(status_of(&t))
+}
+
+fn status_of(t: &Tick) -> DeviceStatus {
+    DeviceStatus {
+        fx2_status: t.fx2_status,
+        lamp: t.reading,
+        leds_off_confirmed: t.reading.status & lamp::LAMP_STATUS_CURRENTS_ZERO != 0,
+        conditions: t.conditions.clone(),
+        fault_latched: lamp::pic_fault_latched(),
+    }
+}
+
+/// The LED calibration (`led-cal`) at the entry of `res` with the unit's EEPROM values
+/// (`session::ledcal::run_at`: stage-2 init, guide step, lamp-ready wait, dark calibration,
+/// current search, duty rounds, bright pass; LEDs off and the clean-up on every path). The
+/// outcome carries `stopped` / `failed` / `converged` as the session reports them.
+pub fn calibrate(
+    c: &mut Connected,
+    res: Resolution,
+    stop: &StopToken,
+    ev: &mut dyn FnMut(Event),
+) -> Result<ledcal::Outcome, JobError> {
+    let unit = unit_of(c, ev)?;
+    let entry = unit
+        .entry_at(res)
+        .map_err(|e| JobError::Refused(e.into()))?;
+    let o = match &mut c.backend {
+        Backend::Usb { ch, link } => {
+            let mut data = link.data()?;
+            calibrate_core(ch, &mut data, entry, stop, ev)?
+        }
+        #[cfg(feature = "sim")]
+        Backend::Sim(s) => calibrate_core(&mut s.channel(), &mut s.data(), entry, stop, ev)?,
+    };
+    c.model = Some(o.model());
+    Ok(o)
+}
+
+fn calibrate_core<C: Channel, D: DataChannel>(
+    ch: &mut C,
+    data: &mut D,
+    entry: darkcal::Entry,
+    stop: &StopToken,
+    ev: &mut dyn FnMut(Event),
+) -> Result<ledcal::Outcome, JobError>
+where
+    C::Error: Send + Sync,
+    D::Error: Send + Sync,
+{
+    let ev = RefCell::new(ev);
+    let emit = |e: Event| (ev.borrow_mut())(e);
+    ledcal::run_at(
+        ch,
+        data,
+        entry,
+        |s| emit(Event::Step(s.clone())),
+        |t| emit(Event::Tick(t.clone())),
+        |p| emit(Event::Phase(Phase::of(p))),
+        || stop.is_requested(),
+    )
+    .map_err(|e| match e {
+        ledcal::LedError::LedOff { .. } | ledcal::LedError::Cleanup { .. } => {
+            JobError::StopFailed(Box::new(e))
+        }
+        e => JobError::Failed(Box::new(e)),
+    })
+}
+
+/// What a scan needs besides the device.
+#[derive(Debug, Clone, Copy)]
+pub struct ScanOpts {
+    pub mode: Mode,
+    pub limits: scan::Limits,
+}
+
+/// The output files of a scan, created (`create_new`: never overwritten) before any USB access.
+pub struct ScanFiles {
+    dir: PathBuf,
+    raw: File,
+    meta: File,
+    png: File,
+}
+
+fn create_new(dir: &Path, name: &str) -> Result<File, JobError> {
+    let p = dir.join(name);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&p)
+        .map_err(file_err(format!(
+            "creating {} (existing files are never overwritten)",
+            p.display()
+        )))
+}
+
+impl ScanFiles {
+    /// Create `dir` if missing and strip.raw, scan.txt and strip.png in it.
+    pub fn create(dir: &Path) -> Result<ScanFiles, JobError> {
+        std::fs::create_dir_all(dir).map_err(file_err(format!("creating {}", dir.display())))?;
+        Ok(ScanFiles {
+            dir: dir.to_path_buf(),
+            raw: create_new(dir, "strip.raw")?,
+            meta: create_new(dir, "scan.txt")?,
+            png: create_new(dir, "strip.png")?,
+        })
+    }
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+/// A scan that ran and whose stop path and final probe succeeded.
+#[derive(Debug, Clone)]
+pub struct ScanDone {
+    pub dir: PathBuf,
+    pub model: Model,
+    /// Why the data flow ended (the caller decides which ends are errors).
+    pub end: scan::End,
+    pub status: scan::Status,
+    /// Enough lines and usable tables for the framing (`frames`) on `dir`.
+    pub frameable: bool,
+}
+
+/// The note the scan writes for positive film.
+pub const POSITIVE_NOTE: &str = "positive film: the quick-look picture and `frames` show linear transmission (ours); TLB's own positive colour path (PosMatrix, then Kodak's proprietary ColRev kernel) is not decoded and not reproduced";
+
+/// The film scan (`scan`): `session::scan::run` with the unit's EEPROM values (stage-2 init,
+/// corrections at the mode's entry, the scan, the stop path on every path, tick and probe),
+/// strip.raw written through a 1 MiB buffer on this thread, then scan.txt (each line also as
+/// [`Event::Note`]), strip.png, the correction tables and negmatrix.txt. The framing is left to
+/// the caller ([`ScanDone::frameable`]).
+pub fn scan_to_dir(
+    c: &mut Connected,
+    files: ScanFiles,
+    opts: &ScanOpts,
+    stop: &StopToken,
+    ev: &mut dyn FnMut(Event),
+) -> Result<ScanDone, JobError> {
+    scan_to_dir_live(c, files, opts, false, stop, ev)
+}
+
+/// [`scan_to_dir`], and with `live` also an [`Event::Lines`] block per 64 stored lines (the
+/// last one partial) for a live preview. The hand-off is a copy into `ev`, which must not block;
+/// strip.raw is written first and independently of what `ev` does with the blocks.
+pub fn scan_to_dir_live(
+    c: &mut Connected,
+    files: ScanFiles,
+    opts: &ScanOpts,
+    live: bool,
+    stop: &StopToken,
+    ev: &mut dyn FnMut(Event),
+) -> Result<ScanDone, JobError> {
+    let unit = unit_of(c, ev)?;
+    let from = ScanFrom::Run {
+        unit,
+        mode: opts.mode,
+    };
+    let done = match &mut c.backend {
+        Backend::Usb { ch, link } => {
+            let mut data = link.data()?;
+            scan_core_live(ch, &mut data, from, opts.limits, files, live, stop, ev)?
+        }
+        #[cfg(feature = "sim")]
+        Backend::Sim(s) => scan_core_live(&mut s.channel(), &mut s.data(), from, opts.limits, files, live, stop, ev)?,
+    };
+    c.model = Some(done.model);
+    Ok(done)
+}
+
+/// Where the scan starts: the full run, or (tests) calibration results already in place.
+enum ScanFrom {
+    Run {
+        unit: scan::Unit,
+        mode: Mode,
+    },
+    #[cfg(test)]
+    With {
+        unit: scan::Unit,
+        cal: Box<ledcal::Outcome>,
+    },
+}
+
+fn scan_err<E, D>(e: scan::ScanError<E, D>) -> JobError
+where
+    E: std::error::Error + Send + Sync + 'static,
+    D: std::error::Error + Send + Sync + 'static,
+{
+    use scan::ScanError as S;
+    match e {
+        S::Mode(_) | S::Model(_) => JobError::Refused(Box::new(e)),
+        S::Stop { .. } => JobError::StopFailed(Box::new(e)),
+        e => JobError::Failed(Box::new(e)),
+    }
+}
+
+#[cfg(test)]
+fn scan_core<C: Channel, D: DataChannel>(
+    ch: &mut C,
+    data: &mut D,
+    from: ScanFrom,
+    limits: scan::Limits,
+    files: ScanFiles,
+    stop: &StopToken,
+    ev: &mut dyn FnMut(Event),
+) -> Result<ScanDone, JobError>
+where
+    C::Error: Send + Sync,
+    D::Error: Send + Sync,
+{
+    scan_core_live(ch, data, from, limits, files, false, stop, ev)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_core_live<C: Channel, D: DataChannel>(
+    ch: &mut C,
+    data: &mut D,
+    from: ScanFrom,
+    limits: scan::Limits,
+    files: ScanFiles,
+    live: bool,
+    stop: &StopToken,
+    ev: &mut dyn FnMut(Event),
+) -> Result<ScanDone, JobError>
+where
+    C::Error: Send + Sync,
+    D::Error: Send + Sync,
+{
+    let ScanFiles {
+        dir,
+        raw: raw_file,
+        meta: mut meta_file,
+        png: png_file,
+    } = files;
+    let (unit, mode, entry) = match &from {
+        ScanFrom::Run { unit, mode } => (*unit, *mode, unit.entry_at(mode.res).ok()),
+        #[cfg(test)]
+        ScanFrom::With { unit, cal } => (
+            *unit,
+            Mode {
+                res: cal.dark.entry.res,
+                film: cal.film_type,
+            },
+            Some(cal.dark.entry),
+        ),
+    };
+    let ev = RefCell::new(ev);
+    let emit = |e: Event| (ev.borrow_mut())(e);
+    let mut raw = BufWriter::with_capacity(1 << 20, raw_file);
+    let t0 = Instant::now();
+    let report = |s: &Step| emit(Event::Step(s.clone()));
+    let on_tick = |t: &Tick| emit(Event::Tick(t.clone()));
+    let progress = |p: scan::Progress| match p {
+        scan::Progress::Cal(p) => emit(Event::Phase(Phase::of(p))),
+        scan::Progress::Start {
+            on_times,
+            open_gate,
+            speed,
+            tables,
+        } => {
+            // `Start` is only sent once the mode's entry was valid.
+            let e = entry.unwrap_or(darkcal::Entry::BASE8);
+            emit(Event::ScanStarted(ScanStart {
+                mode,
+                pixels: e.p as usize,
+                stagger: e.stagger(),
+                on_times,
+                open_gate,
+                speed,
+                tables: Arc::new(tables.clone()),
+                matrix: unit.neg_matrix,
+            }))
+        }
+        scan::Progress::Scan(s) => emit(Event::ScanProgress(s.clone())),
+    };
+    let stop_fn = || stop.is_requested();
+    // Live preview hand-off: a copy of every stored line into a block of LINES_PER_BLOCK, sent
+    // through `emit` (which never blocks); strip.raw is written first and does not depend on it.
+    // (index of the next block's first line, samples so far, samples per line)
+    let live_block = RefCell::new((0usize, Vec::<u16>::new(), 0usize));
+    let flush_block = || {
+        let mut b = live_block.borrow_mut();
+        if !b.1.is_empty() {
+            let first = b.0;
+            let data: Arc<[u16]> = std::mem::take(&mut b.1).into();
+            b.0 = first + data.len() / b.2;
+            emit(Event::Lines(LineBlock { first, data }));
+        }
+    };
+    let sink = |line: &[u16]| {
+        let b: Vec<u8> = line.iter().flat_map(|s| s.to_le_bytes()).collect();
+        raw.write_all(&b).map_err(|e| e.to_string())?;
+        if live {
+            let full = {
+                let mut lb = live_block.borrow_mut();
+                lb.2 = line.len();
+                lb.1.extend_from_slice(line);
+                lb.1.len() >= LINES_PER_BLOCK * line.len()
+            };
+            if full {
+                flush_block();
+            }
+        }
+        Ok(())
+    };
+    let result = match from {
+        ScanFrom::Run { unit, mode } => scan::run(
+            ch, data, unit, mode, limits, report, on_tick, progress, stop_fn, sink,
+        ),
+        #[cfg(test)]
+        ScanFrom::With { unit, cal } => scan::scan_with(
+            ch, data, unit, limits, *cal, report, on_tick, progress, stop_fn, sink,
+        ),
+    };
+    flush_block();
+    raw.flush().map_err(file_err("writing strip.raw".into()))?;
+    drop(raw);
+    let o = result.map_err(scan_err)?;
+
+    let s = &o.status;
+    let mut meta = String::new();
+    let mut line = |t: String| {
+        emit(Event::Note(t.clone()));
+        meta.push_str(&t);
+        meta.push('\n');
+    };
+    let e = o.cal.dark.entry;
+    let k = o.mode.res.code();
+    line(format!("model {}", o.model));
+    // The mode lines `frames` reads back (Mode::from_text).
+    for l in o.mode.to_text().lines() {
+        line(l.to_string());
+    }
+    line(format!(
+        "EEPROM {}: offset {}, MotorSpeed {}, MotorAdjust {}",
+        o.mode.res.name(),
+        o.unit.bases[k][0],
+        o.unit.bases[k][1],
+        o.unit.adjusts[k]
+    ));
+    line(format!(
+        "window {}: reg4 {} / reg5 {}{}, {} px, period {} (integration {:#06x}); film {} ({} light config), D {:?}, thresholds DetectWhite_G / DetectFilm_G {:?}",
+        e.name,
+        e.offset,
+        e.cal_last_pixel(),
+        if e.four_line { ", four-line mode" } else { "" },
+        e.p,
+        e.period(o.model),
+        e.integration(o.model),
+        o.mode.film.name(),
+        o.mode.film.light_config(),
+        o.cal.density,
+        o.mode.film.thresholds()
+    ));
+    line(format!(
+        "corrections: offsets R/G/B {:?}, gains {:?}, currents {:?}, open-gate duties {:.5?}, film duties {:?}, converged {}{}",
+        o.cal.dark.search.offsets,
+        o.cal.gains,
+        o.cal.currents,
+        o.cal.open_gate,
+        o.cal.film,
+        o.cal.converged,
+        o.cal.failed.as_ref().map(|f| format!(", failed: {f}")).unwrap_or_default()
+    ));
+    let stagger = e.stagger();
+    let line_bytes = e.p as usize * 6;
+    line(format!(
+        "scan on-times R/G/B {:?}{}, motor speed {} ({:#06x}), stagger G +{} / B +{} lines",
+        o.on_times,
+        o.open_gate_on_times
+            .map(|g| format!(", then open-gate on-times {g:?} (positive film)"))
+            .unwrap_or_default(),
+        o.speed,
+        o.speed,
+        stagger,
+        2 * stagger
+    ));
+    line(format!(
+        "end: {:?}; lines read {}, stored {} (strip.raw: {} bytes), film {:?}, thresholds white {:.0} / film {:.0}",
+        o.end,
+        s.lines,
+        s.stored,
+        s.stored * line_bytes,
+        s.film,
+        o.thresholds.0,
+        o.thresholds.1
+    ));
+    line(format!(
+        "data: {:.2} s, {} transfers, {} timeouts, markers {}; total run {:.1} s",
+        s.elapsed.as_secs_f64(),
+        s.transfers,
+        s.timeouts,
+        if s.markers_ok { "all ok" } else { "LOST" },
+        t0.elapsed().as_secs_f64()
+    ));
+    if o.mode.film == FilmType::Positive {
+        line(format!("note: {POSITIVE_NOTE}"));
+    }
+    let lines_stored = s.stored;
+    if lines_stored > 2 * stagger && o.tables.usable() {
+        let bin = if lines_stored <= 40_000 {
+            2
+        } else if lines_stored <= 100_000 {
+            4
+        } else {
+            8
+        };
+        let mut dev = scan::Developer::new(
+            o.tables.clone(),
+            o.unit.neg_matrix,
+            o.mode.film,
+            stagger,
+            bin,
+        );
+        let back = || file_err("reading strip.raw back".into());
+        let mut f = std::io::BufReader::new(File::open(dir.join("strip.raw")).map_err(back())?);
+        let mut buf = vec![0u8; line_bytes];
+        for _ in 0..lines_stored {
+            f.read_exact(&mut buf).map_err(back())?;
+            let l: Vec<u16> = buf
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            dev.push(&l);
+        }
+        let img = dev.finish();
+        roll::export::png8(png_file, img.width, img.height, &img.rgb)
+            .map_err(file_err("writing strip.png".into()))?;
+        line(format!(
+            "strip.png: {} x {} (film travel left to right, 1/{bin} resolution), {}{}, gamma 1/{}",
+            img.width,
+            img.height,
+            crate::colour::Path::of(o.mode.film).describe(),
+            img.display
+                .map(|d| format!(
+                    " (film base 12-bit {:?} subtracted, common span {})",
+                    d.base, d.span
+                ))
+                .unwrap_or_default(),
+            scan::GAMMA
+        ));
+    } else {
+        line("strip.png: not written (too few lines or no correction tables)".into());
+    }
+    // The scan's own correction tables, for `frames` on this directory later.
+    if o.tables.usable() {
+        for (name, bytes) in roll::table_files(&o.tables) {
+            create_new(&dir, &name)?
+                .write_all(&bytes)
+                .map_err(file_err(format!("writing {name}")))?;
+        }
+        line(format!(
+            "tables: dark_r/g/b.u16 and bright_r/g/b.u32 (the scan's corrections, {} px each)",
+            o.tables.pixels()
+        ));
+    }
+    // The unit's colour-negative matrix, for `frames` on this directory later.
+    create_new(&dir, roll::NEG_MATRIX_FILE)?
+        .write_all(o.unit.neg_matrix.to_text().as_bytes())
+        .map_err(file_err(format!("writing {}", roll::NEG_MATRIX_FILE)))?;
+    line(format!(
+        "{}: the unit's NegMatrix (EEPROM section A +0x26)",
+        roll::NEG_MATRIX_FILE
+    ));
+    // DX edge codes: the raw 0x90 replies for `frames` and the CLI's report.
+    if o.dx_started {
+        create_new(&dir, crate::session::dx::FILE)?
+            .write_all(crate::session::dx::replies_to_text(&o.dx_replies).as_bytes())
+            .map_err(file_err(format!("writing {}", crate::session::dx::FILE)))?;
+        let r = crate::session::dx::read(&o.dx_replies);
+        line(match r.vote {
+            Some(v) => format!(
+                "dx: {} 0x90 replies, {} codes ({} valid); film code product {} generation {} ({} agreeing); raw replies in {}",
+                o.dx_replies.len(), v.total, v.valid, v.product, v.generation, v.votes, crate::session::dx::FILE
+            ),
+            None => format!(
+                "dx: {} 0x90 replies, {} codes, none valid: DX not read; raw replies in {}",
+                o.dx_replies.len(), r.codes.len(), crate::session::dx::FILE
+            ),
+        });
+    } else {
+        line(format!(
+            "dx: not read (no captured PicL 0x91 word at {}, DX session not started)",
+            o.mode.res.name()
+        ));
+    }
+    meta_file
+        .write_all(meta.as_bytes())
+        .map_err(file_err("writing scan.txt".into()))?;
+    Ok(ScanDone {
+        dir,
+        model: o.model,
+        end: o.end.clone(),
+        status: o.status.clone(),
+        frameable: lines_stored > 2 * stagger + 8 && o.tables.usable(),
+    })
+}
+
+#[cfg(test)]
+mod tests;

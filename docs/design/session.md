@@ -1271,12 +1271,15 @@ Three renderings of the same TLB 12-bit planes (§11.8 steps 1-3), kept apart:
 |---|---|---|
 | `frame_NN.tif` / `.png` | TLB steps 1-3, then **our display step** (§11.8) | film base removed, one common span; no balance |
 | `frame_NN.tif` with `--kodak12` | **TLB** | the 12-bit planes × 16, exactly what TLB hands to Ansel |
-| `frame_NN_kodak.png` with `--kodak-install <dir>` | **Kodak's Ansel rules, our implementation** (`crates/pakon-fx35/src/render/`) | 8-bit sRGB as the original software would save it, within the gaps below |
+| `frame_NN_kodak.png` with `--kodak` (or `--kodak-install <dir>`) | **Kodak's Ansel rules, our implementation** (`crates/pakon-fx35/src/render/`) | 8-bit sRGB as the original software would save it, within the gaps below |
 
-`--kodak-install` (on `frames` and `scan`) names the user's own install (e.g. `original/iso/fx35install`); the
-Ansel data files (SBA model, SFS table, dpi files, flesh tables, TTC curves, `rpd.pf`, `srgb.pf`) and a few integer
-tables of the user's `PakonIMAu.dll` (refused unless its SHA-256 is the known build) are read from there at run
-time; nothing Kodak is in the repository. The rules are in docs/re/ansel.md.
+`--kodak` (on `frames` and `scan`) turns it on with Kodak's data as bundled with the program
+(`crates/pakon-fx35/data/kodak/`, Kodak's data files, see its NOTICE.md; data only, never code): the Ansel data files
+(SBA model, SFS table, dpi files, flesh tables, TTC curves, `rpd.pf`, `srgb.pf`, the DX product-code table) and the
+few integer tables taken from `PakonIMAu.dll` (saved as the text file `pakonimau.tables`). `--kodak-install` names the
+user's own install (e.g. `original/iso/fx35install`) and reads the same data from there instead (the DLL is refused
+unless its SHA-256 is the known build); it is the verification override, and a test checks that both give identical
+rendering. The rules are in docs/re/ansel.md.
 
 Order (docs/re/ansel.md §1): roll analysis over all frames (block planes, feature engine, FOS, SBA pass A,
 SCPLut, pass B, setShifts, flesh) → per frame balance LUT (SCPLut, then clamp(v + T + delta)) → lens falloff →
@@ -1286,7 +1289,11 @@ The auto-tone step runs only with `frames --kodak-tone`: against Kodak's own sav
 (docs/re/ansel.md §13) our decoded tone curves diverge (washed-out look) while Kodak's transfer is close to linear,
 so the default rendering leaves it out (`scan` never runs it). Likewise the SCPLut stays identity by default:
 Kodak's saved output of the same film carries no SCPLut slope, and the table built from the FOS line as decoded
-gives a yellow cast; `frames --kodak-scplut` builds it (docs/re/ansel.md §8, §13).
+gives a yellow cast; `frames --kodak-scplut` builds it (docs/re/ansel.md §8, §13). Our scans read no DX code,
+and Kodak's FOS needs one (docs/re/ansel.md §6): by default the roll is balanced without FOS (no illuminant line,
+no thin-frame blend), as Kodak does with DX-less film; `frames --kodak-dx PRODUCT-GEN` supplies a code and
+turns FOS on (the `sba-CN-default` dpi is still used for every code; Kodak's `sba.map` picks other dpi files
+for products 43, 78, 79 and 96).
 
 Ours, not Kodak's: the ICC evaluation (trilinear in rpd.pf's grid, linear output curves, exact Lab → XYZ →
 inverse matrix → inverse TRC, rounding to 8 bits; KCMS's combined-transform interpolation is not decoded and may

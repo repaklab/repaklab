@@ -1,0 +1,332 @@
+// Roll parts of the window (docs/design/gui.md §4.3 and "Visual design system"): the main frame
+// view with the strip band (frame boxes), the film reel, and the side-panel sections for the roll
+// and the selected frame. Driven from Rust through the RollState global; built only from
+// components.slint.
+import { ScrollView } from "std-widgets.slint";
+import { Button, ButtonKind, Canvas, Check, EmptyState, FormField, Label, Section, Segmented, TextField, Theme, Tile, Toolbar } from "components.slint";
+
+export struct TileItem {
+    image: image,
+    x: length,
+    w: length,
+}
+
+export struct BoxItem {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    selected: bool,
+    include: bool,
+    label: string,
+}
+
+export struct FrameItem {
+    thumb: image,
+    has-thumb: bool,
+    label: string,
+    info: string,
+    selected: bool,
+    include: bool,
+}
+
+export global RollState {
+    in-out property <string> path;
+    in property <string> info;
+    in property <string> status;
+    in property <float> progress: -1;
+    in property <[TileItem]> tiles;
+    in property <[BoxItem]> boxes;
+    in property <[FrameItem]> frames;
+    in property <length> ov-width;
+    in property <length> ov-height: 125px;
+    in property <image> view-image;
+    in property <bool> view-ready;
+    in property <string> view-note;
+    in property <bool> add-mode;
+    in property <bool> zoom-full;
+    in property <bool> has-roll;
+    in property <bool> has-selection;
+    in-out property <bool> this-only;
+    // UI only: the strip band with the frame boxes above the main frame.
+    in-out property <bool> show-strip: true;
+
+    callback open(string);
+    // Open roll...: the system folder picker (Rust side).
+    callback browse();
+    callback toggle-add();
+    callback remove();
+    callback rotate(bool);
+    callback mirror();
+    callback reset-auto();
+    callback toggle-zoom();
+    callback select-frame(int);
+    callback set-include(int, bool);
+    callback press(float, float);
+    callback drag-to(float, float);
+    callback release();
+    callback nudge(int, int, bool);
+}
+
+// The whole strip, scaled down, with a box per frame: click to select, drag to move, drag an edge
+// to resize, arrow keys nudge (Ctrl: resize), Delete removes.
+component StripBand inherits Canvas {
+    height: RollState.ov-height + 14px;
+    ScrollView {
+        content-width: RollState.ov-width;
+        content-height: RollState.ov-height;
+        for t in RollState.tiles: Image {
+            x: t.x;
+            y: 0;
+            width: t.w;
+            height: RollState.ov-height;
+            source: t.image;
+            image-rendering: smooth;
+        }
+        for b in RollState.boxes: Rectangle {
+            x: b.x;
+            y: b.y;
+            width: b.w;
+            height: b.h;
+            background: b.selected ? Theme.accent-subtle : transparent;
+            border-width: b.selected ? Theme.focus-width : Theme.border-width;
+            border-color: !b.include ? Theme.text-disabled : b.selected ? Theme.accent : #ffffffb0;
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: lbl.preferred-width + 2 * Theme.space-1;
+                height: lbl.preferred-height + 2px;
+                background: b.selected ? Theme.accent : #000000a0;
+                lbl := Text {
+                    text: b.label;
+                    color: Theme.text-on-fill;
+                    font-size: Theme.font-small;
+                    font-weight: Theme.weight-strong;
+                }
+            }
+        }
+        fs := FocusScope {
+            width: RollState.ov-width;
+            height: RollState.ov-height;
+            key-pressed(e) => {
+                if (e.text == Key.LeftArrow) { RollState.nudge(-1, 0, e.modifiers.control); return accept; }
+                if (e.text == Key.RightArrow) { RollState.nudge(1, 0, e.modifiers.control); return accept; }
+                if (e.text == Key.UpArrow) { RollState.nudge(0, -1, e.modifiers.control); return accept; }
+                if (e.text == Key.DownArrow) { RollState.nudge(0, 1, e.modifiers.control); return accept; }
+                if (e.text == Key.Delete || e.text == Key.Backspace) { RollState.remove(); return accept; }
+                reject
+            }
+            TouchArea {
+                mouse-cursor: RollState.add-mode ? MouseCursor.crosshair : MouseCursor.default;
+                pointer-event(e) => {
+                    if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                        fs.focus();
+                        RollState.press(self.mouse-x / 1px, self.mouse-y / 1px);
+                    } else if (e.kind == PointerEventKind.up) {
+                        RollState.release();
+                    }
+                }
+                moved => { RollState.drag-to(self.mouse-x / 1px, self.mouse-y / 1px); }
+            }
+        }
+    }
+}
+
+// The centre of the window while reviewing a roll: a slim header (frame name, strip toggle,
+// zoom), the strip band, then the selected frame as large as it fits.
+export component MainFrameView inherits VerticalLayout {
+    Toolbar {
+        bar: 32px;
+        surface: Theme.background;
+        Label {
+            text: RollState.view-ready ? RollState.view-note : "";
+            secondary: true;
+            small: true;
+            wrap: TextWrap.no-wrap;
+            overflow: TextOverflow.elide;
+            horizontal-stretch: 1;
+        }
+        Check {
+            text: "Show strip";
+            checked <=> RollState.show-strip;
+        }
+        Segmented {
+            items: ["Fit", "100 %"];
+            current: RollState.zoom-full ? 1 : 0;
+            enabled: RollState.has-selection;
+            selected(i) => {
+                if ((i == 1) != RollState.zoom-full) { RollState.toggle-zoom(); }
+            }
+        }
+    }
+    if RollState.show-strip && RollState.has-roll: StripBand { }
+    Canvas {
+        vertical-stretch: 1;
+        min-height: 120px;
+        if RollState.progress >= 0: EmptyState {
+            title: "Opening the roll: " + round(RollState.progress * 100) + " %";
+            note: "";
+        }
+        if RollState.progress < 0 && !RollState.has-roll: EmptyState {
+            title: "No roll open";
+            note: "Open a scanned roll, or scan a new one.";
+            Button {
+                text: "Open roll...";
+                kind: ButtonKind.primary;
+                clicked => { RollState.browse(); }
+            }
+        }
+        if RollState.progress < 0 && RollState.has-roll && !RollState.has-selection: EmptyState {
+            title: "No frame selected";
+            note: "Click a frame in the film reel below or on the strip.";
+        }
+        if RollState.view-ready && RollState.has-selection && !RollState.zoom-full: Image {
+            x: Theme.space-2;
+            y: Theme.space-2;
+            width: parent.width - 2 * Theme.space-2;
+            height: parent.height - 2 * Theme.space-2;
+            source: RollState.view-image;
+            image-fit: contain;
+        }
+        if RollState.view-ready && RollState.has-selection && RollState.zoom-full: ScrollView {
+            content-width: RollState.view-image.width * 1px;
+            content-height: RollState.view-image.height * 1px;
+            Image {
+                x: 0;
+                y: 0;
+                width: RollState.view-image.width * 1px;
+                height: RollState.view-image.height * 1px;
+                source: RollState.view-image;
+            }
+        }
+    }
+}
+
+// The film reel along the bottom: one tile per frame, click to select, "Use" to include it in
+// the export.
+export component FilmReel inherits Canvas {
+    height: Theme.reel-height;
+    property <length> step: Theme.tile-width + Theme.space-2;
+    if RollState.frames.length == 0: EmptyState {
+        title: "";
+        note: "The frames of the open roll appear here.";
+    }
+    ScrollView {
+        content-width: RollState.frames.length * root.step + Theme.space-2;
+        content-height: Theme.reel-height - 14px;
+        for f[i] in RollState.frames: Tile {
+            x: Theme.space-2 + i * root.step;
+            y: Theme.space-2;
+            height: Theme.reel-height - 14px - Theme.space-2;
+            image: f.thumb;
+            has-image: f.has-thumb;
+            label: f.label;
+            selected: f.selected;
+            include: f.include;
+            clicked => { RollState.select-frame(i); }
+            include-toggled(on) => { RollState.set-include(i, on); }
+        }
+    }
+}
+
+// Left panel while reviewing: which roll, what it holds.
+export component RollSection inherits Section {
+    title: "Roll";
+    Button {
+        text: "Open roll...";
+        kind: ButtonKind.primary;
+        clicked => { RollState.browse(); }
+    }
+    if RollState.path != "": Label {
+        text: RollState.path;
+        small: true;
+        secondary: true;
+        wrap: word-wrap;
+    }
+    if RollState.info != "": Label {
+        text: RollState.info;
+        secondary: true;
+        small: true;
+    }
+    Button {
+        text: "Reset frames to automatic";
+        kind: ButtonKind.quiet;
+        enabled: RollState.has-roll;
+        clicked => { RollState.reset-auto(); }
+    }
+}
+
+// Right panel while reviewing: orientation and the frame box of the selected frame.
+export component FrameSection inherits Section {
+    title: "Frame";
+    Label {
+        text: "Orientation";
+        secondary: true;
+        small: true;
+    }
+    HorizontalLayout {
+        spacing: Theme.space-1;
+        Button {
+            text: "Rotate left";
+            enabled: RollState.has-roll;
+            horizontal-stretch: 1;
+            clicked => { RollState.rotate(false); }
+        }
+        Button {
+            text: "Rotate right";
+            enabled: RollState.has-roll;
+            horizontal-stretch: 1;
+            clicked => { RollState.rotate(true); }
+        }
+        Button {
+            text: "Flip";
+            enabled: RollState.has-roll;
+            horizontal-stretch: 1;
+            clicked => { RollState.mirror(); }
+        }
+    }
+    HorizontalLayout {
+        spacing: Theme.space-2;
+        Label {
+            text: "Apply to";
+            secondary: true;
+            small: true;
+        }
+        Segmented {
+            horizontal-stretch: 1;
+            items: ["This frame", "Whole roll"];
+            current: RollState.this-only ? 0 : 1;
+            enabled: RollState.has-roll;
+            selected(i) => { RollState.this-only = i == 0; }
+        }
+    }
+    Label {
+        text: "Frame box";
+        secondary: true;
+        small: true;
+    }
+    HorizontalLayout {
+        spacing: Theme.space-1;
+        Button {
+            text: RollState.add-mode ? "Click the strip..." : "Add box";
+            kind: RollState.add-mode ? ButtonKind.primary : ButtonKind.secondary;
+            enabled: RollState.has-roll;
+            horizontal-stretch: 1;
+            clicked => {
+                RollState.show-strip = true;
+                RollState.toggle-add();
+            }
+        }
+        Button {
+            text: "Remove box";
+            enabled: RollState.has-selection;
+            horizontal-stretch: 1;
+            clicked => { RollState.remove(); }
+        }
+    }
+    Label {
+        text: "Drag a box on the strip to move it, or its edges to resize it.";
+        dim: true;
+        small: true;
+    }
+}

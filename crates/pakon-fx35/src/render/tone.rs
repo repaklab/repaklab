@@ -3,12 +3,10 @@
 //! curves), ToneHelper (spatial CITRAS for any non-flat frame, global AST otherwise, ELMO caps it
 //! at AST), ContrastAdjust slope limiting, then CITRAS (local, block-blurred neutral pedestal) or
 //! AST (neutral LUT plus chroma scale). Our own code from the rules in `docs/re/ansel.md` §11;
-//! parameters from the install's cna/dra/contrast data files at run time, AST and CITRAS use
+//! parameters from Kodak's cna/dra/contrast data files (bundle or install), AST and CITRAS use
 //! their built-in defaults. Arithmetic follows the Python reference (f32 where it keeps f32).
 
-use std::path::Path;
-
-use super::data::Dpi;
+use super::data::{Dpi, Source};
 use super::{Image12, Result};
 
 /// One line for kodak.txt.
@@ -30,9 +28,9 @@ struct Ttc {
 }
 
 impl Ttc {
-    fn read(path: &Path) -> Result<Ttc> {
-        let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let t: String = b.iter().map(|&c| c as char).collect();
+    fn read(src: &Source, rel: &str) -> Result<Ttc> {
+        let t = src.text(rel)?;
+        let path = std::path::Path::new(rel);
         let (mut xs, mut ys) = (Vec::new(), Vec::new());
         for line in t.lines() {
             let l = line.trim();
@@ -106,14 +104,14 @@ pub struct Params {
 }
 
 impl Params {
-    pub fn load(com: &Path) -> Result<Params> {
-        let dp = com.join("anselinstalldir").join("dataPathItems");
-        let cna = Dpi::read(&dp.join("cna").join("ansel-cna-default-default.dpi"))?;
+    pub fn load(src: &Source) -> Result<Params> {
+        let dp = "dataPathItems";
+        let cna = Dpi::read(src, &format!("{dp}/cna/ansel-cna-default-default.dpi"))?;
         if cna.int("redShift")? != 0 || cna.int("greenShift")? != 0 || cna.int("blueShift")? != 0 {
             return Err("cna dpi: only zero channel shifts are implemented".into());
         }
-        let dd = dp.join("dra");
-        let d = Dpi::read(&dd.join("ansel-dra-default-default.dpi"))?;
+        let dd = format!("{dp}/dra");
+        let d = Dpi::read(src, &format!("{dd}/ansel-dra-default-default.dpi"))?;
         let f = |k: &str| -> Result<f32> { Ok(d.num(k)? as f32) };
         let dra = DraParams {
             max_value: d.int("maxValue")? as usize,
@@ -129,13 +127,13 @@ impl Params {
             start_max: f("startingMaxCumPoint")?,
             above_max: f("cumPctAboveMax")?,
             average: d.str("bDoAverage")?.to_ascii_lowercase().starts_with('t'),
-            low: Ttc::read(&dd.join(d.str("lowNormalTTC")?))?,
-            high: Ttc::read(&dd.join(d.str("highNormalTTC")?))?,
+            low: Ttc::read(src, &format!("{dd}/{}", d.str("lowNormalTTC")?))?,
+            high: Ttc::read(src, &format!("{dd}/{}", d.str("highNormalTTC")?))?,
         };
         if (dra.max_value + 1) % dra.bin_factor != 0 || dra.max_value != 4095 {
             return Err("dra dpi: maxValue / binFactor not supported".into());
         }
-        let c = Dpi::read(&dp.join("contrast").join("contrast-CNEnhanced.dpi"))?;
+        let c = Dpi::read(src, &format!("{dp}/contrast/contrast-CNEnhanced.dpi"))?;
         let v = |k: &str| -> Result<Vec<f64>> {
             let x = c.nums(k)?;
             if x.len() < 2 { Err(format!("contrast dpi {k}: too few values")) } else { Ok(x) }
@@ -894,8 +892,7 @@ mod tests {
         let half: Vec<i64> = (0..4096).map(|v| v / 2).collect();
         assert!(ast_chroma(&ident).iter().all(|&v| v == 16384));
         assert_eq!(ast_chroma(&half)[2000], 12288);
-        let Some(com) = super::super::test_install() else { return };
-        let p = Params::load(&com).unwrap();
+        let p = Params::load(&Source::embedded()).unwrap();
         let mut h = vec![0i64; 4096];
         h[1300..1900].fill(100);
         let (_, raw, ..) = dra(&ident, &h, &h, &p.dra);

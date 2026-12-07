@@ -93,6 +93,14 @@ pub const PICL_FLAG_FAULT: u8 = 0x01;
 /// PicL interrupt flags for which TLB reads the 0x90 DX queue (`bDrvGetPpbInterruptStatus`
 /// 1000bdd0, mask 0xA4).
 pub const PICL_FLAGS_DX: u8 = 0xA4;
+/// Most 0x90 reads per drain (5 records per reply, the PIC queues 15).
+pub const DX_DRAIN_MAX: usize = 4;
+
+/// True if a 0x90 reply holds a record: any of its five slots has a non-zero type nibble
+/// (`d2` is 1 for both an empty queue and one record, so it is not tested).
+pub fn dx_has_record(d: &[u8]) -> bool {
+    (0..5).any(|k| d.get(3 + 5 * k).is_some_and(|t| t & 0x0F != 0))
+}
 
 const fn word(m: u8, cmd: u8, reg: u8, v: u16) -> Packet {
     Packet::write(m, cmd, &[reg, v as u8, (v >> 8) as u8])
@@ -531,6 +539,8 @@ pub struct Tick {
     /// Band conditions seen but not applied because TLB would not have compared (the PIC is
     /// settling or regulating): logged only.
     pub ungated: Vec<Condition>,
+    /// Raw data bytes of each 0x90 (DX queue) reply read this tick, in order.
+    pub dx: Vec<Vec<u8>>,
 }
 
 thread_local! {
@@ -703,6 +713,7 @@ fn service<C: Channel>(
     ch: &mut C,
     model: Model,
     addr: u8,
+    dx: &mut Vec<Vec<u8>>,
     report: &mut impl FnMut(&Step),
 ) -> Result<Option<u8>, ProbeError<C::Error>> {
     let reads = &PIC_READS[idx(model)];
@@ -727,9 +738,40 @@ fn service<C: Channel>(
         }),
     }
     if addr == model.pic_l() && flags & PICL_FLAGS_DX != 0 {
-        step(ch, &DX_READ[idx(model)], report)?;
+        // Drain the DX queue: at most DX_DRAIN_MAX reads (5 records each, 15 at most), until a
+        // reply holds no record (type nibble 0). The first read is the original's.
+        for _ in 0..DX_DRAIN_MAX {
+            let (_, d) = data(step(ch, &DX_READ[idx(model)], report)?);
+            let more = dx_has_record(&d);
+            dx.push(d);
+            if !more {
+                break;
+            }
+        }
     }
     Ok(Some(flags))
+}
+
+/// One poll tick for callers outside the session code (the idle status poll of a connected,
+/// initialised scanner): exactly [`tick`], the same reads and interrupt acknowledges as every
+/// poll tick of the sessions (TLB's poll thread runs this pass every 200 ms, session.md §7.3).
+/// Must run on the thread that owns the device's other session calls (the fault latch is
+/// per thread).
+pub fn poll_tick<C: Channel>(
+    ch: &mut C,
+    model: Model,
+    n: u64,
+    mut report: impl FnMut(&Step),
+) -> Result<Tick, ProbeError<C::Error>> {
+    tick(ch, model, n, &mut report)
+}
+
+/// Forget this thread's per-run lamp state: the PIC fault latch (and with it the refusal of
+/// lamp-on writes), the last lamp write time and the post-stop status. Only for after the
+/// scanner has been power-cycled (it went away and its firmware was loaded again): until then
+/// a latched fault must keep refusing lamp-on writes.
+pub fn reset_run_state() {
+    THERMAL.with(|t| *t.borrow_mut() = Thermal::new());
 }
 
 /// One poll tick: FX2 STATUS; if a PIC interrupt is pending, PicL then (FX2 STATUS again if
@@ -755,15 +797,16 @@ pub(super) fn tick_with<C: Channel>(
 ) -> Result<Tick, ProbeError<C::Error>> {
     let (fx2_status, _) = data(step(ch, &FX2_STATUS, report)?);
     let mut interrupts = Vec::new();
+    let mut dx = Vec::new();
     if fx2_status & 0x80 != 0 {
         let mut check_m = true;
-        if let Some(f) = service(ch, model, model.pic_l(), report)? {
+        if let Some(f) = service(ch, model, model.pic_l(), &mut dx, report)? {
             interrupts.push((model.pic_l(), f));
             let (again, _) = data(step(ch, &FX2_STATUS, report)?);
             check_m = again & 0x80 != 0;
         }
         if check_m {
-            if let Some(f) = service(ch, model, model.pic_m(), report)? {
+            if let Some(f) = service(ch, model, model.pic_m(), &mut dx, report)? {
                 interrupts.push((model.pic_m(), f));
             }
         }
@@ -806,6 +849,7 @@ pub(super) fn tick_with<C: Channel>(
         conditions,
         ungated,
         reading,
+        dx,
     })
 }
 
@@ -1366,5 +1410,23 @@ mod tests {
             ..warm
         };
         assert_eq!(assess(&hot)[0].tlb_bit, 0x4000000);
+    }
+
+    /// A latched PIC fault refuses lamp-on writes (lamp-off writes pass) until
+    /// `reset_run_state`, which clears the latch for this thread only.
+    #[test]
+    fn reset_run_state_clears_the_fault_latch() {
+        let on = LAMP_ON[0][0];
+        assert!(lamp_write_gate(Model::Plus, &on).is_ok());
+        note_pic_fault(Model::Plus, &[(0x40, PICL_FLAG_FAULT)], 0);
+        assert!(pic_fault_latched().is_some());
+        assert!(lamp_write_gate(Model::Plus, &on).is_err());
+        assert!(lamp_write_gate(Model::Plus, &LAMP_OFF[0][2]).is_ok());
+        std::thread::spawn(move || assert!(lamp_write_gate(Model::Plus, &on).is_ok()))
+            .join()
+            .unwrap();
+        reset_run_state();
+        assert!(pic_fault_latched().is_none());
+        assert!(lamp_write_gate(Model::Plus, &on).is_ok());
     }
 }

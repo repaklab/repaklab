@@ -41,7 +41,9 @@ The interrupt handler (NL050A at 0x0490, NM0506 at 0x054C) runs a state machine 
 ### Write frame (host to PIC)
 
 `[n|r, cmd, data[n], CK]` with **CK = NOT(sum of all preceding bytes)** (the sum includes the first byte with its bit 7)
-[C: compare `~CK == sum`]. If bit 7 of the first byte (`r`) is set the frame is a **read request**: it then has no
+[C: compare `~CK == sum`]. **[Added 2026-12-07]** "Preceding bytes" includes the I2C address byte: on the address match
+the handler loads the received address byte into the running sum (NL050A 0x04F6-0x04FA, `SSPBUF` → 0x124) [C], which is
+why Pakon7 adds the address byte to the write checksum (fx2-firmware.md §5.2). If bit 7 of the first byte (`r`) is set the frame is a **read request**: it then has no
 data bytes (`n` is the number of bytes wanted in the reply) and the frame ends after `cmd` and CK [C]. At most 30
 bytes (0x1D) are accepted; more sets the error flags and error code 6.
 

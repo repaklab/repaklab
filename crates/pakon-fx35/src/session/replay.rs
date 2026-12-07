@@ -16,20 +16,20 @@ use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
 #[error("replay")]
-struct ReplayErr;
+pub(crate) struct ReplayErr;
 
 #[derive(Default)]
-struct Shared {
+pub(crate) struct Shared {
     /// ResetFifos writes seen (FX2 0x84 = 2).
-    resets: usize,
-    currents_zero: bool,
+    pub(crate) resets: usize,
+    pub(crate) currents_zero: bool,
 }
 
 /// Command side: every write acked, PIC STATUS clear, a warm lamp (status bit 1).
-struct Scanner {
-    sh: Rc<RefCell<Shared>>,
-    next: Vec<u8>,
-    sent: Vec<Vec<u8>>,
+pub(crate) struct Scanner {
+    pub(crate) sh: Rc<RefCell<Shared>>,
+    pub(crate) next: Vec<u8>,
+    pub(crate) sent: Vec<Vec<u8>>,
 }
 
 impl Channel for Scanner {
@@ -88,11 +88,11 @@ impl Channel for Scanner {
 /// is exactly the original's sum in its k-th read (`n` = 32 or 128 lines; line j of a cycle has
 /// `sum / n + (j < sum % n)`). Two lines per transfer, the rest zero, so every transfer starts
 /// with a line marker and the original's own sample values (odd ones included) are kept.
-struct Data {
-    sh: Rc<RefCell<Shared>>,
-    passes: Vec<(usize, Vec<u32>)>,
-    line: usize,
-    pass: usize,
+pub(crate) struct Data {
+    pub(crate) sh: Rc<RefCell<Shared>>,
+    pub(crate) passes: Vec<(usize, Vec<u32>)>,
+    pub(crate) line: usize,
+    pub(crate) pass: usize,
 }
 
 impl DataChannel for Data {
@@ -239,9 +239,9 @@ fn led_cal_replays_the_original() {
 
 /// EP 0x86 serving a fixed byte stream in 0x5000-byte transfers; once it is used up, data
 /// timeouts.
-struct Stream {
-    bytes: Vec<u8>,
-    pos: usize,
+pub(crate) struct Stream {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) pos: usize,
 }
 
 impl DataChannel for Stream {
@@ -263,7 +263,7 @@ impl DataChannel for Stream {
     }
 }
 
-fn scanner() -> Scanner {
+pub(crate) fn scanner() -> Scanner {
     Scanner {
         sh: Rc::new(RefCell::new(Shared::default())),
         next: vec![],
@@ -273,7 +273,7 @@ fn scanner() -> Scanner {
 
 /// Calibration results as the corrections leave them: LEDs on with the open-gate duties,
 /// currents R 4 / G 7 / B 5 (run 5), film duties `film`, flat tables (dark 300, gain 1.0).
-fn calibrated(film: [f64; CHANNELS]) -> ledcal::Outcome {
+pub(crate) fn calibrated(film: [f64; CHANNELS]) -> ledcal::Outcome {
     let entry = super::darkcal::Entry::base16(81).unwrap();
     let mut cal = ledcal::Outcome::new(super::Model::Plus, entry);
     cal.converged = true;
@@ -292,7 +292,7 @@ fn calibrated(film: [f64; CHANNELS]) -> ledcal::Outcome {
     cal
 }
 
-fn writes(s: &Scanner) -> Vec<String> {
+pub(crate) fn writes(s: &Scanner) -> Vec<String> {
     s.sent
         .iter()
         .filter(|p| matches!(p[0], 2 | 4))
@@ -331,6 +331,10 @@ fn scan_fake_device_film_and_marker_loss() {
     };
     let film = [0.98, 0.96, 0.87];
     for lose_at in [None, Some(50)] {
+        // The DX start at Base 16 (captured word) after acquire on; the fake PIC's 0x90 reads
+        // hold no record, so the end-of-transport drain is one read.
+        let mut cal = calibrated(film);
+        cal.dx_word = scan::dx_word(scan::Resolution::Base16);
         let mut s = scanner();
         let mut d = Stream {
             bytes: stream(lose_at),
@@ -342,7 +346,7 @@ fn scan_fake_device_film_and_marker_loss() {
             &mut d,
             unit,
             scan::Limits::default(),
-            calibrated(film),
+            cal,
             |_| {},
             |_| {},
             |_| {},
@@ -385,7 +389,13 @@ fn scan_fake_device_film_and_marker_loss() {
         // After the motor stop and the LEDs off no LED or motor packet follows.
         assert!(w[at[5] + 1..].iter().all(|h| !h.contains(" A0") && !h.starts_with("02 04 40 01 80 01")));
         assert_eq!(w.contains(&"02 06 44 03 82 09 1B 01".to_string()), lose_at.is_some());
-        assert!(!w.iter().any(|h| h.ends_with(" 92") || h.starts_with("02 06 40 03 91")));
+        // 0x91 exactly once, right after acquire on; 0x92 never.
+        assert!(!w.iter().any(|h| h.ends_with(" 92")));
+        let dx: Vec<usize> = (0..w.len()).filter(|&i| w[i] == "02 06 40 03 91 3C 00 01").collect();
+        assert_eq!(dx.len(), 1);
+        assert_eq!(w[dx[0] - 1], "02 06 44 03 82 00 61 00");
+        assert!(out.dx_started && !out.dx_replies.is_empty());
+        assert!(out.dx_replies.iter().all(|r| !super::lamp::dx_has_record(r)));
     }
 }
 
@@ -507,7 +517,6 @@ fn scan_replays_run5_scan1() {
     let skip = |h: &str| {
         h.starts_with("02 05 40 02 06")
             || h.starts_with("02 05 44 02 06")
-            || h.starts_with("02 06 40 03 91")
             || h == "04 03 40 00 92"
             || h == "02 08 40 05 81 00 00 00 00 00"
             || h.starts_with("02 0F 40 0C 82 00 00 00 00 00 00 00 00 00 00")
@@ -531,7 +540,9 @@ fn scan_replays_run5_scan1() {
         ..Default::default()
     };
     let mut kept = 0;
-    let cal = calibrated(film);
+    let mut cal = calibrated(film);
+    // The original's second DX start (348.25 s, right after acquire on) is part of the compare.
+    cal.dx_word = scan::dx_word(scan::Resolution::Base16);
     let mut dev = scan::Developer::new(
         scan::tables_of(&cal).unwrap().0,
         unit.neg_matrix,
@@ -562,8 +573,9 @@ fn scan_replays_run5_scan1() {
     // Our one addition: after a clean end the front panel goes back to ready (0x0014, TLB's
     // idle value); the captured scan ended in LostSync, so TLB showed the error instead.
     assert_eq!(ours.pop().as_deref(), Some("02 06 44 03 82 09 14 00"));
-    // 6 end-of-corrections writes, 8 scan writes, 6 stop writes.
-    assert_eq!(captured.len(), 20, "{captured:?}");
+    // 6 end-of-corrections writes, 9 scan writes (with the DX start), 6 stop writes.
+    assert_eq!(captured.len(), 21, "{captured:?}");
+    assert!(captured.contains(&"02 06 40 03 91 3C 00 01".to_string()));
     assert_eq!(captured, ours);
 }
 

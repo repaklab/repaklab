@@ -19,8 +19,8 @@ pub const COLS: usize = 83;
 pub struct Sfs(pub Vec<[i8; COLS]>);
 
 impl Sfs {
-    pub fn read(path: &std::path::Path) -> Result<Sfs> {
-        let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    pub fn read(src: &super::data::Source, rel: &str) -> Result<Sfs> {
+        let t = src.text(rel)?;
         let v: Vec<i64> = t
             .split_whitespace()
             .map(|w| w.parse::<i64>().map_err(|e| format!("sfs table {w}: {e}")))

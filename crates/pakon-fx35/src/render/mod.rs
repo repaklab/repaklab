@@ -1,9 +1,11 @@
 //! Kodak-style rendering of colour negatives: our own implementation of the original software's
 //! Ansel "CN-Enhanced" path after TLB's 12-bit planes (`crate::colour`), from the decoded rules
 //! in `docs/re/ansel.md` (overview in `docs/design/session.md` §12). Kodak's data files (SBA
-//! model, SFS table, dpi parameter files, flesh tables, ICC profiles) and a few integer tables of
-//! the user's `PakonIMAu.dll` are read at run time from the user's own install; nothing Kodak is
-//! embedded or executed.
+//! model, SFS table, dpi parameter files, flesh tables, ICC profiles) and a few integer tables
+//! taken from `PakonIMAu.dll` ship with the project as the bundle `data/kodak/` (embedded in the
+//! binary, see its `NOTICE.md`; [`Kodak::bundled`]) or are read from a directory
+//! ([`Kodak::load`], the user's install, for verification). Only Kodak's DATA is bundled: no
+//! Kodak code is embedded or executed.
 //!
 //! Per roll: [`Kodak::frame_stats`] on every frame (24 × 36 block planes, feature runs, the
 //! 376-px analysis image), then [`Kodak::analyse_roll`] (FOS, two SBA passes around the SCPLut,
@@ -30,7 +32,7 @@ pub mod sba;
 pub mod sfs;
 pub mod tone;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -114,9 +116,10 @@ pub fn analysis_image(img: &Image12) -> (Vec<i32>, usize, usize) {
     (out, w2, h2)
 }
 
-/// Everything read from the user's install.
+/// Everything read from Kodak's data (the bundle, or an install).
 pub struct Kodak {
-    pub com: PathBuf,
+    /// Where the data came from (for messages).
+    pub origin: String,
     pub sba: sba::Sba,
     pub flesh: flesh::Params,
     pub falloff: falloff::Falloff,
@@ -148,10 +151,9 @@ pub struct FrameBalance {
 /// The SCPLut table the balance uses (docs/re/ansel.md §8, §13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScpLut {
-    /// The SCPLut's initial identity table, FOS still used by both SBA passes. Default because
-    /// it is what Kodak's own output of the same film shows (no SCPLut slope in its pixels,
-    /// best match of all variants); which code path keeps Kodak's table at identity is NOT
-    /// decoded (a failed order analysis does not explain it: §13).
+    /// The SCPLut's initial identity table. Default: it is what Kodak's own output shows. Without
+    /// a DX code (our scans) FOS is invalid and Kodak never builds the table (§6, §13); with a
+    /// DX code given, FOS is used by both SBA passes and the table still stays identity.
     #[default]
     Identity,
     /// The table built from the roll's FOS line as decoded (§8), then the "afterSCPLut" pass
@@ -171,26 +173,26 @@ pub struct RollBalance {
 }
 
 impl Kodak {
-    /// Loads the install (`dir`: the `F-X35 COM SERVER` directory or a directory above it).
+    /// Loads Kodak's data from a user's install (`dir`: the `F-X35 COM SERVER` directory or a
+    /// directory above it), the override used to verify the bundle.
     pub fn load(dir: &Path) -> Result<Kodak> {
-        let com = data::com_server_dir(dir)
-            .ok_or_else(|| format!("{}: no Kodak install (F-X35 COM SERVER with anselinstalldir) found", dir.display()))?;
-        let dll = data::Pe::read_file(&com.join("PakonIMAu.dll"))?;
-        let digest = {
-            use sha2::Digest;
-            let d = sha2::Sha256::digest(dll.bytes());
-            d.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        };
-        if digest != sba::DLL_SHA256 {
-            return Err(format!("PakonIMAu.dll sha256 {digest}: not the known build (its tables are read at fixed addresses)"));
-        }
+        Kodak::from_source(&data::Source::dir(dir)?)
+    }
+
+    /// Kodak's data as bundled with this project (no install needed).
+    pub fn bundled() -> Result<Kodak> {
+        Kodak::from_source(&data::Source::embedded())
+    }
+
+    /// Loads from any data source.
+    pub fn from_source(src: &data::Source) -> Result<Kodak> {
         Ok(Kodak {
-            sba: sba::Sba::load(&com, &dll)?,
-            flesh: flesh::Params::load(&com)?,
-            falloff: falloff::Falloff::load(&com)?,
-            icc: icc::Chain::load(&com)?,
-            tone: tone::Params::load(&com)?,
-            com,
+            sba: sba::Sba::load(src)?,
+            flesh: flesh::Params::load(src)?,
+            falloff: falloff::Falloff::load(src)?,
+            icc: icc::Chain::load(src)?,
+            tone: tone::Params::load(src)?,
+            origin: src.describe(),
         })
     }
 
@@ -204,9 +206,14 @@ impl Kodak {
 
     /// The roll's balance from all frames' statistics (scene order) and the film base `base`
     /// (TLB's 12-bit output of the film base).
-    pub fn analyse_roll(&self, frames: &[FrameStats], base: [i64; 3], scp_lut: ScpLut) -> RollBalance {
+    ///
+    /// `dx`: the film's DX product and generation code, `None` when they were not read. TLB only
+    /// puts known codes into Ansel's scene context, and Kodak's FOS needs them: without a DX code
+    /// the roll has no valid FOS (no illuminant line, no thin-frame blend, identity SCPLut).
+    pub fn analyse_roll(&self, frames: &[FrameStats], base: [i64; 3], scp_lut: ScpLut, dx: Option<(i16, i16)>) -> RollBalance {
         let an: Vec<&sba::FrameAnalysis> = frames.iter().map(|f| &f.sba).collect();
-        let pass_a = self.sba.pass_refs(&an, base);
+        let dx_known = dx.is_some();
+        let pass_a = self.sba.pass_refs(&an, base, dx_known);
         let (gs, is) = pass_a.fos.map_or((0, 0), |r| (r[9], r[11]));
         let build = scp_lut == ScpLut::Built && self.sba.scp.use_scp;
         let (lut, scp) = if build {
@@ -220,7 +227,7 @@ impl Kodak {
         } else {
             base
         };
-        let pass_b = self.sba.pass_refs(&an, base2);
+        let pass_b = self.sba.pass_refs(&an, base2, dx_known);
         let fb = frames
             .iter()
             .enumerate()
@@ -304,7 +311,7 @@ impl Kodak {
 
 /// The install under this repository's `original/` (tests skip when absent).
 #[cfg(test)]
-pub fn test_install() -> Option<PathBuf> {
+pub fn test_install() -> Option<std::path::PathBuf> {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../original/iso/fx35install");
     let c = data::com_server_dir(&p);
     if c.is_none() {
@@ -321,8 +328,7 @@ mod tests {
     /// 1550 grey aim to a mid sRGB grey, a flat grey frame finds no skin.
     #[test]
     fn install_data() {
-        let Some(com) = test_install() else { return };
-        let k = Kodak::load(&com).unwrap();
+        let k = Kodak::bundled().unwrap();
         assert_eq!(k.sba.sfs.weight(24, 41), 100);
         let g = k.icc.pixel([1550; 3]);
         assert!(g.iter().all(|&v| (100..=140).contains(&v)), "{g:?}");
@@ -333,10 +339,84 @@ mod tests {
     /// The default roll analysis keeps the SCPLut identity (v -> v on every band).
     #[test]
     fn scplut_identity_default() {
-        let Some(com) = test_install() else { return };
-        let k = Kodak::load(&com).unwrap();
-        let r = k.analyse_roll(&[], [600, 800, 950], ScpLut::default());
+        let k = Kodak::bundled().unwrap();
+        let r = k.analyse_roll(&[], [600, 800, 950], ScpLut::default(), None);
         assert!(r.lut.iter().all(|b| (0..4096).all(|v| b[v] as usize == v)));
         assert!(r.scp.iter().all(|c| (c - 1.0).abs() < 1e-9), "{:?}", r.scp);
+    }
+
+    /// Without a DX code the roll has no FOS even with enough frames (Kodak's FOS analyze needs
+    /// productCode/genCode in the scene context); with one, FOS runs.
+    #[test]
+    fn fos_needs_dx_code() {
+        let k = Kodak::bundled().unwrap();
+        let (w, h) = (360usize, 240usize);
+        let frames: Vec<FrameStats> = (0..4u64)
+            .map(|f| {
+                let data = (0..w * h * 3)
+                    .map(|i| {
+                        let (x, y, c) = ((i / 3) % w, (i / 3) / w, i % 3);
+                        (900 + 300 * c + (x * 7 + y * 13 + f as usize * 31) % 700) as u16
+                    })
+                    .collect();
+                k.frame_stats(&Image12 { w, h, data }).unwrap()
+            })
+            .collect();
+        let base = [600, 800, 950];
+        let no_dx = k.analyse_roll(&frames, base, ScpLut::default(), None);
+        assert!(no_dx.pass_a.fos.is_none() && no_dx.pass_b.fos.is_none());
+        assert!(no_dx.pass_a.fos_error.as_deref().is_some_and(|e| e.contains("DX")));
+        let dx = k.analyse_roll(&frames, base, ScpLut::default(), Some((0, 0)));
+        assert!(dx.pass_a.fos_error.as_deref().is_none_or(|e| !e.contains("DX")));
+    }
+
+    /// The bundle and the user's install (the override) give identical bytes for every file the
+    /// renderer reads, and identical rendering of a synthetic roll (all stages, tone on).
+    #[test]
+    fn bundle_matches_install() {
+        let Some(com) = test_install() else { return };
+        let inst = data::Source::dir(&com).unwrap();
+        let ki = Kodak::from_source(&inst).unwrap();
+        let emb = data::Source::embedded();
+        let kb = Kodak::from_source(&emb).unwrap();
+        let names = inst.seen();
+        assert!(names.len() > 10 && names.contains(&data::TABLES_FILE.to_string()), "{names:?}");
+        for n in &names {
+            assert!(inst.read(n).unwrap() == emb.read(n).unwrap(), "{n} differs");
+        }
+        let (w, h) = (360usize, 240usize);
+        let mk = |k: &Kodak| {
+            let mut fr = Vec::new();
+            let mut imgs = Vec::new();
+            for f in 0..3u64 {
+                let data: Vec<u16> = (0..w * h * 3)
+                    .map(|i| {
+                        let (x, y, c) = ((i / 3) % w, (i / 3) / w, i % 3);
+                        (900 + 300 * c + (x * 7 + y * 13 + f as usize * 31) % 700) as u16
+                    })
+                    .collect();
+                let im = Image12 { w, h, data };
+                fr.push(k.frame_stats(&im).unwrap());
+                imgs.push(im);
+            }
+            let roll = k.analyse_roll(&fr, [600, 800, 950], ScpLut::Built, Some((0, 0)));
+            imgs.iter_mut().enumerate().map(|(i, im)| k.render(im, &roll, i, true).unwrap().0).collect::<Vec<_>>()
+        };
+        assert!(mk(&ki) == mk(&kb), "bundle and install render differently");
+    }
+
+    /// The table file round-trips through its text form.
+    #[test]
+    fn tables_round_trip() {
+        let t = data::Tables {
+            mode1: std::array::from_fn(|i| (i * 3001) as u16),
+            weight: (0..features::NB).map(|i| (i as i64 % 256 - 128) as i8).collect(),
+            mask: (0..features::NB).map(|i| (i as u32).wrapping_mul(2654435761)).collect(),
+        };
+        assert_eq!(data::Tables::parse(&t.to_text()).unwrap(), t);
+        assert!(data::Tables::parse("pakon-fx35 kodak tables v1\n[mode1 u16 22]\n1 2\n").is_err());
+        if let Some(com) = test_install() {
+            assert_eq!(data::Source::dir(&com).unwrap().tables().unwrap(), data::Source::embedded().tables().unwrap());
+        }
     }
 }

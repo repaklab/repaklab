@@ -10,6 +10,9 @@ rust-version.workspace = true
 default = ["usb"]
 # The nusb transports (`usb` module). Without it the library has no USB dependency.
 usb = ["dep:nusb"]
+# The simulated scanner (`session::sim`): replays a stored scan, for tests and GUI development.
+# Never touches USB; `job` is built with it so the simulator runs under the job layer.
+sim = ["usb"]
 
 [dependencies]
 thiserror.workspace = true

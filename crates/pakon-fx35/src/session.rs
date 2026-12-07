@@ -19,14 +19,17 @@
 
 pub mod capture;
 pub mod darkcal;
+pub mod dx;
 pub mod dxdiag;
 pub mod init;
 pub mod lamp;
 pub mod ledcal;
 pub mod mode;
 pub mod scan;
+#[cfg(feature = "sim")]
+pub mod sim;
 #[cfg(test)]
-mod replay;
+pub(crate) mod replay;
 
 use std::fmt;
 use std::time::Duration;

@@ -1,0 +1,3 @@
+# Kodak's colour data ships byte for byte (checksums in data/kodak/NOTICE.md; the renderer embeds the
+# files): never convert line endings.
+crates/pakon-fx35/data/** binary

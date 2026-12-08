@@ -19,7 +19,9 @@
 //! empty, computes new thresholds for the two guide channels, and sends PicL `WRITE 0x95` (8 bytes
 //! to the PIC's RAM, never to its EEPROM; NL050A handler 0x3E0E). [`set_levels`] is the only
 //! builder of that packet (it also sets the DX clock slicers, bytes 0 and 2, to 0.3125 x the
-//! empty-gate reading: work/reports/dx-read.txt 5.1; the data levels stay the EEPROM bytes); the compile-time check below pins its command byte to 0x95 and shows
+//! empty-gate reading: work/reports/dx-read.txt 5.1, and the DX data slicers, bytes 1 and 3, to
+//! 0.4 x the empty data-channel reading: [`data_for`]); the compile-time check below pins its
+//! command byte to 0x95 and shows
 //! that the EEPROM-writing relatives (0x92, 0x94, 0x0A, 0x08) stay forbidden.
 
 use super::init::{ack_request, safe, write};
@@ -153,8 +155,8 @@ pub fn threshold_for(emin: u8) -> u8 {
 pub enum Decision {
     /// Leave the firmware's thresholds alone; the reason.
     Skip(String),
-    /// Send these 8 bytes (EEPROM 2..9 with the new clock levels in [0] and [2] and the new
-    /// thresholds in [4] and [6]). `dx_off[n]` is set when the clock level of side `n` (0 top,
+    /// Send these 8 bytes (EEPROM 2..9 with the new clock levels in [0] and [2], the new data
+    /// levels in [1] and [3] and the new thresholds in [4] and [6]). `dx_off[n]` is set when the clock level of side `n` (0 top,
     /// 1 bottom) was not valid and the EEPROM value is kept: DX cannot be read there.
     /// `covered[n]` is set when guide channel `n` (0 = channel 0, 1 = channel 2) read covered
     /// (film waiting at the entry lies over channel 2): its threshold and clock level keep the
@@ -248,9 +250,12 @@ pub fn decide(ee: &[u8; 8], samples: &[[u8; 4]]) -> Decision {
                     levels[CLOCK_IDX[n]] = lc;
                     changed = true;
                 }
-                // The data slicer of the same side, from its data channel (c + 1).
+                // The data slicer of the same side, from its data channel (c + 1); only from a
+                // steady reading (as the guide channel's spread check), else the EEPROM level.
                 let dmin = samples.iter().map(|s| s[c + 1]).min().unwrap_or(0);
-                if let Some(ld) = data_checked(dmin)
+                let dmax = samples.iter().map(|s| s[c + 1]).max().unwrap_or(0);
+                if dmax - dmin <= SPREAD_MAX
+                    && let Some(ld) = data_checked(dmin)
                     && ld != ee[DATA_IDX[n]]
                 {
                     levels[DATA_IDX[n]] = ld;

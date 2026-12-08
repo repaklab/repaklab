@@ -563,6 +563,10 @@ pub struct ScanOpts {
     pub limits: scan::Limits,
 }
 
+/// The IR plane of every stored line of an IR scan (Base 4), u16 LE, P samples per line, exactly
+/// as received (strip.raw holds the same lines' R, G, B part).
+pub const IR_FILE: &str = "strip-ir.raw";
+
 /// The output files of a scan, created (`create_new`: never overwritten) before any USB access.
 pub struct ScanFiles {
     dir: PathBuf,
@@ -608,13 +612,14 @@ pub fn discard_if_no_film(dir: &Path) -> std::io::Result<bool> {
         matches!(
             n,
             "strip.raw"
+                | IR_FILE
                 | "scan.txt"
                 | "strip.png"
                 | roll::NEG_MATRIX_FILE
                 | crate::session::dx::FILE
                 | crate::session::dxraw::FILE
         )
-            || ((n.starts_with("dark_") || n.starts_with("bright_"))
+            || ((n.starts_with("dark_") || n.starts_with("bright_") || n.starts_with("irlag_"))
                 && (n.ends_with(".u16") || n.ends_with(".u32")))
     };
     let mut names = Vec::new();
@@ -646,6 +651,9 @@ pub struct ScanDone {
     pub status: scan::Status,
     /// Enough lines and usable tables for the framing (`frames`) on `dir`.
     pub frameable: bool,
+    /// Our own DX decode of the raw sensor trace (`crate::dxsoft`, searched levels), when the
+    /// scan recorded one (`Limits::dx_raw`).
+    pub dx_soft: Option<crate::dxsoft::Decoding>,
 }
 
 /// The note the scan writes for positive film.
@@ -814,9 +822,29 @@ where
             emit(Event::Lines(LineBlock { first, data }));
         }
     };
+    // With IR (Base 4, run 6) a line is P × 3 interleaved R, G, B samples, then the IR plane of
+    // P samples: strip.raw takes the first part and strip-ir.raw ([`IR_FILE`], created at the
+    // first line) the IR plane, each byte for byte as received; line j of both together is the
+    // EP6 line j.
+    let rgb_len = entry.filter(|e| e.ir).map(|e| e.p as usize * 3);
+    let mut ir_raw: Option<BufWriter<File>> = None;
     let sink = |line: &[u16]| {
+        let (line, ir) = match rgb_len {
+            Some(n) if line.len() > n => (&line[..n], Some(&line[n..])),
+            _ => (line, None),
+        };
         let b: Vec<u8> = line.iter().flat_map(|s| s.to_le_bytes()).collect();
         raw.write_all(&b).map_err(|e| e.to_string())?;
+        if let Some(ir) = ir {
+            if ir_raw.is_none() {
+                let f = create_new(&dir, IR_FILE).map_err(|e| e.to_string())?;
+                ir_raw = Some(BufWriter::with_capacity(1 << 18, f));
+            }
+            let b: Vec<u8> = ir.iter().flat_map(|s| s.to_le_bytes()).collect();
+            if let Some(w) = ir_raw.as_mut() {
+                w.write_all(&b).map_err(|e| e.to_string())?;
+            }
+        }
         if live {
             let full = {
                 let mut lb = live_block.borrow_mut();
@@ -842,6 +870,9 @@ where
     flush_block();
     raw.flush().map_err(file_err("writing strip.raw".into()))?;
     drop(raw);
+    if let Some(mut w) = ir_raw {
+        w.flush().map_err(file_err(format!("writing {IR_FILE}")))?;
+    }
     let o = result.map_err(scan_err)?;
 
     let s = &o.status;
@@ -981,6 +1012,41 @@ where
             o.tables.pixels()
         ));
     }
+    // The IR lane (Base 4): its settings, the raw IR plane file and the IR tables, kept raw for
+    // later IR work (dust / scratch masks); nothing in the colour path uses them.
+    if let Some(ir) = &o.cal.ir {
+        let ir_on = ledcal::on_time_at(
+            e.exact_period(o.model),
+            ir.film.unwrap_or(ir.open_gate),
+        );
+        line(format!(
+            "ir: {IR_FILE} = the IR plane of every stored line ({} samples u16 LE per line, as received: EP6 line = strip.raw line + {IR_FILE} line); IR current {}, D_Ir {}, open-gate duty {:.5}, film duty {:?}, scan on-time {}, IR max {}",
+            e.p, ir.current, ir.density, ir.open_gate, ir.film, ir_on, ir.max
+        ));
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let u16s = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        if !o.cal.dark.dark_ir.is_empty() {
+            files.push(("dark_ir.u16".into(), u16s(&o.cal.dark.dark_ir)));
+        }
+        if !ir.bright.is_empty() {
+            let b: Vec<u8> = ir.bright.iter().flat_map(|x| x.to_le_bytes()).collect();
+            files.push(("bright_ir.u32".into(), b));
+        }
+        for (c, t) in ["r", "g", "b"].iter().zip(&ir.lag) {
+            if !t.is_empty() {
+                files.push((format!("irlag_{c}.u16"), u16s(t)));
+            }
+        }
+        for (name, bytes) in &files {
+            create_new(&dir, name)?
+                .write_all(bytes)
+                .map_err(file_err(format!("writing {name}")))?;
+        }
+        line(format!(
+            "ir tables: {} (dark / bright of the IR plane, IR-lag tables of R, G, B: TLB bCalibrateFixedPatternIrLag)",
+            files.iter().map(|f| f.0.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
     // The unit's colour-negative matrix, for `frames` on this directory later.
     create_new(&dir, roll::NEG_MATRIX_FILE)?
         .write_all(o.unit.neg_matrix.to_text().as_bytes())
@@ -1018,11 +1084,19 @@ where
         ));
     }
     // The optional raw DX sensor capture (`Limits::dx_raw`): as read, busy replies counted.
+    let mut dx_soft = None;
     if let Some(cap) = &o.dx_raw {
         create_new(&dir, crate::session::dxraw::FILE)?
             .write_all(cap.to_csv().as_bytes())
             .map_err(file_err(format!("writing {}", crate::session::dxraw::FILE)))?;
         line(cap.summary());
+        // Our own decode of the trace (crate::dxsoft): one line, no file. The chip's reader
+        // runs with the levels the guide step left the PicL with (what scan.txt says above).
+        let rows = crate::dxsoft::from_capture(&cap.samples);
+        let levels = o.cal.guide.as_ref().map(crate::dxsoft::levels_from_guide);
+        let both = crate::dxsoft::Both::run(&rows, levels);
+        line(both.line());
+        dx_soft = Some(both.ours);
     }
     meta_file
         .write_all(meta.as_bytes())
@@ -1033,6 +1107,7 @@ where
         end: o.end.clone(),
         status: o.status.clone(),
         frameable: lines_stored > 2 * stagger + 8 && o.tables.usable(),
+        dx_soft,
     })
 }
 

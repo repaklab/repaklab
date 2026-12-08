@@ -670,6 +670,7 @@ impl AppState {
                 self.message = if was_stopping { "Calibration stopped; lamp off." } else { "Calibration done." }.into();
             }
             JobDone::Scanned(d) => {
+                self.dx.soft(d.dx_soft.as_ref());
                 let folder = d.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let head = match (was_stopping, end_words(&d.end)) {
                     (true, _) => "Scan stopped by the user; lamp off, film stopped".to_string(),
@@ -977,6 +978,7 @@ mod tests {
                     markers_ok: true,
                 },
                 frameable: false,
+                dx_soft: None,
             })),
         ));
         assert!(s.ready_to_close());
@@ -1008,6 +1010,7 @@ mod tests {
                     markers_ok: true,
                 },
                 frameable: true,
+                dx_soft: None,
             })),
         ));
         let n = s.notice.clone().expect("an early end is a notice");
@@ -1047,6 +1050,7 @@ mod tests {
                     markers_ok: true,
                 },
                 frameable: false,
+                dx_soft: None,
             })),
         ));
         assert!(s.notice.is_none());
@@ -1121,6 +1125,7 @@ mod tests {
                 end: scan::End::FilmEnd,
                 status: st,
                 frameable: true,
+                dx_soft: None,
             })),
         ));
         assert_eq!(s.state(), State::Ready);

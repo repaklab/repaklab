@@ -48,8 +48,34 @@ pub struct Opts<'a> {
 }
 
 /// The film's DX code as the scan read it (`dx.txt`): the voted product and generation, if at
-/// least [`dx::MIN_VOTES`] valid codes agree.
+/// least [`dx::MIN_VOTES`] valid codes agree; else our decoder's on the scan's raw sensor
+/// trace (`dxsoft`, dx-raw.csv), under the same rule.
 fn dx_from_scan(dir: &Path) -> Option<(i16, i16)> {
+    let chip = dx_from_chip(dir);
+    if chip.is_some() {
+        return chip;
+    }
+    match pakon_fx35::dxsoft::film_code(dir) {
+        Ok(Some(v)) => {
+            println!(
+                "DX code {}-{} from our decoder on {} ({} agreeing codes)",
+                v.product,
+                v.generation,
+                pakon_fx35::session::dxraw::FILE,
+                v.votes
+            );
+            Some((v.product as i16, v.generation as i16))
+        }
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("{e}; rendering without DX");
+            None
+        }
+    }
+}
+
+/// The chip's reading (`dx.txt`).
+fn dx_from_chip(dir: &Path) -> Option<(i16, i16)> {
     use pakon_fx35::session::dx;
     match dx::read_dir(dir) {
         Ok(Some(r)) => match r.vote.filter(|v| v.votes >= dx::MIN_VOTES) {
@@ -64,7 +90,7 @@ fn dx_from_scan(dir: &Path) -> Option<(i16, i16)> {
                 Some((v.product as i16, v.generation as i16))
             }
             None => {
-                println!("{}: no film code with {} agreeing valid codes; rendering without DX", dx::FILE, dx::MIN_VOTES);
+                println!("{}: no film code with {} agreeing valid codes", dx::FILE, dx::MIN_VOTES);
                 None
             }
         },

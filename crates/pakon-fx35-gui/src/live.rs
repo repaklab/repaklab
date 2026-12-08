@@ -302,7 +302,9 @@ impl Preview {
             Some(h) => {
                 let target = cols - self.rate * PLAY_LAG_S;
                 let h = h + dt * self.rate + (target - h) * (dt * PLAY_CATCH_UP).min(1.0);
-                h.clamp(0.0, cols)
+                // The easing only nears the newest column: snap the last half column, or the
+                // head never arrives (and pictures are made for nothing) while no speed is known.
+                if cols - h < 0.5 { cols } else { h.clamp(0.0, cols) }
             }
         };
         self.head = Some(head);

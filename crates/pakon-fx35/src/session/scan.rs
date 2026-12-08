@@ -27,10 +27,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::capture::{
-    ACQUIRE_OFF, ACQUIRE_ON, BodyError, CAPTURE, CHANNELS, DATA_TIMEOUT, DataChannel,
+    ACQUIRE_OFF, BodyError, CAPTURE, CHANNELS, DATA_TIMEOUT, DataChannel,
     MAX_TIMEOUTS, TRANSFER_BYTES, ack, fault, idx, reset_fifos, word,
 };
-use super::darkcal::{BodyErr, Entry, OFFSET_RANGE};
+use super::darkcal::{BodyErr, Entry, OFFSET_RANGE, OFFSET_RANGE_BINNED};
 use super::dxraw::{self, Gate, Shared};
 use super::init::{self, safe, write};
 use super::lamp::{DX_DRAIN_MAX, DX_READ, Tick, dx_has_record, switch_off, tick};
@@ -89,9 +89,12 @@ pub const LED_ERROR: u16 = 0x011B;
 const LEDS: [u16; 5] = [LED_READY, LED_SCAN, LED_SCANNING, LED_STOPPED, LED_ERROR];
 
 /// PicL DX session start words per resolution: ONLY words seen on the wire. Base 16 0x003C (run 5,
-/// all three starts); Base 4 0x0107 (run 4, Light Correction at 3.672 s). Base 8 has no capture:
-/// no 0x91 is sent at Base 8 and DX is not read (docs/re work/reports/dx-read.txt §5.2).
-const DX_WORDS: [(Resolution, u16); 2] = [(Resolution::Base16, 0x003C), (Resolution::Base4, 0x0107)];
+/// all three starts); Base 4 with IR 0x00C5 (run 6, PSI: before the corrections at 29.357 s and
+/// after acquire on at 66.912 s; `bCalibrateBefore` / `bBeforeScan` take the IR word +0xB0
+/// when the IR flag is set). The visible Base-4 word 0x0107 (run 4) is not used: Base 4 scans
+/// with IR only. Base 8 has no capture: no 0x91 is sent at Base 8 and DX is not read
+/// (work/reports/dx-read.txt §5.2).
+const DX_WORDS: [(Resolution, u16); 2] = [(Resolution::Base16, 0x003C), (Resolution::Base4, 0x00C5)];
 
 /// The captured DX start word of a resolution, if there is one.
 pub fn dx_word(res: Resolution) -> Option<u16> {
@@ -148,6 +151,9 @@ pub struct Unit {
     /// Section B +0x08 / +0x10 / +0x18: `MotorAdjust` of Base 4, Base 8, Base 16, as stored
     /// (the first word of each resolution's four; the IR and drag words are not used).
     pub adjusts: [u16; 3],
+    /// Section B +0x0C / +0x14 / +0x1C: `MotorAdjust_Ir` of Base 4, Base 8, Base 16 (the third
+    /// word of each resolution's four), as stored.
+    pub adjusts_ir: [u16; 3],
     /// Section A +0x26 (`NegMatrix`), for the colour-negative positive.
     pub neg_matrix: NegMatrix,
 }
@@ -160,6 +166,7 @@ pub const EXAMPLE_UNIT: Unit = Unit {
     motor_adjust: 1014,
     bases: [[41, 25207, 19225], [82, 11203, 7405], [81, 5780, 4739]],
     adjusts: [1000, 1000, 1014],
+    adjusts_ir: [1000, 1000, 1000],
     neg_matrix: NegMatrix::ZERO,
 };
 
@@ -199,6 +206,7 @@ impl Unit {
             motor_adjust: w(&b.raw, 0x18)?,
             bases,
             adjusts: [w(&b.raw, 0x08)?, w(&b.raw, 0x10)?, w(&b.raw, 0x18)?],
+            adjusts_ir: [w(&b.raw, 0x0C)?, w(&b.raw, 0x14)?, w(&b.raw, 0x1C)?],
             neg_matrix: NegMatrix::from_section_a(&a.raw)
                 .ok_or("EEPROM section A too short for the NegMatrix")?,
         };
@@ -223,24 +231,36 @@ impl Unit {
         ))
     }
 
-    /// The entry of resolution `res` with this unit's Offset for it; Base 4 is refused
-    /// ([`Resolution::supported`]).
+    /// The entry of resolution `res` with this unit's Offset for it; Base 4 is the IR entry
+    /// ([`Entry::base4`], Offset section A +0x14).
     pub fn entry_at(&self, res: Resolution) -> Result<Entry, String> {
         res.supported()?;
         match res {
             Resolution::Base8 => self.base8_entry(),
-            _ => self.entry(),
+            Resolution::Base4 => {
+                let o = self.bases[0][0];
+                Entry::base4(o).ok_or(format!(
+                    "Base-4 offset {o} outside {OFFSET_RANGE_BINNED:?} or H + O > 0x424"
+                ))
+            }
+            Resolution::Base16 => self.entry(),
         }
     }
 
     /// `bBeforeScan` 1002e655: trunc(MotorSpeed × MotorAdjust / 1000) of the scan's
     /// resolution, adjust clamped to 900..=1100, then `bDriveMotorAdvanceFilm`'s clamp to
     /// 1000..=32766. This unit: Base 16 5780 × 1014 → 5860 (captured), Base 8 11203 × 1000 →
-    /// 11203 = 0x2BC3 (not captured).
+    /// 11203 = 0x2BC3 (not captured). With IR (Base 4, [`Resolution::ir`]): `MotorSpeed_Ir` ×
+    /// `MotorAdjust_Ir`, this unit 19225 × 1000 → 0x4B19 (run 6).
     pub fn speed_at(&self, res: Resolution) -> u16 {
         let k = res.code();
-        let adj = self.adjusts[k].clamp(*ADJUST_RANGE.start(), *ADJUST_RANGE.end());
-        let s = self.bases[k][1] as u32 * adj as u32 / 1000;
+        let (speed, adj) = if res.ir() {
+            (self.bases[k][2], self.adjusts_ir[k])
+        } else {
+            (self.bases[k][1], self.adjusts[k])
+        };
+        let adj = adj.clamp(*ADJUST_RANGE.start(), *ADJUST_RANGE.end());
+        let s = speed as u32 * adj as u32 / 1000;
         s.clamp(*SPEED_RANGE.start(), *SPEED_RANGE.end()) as u16
     }
 
@@ -443,7 +463,7 @@ impl Tables {
     /// Base 16 2000).
     pub fn usable(&self) -> bool {
         let n = self.pixels();
-        [Resolution::Base8, Resolution::Base16]
+        Resolution::ALL
             .iter()
             .any(|r| r.pixels() == n)
             && self.dark.iter().all(|t| t.len() == n)
@@ -648,8 +668,8 @@ where
             self.started = false;
         }
         let model = self.model;
-        let cap = &CAPTURE[idx(model)];
-        self.w(ch, &cap[ACQUIRE_OFF]).map_err(BodyError::Cmd)?;
+        self.w(ch, &self.entry.acquire(model, false))
+            .map_err(BodyError::Cmd)?;
         for r in reset_fifos(model) {
             self.w(ch, r).map_err(BodyError::Cmd)?;
         }
@@ -671,7 +691,10 @@ where
     ) -> Result<(), ProbeError<C::Error>> {
         let exact = self.entry.exact_period(self.model);
         let cur = cal.currents;
-        ledcal::lamp_on(ch, self.model, exact, &mut cal.lamp, cur, film, self.report)?;
+        // With IR (run 6, 63.686 s): both lanes on (80 03 after the IR-lag pass), the IR lane
+        // at its film duty `DutyCycle_Ir`.
+        let ir = cal.ir_lane(|i| i.film.unwrap_or(i.open_gate));
+        ledcal::lamp_on_lanes(ch, self.model, exact, &mut cal.lamp, true, cur, film, ir, self.report)?;
         if cal.film_type.open_gate_at_scan() {
             let og = cal.open_gate;
             ledcal::lamp_on(ch, self.model, exact, &mut cal.lamp, cur, og, self.report)?;
@@ -708,7 +731,7 @@ where
         data.start(TRANSFER_BYTES, QUEUE_DEPTH)
             .map_err(BodyError::Data)?;
         self.started = true;
-        self.w(ch, &CAPTURE[idx(model)][ACQUIRE_ON])
+        self.w(ch, &self.entry.acquire(model, true))
             .map_err(BodyError::Cmd)?;
         // Run 5, 348.25 s: the second DX start comes right after acquire on.
         if let Some(w) = cal.dx_word {
@@ -763,8 +786,11 @@ where
         let (l, limit) = (self.model.pic_l(), self.limits.max_seconds);
         let (r, cap) = std::thread::scope(|s| {
             let h = s.spawn(|| dxraw::sample(&m, &gate, l, t0, limit));
+            // Sets `done` (and clears `busy`) when dropped, also if the read loop panics: the
+            // scope then joins the sampler at once instead of after its own bound.
+            let finish = dxraw::Finish(&gate);
             let r = self.read_loop(&mut Shared::new(&m), data, tables, det, st, t0, Some(&gate));
-            gate.done.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(finish);
             // Joined here (bounded: the sampler checks `done` before every read, and a read
             // in flight ends within the channel's transfer timeout); a panic ends sampling only.
             let cap = h.join().unwrap_or_else(|_| dxraw::Capture {
@@ -793,7 +819,8 @@ where
         gate: Option<&Gate>,
     ) -> Result<End, BodyErr<C, D>> {
         // P × 3 samples per line: 6000 at Base 16, 4500 at Base 8.
-        let line_samples = self.entry.p as usize * CHANNELS;
+        // With IR (Base 4, run 6): P × 4, the IR plane after the interleaved R, G, B samples.
+        let line_samples = self.entry.p as usize * self.entry.planes();
         let line_bytes = 2 * line_samples;
         // The film-length bound counts stored (film) lines; the empty gate while waiting for the
         // film is allowed as much again (seen on hardware: ~52 000 gate lines before a hand-fed
@@ -809,6 +836,11 @@ where
             st.elapsed = t0.elapsed();
             if (self.stop)() {
                 return Ok(End::UserStop);
+            }
+            if gate.is_some_and(Gate::failed) {
+                return Ok(End::Fault(
+                    "a DX sensor read (0x93, --dx-raw) failed on the command channel".into(),
+                ));
             }
             if st.elapsed >= self.limits.max_seconds {
                 return Ok(End::TimeLimit);
@@ -928,22 +960,26 @@ where
             self.started = false;
         }
         let front = self.scanning.then_some(marker_lost);
-        errs.extend(stop_commands(ch, self.model, front, self.report));
+        // The entry's acquire off: 0x60, or 0x162 with IR (run 6, 91.090 s).
+        let off = self.entry.acquire(self.model, false);
+        errs.extend(stop_commands(ch, self.model, &off, front, self.report));
         errs
     }
 }
 
-/// The command side of the stop path, every step attempted: acquire off, LEDs off (confirmed by
-/// lamp status bit 4), ResetFifos, motor stop, and with `front = Some(marker_lost)` the front
-/// LED (stopped, then error after a marker loss, else ready). Returns the failures.
+/// The command side of the stop path, every step attempted: acquire off (`acquire_off`, the
+/// entry's), LEDs off (confirmed by lamp status bit 4), ResetFifos, motor stop, and with
+/// `front = Some(marker_lost)` the front LED (stopped, then error after a marker loss, else
+/// ready). Returns the failures.
 fn stop_commands<C: Channel>(
     ch: &mut C,
     model: Model,
+    acquire_off: &Request,
     front: Option<bool>,
     report: &mut impl FnMut(&Step),
 ) -> Vec<String> {
     let mut errs = Vec::new();
-    if let Err(e) = write(ch, model, &CAPTURE[idx(model)][ACQUIRE_OFF], report) {
+    if let Err(e) = write(ch, model, acquire_off, report) {
         errs.push(format!("acquire off: {e}"));
     }
     if let Err(e) = switch_off(ch, model, report) {
@@ -987,7 +1023,10 @@ pub fn emergency_stop<C: Channel>(
     scanning: bool,
     mut report: impl FnMut(&Step),
 ) -> Result<(), String> {
-    let errs = stop_commands(ch, model, scanning.then_some(false), &mut report);
+    // Acquire off as the idle control 0x60 (the entry is not known here; at Base 4 this also
+    // clears the binned and IR bits, a captured value either way).
+    let off = CAPTURE[idx(model)][ACQUIRE_OFF];
+    let errs = stop_commands(ch, model, &off, scanning.then_some(false), &mut report);
     if errs.is_empty() {
         Ok(())
     } else {
@@ -1040,6 +1079,7 @@ pub fn run<C: Channel + Send, D: DataChannel>(
     mut stop: impl FnMut() -> bool,
     mut sink: impl FnMut(&[u16]) -> Result<(), String>,
 ) -> Result<Outcome, ScanError<C::Error, D::Error>> {
+    mode.supported().map_err(|e| ScanError::Mode(e.into()))?;
     let entry = unit.entry_at(mode.res).map_err(ScanError::Mode)?;
     let model = init::run(ch, &mut report).map_err(ScanError::Init)?;
     if model != Model::Plus {
@@ -1171,9 +1211,13 @@ fn finish<C: Channel + Send, D: DataChannel>(
         }
     }
     let marker_lost = matches!(end, End::MarkerLost { .. });
-    run.drain_dx(ch);
+    // The DX drain only after a clean data flow: after a fault or a channel error the LEDs go
+    // off first.
+    if main.is_ok() && !matches!(end, End::Fault(_)) {
+        run.drain_dx(ch);
+    }
     let errs = run.stop_path(ch, data, marker_lost);
-    cal.lamp.enabled = false;
+    cal.lamp.off();
     let main_text = match &main {
         Ok(()) => String::new(),
         Err(e) => format!(" (after: {e})"),
@@ -1341,6 +1385,10 @@ pub fn display_lut8() -> Vec<u8> {
         .collect()
 }
 
+/// The IR film duty the dry run shows (run 6's final open-gate IR on-time 241 of period 300;
+/// at run time the corrections set it).
+pub const EXAMPLE_IR_DUTY: f64 = 241.0 / 300.0;
+
 /// One line of the planned sequence (for the dry run).
 #[derive(Debug, Clone)]
 pub enum Planned {
@@ -1364,14 +1412,21 @@ pub enum Planned {
 pub fn plan(unit: &Unit, mode: Mode, open_gate: [f64; CHANNELS]) -> Result<Vec<Planned>, String> {
     let model = Model::Plus;
     let entry = unit.entry_at(mode.res)?;
+    mode.supported()?;
     let film = film_duties(open_gate, mode.film);
     let cap = &CAPTURE[idx(model)];
+    // With IR: the IR on-time of the example IR film duty (run 6's final open-gate IR on-time
+    // 241 / 300; the real one comes from the corrections).
+    let ir_on = entry
+        .ir
+        .then(|| ledcal::on_time_at(entry.exact_period(model), EXAMPLE_IR_DUTY));
     let lamp = |v: &mut Vec<Planned>| {
         let p = entry.period(model);
-        v.push(Planned::Write(ledcal::timings_request_at(
+        v.push(Planned::Write(ledcal::timings_request_ir(
             model,
             p,
             scan_on_times(model, &entry, film),
+            ir_on.unwrap_or(0),
         )));
         if mode.film.open_gate_at_scan() {
             v.push(Planned::Write(ledcal::timings_request_at(
@@ -1396,8 +1451,29 @@ pub fn plan(unit: &Unit, mode: Mode, open_gate: [f64; CHANNELS]) -> Result<Vec<P
     v.extend(entry.window(model).into_iter().map(Planned::Write));
     v.extend(rf());
     v.push(Planned::StartData(super::capture::QUEUE_DEPTH));
-    v.push(Planned::Write(cap[ACQUIRE_ON]));
+    v.push(Planned::Write(entry.acquire(model, true)));
+    if entry.ir {
+        v.push(Planned::Write(super::darkcal::control_request(
+            model,
+            super::darkcal::CONTROL_BINNED_ACQUIRE,
+        )));
+    }
     v.extend(cap[super::capture::GAINS].iter().map(|r| Planned::Write(*r)));
+    if entry.ir {
+        let (max, max_ir) = ledcal::max_currents_ir(model);
+        v.push(Planned::Note(format!(
+            "IR lane (run 6): dark-offset search with the IR mode off (lines of {} px x 3), then FPGA reg 0 = {:#06x} (IR on) before the fixed-pattern dark (lines x 4: R, G, B interleaved, then the IR plane); LEDs 0x80 = 3, 0x81/0x82 with the IR field, ceilings R {} G {} B {} IR {}; IR target {} (accept {:#x}..={:#x}); after the bright pass the IR-lag pass: 0x80 = 2 (visible off), 0x82 with the scan on-times, 128 lines",
+            entry.pixels(),
+            super::darkcal::CONTROL_IR_ACQUIRE,
+            max[0],
+            max[1],
+            max[2],
+            max_ir,
+            ledcal::IR_TARGET,
+            ledcal::IR_ACCEPT.start(),
+            ledcal::IR_ACCEPT.end()
+        )));
+    }
     let d = mode.film.density();
     v.push(Planned::Note(format!(
         "corrections as `led-cal`, at {} with the {} light config (D {:?}, duty caps {:.4?}): dark-offset search over the first {} pixels, 2 fixed-pattern dark passes, LED current search, duty rounds, bright pass; lines of {} px ({} bytes), scan pixels {}..{}, 0x82 period {} (exact {:.4})",
@@ -1414,9 +1490,12 @@ pub fn plan(unit: &Unit, mode: Mode, open_gate: [f64; CHANNELS]) -> Result<Vec<P
         entry.exact_period(model)
     )));
     v.push(Planned::StopData);
-    v.push(Planned::Write(cap[ACQUIRE_OFF]));
+    v.push(Planned::Write(entry.acquire(model, false)));
     v.extend(rf());
     v.push(Planned::Write(window_request(model, &entry)));
+    if entry.ir {
+        v.push(Planned::Write(ledcal::enable_request(model, 3)));
+    }
     lamp(&mut v);
     v.push(Planned::Write(led_request(model, LED_READY)));
     v.push(Planned::ForcedPass(model));
@@ -1434,7 +1513,7 @@ pub fn plan(unit: &Unit, mode: Mode, open_gate: [f64; CHANNELS]) -> Result<Vec<P
     v.push(Planned::Write(motor_run_request(model)));
     v.push(Planned::Write(led_request(model, LED_SCAN)));
     v.push(Planned::StartData(QUEUE_DEPTH));
-    v.push(Planned::Write(cap[ACQUIRE_ON]));
+    v.push(Planned::Write(entry.acquire(model, true)));
     if let Some(w) = dx {
         v.push(Planned::Write(dx_start_request(model, w)));
         v.push(Planned::Note(format!(
@@ -1443,9 +1522,10 @@ pub fn plan(unit: &Unit, mode: Mode, open_gate: [f64; CHANNELS]) -> Result<Vec<P
     }
     let (white, film_t) = mode.film.thresholds();
     v.push(Planned::Note(format!(
-        "read loop: {} samples per line ({} px x R, G, B), marker (bit 0) checked on every line (miss: stop, report the line); a poll tick every {POLL_EVERY} transfers (first one followed by FPGA reg 9 = {LED_SCANNING:#06x}); film start/end from the corrected G mean, DetectWhite_G {white} / DetectFilm_G {film_t} ({} light config); stagger G +{} / B +{} lines; at most {} lines",
-        entry.p as usize * CHANNELS,
+        "read loop: {} samples per line ({} px x R, G, B{}), marker (bit 0) checked on every line (miss: stop, report the line); a poll tick every {POLL_EVERY} transfers (first one followed by FPGA reg 9 = {LED_SCANNING:#06x}); film start/end from the corrected G mean, DetectWhite_G {white} / DetectFilm_G {film_t} ({} light config); stagger G +{} / B +{} lines; at most {} lines",
+        entry.p as usize * entry.planes(),
         entry.p,
+        if entry.ir { ", then the IR plane" } else { "" },
         mode.film.light_config(),
         entry.stagger(),
         2 * entry.stagger(),
@@ -1453,7 +1533,7 @@ pub fn plan(unit: &Unit, mode: Mode, open_gate: [f64; CHANNELS]) -> Result<Vec<P
     )));
     v.push(Planned::Write(led_request(model, LED_SCANNING)));
     v.push(Planned::StopData);
-    v.push(Planned::Write(cap[ACQUIRE_OFF]));
+    v.push(Planned::Write(entry.acquire(model, false)));
     v.extend(
         super::lamp::LAMP_OFF[idx(model)]
             .iter()
@@ -1498,8 +1578,8 @@ mod tests {
             "02 06 40 03 91 3C 00 01"
         );
         assert_eq!(
-            hex(dx_start_request(Model::Plus, 0x0107).packet.bytes()),
-            "02 06 40 03 91 07 01 01"
+            hex(dx_start_request(Model::Plus, 0x00C5).packet.bytes()),
+            "02 06 40 03 91 C5 00 01"
         );
         assert_eq!(dx_word(Resolution::Base8), None);
         assert_eq!(dx_word(Resolution::Base16), Some(0x003C));
@@ -1544,10 +1624,26 @@ mod tests {
         // No 0x82 with another period, no reg 0 other than the acquire words.
         assert!(w.iter().filter(|h| h.starts_with("02 0F 40 0C 82")).all(|h| h.ends_with("A3 02") || h.ends_with("00 00 00 00 00 00 00 00 00 00 D6 03")));
         assert!(w.iter().filter(|h| h.starts_with("02 06 44 03 82 00")).all(|h| h.ends_with("60 00") || h.ends_with("61 00")));
+        // Base 4 (+ IR) is planned for colour negative only (run 6).
         let b4 = Mode {
             res: Resolution::Base4,
-            ..mode
+            film: FilmType::Positive,
         };
-        assert!(plan(&unit, b4, og).unwrap_err().contains("capture"));
+        assert!(plan(&unit, b4, og).unwrap_err().contains("colour negative"));
+        let b4 = Mode {
+            res: Resolution::Base4,
+            film: FilmType::Negative,
+        };
+        let w: Vec<String> = plan(&unit, b4, og)
+            .unwrap()
+            .iter()
+            .filter_map(|p| match p {
+                Planned::Write(r) => Some(hex(r.packet.bytes())),
+                _ => None,
+            })
+            .collect();
+        for h in ["02 06 44 03 82 06 E2 04", "02 05 44 02 A5 19 4B", "02 06 40 03 91 C5 00 01", "02 04 40 01 80 03"] {
+            assert!(w.iter().any(|x| x == h), "{h}");
+        }
     }
 }

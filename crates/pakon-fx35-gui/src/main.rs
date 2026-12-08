@@ -95,8 +95,13 @@ fn mode_from_window(win: &AppWindow) -> Result<Mode, &'static str> {
         _ if win.get_bw_c41() => FilmType::BwC41,
         _ => FilmType::Bw,
     };
-    res.supported().map_err(|_| "Base 4 is not available yet.")?;
-    Ok(Mode { res, film })
+    // Base 4 (+ IR) is built in the library but untried on hardware: CLI only until it is.
+    if res == Resolution::Base4 {
+        return Err("Base 4 is not available yet.");
+    }
+    let mode = Mode { res, film };
+    mode.supported()?;
+    Ok(mode)
 }
 
 /// Start scan: a new folder under "Save scans in", the live feed, the worker command.
@@ -180,6 +185,7 @@ fn refresh(win: &AppWindow, app: &App) {
     win.set_dx_detail(dx.detail.into());
     win.set_dx_code(dx.code.into());
     win.set_dx_tone(dx.tone);
+    win.set_dx_soft(dx.soft.into());
     let note = if st.can_scan() && st.model == Some(pakon_fx35::session::Model::F135) {
         "Scanning needs the F-135 Plus; this scanner is an F-135.".to_string()
     } else if st.can_scan() {

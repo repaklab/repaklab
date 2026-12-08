@@ -3,9 +3,12 @@
 //! thresholds, the framing polarity and the colour path). Values and sources:
 //! docs/re/capture-scan.md §11. Pure data, no USB.
 //!
-//! Supported for scanning (phase A): Base 8 and Base 16, all four film colours. Base 4 (the
-//! FPGA's binned mode) and the IR lane are refused until an XP capture of the original shows
-//! their packets (capture-scan.md §11.4).
+//! Supported for scanning: Base 8 and Base 16, all four film colours, without IR (phase A);
+//! Base 4 colour negative WITH the IR lane (phase B/C, from the run-6 PSI capture,
+//! docs/design/session.md §11.10). Base 4 is built only as the run-6 mode, so in this crate
+//! `Resolution::Base4` implies the IR lane ([`Resolution::ir`]). Refused because no capture
+//! shows their packets: Base 4 without IR, IR at Base 8 / 16, and Base 4 with any film other
+//! than colour negative.
 
 use crate::frames::{self, Format};
 
@@ -17,10 +20,12 @@ pub enum Resolution {
     Base16,
 }
 
-/// Why Base 4 is refused (no packet of the binned mode has been seen from the original).
-pub const BASE4_REFUSED: &str = "Base 4 is not supported yet: it uses the FPGA's binned mode (reg 0 value 2, calibration first pixel 3, period 450, motor speed > any captured), which no capture of the original shows. An XP capture of TLXClientDemo scanning Base 4 colour negative is needed first (docs/re/capture-scan.md §11.4, capture 1)";
-/// Why the IR lane is refused.
-pub const IR_REFUSED: &str = "Scratch Removal (IR) is not supported yet: the IR enable (0x80 = 3 / 2), the IR mode bit (reg 0 0x100), IR currents/on-times and the IR motor speeds were never captured. An XP capture of TLXClientDemo scanning Base 16 with Scratch Removal ticked is needed first (docs/re/capture-scan.md §11.4, capture 3)";
+/// Why Base 4 without IR is refused (run 6 shows Base 4 only with the IR lane).
+pub const BASE4_REFUSED: &str = "Base 4 without Scratch Removal (IR) is not supported: the only Base-4 capture of the original (run 6, PSI) scans with the IR lane; the visible-only binned mode (reg 6 0x753, reg 0 0x62/0x63, period 450, motor 0x6277, 3000-sample lines) was never captured. Use `--res 4 --ir`";
+/// Why the IR lane is refused at Base 8 / 16.
+pub const IR_REFUSED: &str = "Scratch Removal (IR) is supported at Base 4 only (run 6, PSI): at Base 8 / 16 the IR integration (reg 6 0x850 / 0x9C2), the IR motor speeds and the IR 0x91 words were never captured. An XP capture scanning Base 16 with Scratch Removal is needed first (docs/re/capture-scan.md §11.4, capture 3)";
+/// Why Base 4 is refused for films other than colour negative.
+pub const BASE4_FILM_REFUSED: &str = "Base 4 + IR is supported for colour negative only (run 6): positive film's second 0x82 at the scan and the B&W / B&W C41 IR light configs (IR density .08) were never captured at Base 4";
 
 impl Resolution {
     pub const ALL: [Resolution; 3] = [Resolution::Base4, Resolution::Base8, Resolution::Base16];
@@ -57,10 +62,24 @@ impl Resolution {
         }
     }
 
-    /// Phase A: Base 8 and Base 16; Base 4 refused with [`BASE4_REFUSED`].
+    /// Every resolution can be scanned: Base 8 and Base 16 without IR, Base 4 with IR (and
+    /// colour negative only, [`Mode::supported`]).
     pub fn supported(self) -> Result<(), &'static str> {
-        match self {
-            Resolution::Base4 => Err(BASE4_REFUSED),
+        Ok(())
+    }
+
+    /// The scan uses the IR lane (Scratch Removal): Base 4 only, as run 6 captured it. Base 4
+    /// without IR and IR at Base 8 / 16 are not built ([`BASE4_REFUSED`], [`IR_REFUSED`]).
+    pub fn ir(self) -> bool {
+        self == Resolution::Base4
+    }
+
+    /// The `--ir` request of the CLI against this resolution: IR must be on at Base 4 and off
+    /// at Base 8 / 16.
+    pub fn check_ir(self, ir: bool) -> Result<(), &'static str> {
+        match (self.ir(), ir) {
+            (true, false) => Err(BASE4_REFUSED),
+            (false, true) => Err(IR_REFUSED),
             _ => Ok(()),
         }
     }
@@ -205,6 +224,16 @@ impl Default for Mode {
 }
 
 impl Mode {
+    /// The combinations a capture shows: Base 8 / 16 with every film, Base 4 (+ IR) with
+    /// colour negative only ([`BASE4_FILM_REFUSED`]).
+    pub fn supported(self) -> Result<(), &'static str> {
+        self.res.supported()?;
+        if self.res == Resolution::Base4 && self.film != FilmType::Negative {
+            return Err(BASE4_FILM_REFUSED);
+        }
+        Ok(())
+    }
+
     /// `resolution Base 8` / `film pos` lines as `scan` writes them into scan.txt.
     pub fn to_text(self) -> String {
         format!("resolution {}\nfilm {}\n", self.res.arg(), self.film.arg())
@@ -247,7 +276,10 @@ mod tests {
         assert_eq!(FilmType::Bw.thresholds(), (63500.0, 61500.0));
         assert_eq!(FilmType::BwC41.thresholds(), (61000.0, 54000.0));
         assert_eq!(Resolution::Base8.max_lines(), 112_523);
-        assert!(Resolution::Base4.supported().is_err());
+        assert!(Resolution::Base4.ir() && !Resolution::Base16.ir());
+        assert!(Resolution::Base4.check_ir(false).is_err() && Resolution::Base8.check_ir(true).is_err());
+        let b4 = |film| Mode { res: Resolution::Base4, film }.supported();
+        assert!(b4(FilmType::Negative).is_ok() && b4(FilmType::Positive).is_err());
         let m = Mode {
             res: Resolution::Base8,
             film: FilmType::BwC41,

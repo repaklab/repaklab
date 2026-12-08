@@ -261,7 +261,63 @@ fn dx_raw_adds_only_sensor_reads_and_writes_the_csv() {
     assert!(rows.last().unwrap()[1] <= 260.0 + 1.0);
     let note = txt_on.lines().find(|l| l.starts_with("dx-raw:")).expect("scan.txt dx-raw line");
     assert!(note.contains(&format!("{} samples", rows.len())) && note.contains("0 busy"), "{note}");
+    // Our decoder's line follows (crate::dxsoft): the empty gate holds no code.
+    let soft = txt_on.lines().find(|l| l.starts_with("dx-soft:")).expect("scan.txt dx-soft line");
+    assert!(soft.starts_with("dx-soft: 0 codes, none valid"), "{soft}");
+    assert!(!txt_off.contains("dx-soft"));
     for d in [&dir, &off, &on] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A panic in the read loop with `--dx-raw` on (here: the job's event callback) reaches the
+/// caller at once: the sampler is told to stop as the panic unwinds, instead of the scope waiting
+/// for its own bound (the time limit + 60 s, with the LEDs on and nothing polled).
+#[test]
+fn dx_raw_sampler_ends_when_the_read_loop_panics() {
+    let Some(ee) = eeprom_dir() else {
+        eprintln!("skipped: EEPROM backup not in work/eeprom-backup");
+        return;
+    };
+    let (dir, out) = (scratch("dxraw-panic"), scratch("dxraw-panic-out"));
+    fixture(&dir, 300);
+    let sim = Sim::open(&SimSource {
+        scan_dir: dir.clone(),
+        eeprom_dir: ee,
+        first_line: 40,
+        lines: Some(200),
+    })
+    .unwrap();
+    sim.set_pace(SimPace {
+        lines_per_sec: Some(4000.0),
+        ..Default::default()
+    });
+    let mut c = job::open_sim(sim.clone());
+    let opts = ScanOpts {
+        mode: sim.mode(),
+        limits: Limits {
+            dx_raw: true,
+            ..Limits::default()
+        },
+    };
+    let t = std::time::Instant::now();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        job::scan_to_dir_live(
+            &mut c,
+            ScanFiles::create(&out).unwrap(),
+            &opts,
+            true,
+            &StopToken::new(),
+            &mut |e| {
+                if matches!(e, job::Event::Lines(_)) {
+                    panic!("test: callback fails mid-scan");
+                }
+            },
+        )
+    }));
+    assert!(r.is_err(), "the panic reaches the caller");
+    assert!(t.elapsed() < std::time::Duration::from_secs(30), "took {:?}", t.elapsed());
+    for d in [&dir, &out] {
         let _ = std::fs::remove_dir_all(d);
     }
 }

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use pakon_fx35::colour::{Path as ColourPath, Render};
 use pakon_fx35::render::{FrameStats, Image12, Kodak, RollBalance, ScpLut};
 use pakon_fx35::roll::{FilmChoice, FrameBox, Orient, Rgb8, Roll, export as wr, x14};
+use pakon_fx35::dxsoft;
 use pakon_fx35::session::dx::{self, ProdTable};
 
 use crate::films::{self, Film};
@@ -209,15 +210,36 @@ impl Kd {
     }
 }
 
-/// The film code the scan read (`dx.txt`), as the CLI's `frames` takes it.
+/// The film code the scan read (`dx.txt`, the scanner's own reader), as the CLI's `frames`
+/// takes it; when that has none with enough agreeing readings, our decoder's
+/// (`pakon_fx35::dxsoft` on dx-raw.csv, if the scan recorded it). The note says which.
 fn film_code(dir: &Path) -> (Option<(i16, i16)>, String) {
-    match dx::read_dir(dir) {
+    let chip = match dx::read_dir(dir) {
         Ok(Some(r)) => match r.vote.filter(|v| v.votes >= dx::MIN_VOTES) {
-            Some(v) => (Some((v.product as i16, v.generation as i16)), format!("film code {}-{} from {}", v.product, v.generation, dx::FILE)),
-            None => (None, "no film code with enough agreeing readings".into()),
+            Some(v) => {
+                return (
+                    Some((v.product as i16, v.generation as i16)),
+                    format!("film code {}-{} from {} (the scanner's reader)", v.product, v.generation, dx::FILE),
+                );
+            }
+            None => "no film code with enough agreeing readings".to_string(),
         },
-        Ok(None) => (None, "no film code read".into()),
-        Err(e) => (None, format!("film code unreadable: {e}")),
+        Ok(None) => "no film code read".to_string(),
+        Err(e) => format!("film code unreadable: {e}"),
+    };
+    match dxsoft::film_code(dir) {
+        Ok(Some(v)) => (
+            Some((v.product as i16, v.generation as i16)),
+            format!(
+                "film code {}-{} from our decoder ({}, {} agreeing); the scanner's reader: {chip}",
+                v.product,
+                v.generation,
+                pakon_fx35::session::dxraw::FILE,
+                v.votes
+            ),
+        ),
+        Ok(None) => (None, chip),
+        Err(e) => (None, format!("{chip}; our decoder: {e}")),
     }
 }
 

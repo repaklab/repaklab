@@ -295,6 +295,7 @@ pub(crate) fn calibrated(film: [f64; CHANNELS]) -> ledcal::Outcome {
         currents: cal.currents,
         duties: cal.open_gate,
         on_times: cal.open_gate.map(|d| ledcal::on_time_at(p, d)),
+        ir: Default::default(),
     };
     cal
 }
@@ -584,6 +585,133 @@ fn scan_replays_run5_scan1() {
     // 6 end-of-corrections writes, 9 scan writes (with the DX start), 6 stop writes.
     assert_eq!(captured.len(), 21, "{captured:?}");
     assert!(captured.contains(&"02 06 40 03 91 3C 00 01".to_string()));
+    assert_eq!(captured, ours);
+}
+
+/// Base 4 + IR against the original's run-6 scan 1 (PSI, work/reports/psi-capture.txt §1.2-1.3):
+/// from the end of the corrections (acquire off 0x162 at 63.62 s) to the end of the stop
+/// (91.40 s). Inputs: this unit's EEPROM backup (Base-4 Offset 41, MotorSpeed_Ir 19225 ×
+/// MotorAdjust_Ir 1000 → `A5 19 4B`), the corrections' end state as captured (currents R 4 /
+/// G 15 / B 9 / IR 4; LEDs as the IR-lag pass left them: visible off, IR on), the film duties
+/// reconstructed from the captured on-times (B 243, IR 240, R 224, G 289: duty = (on − 0.5) /
+/// p), and the first 600 transfers of the captured EP6 stream (`seg_01.bin`: 4000-sample lines,
+/// open gate, so the data ends in data timeouts before the film). Deliberate differences: (a)
+/// our scan start sends ResetFifos and the 0x82 again (TLB's order of run 5 and run-6 scan 2;
+/// PSI's scan 1 skipped them right after its corrections); (b) PSI's second `91 C5 00 01` near
+/// the film end of scan 1 (89.12 s, not traced); (c) PicL 0x92 (never sent by us); (d) our
+/// lamp-off currents / on-times 0 before 80 00; (e) the front-panel LED values (reg 9).
+#[test]
+fn scan_base4_ir_replays_run6_scan1() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../work");
+    let dec = root.join("agent_psi/dec");
+    let ee = root.join("eeprom-backup");
+    let (Ok(events), Ok(a), Ok(b)) = (
+        std::fs::read_to_string(dec.join("events.txt")),
+        std::fs::read(ee.join("sectionA-primary.bin")),
+        std::fs::read(ee.join("sectionB-primary.bin")),
+    ) else {
+        eprintln!("skipped: run-6 capture (work/agent_psi/dec) or EEPROM backup not in work/");
+        return;
+    };
+    let mut seg = vec![0u8; 600 * TRANSFER_BYTES];
+    {
+        use std::io::Read;
+        let Ok(mut f) = std::fs::File::open(dec.join("seg_01.bin")) else {
+            eprintln!("skipped: seg_01.bin absent");
+            return;
+        };
+        f.read_exact(&mut seg).unwrap();
+    }
+    let unit = scan::Unit::parse(&a, &b).unwrap();
+    let res = scan::Resolution::Base4;
+    assert_eq!((unit.bases[0], unit.adjusts_ir[0], unit.speed_at(res)), ([41, 25207, 19225], 1000, 0x4B19));
+    let entry = unit.entry_at(res).unwrap();
+    let model = super::Model::Plus;
+    let p = entry.exact_period(model);
+    let duty = |on: f64| (on - 0.5) / p;
+    let film = [224.0, 289.0, 243.0].map(duty);
+    let mut cal = ledcal::Outcome::new(model, entry);
+    cal.converged = true;
+    cal.currents = [4, 15, 9];
+    cal.film = Some(film);
+    cal.open_gate = std::array::from_fn(|c| film[c] / 10f64.powf(ledcal::DENSITY[c]));
+    cal.dark.dark = std::array::from_fn(|_| vec![300; 1000]);
+    cal.bright = std::array::from_fn(|_| vec![0x10000; 1000]);
+    let ir = cal.ir.as_mut().expect("Base 4 is the IR entry");
+    ir.current = 4;
+    ir.open_gate = duty(240.0);
+    ir.film = Some(duty(240.0));
+    cal.lamp = ledcal::Lamp {
+        enabled: false,
+        currents: cal.currents,
+        duties: film,
+        on_times: film.map(|d| ledcal::on_time_at(p, d)),
+        ir: ledcal::IrLamp {
+            enabled: true,
+            current: 4,
+            duty: duty(240.0),
+            on_time: 240,
+        },
+    };
+    cal.dx_word = scan::dx_word(res);
+    // bDrvLampOn's settle for 80 02 -> 80 03 (visible rising, IR-mode ceilings): G 15/24 x 5 s x
+    // duty (here the duty rebuilt from the on-time, 288.5 / 300) = 3.005 s (run 6: 3.03 s
+    // between the lamp write and the motor).
+    let (max, _) = ledcal::max_currents_ir(model);
+    assert_eq!(ledcal::settle_ms(&cal.lamp, true, cal.currents, film, max), 3005);
+    let skip = |h: &str| {
+        h.starts_with("02 05 40 02 06")
+            || h.starts_with("02 05 44 02 06")
+            || h.starts_with("02 06 44 03 82 09")
+            || h == "04 03 40 00 92"
+            || h == "02 08 40 05 81 00 00 00 00 00"
+            || h.starts_with("02 0F 40 0C 82 00 00 00 00 00 00 00 00 00 00")
+            || h == "04 03 44 00 00"
+    };
+    let mut captured: Vec<String> = events
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let t: f64 = it.next()?.parse().ok()?;
+            (it.next()? == "OUT" && (63.60..91.41).contains(&t)).then(|| it.collect::<Vec<_>>().join(" "))
+        })
+        .filter(|h| h.starts_with("02 ") || h.starts_with("04 "))
+        .filter(|h| !skip(h))
+        .collect();
+    let dx = "02 06 40 03 91 C5 00 01";
+    // (b): PSI's second DX start of scan 1.
+    assert_eq!(captured.iter().filter(|h| *h == dx).count(), 2);
+    let second = captured.iter().rposition(|h| h == dx).unwrap();
+    captured.remove(second);
+    let mut s = scanner();
+    let mut d = Stream { bytes: seg, pos: 0 };
+    let limits = scan::Limits {
+        max_lines: 1000,
+        ..Default::default()
+    };
+    let mut kept = 0;
+    let out = scan::scan_with(&mut s, &mut d, unit, limits, cal, |_| {}, |_| {}, |_| {}, || false, |l: &[u16]| {
+        assert_eq!(l.len(), 4000);
+        kept += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(out.on_times, Some([224, 289, 243]));
+    assert_eq!(out.speed, 0x4B19);
+    assert!(out.status.markers_ok);
+    // 600 transfers of 4000-sample lines (the stream starts one sample before the first
+    // marker, so the last line is incomplete), all open gate (scan 1's leader is longer).
+    assert_eq!(out.status.lines, 600 * TRANSFER_BYTES / 8000 - 1);
+    assert_eq!((out.status.film, out.end), (scan::Film::Gate, scan::End::DataTimeout));
+    assert_eq!(kept, 0);
+    let mut ours: Vec<String> = writes(&s).into_iter().filter(|h| !skip(h)).collect();
+    // (a): our scan start repeats ResetFifos and the 0x82 (after the end of the corrections'
+    // 6 writes: acquire off, ResetFifos x 2, reg 4, 80 03, 82).
+    let lamp = "02 0F 40 0C 82 F3 00 F0 00 E0 00 00 00 21 01 2C 01";
+    assert_eq!(ours[6..9], ["02 04 10 01 84 02", "04 03 40 00 8A", lamp]);
+    ours.drain(6..9);
+    assert_eq!(captured.len(), 15, "{captured:?}");
+    assert!(captured.contains(&lamp.to_string()));
     assert_eq!(captured, ours);
 }
 

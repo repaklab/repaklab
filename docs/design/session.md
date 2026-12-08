@@ -1263,6 +1263,52 @@ Not verified on hardware [I]: everything of Base 8 after the corrections (scan w
 lines, the film speed matching the line rate), the corrections and film detection for B&W / B&W C41, and positive
 film's second 0x82. Captures 2, 4 and 5 of capture-scan.md §11.4 would verify them 1:1.
 
+### 11.9a Base 4 with the IR lane (`scan --res 4 --ir`, phase B/C, 2026-12-08)
+
+Built from the run-6 PSI capture (Kodak PSI scanning a colour-negative strip at Base 4 with Scratch Removal;
+`work/captures/run6-psi`, analysis work/reports/psi-capture.txt §1-§3) and TLB's IR branches (`bCalibrateFindLedCurrent`
+1001e7b0, `bCalibrateFindLedDutyCycle` 1001ec90, `bCalibrateLEDs` 10020dc0, `bCalibrateFixedPatternIrLag` 1001fb80,
+`sub_1001e020`, `sub_100203c0`, `bDrvLampOn` 1002c5f0). Run 6 is the only Base-4 capture and it has IR on, so Base 4 is
+built only as that mode: in the code `Resolution::Base4` implies the IR lane (`Resolution::ir`). **Refused** (nothing
+sent): Base 4 without IR (reg 6 0x753, reg 0 0x62/0x63, period 450, A5 0x6277, 3000-sample lines: never captured), IR at
+Base 8 / 16 (reg 6 0x850 / 0x9C2, IR speeds and 0x91 words: never captured), and Base 4 with positive, B&W or B&W C41
+film (positive's second 0x82 and the IR density .08 configs: never captured at Base 4).
+
+| step | packets (this unit) | source |
+|---|---|---|
+| DX start before the warm-up | PicL `91 C5 00 01` (the IR word) | run 6 29.357 s; `bCalibrateBefore` +0xB0 |
+| calibration window | reg 0 0x160 (IR mode), reg 6 0x4E2 (IR integration), reg 0 0x162 (binned), reg 4 3, reg 5 0x411 (H + O) | 50.996-51.051 s |
+| data flow, dark-offset search | ResetFifos, reg 0 0x163 (acquire), reg 0 0x63 (IR mode off), gains 0x0D, offsets; lines 1038 × 3 | 51.07-52.28 s |
+| fixed-pattern dark | reg 0 0x163 (IR on), 2 × 128 lines of 1038 × 4 (R, G, B interleaved, then the IR plane) | 52.366 s |
+| LED current search | `80 03`; `81 {B, IR, R, 0, G}` from 1/1/1/1; `82` period 300, IR on-time; IR-mode ceilings R 8, G 24, B 24, IR 8; IR stops above 0x9C40 | 52.94-59.62 s |
+| duty rounds | IR target 39 968 (accept 0x9C00..0x9C40); IR flagged only if short of light **and** its max < 10 000 | 59.99-62.83 s |
+| bright pass, IR-lag pass | 128 lines; then `80 02` (visible off, IR on), `82` with the scan on-times in all fields, 128 lines | 62.98, 63.28 s |
+| end of corrections | reg 0 0x162 (acquire off), ResetFifos, reg 4 0x29 (O = 41), `80 03`, `82` scan on-times (settle 3.0 s: visible lane rising) | 63.62-63.70 s |
+| scan | A5 `19 4B` (MotorSpeed_Ir 19225 × MotorAdjust_Ir 1000, section A +0x18 / section B +0x0C), A0, reg 0 0x163, `91 C5 00 01` | 66.73-66.91 s |
+| stop | reg 0 0x162, our LED-off (81 0, 82 0, 80 00), ResetFifos, A2 | 91.09-91.24 s |
+
+Code: `darkcal::Entry::base4` (IR entry, `planes()` 4, `acquire()`), `darkcal::control_request` (only the four captured
+reg-0 values), `ledcal::lamp_on_lanes` (0x80 = visible | IR << 1 on change, per-lane rising for the settle, 0x81 when
+any current changed, 0x82 always), `ledcal::is_lamp_packet` (an IR current only with the IR ceilings, an IR on-time only
+at the IR period 300), `ledcal::Ir` (IR current, duties, max, IR bright table, IR-lag tables).
+
+Data: a scan line is 4000 samples (1000 px R, G, B interleaved, then the IR plane; marker on sample 0). The scan hands
+the whole line to the sink; `job` writes the first 3000 samples to strip.raw and the IR plane to **strip-ir.raw**, each
+byte for byte, so every existing reader of strip.raw is unchanged. Tables beside them: dark_ir.u16, bright_ir.u32
+(IR plane, same rules as the visible ones; TLB builds them in its `+0x378` branches) and irlag_r/g/b.u16 (the visible
+planes' response to the IR LED alone, minimum shifted to 300). Nothing in the colour path uses IR yet (Digital ICE-like
+cleaning is later work). Registration [V run 6]: G +4, B +8 lines after R; IR 2 lines before R.
+
+Deliberate differences from run 6 (`replay::scan_base4_ir_replays_run6_scan1`, all other writes equal in order and
+value): our scan start repeats ResetFifos and the 0x82 (TLB's order in run 5 and run-6 scan 2; PSI's scan 1 skipped
+them right after its corrections); no second `91 C5` near the film end (scan 1 only, not traced); never 0x92; our
+LED-off zeros currents and on-times first; front-panel reg 9 values are ours (run 5's).
+
+Not verified [I]: the whole corrections at Base 4 on hardware (no packet-replay of the run-6 calibration yet: it needs
+a 4-plane pass extract like run5cal.py); the IR bright table formula detail; the film speed vs line rate (run 6
+geometry: 677 lines/s ≈ 2 × IR integration). First hardware try: `scan --res 4 --ir --dry-run`, then the scan with
+the user present.
+
 ### 11.10 Optional raw DX sensor capture (`scan --dx-raw`, experimental, 2026-12-08)
 
 Purpose: record the four DX/guide sensor channels raw during a scan, so DX barcodes can be decoded in our own
@@ -1294,6 +1340,28 @@ CLI `--dx-raw`; GUI check box "Record raw DX sensor data (experimental)"). Code:
   alone writes `ch0..ch3` only. Tools that read columns by name (dxsim.py: `csv.DictReader`, `float(ms)`) read
   all three.
 - Requires `C: Send` for the scan's command channel (UsbChannel, SimChannel and the test fakes are).
+
+#### 11.10.1 Decoding the trace in our own software (`dxsoft.rs`, 2026-12-08)
+
+- `dxsoft::decode` is a faithful port of the PicL reader model (work/dxsim/dxsim.py; docs/re/pic-firmware.md §10):
+  rounds every `period x 0.0512 ms` (word 0x3C at Base 16 -> 103 Timer0 ticks, PLL at each sync), the trace
+  linearly interpolated at the round times, the scan's 0x95 levels. [V] Same (frame field, valid) sequence as
+  dxsim.py on both 2026-12-08 captures (76 codes each) and none with the old 147/63 data levels, as dxsim.
+- `dxsoft::search` (default, ours): the same reader per sensor pair over an 8 x 8 grid of clock/data levels at
+  0.15..0.85 of the channel's 1st..99th percentile range (the other pair at level 0: never dark, never locks the
+  reader); the most agreeing valid codes win, ties go to the grid point nearest the winners' centre. It does not
+  need the scan's levels: on all four traces we have (the two captures, dx-run-up/down) it reads 95-14 with the
+  same count as the reader at good levels (76 / 76 / 8 / 4) where the reader at the EEPROM levels 147/63 reads 0.
+  Winning plateau: 8 of 64 pairs (top, barcode up), 30 of 64 (bottom, barcode down).
+- Sample spacing [V, experiments in work/reports/dx-soft-decoder.txt]: every 2nd sample kept (~9.6 ms) loses
+  nothing; every 3rd (~14 ms) gives one top code that passes the parity check with a wrong product (75 of
+  76 agree: the vote, not the parity, is what makes a reading safe); a 45 ms hole every 0.5 s (far denser than the
+  real captures' rare 45 ms gaps) turns 6 of 76 top codes invalid (parity), none on the bottom. No resampling
+  change was needed for the real captures.
+- Output: one scan.txt line `dx-soft: <ours>; chip's reader on the same trace: <faithful>; decoded from
+  dx-raw.csv` and `ScanDone::dx_soft`; no file. `dx-decode <scan dir|csv>` repeats it offline. The film code for
+  Kodak's colour (GUI export, CLI `frames`) is the chip's vote (dx.txt, >= `dx::MIN_VOTES`), else ours under the
+  same rule, and the note says which.
 
 ## 12. Rendering colour negatives: TLB, Kodak's Ansel, ours
 

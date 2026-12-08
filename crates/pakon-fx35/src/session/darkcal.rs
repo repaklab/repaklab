@@ -116,9 +116,37 @@ pub struct Entry {
     /// Per model index (Plus, F-135).
     pub integration: [u16; 2],
     pub four_line: bool,
-    /// Binned CCD readout (Base 4 only; FPGA reg 0 value 2). Never sent in phase A.
+    /// Binned CCD readout (Base 4 only; FPGA reg 0 value 2).
     pub binned: bool,
+    /// The IR lane (Scratch Removal; FPGA reg 0 bit 0x100, the IR light config's integration,
+    /// lines of P × 4 samples). Only the Base-4 entry, as run 6 captured it.
+    pub ir: bool,
 }
+
+/// FPGA reg 0 (control) values of the Base-4 + IR entry, all captured in run 6 (50.996-63.62 s):
+/// IR mode alone (first window write), IR + binned (idle), IR + binned + acquire, and binned +
+/// acquire without IR (the dark-offset search).
+pub const CONTROL_IR: u16 = 0x0160;
+pub const CONTROL_IR_BINNED: u16 = 0x0162;
+pub const CONTROL_IR_ACQUIRE: u16 = 0x0163;
+pub const CONTROL_BINNED_ACQUIRE: u16 = 0x0063;
+const CONTROLS_IR: [u16; 4] = [
+    CONTROL_IR,
+    CONTROL_IR_BINNED,
+    CONTROL_IR_ACQUIRE,
+    CONTROL_BINNED_ACQUIRE,
+];
+const SRC_CONTROL_IR: &str = "CiScanner::bDrvPutCcdFpgaSettings 1002c340 / bDrvPutCcdIrMode 10029860 / bDrvCcdAcquireAndDxStart 10029710 (run 6, Base 4 + IR)";
+
+/// FPGA reg 0 write with one of the captured Base-4 + IR control values ([`CONTROLS_IR`]).
+pub fn control_request(model: Model, v: u16) -> Request {
+    assert!(CONTROLS_IR.contains(&v), "FPGA control {v:#06x} was never captured");
+    let packet = word(model.pic_m(), 0x82, 0, v);
+    assert!(safe(&packet), "control packet {packet}");
+    ack("PicM FPGA reg 0 control (IR / binned / acquire)", packet, SRC_CONTROL_IR)
+}
+
+const _: () = assert!(safe(&word(0x44, 0x82, 0, CONTROL_IR_ACQUIRE)));
 
 /// Smallest and largest CCD start offset accepted for a run-time entry that is not binned (the
 /// window must start after the 6 black pixels and end at or below 0x848, the bound the Base-8
@@ -140,6 +168,7 @@ impl Entry {
         integration: CAL_INTEGRATION,
         four_line: true,
         binned: false,
+        ir: false,
     };
 
     /// `DpiBase8_35` with the unit's Base-8 Offset (EEPROM section A +0x1A), as TLB takes it in
@@ -167,24 +196,44 @@ impl Entry {
             integration: [super::lamp::INTEGRATION; 2],
             four_line: false,
             binned: false,
+            ir: false,
         })
     }
 
-    /// `DpiBase4_35` with the unit's Base-4 Offset (section A +0x14): H = P = 1000 binned,
-    /// integration Plus 0x753 / F-135 0x913. For the values and their documentation only: its
-    /// window is refused ([`Entry::window`] panics) until a capture shows the binned packets
-    /// (`mode::BASE4_REFUSED`). `None` outside [`OFFSET_RANGE_BINNED`] or H + O > 0x424.
+    /// `DpiBase4_35` with the IR light config (`ColNegIr`) and the unit's Base-4 Offset
+    /// (section A +0x14): H = P = 1000 binned, the IR config's integration Plus 0x4E2 (run 6;
+    /// F-135 0x60D, not captured), IR lane on. The visible-only Base-4 entry (integration 0x753)
+    /// is not built (`mode::BASE4_REFUSED`). `None` outside [`OFFSET_RANGE_BINNED`] or H + O >
+    /// 0x424.
     pub fn base4(offset: u16) -> Option<Entry> {
         (OFFSET_RANGE_BINNED.contains(&offset) && 1000 + offset <= 0x424).then_some(Entry {
-            name: "Base 4",
+            name: "Base 4 + IR",
             res: Resolution::Base4,
             h: 1000,
             p: 1000,
             offset,
-            integration: [0x0753, 0x0913],
+            integration: [0x04E2, 0x060D],
             four_line: false,
             binned: true,
+            ir: true,
         })
+    }
+
+    /// Planes per scan line: 3 (R, G, B pixel-interleaved) or 4 with IR (then a planar IR
+    /// block of P samples in the same line; run 6).
+    pub fn planes(&self) -> usize {
+        if self.ir { CHANNELS + 1 } else { CHANNELS }
+    }
+
+    /// FPGA reg 0 for acquire on / off at this entry: 0x61 / 0x60 (Base 8 / 16, the stage-4
+    /// packets), 0x163 / 0x162 with IR at Base 4 (run 6).
+    pub fn acquire(&self, model: Model, on: bool) -> Request {
+        match (self.ir, on) {
+            (false, true) => CAPTURE[idx(model)][ACQUIRE_ON],
+            (false, false) => CAPTURE[idx(model)][ACQUIRE_OFF],
+            (true, true) => control_request(model, CONTROL_IR_ACQUIRE),
+            (true, false) => control_request(model, CONTROL_IR_BINNED),
+        }
     }
 
     /// The entry of resolution `res` with the unit's Offset for it.
@@ -225,8 +274,9 @@ impl Entry {
     pub fn pixels(&self) -> usize {
         self.p as usize + self.image_first()
     }
+    /// Bytes per calibration line with the IR plane if the entry has IR.
     pub fn line_bytes(&self) -> usize {
-        self.pixels() * CHANNELS * 2
+        self.pixels() * self.planes() * 2
     }
     pub fn integration(&self, model: Model) -> u16 {
         self.integration[idx(model)]
@@ -244,13 +294,36 @@ impl Entry {
     /// (run 4): reg 6, reg 4 = 6, reg 5, PicL 0x89 = 1 ([`WINDOW`]). Base 16 (run 5, 313.92 s):
     /// reg 4 = 6 and reg 5 = H + O only.
     pub fn window(&self, model: Model) -> Vec<Request> {
-        // Phase A: the binned bit (FPGA reg 0 value 2) was never captured; nothing builds it.
-        assert!(!self.binned, "{}", super::mode::BASE4_REFUSED);
+        // Binned only with IR (run 6); the visible-only binned window was never captured.
+        assert!(!self.binned || self.ir, "{}", super::mode::BASE4_REFUSED);
         if *self == Entry::BASE8 {
             return WINDOW[idx(model)].to_vec();
         }
         let m = model.pic_m();
         let mut v = Vec::new();
+        if self.ir {
+            // Run 6, 50.996-51.051 s: IR mode, reg 6 (the IR config's integration), the binned
+            // bit, reg 4 = 3, reg 5 = H + O (no PicL 0x89: it is 0 already).
+            return vec![
+                control_request(model, CONTROL_IR),
+                ack(
+                    "PicM FPGA reg 6 integration (IR config)",
+                    word(m, 0x82, 6, self.integration(model)),
+                    SRC_CONTROL_IR,
+                ),
+                control_request(model, CONTROL_IR_BINNED),
+                ack(
+                    "PicM FPGA reg 4 first pixel = 3 (binned calibration window)",
+                    word(m, 0x82, 4, self.cal_first()),
+                    SRC_CONTROL_IR,
+                ),
+                ack(
+                    "PicM FPGA reg 5 last pixel = H + O (calibration window)",
+                    word(m, 0x82, 5, self.cal_last_pixel()),
+                    SRC_CONTROL_IR,
+                ),
+            ];
+        }
         if self.integration(model) != super::lamp::INTEGRATION {
             v.push(ack(
                 "PicM FPGA reg 6 integration (calibration entry)",
@@ -457,11 +530,19 @@ impl Search {
 /// marker sample is summed as it is). Returns the lines found and the sums, laid out
 /// `[channel × pixels + pixel]`.
 pub fn accumulate(stream: &[u8], pixels: usize, lines: usize) -> (usize, Vec<u32>) {
+    accumulate_planes(stream, pixels, CHANNELS, lines)
+}
+
+/// [`accumulate`] for lines of `planes` planes: 3, or 4 with IR, where each line holds the
+/// `pixels × 3` interleaved R, G, B samples and then a planar IR block of `pixels` samples
+/// (run 6). The sums stay `[plane × pixels + pixel]` (IR = plane 3).
+pub fn accumulate_planes(stream: &[u8], pixels: usize, planes: usize, lines: usize) -> (usize, Vec<u32>) {
     let samples: Vec<u16> = stream
         .chunks_exact(2)
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .collect();
-    let len = pixels * CHANNELS;
+    let len = pixels * planes;
+    let rgb = pixels * CHANNELS;
     let mut sums = vec![0u32; len];
     let mut found = 0;
     let mut pos = 0;
@@ -477,7 +558,12 @@ pub fn accumulate(stream: &[u8], pixels: usize, lines: usize) -> (usize, Vec<u32
             break;
         }
         for (i, s) in samples[start..start + len].iter().enumerate() {
-            sums[(i % CHANNELS) * pixels + i / CHANNELS] += *s as u32;
+            let k = if i < rgb {
+                (i % CHANNELS) * pixels + i / CHANNELS
+            } else {
+                i
+            };
+            sums[k] += *s as u32;
         }
         found += 1;
         pos = start + len;
@@ -510,6 +596,14 @@ pub struct Outcome {
     /// The second pass's per-pixel 128-line sums, `[channel × CAL_PIXELS + pixel]` (TLB keeps
     /// them in buffer arrays 4-6 for `bCalibrateFixedPatternBright`); empty if not reached.
     pub dark_sums: Vec<u32>,
+    /// The FPGA's IR mode bit as last written (IR entry: off for the dark-offset search, on
+    /// otherwise): the reads expect lines of 4 planes while it is set.
+    pub ir_mode: bool,
+    /// IR entry only: the IR plane's dark table (as [`Outcome::dark`]) and its second-pass
+    /// black / scan-pixel sum means; the IR plane is in `dark_sums` as plane 3.
+    pub dark_ir: Vec<u16>,
+    pub ir_black_sum_mean: Option<u32>,
+    pub ir_image_sum_mean: Option<u32>,
     pub transfers: usize,
     pub short_transfers: usize,
     pub timeouts: u32,
@@ -528,6 +622,10 @@ impl Outcome {
             black_sum_mean: None,
             image_sum_mean: None,
             dark_sums: Vec::new(),
+            ir_mode: false,
+            dark_ir: Vec::new(),
+            ir_black_sum_mean: None,
+            ir_image_sum_mean: None,
             transfers: 0,
             short_transfers: 0,
             timeouts: 0,
@@ -570,14 +668,15 @@ pub(super) fn sum_lines<C: Channel, D: DataChannel>(
         write(ch, model, r, report).map_err(BodyError::Cmd)?;
     }
     let pixels = out.entry.pixels();
-    let needed = (lines + 1) * out.entry.line_bytes();
+    let planes = if out.ir_mode { CHANNELS + 1 } else { CHANNELS };
+    let needed = (lines + 1) * pixels * planes * 2;
     let r = read_flushed(ch, data, model, needed, n_tick, report, on_tick)?;
     out.add(&r);
     if let Some(why) = r.stopped {
         out.stopped = Some(why);
         return Ok(None);
     }
-    let (found, sums) = accumulate(&r.raw, pixels, lines);
+    let (found, sums) = accumulate_planes(&r.raw, pixels, planes, lines);
     if found < lines {
         out.stopped = Some(format!(
             "only {found} of {lines} lines of {pixels} px found (TLB: EC_ScanLineAcquisition)"
@@ -613,10 +712,17 @@ pub(super) fn body<C: Channel, D: DataChannel>(
     data.start(TRANSFER_BYTES, QUEUE_DEPTH)
         .map_err(BodyError::Data)?;
     *started = true;
-    let setup = std::iter::once(&cap[ACQUIRE_ON]).chain(&cap[GAINS]);
-    for r in setup {
+    // IR entry (run 6, 51.106-51.128 s): acquire on with the IR bit (0x163), then the IR bit
+    // off (0x63) for the dark-offset search, whose lines have 3 planes.
+    let mut setup = vec![out.entry.acquire(model, true)];
+    if out.entry.ir {
+        setup.push(control_request(model, CONTROL_BINNED_ACQUIRE));
+    }
+    setup.extend(cap[GAINS].iter().cloned());
+    for r in &setup {
         write(ch, model, r, report).map_err(BodyError::Cmd)?;
     }
+    out.ir_mode = false;
     let mut n_tick = 0u64;
     let mut last: [Option<i32>; CHANNELS] = [None; CHANNELS];
     while !out.search.finished() {
@@ -655,19 +761,30 @@ pub(super) fn body<C: Channel, D: DataChannel>(
         out.search.record(means);
         progress(Progress::Pass(out.search.passes.last().expect("recorded")));
     }
+    // IR entry: bCalibrateLEDs sets the IR mode again before the fixed pattern (run 6, 52.366 s:
+    // reg 0 = 0x163); from here the lines have 4 planes.
+    if out.entry.ir {
+        write(ch, model, &control_request(model, CONTROL_IR_ACQUIRE), report)
+            .map_err(BodyError::Cmd)?;
+        out.ir_mode = true;
+    }
     // bCalibrateFixedPatternDark, first pass: 128 lines averaged per pixel; the scan pixels
-    // become the dark tables (low 16 bits of each average).
+    // become the dark tables (low 16 bits of each average); with IR also the IR plane's.
     let (np, first) = (out.entry.pixels(), out.entry.image_first());
     let Some(sums) = sum_lines(ch, data, model, FP_LINES, &mut n_tick, report, on_tick, out)?
     else {
         return Ok(());
     };
-    out.dark = std::array::from_fn(|c| {
+    let table = |c: usize| -> Vec<u16> {
         sums[c * np + first..(c + 1) * np]
             .iter()
             .map(|s| (s / FP_LINES as u32) as u16)
             .collect()
-    });
+    };
+    out.dark = std::array::from_fn(table);
+    if out.ir_mode {
+        out.dark_ir = table(CHANNELS);
+    }
     progress(Progress::FixedPattern {
         n: 1,
         lines: FP_LINES,
@@ -685,6 +802,10 @@ pub(super) fn body<C: Channel, D: DataChannel>(
     out.image_sum_mean = Some(std::array::from_fn(|c| {
         mean(ch_sums(c), first, np, 1)
     }));
+    if out.ir_mode {
+        out.ir_black_sum_mean = Some(mean(ch_sums(CHANNELS), 0, out.entry.black_pixels(), 1));
+        out.ir_image_sum_mean = Some(mean(ch_sums(CHANNELS), first, np, 1));
+    }
     out.dark_sums = sums;
     progress(Progress::FixedPattern {
         n: 2,
@@ -1113,9 +1234,27 @@ mod tests {
         assert_eq!(geo(&b8), (6, 0x822, 57, 1557, 6, 6));
         assert_eq!(geo(&b16), (6, 0x821, 75, 2075, 6, 8));
         assert_eq!(b8, Entry::BASE8);
-        assert_eq!(b4.integration(Model::Plus), 0x753);
-        assert_eq!((b4.period(Model::Plus), b8.period(Model::Plus), b16.period(Model::Plus)), (450, 675, 982));
-        assert!(std::panic::catch_unwind(|| b4.window(Model::Plus)).is_err());
+        // Base 4 is the IR entry of run 6: IR integration 0x4E2, period 300, 4152-sample lines.
+        assert_eq!(b4.integration(Model::Plus), 0x4E2);
+        assert_eq!((b4.period(Model::Plus), b8.period(Model::Plus), b16.period(Model::Plus)), (300, 675, 982));
+        assert_eq!((b4.planes(), b4.line_bytes()), (4, 4152 * 2));
+        let w: Vec<String> = b4.window(Model::Plus).iter().map(|r| hex(r.packet.bytes())).collect();
+        assert_eq!(
+            w,
+            [
+                "02 06 44 03 82 00 60 01",
+                "02 06 44 03 82 06 E2 04",
+                "02 06 44 03 82 00 62 01",
+                "02 06 44 03 82 04 03 00",
+                "02 06 44 03 82 05 11 04"
+            ]
+        );
+        // An IR line: R, G, B interleaved, then the IR plane; sums per plane.
+        let line: Vec<u8> = [1u16, 2, 3, 11, 12, 13, 7, 8]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        assert_eq!(accumulate_planes(&line, 2, 4, 1), (1, vec![1, 11, 2, 12, 3, 13, 7, 8]));
         // Base 16's window is reg 4 and reg 5 only (run 5).
         let w: Vec<String> = b16.window(Model::Plus).iter().map(|r| hex(r.packet.bytes())).collect();
         assert_eq!(w, ["02 06 44 03 82 04 06 00", "02 06 44 03 82 05 21 08"]);

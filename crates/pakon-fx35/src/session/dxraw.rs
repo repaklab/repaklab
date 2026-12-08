@@ -8,12 +8,16 @@
 //! transactions only (send + receive under one lock, [`Shared`]), so the two never interleave.
 //! While the scan's read loop runs a poll tick it raises [`Gate::busy`]; the sampler does not
 //! start a 0x93 read while it is raised (checked before and again after taking the lock), so a
-//! poll tick waits at most for the one 0x93 round trip already on the bus. The EP6 data reads
-//! never touch the lock. The sampler ends when the read loop returns ([`Gate::done`]), before
-//! the DX drain and the stop path, which therefore run with the channel to themselves.
+//! poll tick waits at most for the one 0x93 transaction already on the bus: one round trip, or
+//! the channel's transfer timeouts if that read fails. The EP6 data reads never touch the lock.
+//! The sampler ends when the read loop ends ([`Gate::done`], set by a [`Finish`] guard, so also
+//! when the read loop panics), before the DX drain and the stop path, which therefore run with
+//! the channel to themselves.
 //!
 //! Nothing besides 0x93 reads is sent. A failed read ends the sampling (the error is kept in
-//! [`Capture::ended`]), never the scan. Busy (soft) replies are counted and skipped; nothing
+//! [`Capture::ended`]) and raises [`Gate::failed`], which ends the scan with a fault: a reply
+//! arriving after its timeout could otherwise be taken for the reply to the scan's next
+//! transaction. Replies that are not a usable reading (busy) are counted and skipped; nothing
 //! else is corrected or dropped.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -53,7 +57,7 @@ pub struct Sample {
 #[derive(Debug, Clone, Default)]
 pub struct Capture {
     pub samples: Vec<Sample>,
-    /// Busy (soft) replies, skipped.
+    /// Replies that were not a usable reading (busy / soft replies), skipped.
     pub busy: usize,
     /// Why sampling ended early (a transfer error or the sampler's own bound); `None` when it
     /// ran until the read loop ended.
@@ -110,11 +114,28 @@ pub(super) struct Gate {
     pub busy: AtomicBool,
     /// The read loop has ended: the sampler stops.
     pub done: AtomicBool,
+    /// A 0x93 read of the sampler failed: the read loop ends the scan (EP1 may be out of step).
+    pub failed: AtomicBool,
     pub lines: AtomicUsize,
     pub stored: AtomicUsize,
 }
 
+/// Ends the sampler when dropped: clears `busy` and sets `done`. Made before the read loop
+/// runs, so the sampler also stops when the read loop panics (the scope would otherwise wait
+/// for the sampler's own bound before the panic could reach the stop path).
+pub(super) struct Finish<'a>(pub &'a Gate);
+
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::SeqCst);
+        self.0.done.store(true, Ordering::SeqCst);
+    }
+}
+
 impl Gate {
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
     pub fn set_busy(&self, on: bool) {
         self.busy.store(on, Ordering::SeqCst);
     }
@@ -184,6 +205,9 @@ pub(super) fn sample<C: Channel>(
             return cap;
         }
         if gate.busy.load(Ordering::SeqCst) {
+            if t0.elapsed() >= bound {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(BACKOFF_MS));
             continue;
         }
@@ -210,6 +234,7 @@ pub(super) fn sample<C: Channel>(
             Some(Ok(None)) => cap.busy += 1,
             Some(Err(e)) => {
                 cap.ended = Some(e.to_string());
+                gate.failed.store(true, Ordering::SeqCst);
                 return cap;
             }
         }

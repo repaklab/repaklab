@@ -62,6 +62,8 @@ export component AppWindow inherits Window {
     in property <string> dx-detail;
     in property <string> dx-code;
     in property <int> dx-tone;
+    // After a scan that recorded the raw sensor readings: our own decoder's result (dxsoft).
+    in property <string> dx-soft;
     in property <image> dx-barcode;
     in property <bool> has-dx-barcode;
     in property <string> dx-barcode-text;
@@ -365,6 +367,10 @@ export component AppWindow inherits Window {
                     if root.dx-detail != "": Label {
                         text: root.dx-detail;
                         secondary: true;
+                        small: true;
+                    }
+                    if root.dx-soft != "": Label {
+                        text: root.dx-soft;
                         small: true;
                     }
                     if root.has-dx-barcode: VerticalLayout {

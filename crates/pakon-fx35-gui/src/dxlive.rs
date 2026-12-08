@@ -19,6 +19,7 @@
 
 use std::sync::OnceLock;
 
+use pakon_fx35::dxsoft;
 use pakon_fx35::session::dx::{self, Code, ProdTable, Reading, Record, Reply};
 use pakon_fx35::session::dxdiag;
 use pakon_fx35::session::mode::Mode;
@@ -59,6 +60,8 @@ pub struct DxLive {
     replies: Vec<Reply>,
     records: Vec<Record>,
     reading: Option<Reading>,
+    /// After the scan: our own decode of the raw sensor trace (`dxsoft`), when one was recorded.
+    soft: Option<dxsoft::Decoding>,
 }
 
 /// What the panel says.
@@ -70,6 +73,8 @@ pub struct DxView {
     pub code: String,
     /// 0 neutral, 1 busy, 2 success, 3 warning (Tone order in app.slint).
     pub tone: i32,
+    /// After a scan with the raw sensor recording: what our own decoder read (empty otherwise).
+    pub soft: String,
 }
 
 impl DxLive {
@@ -91,6 +96,38 @@ impl DxLive {
 
     pub fn finish(&mut self) {
         self.running = false;
+    }
+
+    /// The scan's files are written: our decoder's result (`None`: no raw recording).
+    pub fn soft(&mut self, d: Option<&dxsoft::Decoding>) {
+        self.soft = d.cloned();
+    }
+
+    /// The chip read a film code with enough agreeing readings.
+    fn chip_confirmed(&self) -> bool {
+        self.reading.as_ref().and_then(|r| r.vote).is_some_and(|v| v.votes >= dx::MIN_VOTES)
+    }
+
+    /// Our decoder's line, in plain words.
+    fn soft_text(&self) -> String {
+        let Some(d) = &self.soft else { return String::new() };
+        let n = d.found.len();
+        let codes = if n == 1 { "1 code".to_string() } else { format!("{n} codes") };
+        match d.vote {
+            Some(v) => {
+                let name = table()
+                    .and_then(|t| films::describe(t, v.product, v.generation))
+                    .unwrap_or_else(|| format!("film code {}-{}", v.product, v.generation));
+                let used = if v.votes >= dx::MIN_VOTES && !self.chip_confirmed() {
+                    " The colours use this code, because the scanner read none."
+                } else {
+                    ""
+                };
+                format!("Our decoder (from the raw sensor readings): {name}, {} of {codes} agree.{used}", v.votes)
+            }
+            None if n > 0 => format!("Our decoder (from the raw sensor readings): {codes} seen, none passed the check."),
+            None => "Our decoder (from the raw sensor readings): no film edge code found.".into(),
+        }
     }
 
     /// The calibration's guide/DX-level step finished.
@@ -134,9 +171,14 @@ impl DxLive {
         self.records.iter().filter(|r| r.kind == 7).map(|r| r.pos).min()
     }
 
-    /// The panel's words.
+    /// The panel's words: the chip's reading, and after the scan our decoder's line.
     pub fn view(&self) -> DxView {
-        let v = |title: &str, detail: String, tone| DxView { title: title.into(), detail, code: String::new(), tone };
+        DxView { soft: self.soft_text(), ..self.view_chip() }
+    }
+
+    /// The chip's reading in words.
+    fn view_chip(&self) -> DxView {
+        let v = |title: &str, detail: String, tone| DxView { title: title.into(), detail, code: String::new(), tone, soft: String::new() };
         if !self.active {
             return v("", String::new(), 0);
         }
@@ -205,6 +247,7 @@ impl DxLive {
             detail: d,
             code: format!("DX {}-{}", vote.product, vote.generation),
             tone,
+            soft: String::new(),
         }
     }
 }
@@ -359,6 +402,37 @@ reply 38 5A 01 30 01 A1 C6 08 05 01 38 3D CC 05 01 2B B8 CC 03 01 9D C6 08 05 01
         let mut fine = DxLive::start(base16());
         fine.guide(&guide([false, false]));
         assert_eq!(fine.view().title, "Waiting for the film edge code...");
+    }
+
+    /// After the scan our decoder's result shows next to the chip's; it says it is used for
+    /// the colours only when the chip read none.
+    #[test]
+    fn our_decoder_after_the_scan() {
+        let c = dx::decode_type3(1, [0x98, 0xC6, 0x08]);
+        let found = vec![dxsoft::Found { code: c, ms: 0.0 }; 3];
+        let soft = dxsoft::Decoding {
+            mode: dxsoft::Mode::Search,
+            levels: [40, 90, 0, 0],
+            vote: dx::vote(&[c; 3]),
+            found,
+            syncs: [[3, 0], [0, 0]],
+            grid: Some((20, 64)),
+        };
+        let mut none = DxLive::start(base16());
+        none.finish();
+        assert_eq!(none.view().soft, "");
+        none.soft(Some(&soft));
+        let v = none.view();
+        assert_eq!(v.title, "No film edge code was read");
+        assert!(v.soft.starts_with("Our decoder") && v.soft.contains("3 of 3 codes agree") && v.soft.contains("The colours use this code"), "{v:?}");
+        let mut chip = DxLive::start(base16());
+        for r in &dx::replies_from_text(RUN).unwrap() {
+            chip.push(r);
+        }
+        chip.finish();
+        chip.soft(Some(&soft));
+        let v = chip.view();
+        assert!(v.title.starts_with("Read: ") && v.soft.contains("3 of 3") && !v.soft.contains("colours"), "{v:?}");
     }
 
     /// The bars come from the bits: a code's cells hold its bits after the start bar.

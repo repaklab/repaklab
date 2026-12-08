@@ -11,6 +11,7 @@ use pakon_fx35::loader;
 use pakon_fx35::session;
 use pakon_fx35::usb;
 
+mod dx_decode;
 mod frames;
 mod kodak_data;
 
@@ -217,19 +218,21 @@ enum Command {
     /// or Enter; LEDs off and motor stopped on every path (docs/design/session.md §11).
     Scan {
         /// Directory for strip.raw (u16 LE, lines × P px × R,G,B as received, from film start;
-        /// P = 2000 at Base 16, 1500 at Base 8), scan.txt (mode, settings and results) and
-        /// strip.png (quick-look picture); created if missing, existing files are never
-        /// overwritten.
+        /// P = 2000 at Base 16, 1500 at Base 8, 1000 at Base 4), with --ir strip-ir.raw (the
+        /// IR plane of the same lines, P samples each, as received) and the IR tables,
+        /// scan.txt (mode, settings and results) and strip.png (quick-look picture); created
+        /// if missing, existing files are never overwritten.
         #[arg(long)]
         out: PathBuf,
-        /// Resolution: 16 (2000 px) or 8 (1500 px). 4 is refused until an XP capture of the
-        /// original's Base-4 scan exists.
+        /// Resolution: 16 (2000 px), 8 (1500 px) or 4 (1000 px, binned; only with --ir and
+        /// colour negative, as the original's run-6 capture shows it).
         #[arg(long, default_value = "16", value_parser = ["4", "8", "16"])]
         res: String,
         /// Film colour: neg (colour negative), pos (positive / slide), bw (B&W), bw-c41.
         #[arg(long, default_value = "neg", value_parser = ["neg", "pos", "bw", "bw-c41"])]
         film: String,
-        /// Scratch Removal (IR lane): refused until an XP capture with it exists.
+        /// Scratch Removal (IR lane), recorded raw to strip-ir.raw: Base 4 only (--res 4),
+        /// colour negative (run 6); refused at Base 8 / 16 (not captured).
         #[arg(long)]
         ir: bool,
         /// Wall-clock limit of the data flow, 1..=900 s.
@@ -315,6 +318,19 @@ enum Command {
         /// illuminant line, identity SCPLut), which is what its output of DX-less films shows.
         #[arg(long, value_parser = parse_dx)]
         kodak_dx: Option<(i16, i16)>,
+    },
+    /// Decode the DX edge codes in our own software from a scan's raw sensor trace
+    /// (dx-raw.csv, written by `scan --dx-raw`) or any trace CSV (ms,ch0..ch3), offline, no
+    /// USB; compares with the chip's reading (dx.txt) when the folder has one.
+    DxDecode {
+        /// Scan directory with dx-raw.csv, or a trace CSV.
+        path: PathBuf,
+        /// Slicer levels c0,d1,c2,d3 for the chip's reader (default: the scan's, from scan.txt).
+        #[arg(long)]
+        levels: Option<String>,
+        /// List every code our decoder found.
+        #[arg(long)]
+        codes: bool,
     },
     /// Write the Kodak data bundle (crates/pakon-fx35/data/kodak) from a Kodak install:
     /// the data files the renderer and the DX table read, plus the numbers taken from
@@ -452,6 +468,7 @@ fn main() -> Result<()> {
                 kodak_dx,
             },
         ),
+        Command::DxDecode { path, levels, codes } => dx_decode::run(&path, levels.as_deref(), codes),
         Command::KodakData { install, out } => kodak_data::kodak_data(&install, &out),
         Command::Stage1Hex => {
             print!("{}", pakon_fx35::stage1::to_hex());
@@ -2172,15 +2189,24 @@ fn scan(
 ) -> Result<()> {
     use session::mode::{FilmType, Mode, Resolution};
     use session::scan::{self as sc, Planned};
-    // Unsupported modes are refused before anything else (no file, no USB).
-    if ir {
-        bail!("{}", session::mode::IR_REFUSED);
-    }
+    // Unsupported modes are refused before anything else (no file, no USB): IR only at Base 4
+    // and Base 4 only with IR and colour negative (run 6, the only capture of either).
     let mode = Mode {
         res: Resolution::parse(res).context("--res")?,
         film: FilmType::parse(film).context("--film")?,
     };
-    mode.res.supported().map_err(anyhow::Error::msg)?;
+    mode.res.check_ir(ir).map_err(anyhow::Error::msg)?;
+    mode.supported().map_err(anyhow::Error::msg)?;
+    // The EEPROM words the motor speed uses: MotorSpeed / MotorAdjust, or with IR
+    // MotorSpeed_Ir / MotorAdjust_Ir.
+    let speed_words = |unit: &sc::Unit| {
+        let k = mode.res.code();
+        if mode.res.ir() {
+            (unit.bases[k][2], unit.adjusts_ir[k], "MotorSpeed_Ir", "MotorAdjust_Ir")
+        } else {
+            (unit.bases[k][1], unit.adjusts[k], "MotorSpeed", "MotorAdjust")
+        }
+    };
     let positive_note = job::POSITIVE_NOTE;
     let print_write = |i: &str, r: &session::Request| {
         print_request(i, r);
@@ -2239,17 +2265,28 @@ fn scan(
             entry.image_first(),
             entry.black_pixels()
         );
+        let (sw, aw, sn, an) = speed_words(&unit);
         println!(
-            "  scan window reg 4 = O = {} ({:#04x}); 0x82 period {} (exact {:.4}); motor speed {} x {} / 1000 = {} ({:#06x}); scan line {} samples; stagger G +{} / B +{}; frame length {} / pitch {} lines; at most {} lines",
+            "  scan window reg 4 = O = {} ({:#04x}); 0x82 period {} (exact {:.4}); motor speed {sn} {} x {an} {} / 1000 = {} ({:#06x}); scan line {} samples{}; stagger G +{} / B +{}; frame length {} / pitch {} lines; at most {} lines",
             entry.offset,
             entry.offset,
             entry.period(model),
             p,
-            unit.bases[k][1],
-            unit.adjusts[k],
+            sw,
+            aw,
             unit.speed_at(mode.res),
             unit.speed_at(mode.res),
-            entry.p as usize * 3,
+            entry.p as usize * entry.planes(),
+            if entry.ir {
+                format!(
+                    " (R, G, B interleaved, then the IR plane: strip.raw gets the first {} samples, {} the last {}, each as received)",
+                    entry.p as usize * 3,
+                    job::IR_FILE,
+                    entry.p
+                )
+            } else {
+                String::new()
+            },
             entry.stagger(),
             2 * entry.stagger(),
             mode.res.format().length,
@@ -2343,7 +2380,7 @@ fn scan(
             }
         }
         println!(
-            "\nThe stop path (acquire off, LEDs off confirmed, ResetFifos, motor stop, front LED) runs on every path once the init has completed, each step attempted even if one fails. PicL 0x91 (DX start) only at Base 16, with the captured word. Never sent: PicL 0x92, 0x94, 0x0A, 0x08 or any of {}.",
+            "\nThe stop path (acquire off, LEDs off confirmed, ResetFifos, motor stop, front LED) runs on every path once the init has completed, each step attempted even if one fails. PicL 0x91 (DX start) only at Base 16 (0x3C, run 5) and Base 4 + IR (0xC5, run 6), with the captured word. Never sent: PicL 0x92, 0x94, 0x0A, 0x08 or any of {}.",
             session::init::FORBIDDEN_CMDS
                 .iter()
                 .map(|c| format!("{c:#04x}"))
@@ -2386,12 +2423,11 @@ fn scan(
     };
     let unit = job::read_unit(&mut c, &mut print_eeprom_event)?;
     let k = mode.res.code();
+    let (sw, aw, sn, an) = speed_words(&unit);
     println!(
-        "EEPROM: {} offset {}, MotorSpeed {}, MotorAdjust {} -> motor speed {}",
+        "EEPROM: {} offset {}, {sn} {sw}, {an} {aw} -> motor speed {}",
         mode.res.name(),
         unit.bases[k][0],
-        unit.bases[k][1],
-        unit.adjusts[k],
         unit.speed_at(mode.res)
     );
     let limits = sc::Limits {

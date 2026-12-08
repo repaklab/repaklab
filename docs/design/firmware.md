@@ -773,6 +773,17 @@ bus monitor sees no frame (HW-1 writes only CPUCS, FIFORESET, REVCTL, EP1-EP8 CF
 EP1OUTBC/EP1INBC, EP0CS, SUDPTRH/L, SUDPTRCTL). HW-2: rev `01F2`; its 170 pin/IFCLK/GPIF/WAVEDATA writes from reset
 to renumeration, and those of one `0x84`, equal the full image's in order and value; no I2C register write, no frame.
 
+### 16.2 Hardware results
+
+**HW-1 passed, 2026-12-08** [V hardware, F-135 Plus, root-hub port, Windows 11, CLI built from commit 37c642d]:
+power-cycled board `0F05:F235` rev `AA07` → `load-firmware --own --stage hw1` (180 `A0` transfers) → arrived as
+`0F05:F135` rev `01F1` after 5.8 s, WinUSB bound without a new binding (same VID/PID as Pakon7's identity) →
+`probe --fx2-only`: `03 01 10` → `03 02 10 80`; `01 03 10 02 03` → `01 04 10 88 0F 03` (version word 0x030F);
+`03 01 10` → `03 02 10 88`. STATUS bit 7 was set throughout: PA0 low, i.e. the PICs hold their interrupt line (nobody
+services them without I2C in HW-1), as designed ("bit 7 follows PA0"); bit 3 after the local read, as designed. Still
+listed as rev `01F1` afterwards. Recovery: power cycle (back to `F235`, then the app loads Pakon7). Not yet done: the
+ASMedia-hub port (§18 q8). Next: HW-2.
+
 ---
 
 ## 17. Milestones

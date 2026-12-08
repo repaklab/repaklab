@@ -128,6 +128,61 @@ pub fn max_currents(model: Model) -> [u32; CHANNELS] {
     }
 }
 
+/// `sub_100203c0` 100203c0 with IR: the ceilings of the IR light config, R, G, B and IR. Plus
+/// 8/24/24 and IR 8 (confirmed by the run-6 settle waits, psi-capture §1.2); F-135 8/8/8, IR 8
+/// (code only).
+pub fn max_currents_ir(model: Model) -> ([u32; CHANNELS], u32) {
+    match model {
+        Model::Plus => ([8, 24, 24], 8),
+        Model::F135 => ([8, 8, 8], 8),
+    }
+}
+
+/// The ceilings `bDrvLampOn` clamps to: visible-only, or the IR mode's (IR ceiling 0 without).
+pub fn ceilings(model: Model, ir: bool) -> ([u32; CHANNELS], u32) {
+    if ir {
+        max_currents_ir(model)
+    } else {
+        (max_currents(model), 0)
+    }
+}
+
+/// `bCalibrateFindLedCurrent`: the IR lane stops when its brightest scan pixel exceeds this
+/// (1001e9c9: `max < 0x9C41`), or at its ceiling.
+pub const IR_SATURATION: u32 = 0x9C40;
+/// `bCalibrateFindLedDutyCycle`'s IR branch: target (double 39968.0) and accept window
+/// 0x9C00..=0x9C40 of the IR plane's brightest scan pixel.
+pub const IR_TARGET: f64 = 39968.0;
+pub const IR_ACCEPT: std::ops::RangeInclusive<u32> = 0x9C00..=0x9C40;
+/// The IR lane is flagged (short of light, current + 1) only when its maximum is below this
+/// (1001f0c5).
+pub const IR_FLAG_BELOW: u32 = 10000;
+/// The IR config's integration (FPGA reg 6) at Base 4, per model index (Plus 0x4E2 captured in
+/// run 6; F-135 0x60D, code only), and the 0x82 period it gives (Plus 300).
+pub const IR_INTEGRATION: [u16; 2] = [0x04E2, 0x060D];
+pub fn ir_period(model: Model) -> u16 {
+    lamp::exact_period(model, IR_INTEGRATION[idx(model)]) as u16
+}
+
+/// PicL 0x80 LED enable `visible | IR << 1` as `bDrvLampOn` writes it: 1 = the stage-3 packet,
+/// 2 (IR only, the IR-lag pass) and 3 (visible + IR) captured in run 6.
+pub fn enable_request(model: Model, v: u8) -> Request {
+    if v == 1 {
+        return LAMP_ON[idx(model)][0];
+    }
+    assert!(v == 2 || v == 3, "LED enable {v}");
+    let packet = Packet::write(model.pic_l(), 0x80, &[v]);
+    assert!(safe(&packet), "enable packet {packet}");
+    Request {
+        name: "PicL LED enable (0x80 = visible | IR << 1)",
+        packet,
+        source: "CiScanner::bDrvLampOn 1002c5f0 (bDrvPutRegisterByte 0x80), run 6: 80 03 at 52.94 s, 80 02 at 63.28 s",
+        decode: Decode::Ack,
+    }
+}
+
+const _: () = assert!(safe(&Packet::write(0x40, 0x80, &[3])) && safe(&Packet::write(0x40, 0x80, &[2])));
+
 /// Open-gate duty caps 10^−D (`sub_10020230(.., 1, ..)`: pow(10, D), then the reciprocal),
 /// colour negative.
 pub fn caps() -> [f64; CHANNELS] {
@@ -189,12 +244,13 @@ pub fn is_lamp_packet(model: Model, p: &Packet) -> bool {
         return false;
     }
     let d = &b[5..];
-    let max = max_currents(model);
     let ok = match (b[4], d.len()) {
         (0x81, 5) => {
+            // An IR current (second field) only with the IR mode's ceilings (run 6).
+            let (max, max_ir) = ceilings(model, d[1] != 0);
             b[3] == 5
                 && d[0] as u32 <= max[2]
-                && d[1] == 0
+                && d[1] as u32 <= max_ir
                 && d[2] as u32 <= max[0]
                 && d[3] == 0
                 && d[4] as u32 <= max[1]
@@ -202,10 +258,12 @@ pub fn is_lamp_packet(model: Model, p: &Packet) -> bool {
         (0x82, 12) => {
             let w = |i: usize| u16::from_le_bytes([d[2 * i], d[2 * i + 1]]);
             let max_on = w(5).saturating_sub(2);
+            let ir_period = w(5) == ir_period(model);
             b[3] == 12
-                && lamp_periods(model).contains(&w(5))
+                && (lamp_periods(model).contains(&w(5)) || ir_period)
                 && w(0) <= max_on
-                && w(1) == 0
+                && (w(1) == 0 || ir_period)
+                && w(1) <= max_on
                 && w(2) <= max_on
                 && w(3) == 0
                 && w(4) <= max_on
@@ -219,9 +277,16 @@ pub fn is_lamp_packet(model: Model, p: &Packet) -> bool {
 /// [`max_currents`] as `bDrvLampOn` does. Panics (before anything is sent) if the packet were
 /// not allow-listed.
 pub fn currents_request(model: Model, currents: [u32; CHANNELS]) -> Request {
-    let max = max_currents(model);
+    currents_request_ir(model, currents, None)
+}
+
+/// [`currents_request`] with the IR lane: `ir` = the IR current (IR mode: all four clamped to
+/// [`max_currents_ir`]; run 6 `81 01 01 01 00 01` .. `81 09 04 04 00 0F`).
+pub fn currents_request_ir(model: Model, currents: [u32; CHANNELS], ir: Option<u32>) -> Request {
+    let (max, max_ir) = ceilings(model, ir.is_some());
     let c: [u8; CHANNELS] = std::array::from_fn(|i| currents[i].min(max[i]) as u8);
-    let packet = Packet::write(model.pic_l(), 0x81, &[c[2], 0, c[0], 0, c[1]]);
+    let i = ir.unwrap_or(0).min(max_ir) as u8;
+    let packet = Packet::write(model.pic_l(), 0x81, &[c[2], i, c[0], 0, c[1]]);
     assert!(is_lamp_packet(model, &packet), "lamp packet {packet}");
     Request {
         name: "PicL LED currents (0x81 {B, IR, R, 0, G})",
@@ -241,9 +306,16 @@ pub fn timings_request(model: Model, on: [u16; CHANNELS]) -> Request {
 /// on-time clamped to `period − 2`. Panics (before anything is sent) if the packet were not
 /// allow-listed.
 pub fn timings_request_at(model: Model, period: u16, on: [u16; CHANNELS]) -> Request {
+    timings_request_ir(model, period, on, 0)
+}
+
+/// [`timings_request_at`] with the IR on-time (second field; non-zero only at the IR period,
+/// run 6 `82 3A 00 2A 01 D8 00 00 00 78 00 2C 01`).
+pub fn timings_request_ir(model: Model, period: u16, on: [u16; CHANNELS], ir_on: u16) -> Request {
     let o = on.map(|t| t.min(period.saturating_sub(2)));
+    let ir_on = ir_on.min(period.saturating_sub(2));
     let mut d = [0u8; 12];
-    for (i, w) in [o[2], 0, o[0], 0, o[1], period]
+    for (i, w) in [o[2], ir_on, o[0], 0, o[1], period]
         .iter()
         .enumerate()
     {
@@ -290,10 +362,31 @@ pub fn gain_request(model: Model, channel: usize, code: u32) -> Request {
 /// +0x2B8.. duties, +0x2D8.. on-times). Starts as stage 3 left it: off, currents 0, duties 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Lamp {
+    /// The visible lane's enable (0x80 bit 0).
     pub enabled: bool,
     pub currents: [u32; CHANNELS],
     pub duties: [f64; CHANNELS],
     pub on_times: [u16; CHANNELS],
+    /// The IR lane (0x80 bit 1, +0x2AC current, +0x2D0 duty, +0x2E4 on-time); all zero
+    /// without IR.
+    pub ir: IrLamp,
+}
+
+/// The IR lane's part of [`Lamp`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct IrLamp {
+    pub enabled: bool,
+    pub current: u32,
+    pub duty: f64,
+    pub on_time: u16,
+}
+
+impl Lamp {
+    /// After the LED-off sequence: both lanes off.
+    pub fn off(&mut self) {
+        self.enabled = false;
+        self.ir.enabled = false;
+    }
 }
 
 /// `bDrvLampOn`'s settle wait in ms (truncated): with the enable rising, the largest
@@ -306,6 +399,18 @@ pub fn settle_ms(
     duty: [f64; CHANNELS],
     max: [u32; CHANNELS],
 ) -> u64 {
+    let t = settle(old, rising, cur, duty, max);
+    if t > 0.0 { t as u64 } else { 0 }
+}
+
+/// [`settle_ms`] before the truncation (−1 if nothing rose).
+fn settle(
+    old: &Lamp,
+    rising: bool,
+    cur: [u32; CHANNELS],
+    duty: [f64; CHANNELS],
+    max: [u32; CHANNELS],
+) -> f64 {
     let w = WAIT_FOR_LAMP_MS;
     let mut t = -1.0f64;
     for c in 0..CHANNELS {
@@ -322,7 +427,7 @@ pub fn settle_ms(
         };
         t = t.max(v);
     }
-    if t > 0.0 { t as u64 } else { 0 }
+    t
 }
 
 /// `bDrvLampOn(vis 1, IR 0, currents, integration 0xFFD, duties)`: 0x80 = 1 if the enable
@@ -337,33 +442,78 @@ pub(super) fn lamp_on<C: Channel>(
     duties: [f64; CHANNELS],
     report: &mut impl FnMut(&Step),
 ) -> Result<(), ProbeError<C::Error>> {
-    let max = max_currents(model);
-    let cur: [u32; CHANNELS] = std::array::from_fn(|c| currents[c].min(max[c]));
-    let duty = duties.map(|d| {
-        if d >= 1.0 {
-            1.0
-        } else if d > 0.0 {
-            d
-        } else {
-            0.0
-        }
-    });
-    let rising = !st.enabled;
-    if rising {
-        write(ch, model, &LAMP_ON[idx(model)][0], report)?;
-        st.enabled = true;
+    lamp_on_lanes(ch, model, exact, st, true, currents, duties, None, report)
+}
+
+fn clamp01(d: f64) -> f64 {
+    if d >= 1.0 {
+        1.0
+    } else if d > 0.0 {
+        d
+    } else {
+        0.0
     }
-    let wait = settle_ms(st, rising, cur, duty, max);
-    if cur != st.currents {
+}
+
+/// `bDrvLampOn(vis, IR, currents, integration, duties)` with both lanes: 0x80 = `vis | IR << 1`
+/// when it differs from the cache; the ceilings of the mode (IR: [`max_currents_ir`]); 0x81
+/// when a current (IR included) changed; 0x82 always, with the visible on-times even when the
+/// visible lane is off (run 6's IR-lag pass); then the settle wait: per lane that is on, the
+/// rule of [`settle_ms`] (a lane switched on counts as rising), the larger of the two.
+/// `ir = None`: IR off, exactly the visible-only call.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lamp_on_lanes<C: Channel>(
+    ch: &mut C,
+    model: Model,
+    exact: f64,
+    st: &mut Lamp,
+    vis: bool,
+    currents: [u32; CHANNELS],
+    duties: [f64; CHANNELS],
+    ir: Option<(u32, f64)>,
+    report: &mut impl FnMut(&Step),
+) -> Result<(), ProbeError<C::Error>> {
+    let (max, max_ir) = ceilings(model, ir.is_some());
+    let cur: [u32; CHANNELS] = std::array::from_fn(|c| currents[c].min(max[c]));
+    let duty = duties.map(clamp01);
+    let (ir_cur, ir_duty) = ir.map_or((0, 0.0), |(c, d)| (c.min(max_ir), clamp01(d)));
+    let enable = vis as u8 | (ir.is_some() as u8) << 1;
+    let old = st.enabled as u8 | (st.ir.enabled as u8) << 1;
+    let (rise_vis, rise_ir) = (vis && !st.enabled, ir.is_some() && !st.ir.enabled);
+    if enable != old {
+        write(ch, model, &enable_request(model, enable), report)?;
+    }
+    st.enabled = vis;
+    st.ir.enabled = ir.is_some();
+    let mut wait = if vis {
+        settle(st, rise_vis, cur, duty, max)
+    } else {
+        -1.0
+    };
+    if ir.is_some() {
+        let old = Lamp {
+            currents: [st.ir.current, 0, 0],
+            duties: [st.ir.duty, 0.0, 0.0],
+            ..Lamp::default()
+        };
+        let one = settle(&old, rise_ir, [ir_cur, 0, 0], [ir_duty, 0.0, 0.0], [max_ir, 1, 1]);
+        wait = wait.max(one);
+    }
+    if cur != st.currents || ir_cur != st.ir.current {
         st.currents = cur;
-        write(ch, model, &currents_request(model, cur), report)?;
+        st.ir.current = ir_cur;
+        let r = currents_request_ir(model, cur, ir.map(|_| ir_cur));
+        write(ch, model, &r, report)?;
     }
     let on = duty.map(|d| on_time_at(exact, d));
-    write(ch, model, &timings_request_at(model, exact as u16, on), report)?;
+    let ir_on = if ir.is_some() { on_time_at(exact, ir_duty) } else { 0 };
+    write(ch, model, &timings_request_ir(model, exact as u16, on, ir_on), report)?;
     st.duties = duty;
     st.on_times = on;
-    if wait > 0 {
-        ch.delay(wait);
+    st.ir.duty = ir_duty;
+    st.ir.on_time = ir_on;
+    if wait > 0.0 {
+        ch.delay(wait as u64);
     }
     Ok(())
 }
@@ -379,6 +529,21 @@ pub struct CurrentPass {
     pub maxima: [u32; CHANNELS],
     /// After the pass: 0 searching, 1 at the current limit, 2 saturated.
     pub states: [u8; CHANNELS],
+    /// The IR lane of an IR entry (its state: 0 searching, 2 saturated or at its ceiling).
+    pub ir: Option<IrPass>,
+}
+
+/// The IR lane in one pass: what it measured with, its brightest scan pixel, and after the
+/// pass its state (current search) or done flag and next duty (duty search).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IrPass {
+    pub current: u32,
+    pub duty: f64,
+    pub on_time: u16,
+    pub max: u32,
+    pub state: u8,
+    pub done: bool,
+    pub next: f64,
 }
 
 /// One pass of a duty-cycle search.
@@ -396,6 +561,53 @@ pub struct DutyPass {
     pub done: [bool; CHANNELS],
     /// Duties after the pass (cap + 0.001 = needs more light).
     pub next: [f64; CHANNELS],
+    pub ir: Option<IrPass>,
+}
+
+/// The IR light config's lane as the corrections leave it (IR entry only), and the IR tables.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ir {
+    /// `D_Ir` of the light config (colour negative 0).
+    pub density: f64,
+    /// `Current_Ir`.
+    pub current: u32,
+    /// `DutyCycleOpenGate_Ir` and (only if the last duty search raised no flag) `DutyCycle_Ir`.
+    pub open_gate: f64,
+    pub film: Option<f64>,
+    /// Light config +0x68: the IR plane's brightest scan pixel in the last duty pass.
+    pub max: u32,
+    /// The IR plane's bright table (16.16 per scan pixel, as the visible ones).
+    pub bright: Vec<u32>,
+    /// `bCalibrateFixedPatternIrLag` 1001fb80: per scan pixel, R, G, B's response to the IR LED
+    /// alone (visible LEDs off, scan on-times), 128-line average shifted so its minimum is 300.
+    pub lag: [Vec<u16>; CHANNELS],
+}
+
+impl Ir {
+    fn new(density: f64) -> Ir {
+        Ir {
+            density,
+            current: 1,
+            open_gate: 1.0 / 10f64.powf(density),
+            film: None,
+            max: 0,
+            bright: Vec::new(),
+            lag: Default::default(),
+        }
+    }
+    /// The open-gate duty cap 10^−D_Ir.
+    pub fn cap(&self) -> f64 {
+        1.0 / 10f64.powf(self.density)
+    }
+}
+
+/// `D_Ir` of the IR light config of a film colour (`sub_10020230`): colour negative (and
+/// positive) 0, B&W and B&W C41 .08 (only colour negative is scanned with IR, run 6).
+pub fn ir_density(film: FilmType) -> f64 {
+    match film {
+        FilmType::Negative | FilmType::Positive => 0.0,
+        FilmType::Bw | FilmType::BwC41 => 0.08,
+    }
 }
 
 /// What the run reports besides the packets.
@@ -457,6 +669,8 @@ pub struct Outcome {
     pub dx_word: Option<u16>,
     /// The 0x91 was sent.
     pub dx_started: bool,
+    /// The IR lane, for an IR entry (`dark.entry.ir`): its current, duties and tables.
+    pub ir: Option<Ir>,
 }
 
 impl Outcome {
@@ -465,7 +679,15 @@ impl Outcome {
         self.film_type = film;
         self.density = film.density();
         self.open_gate = caps_for(self.density);
+        if self.ir.is_some() {
+            self.ir = Some(Ir::new(ir_density(film)));
+        }
         self
+    }
+
+    /// The IR lane's current and the given IR duty, for [`lamp_on_lanes`] (`None` without IR).
+    pub fn ir_lane(&self, duty: impl Fn(&Ir) -> f64) -> Option<(u32, f64)> {
+        self.ir.as_ref().map(|i| (i.current, duty(i)))
     }
 
     pub(super) fn new(model: Model, entry: darkcal::Entry) -> Outcome {
@@ -489,6 +711,7 @@ impl Outcome {
             lamp: Lamp::default(),
             dx_word: None,
             dx_started: false,
+            ir: entry.ir.then(|| Ir::new(ir_density(FilmType::Negative))),
         }
     }
     pub fn model(&self) -> Model {
@@ -522,6 +745,9 @@ pub enum LedError<E: std::error::Error + 'static, D: std::error::Error + 'static
     Probe(ProbeError<E>),
 }
 
+/// Brightest scan pixel per visible plane and of the IR plane (0 without IR).
+type Maxima = ([u32; CHANNELS], u32);
+
 /// Shared state of one run's body.
 struct Ctx<'a, R, T, P, S> {
     model: Model,
@@ -545,7 +771,7 @@ where
         ch: &mut C,
         data: &mut D,
         out: &mut Outcome,
-    ) -> Result<Option<[u32; CHANNELS]>, BodyErr<C, D>> {
+    ) -> Result<Option<Maxima>, BodyErr<C, D>> {
         let Some(sums) = sum_lines(
             ch,
             data,
@@ -560,13 +786,13 @@ where
             return Ok(None);
         };
         let (np, first) = (out.dark.entry.pixels(), out.dark.entry.image_first());
-        Ok(Some(std::array::from_fn(|c| {
-            sums[c * np + first..(c + 1) * np]
-                .iter()
-                .map(|s| s / OFFSET_LINES as u32)
-                .max()
+        let plane_max = |c: usize| {
+            sums.get(c * np + first..(c + 1) * np)
+                .map(|s| s.iter().map(|s| s / OFFSET_LINES as u32).max().unwrap_or(0))
                 .unwrap_or(0)
-        })))
+        };
+        // The IR plane (plane 3) exists only while the IR mode is on.
+        Ok(Some((std::array::from_fn(plane_max), plane_max(CHANNELS))))
     }
 
     fn stopped(&mut self, out: &mut Outcome) -> bool {
@@ -584,9 +810,21 @@ where
         out: &mut Outcome,
         duties: [f64; CHANNELS],
     ) -> Result<(), ProbeError<C::Error>> {
+        let ir = out.ir_lane(|i| i.open_gate);
+        self.lamp_on_ir(ch, out, duties, ir)
+    }
+
+    /// `bDrvLampOn(1, IR flag, ...)` with the visible lane on and the IR lane as given.
+    fn lamp_on_ir<C: Channel>(
+        &mut self,
+        ch: &mut C,
+        out: &mut Outcome,
+        duties: [f64; CHANNELS],
+        ir: Option<(u32, f64)>,
+    ) -> Result<(), ProbeError<C::Error>> {
         let cur = out.currents;
         let exact = out.dark.entry.exact_period(self.model);
-        lamp_on(ch, self.model, exact, &mut out.lamp, cur, duties, self.report)
+        lamp_on_lanes(ch, self.model, exact, &mut out.lamp, true, cur, duties, ir, self.report)
     }
 
     /// `bLampTemperatureStable` 1002cf10: wait until lamp status bit1 / PicL flag 0x02 has been
@@ -631,16 +869,19 @@ where
         data: &mut D,
         out: &mut Outcome,
     ) -> Result<bool, BodyErr<C, D>> {
-        let max = max_currents(self.model);
+        let (max, max_ir) = ceilings(self.model, out.ir.is_some());
         let caps = caps_for(out.density);
         self.lamp_on(ch, out, out.open_gate)
             .map_err(BodyError::Cmd)?;
         let mut state = [0u8; CHANNELS];
+        // The IR lane (1001e9b0-1001e9e0): done (2) from the start without IR; with IR it stops
+        // when its brightest scan pixel exceeds 0x9C40 or at its ceiling.
+        let mut ir_state = if out.ir.is_some() { 0u8 } else { 2 };
         for n in 1..=MAX_CURRENT_PASSES {
             if self.stopped(out) {
                 return Ok(false);
             }
-            let Some(m) = self.maxima(ch, data, out)? else {
+            let Some((m, m_ir)) = self.maxima(ch, data, out)? else {
                 return Ok(false);
             };
             let mut pass = CurrentPass {
@@ -649,7 +890,26 @@ where
                 on_times: out.lamp.on_times,
                 maxima: m,
                 states: state,
+                ir: out.ir.as_ref().map(|_| IrPass {
+                    current: out.lamp.ir.current,
+                    duty: out.lamp.ir.duty,
+                    on_time: out.lamp.ir.on_time,
+                    max: m_ir,
+                    state: ir_state,
+                    done: false,
+                    next: out.lamp.ir.duty,
+                }),
             };
+            if let Some(ir) = out.ir.as_mut().filter(|_| ir_state == 0) {
+                if m_ir <= IR_SATURATION && ir.current < max_ir {
+                    ir.current += 1;
+                } else {
+                    ir_state = 2;
+                }
+            }
+            if let Some(p) = pass.ir.as_mut() {
+                p.state = ir_state;
+            }
             for c in 0..CHANNELS {
                 if state[c] != 0 {
                     continue;
@@ -667,8 +927,11 @@ where
             (self.progress)(Progress::Current(
                 out.current_passes.last().expect("pushed"),
             ));
-            if state.iter().all(|s| *s != 0) {
+            if state.iter().all(|s| *s != 0) && ir_state != 0 {
                 out.open_gate = std::array::from_fn(|c| back_off(out.currents[c], caps[c]));
+                if let Some(ir) = out.ir.as_mut() {
+                    ir.open_gate = back_off(ir.current, ir.cap());
+                }
                 self.lamp_on(ch, out, out.open_gate)
                     .map_err(BodyError::Cmd)?;
                 return Ok(true);
@@ -698,8 +961,14 @@ where
         let mut hist = [[0u16; 2]; CHANNELS];
         let mut confirm = CONFIRM;
         let mut flags = 0u8;
+        // The IR lane (1001f02c-1001f0d0): done from the start without IR.
+        let ir_cap = out.ir.as_ref().map_or(1.0, Ir::cap);
+        let mut ir_duty = out.ir.as_ref().map_or(0.0, |i| i.open_gate);
+        let mut ir_done = out.ir.is_none();
+        let mut ir_hist = [0u16; 2];
+        let mut ir_max = 0u32;
         for n in 1..=DUTY_PASSES {
-            let Some(m) = self.maxima(ch, data, out)? else {
+            let Some((m, m_ir)) = self.maxima(ch, data, out)? else {
                 return Ok(None);
             };
             let mut pass = DutyPass {
@@ -712,7 +981,41 @@ where
                 maxima: m,
                 done,
                 next: duty,
+                ir: None,
             };
+            if out.ir.is_some() {
+                ir_max = m_ir;
+                let on = out.lamp.ir.on_time;
+                if !ir_done {
+                    if IR_ACCEPT.contains(&m_ir)
+                        || ir_duty > 1.0
+                        || on == ir_hist[0]
+                        || on == ir_hist[1]
+                    {
+                        ir_done = true;
+                    } else if m_ir == 0 {
+                        ir_duty += ir_duty;
+                    } else {
+                        ir_duty = ir_duty / m_ir as f64 * IR_TARGET;
+                    }
+                    ir_hist = [on, ir_hist[0]];
+                } else {
+                    ir_duty = ir_duty / m_ir as f64 * IR_TARGET;
+                }
+                if ir_cap < ir_duty {
+                    ir_done = true;
+                    ir_duty = ir_cap + 0.001;
+                }
+                pass.ir = Some(IrPass {
+                    current: out.lamp.ir.current,
+                    duty: out.lamp.ir.duty,
+                    on_time: on,
+                    max: m_ir,
+                    state: 0,
+                    done: ir_done,
+                    next: ir_duty,
+                });
+            }
             for c in 0..CHANNELS {
                 let on = out.lamp.on_times[c];
                 if !done[c] {
@@ -743,11 +1046,15 @@ where
             if self.stopped(out) {
                 return Ok(None);
             }
-            if done.iter().all(|d| *d) {
+            if done.iter().all(|d| *d) && ir_done {
                 for c in 0..CHANNELS {
                     if caps[c] < duty[c] {
                         flags |= 1 << c;
                     }
+                }
+                // IR is flagged only when its maximum is also below 10 000 (1001f0c5).
+                if out.ir.is_some() && ir_cap < ir_duty && ir_max < IR_FLAG_BELOW {
+                    flags |= 8;
                 }
                 if flags != 0 {
                     break;
@@ -758,11 +1065,19 @@ where
                 }
                 ch.delay(CONFIRM_WAIT_MS);
             }
-            self.lamp_on(ch, out, duty).map_err(BodyError::Cmd)?;
+            let ir = out.ir_lane(|_| ir_duty);
+            self.lamp_on_ir(ch, out, duty, ir).map_err(BodyError::Cmd)?;
+        }
+        if let Some(ir) = out.ir.as_mut() {
+            ir.open_gate = ir_duty.min(ir_cap);
+            ir.max = ir_max;
+            if flags == 0 {
+                ir.film = Some((ir.open_gate * 10f64.powf(ir.density)).min(1.0));
+            }
         }
         // Our pass bound ran out before every channel finished: that is not convergence
         // (hardware 2026-12-05: all channels still saturated after 32 passes).
-        if !done.iter().all(|d| *d) {
+        if !done.iter().all(|d| *d) || !ir_done {
             out.failed = Some(format!(
                 "duty round {round}: NOT converged, channels still searching after {DUTY_PASSES} passes (our bound); maxima {:?}",
                 out.duty_passes.last().map(|p| p.maxima)
@@ -794,7 +1109,8 @@ where
             return Ok(());
         };
         let (np, first) = (out.dark.entry.pixels(), out.dark.entry.image_first());
-        if out.dark.dark_sums.len() != CHANNELS * np {
+        let planes = if out.dark.ir_mode { CHANNELS + 1 } else { CHANNELS };
+        if out.dark.dark_sums.len() != planes * np {
             return Ok(());
         }
         let Some(sums) = sum_lines(
@@ -837,6 +1153,24 @@ where
                 .collect();
         }
         debug_assert!(out.bright.iter().all(|t| t.len() == np - first));
+        // With IR, TLB builds the IR plane's table the same way (1001f6xx, `+0x378` branches)
+        // from the IR plane's sums and its dark means.
+        if let (Some(ir), Some(db)) = (out.ir.as_mut(), out.dark.ir_black_sum_mean) {
+            let c = CHANNELS;
+            let b = &sums[c * np..(c + 1) * np];
+            let d = &out.dark.dark_sums[c * np..(c + 1) * np];
+            let bb = mean(b, 0, out.dark.entry.black_pixels(), 1);
+            ir.bright = (first..np)
+                .map(|p| {
+                    let v = b[p].wrapping_sub(d[p]).wrapping_sub(bb).wrapping_add(db);
+                    if v == 0 {
+                        0
+                    } else {
+                        ((125u64 << 32) / v as u64).min(BRIGHT_LIMIT as u64) as u32
+                    }
+                })
+                .collect();
+        }
         // Our check, not TLB's (TLB does not re-check channels already done): a channel whose
         // brightest raw 128-line average (dark level included) is near the ADC's full scale was
         // clipped, so its table is wrong (hardware 2026-12-06: R at 65534, flat table, leak 153).
@@ -859,6 +1193,53 @@ where
             return Ok(());
         }
         (self.progress)(Progress::Bright);
+        Ok(())
+    }
+
+    /// `bCalibrateFixedPatternIrLag` 1001fb80: `bDrvLampOn` with the visible lane off and the IR
+    /// lane on, the light config's currents and film duties (run 6, 63.28 s: `80 02`, then the
+    /// scan's `82` in all fields, no `81`), 128 lines averaged, then per visible plane the scan
+    /// pixels' averages (low 16 bits) shifted so the minimum is 300. Leaves the LEDs so.
+    fn ir_lag<C: Channel, D: DataChannel>(
+        &mut self,
+        ch: &mut C,
+        data: &mut D,
+        out: &mut Outcome,
+    ) -> Result<(), BodyErr<C, D>> {
+        let (Some(film), Some(ir_film)) = (out.film, out.ir.as_ref().and_then(|i| i.film)) else {
+            return Ok(());
+        };
+        let ir = out.ir_lane(|_| ir_film);
+        let (cur, exact) = (out.currents, out.dark.entry.exact_period(self.model));
+        lamp_on_lanes(ch, self.model, exact, &mut out.lamp, false, cur, film, ir, self.report)
+            .map_err(BodyError::Cmd)?;
+        let Some(sums) = sum_lines(
+            ch,
+            data,
+            self.model,
+            FP_LINES,
+            &mut self.n_tick,
+            self.report,
+            self.on_tick,
+            &mut out.dark,
+        )?
+        else {
+            return Ok(());
+        };
+        let (np, first) = (out.dark.entry.pixels(), out.dark.entry.image_first());
+        let lag: [Vec<u16>; CHANNELS] = std::array::from_fn(|c| {
+            let avg: Vec<u32> = sums[c * np + first..(c + 1) * np]
+                .iter()
+                .map(|s| s / FP_LINES as u32)
+                .collect();
+            let min = avg.iter().copied().min().unwrap_or(0xFFFF).min(0xFFFF) as u16;
+            avg.iter()
+                .map(|&a| (a as u16).wrapping_add(300).wrapping_sub(min))
+                .collect()
+        });
+        if let Some(i) = out.ir.as_mut() {
+            i.lag = lag;
+        }
         Ok(())
     }
 
@@ -892,7 +1273,7 @@ where
             return Ok(());
         }
         // Light config gains = 13 (the AFE already has 13 from the dark search; no packet).
-        let max = max_currents(self.model);
+        let (max, max_ir) = ceilings(self.model, out.ir.is_some());
         let caps = caps_for(out.density);
         let mut afe = [GAIN_START; CHANNELS];
         for round in 1..=MAX_ROUNDS {
@@ -902,7 +1283,27 @@ where
             if flags == 0 {
                 out.converged = true;
                 out.high_gain = out.gains.iter().any(|g| *g >= HIGH_GAIN);
-                return self.bright(ch, data, out);
+                self.bright(ch, data, out)?;
+                // bCalibrateLEDs 100213xx: with IR, the IR-lag pass follows the bright pass.
+                if out.ir.is_some() && out.converged && out.dark.stopped.is_none() {
+                    self.ir_lag(ch, data, out)?;
+                }
+                return Ok(());
+            }
+            // IR short of light (flag 8): current + 1, or TLB's error 0xDA "Ir" at its ceiling;
+            // the IR open-gate duty then backs off (sub_1001e020 with its IR argument).
+            if flags & 8 != 0 {
+                if let Some(ir) = out.ir.as_mut() {
+                    if ir.current >= max_ir {
+                        out.failed = Some(format!(
+                            "Ir: not enough light at current {} (TLB: bCalibrateLEDs error 0xDA)",
+                            ir.current
+                        ));
+                        return Ok(());
+                    }
+                    ir.current += 1;
+                    ir.open_gate = back_off(ir.current, ir.cap());
+                }
             }
             let mut raised = false;
             for c in 0..CHANNELS {
@@ -989,7 +1390,7 @@ pub fn run_at<C: Channel, D: DataChannel>(
             err: e.to_string(),
         });
     }
-    out.lamp.enabled = false;
+    out.lamp.off();
     let mut clean = Vec::new();
     if started {
         if let Err(e) = data.stop() {
@@ -1477,7 +1878,10 @@ mod tests {
         let bad = |b: &[u8]| !is_lamp_packet(Model::Plus, &packet(b));
         assert!(bad(&[2, 8, 0x40, 5, 0x81, 1, 0, 5, 0, 20]), "R 5 > 4");
         assert!(bad(&[2, 8, 0x40, 5, 0x81, 21, 0, 4, 0, 20]), "B 21");
-        assert!(bad(&[2, 8, 0x40, 5, 0x81, 1, 1, 4, 0, 20]), "IR");
+        // An IR current switches to the IR-mode ceilings (R 8, G 24, B 24, IR 8; run 6).
+        assert!(bad(&[2, 8, 0x40, 5, 0x81, 1, 9, 4, 0, 20]), "IR 9 > 8");
+        assert!(bad(&[2, 8, 0x40, 5, 0x81, 1, 1, 9, 0, 20]), "R 9 > 8 in IR mode");
+        assert!(!bad(&[2, 8, 0x40, 5, 0x81, 9, 4, 4, 0, 15]), "run 6: 81 09 04 04 00 0F");
         assert!(bad(&[2, 8, 0x40, 5, 0x81, 1, 0, 4, 1, 20]), "byte 3");
         assert!(bad(&[2, 8, 0x44, 5, 0x81, 1, 0, 4, 0, 20]), "PicM");
         assert!(

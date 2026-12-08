@@ -1,7 +1,7 @@
 // The fixed component set (docs/design/gui.md "Visual design system"). Screens (app.slint,
 // roll.slint) compose only these plus layouts and, inside a Canvas, Image elements. Every value
 // comes from theme.slint.
-import { LineEdit, ScrollView } from "std-widgets.slint";
+import { LineEdit, ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 export { Theme }
 
@@ -135,6 +135,8 @@ export component Segmented inherits Rectangle {
     in property <[string]> items;
     in property <int> current;
     in property <bool> enabled: true;
+    // Items from this index on are shown but cannot be chosen (e.g. "Base 4", not available yet).
+    in property <int> enabled-count: 1000;
     callback selected(int);
     height: Theme.control-height;
     min-width: row.preferred-width;
@@ -150,7 +152,7 @@ export component Segmented inherits Rectangle {
             horizontal-stretch: 1;
             min-width: t.preferred-width + 2 * Theme.space-3;
             border-radius: Theme.radius-small;
-            background: i == root.current ? (root.enabled ? Theme.raised-hover : Theme.raised) : s-ta.has-hover && root.enabled ? Theme.raised : transparent;
+            background: i == root.current ? (root.enabled ? Theme.raised-hover : Theme.raised) : s-ta.has-hover && root.enabled && i < root.enabled-count ? Theme.raised : transparent;
             accessible-role: tab;
             accessible-label: it;
             accessible-item-selected: i == root.current;
@@ -158,12 +160,12 @@ export component Segmented inherits Rectangle {
                 text: it;
                 font-size: Theme.font-body;
                 font-weight: i == root.current ? Theme.weight-strong : Theme.weight-normal;
-                color: !root.enabled ? Theme.text-disabled : i == root.current ? Theme.text : Theme.text-secondary;
+                color: !root.enabled || i >= root.enabled-count ? Theme.text-disabled : i == root.current ? Theme.text : Theme.text-secondary;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
             s-ta := TouchArea {
-                enabled: root.enabled;
+                enabled: root.enabled && i < root.enabled-count;
                 clicked => { root.selected(i); }
             }
         }
@@ -405,6 +407,116 @@ export component FormField inherits VerticalLayout {
 export component TextField inherits LineEdit {
     height: Theme.control-height + 4px;
     font-size: Theme.font-body;
+}
+
+// A drop-down with a filter field: the button shows the current choice, the popup holds a text
+// field and the (already filtered, by the owner) list. `items` is what is listed; `current`
+// marks the chosen row (-1 none).
+export component Picker inherits Rectangle {
+    in property <string> text;
+    in property <[string]> items;
+    in property <int> current: -1;
+    in property <bool> enabled: true;
+    in property <string> placeholder: "Type to filter";
+    in property <string> empty-text: "Nothing matches.";
+    in-out property <string> query;
+    // Opens the popup when set (screenshots; the pointer opens it by clicking the button).
+    in property <bool> open-now;
+    callback query-edited(string);
+    callback picked(int);
+    changed open-now => { if (root.open-now) { pop.show(); } }
+
+    height: Theme.control-height;
+    horizontal-stretch: 1;
+    border-radius: Theme.radius-small;
+    background: !enabled ? Theme.raised : ta.pressed ? Theme.raised-pressed : ta.has-hover ? Theme.raised-hover : Theme.raised;
+    border-width: Theme.border-width;
+    border-color: Theme.border;
+    accessible-role: combobox;
+    accessible-label: text;
+    accessible-enabled: enabled;
+
+    HorizontalLayout {
+        padding-left: Theme.space-2;
+        padding-right: Theme.space-2;
+        spacing: Theme.space-1;
+        Text {
+            text: root.text;
+            color: root.enabled ? Theme.text : Theme.text-disabled;
+            font-size: Theme.font-body;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: "v";
+            color: Theme.text-secondary;
+            font-size: Theme.font-small;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { pop.show(); }
+    }
+    pop := PopupWindow {
+        x: 0px;
+        y: root.height + 2px;
+        width: root.width;
+        height: 280px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Theme.overlay;
+            border-radius: Theme.radius;
+            border-width: Theme.border-width;
+            border-color: Theme.border;
+            VerticalLayout {
+                padding: Theme.space-1;
+                spacing: Theme.space-1;
+                TextField {
+                    placeholder-text: root.placeholder;
+                    text <=> root.query;
+                    edited(t) => { root.query-edited(t); }
+                }
+                if root.items.length == 0: HorizontalLayout {
+                    padding: Theme.space-2;
+                    Text {
+                        text: root.empty-text;
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-body;
+                    }
+                }
+                ListView {
+                    for it[i] in root.items: Rectangle {
+                        height: Theme.control-height + 4px;
+                        border-radius: Theme.radius-small;
+                        background: i == root.current ? Theme.accent-subtle : row-ta.has-hover ? Theme.raised-hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: it;
+                        HorizontalLayout {
+                            padding-left: Theme.space-2;
+                            padding-right: Theme.space-2;
+                            Text {
+                                text: it;
+                                color: Theme.text;
+                                font-size: Theme.font-body;
+                                font-weight: i == root.current ? Theme.weight-strong : Theme.weight-normal;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                        row-ta := TouchArea {
+                            clicked => {
+                                root.picked(i);
+                                pop.close();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // A check box with a label.

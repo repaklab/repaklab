@@ -118,6 +118,154 @@ fn scan_of_a_stored_fixture_equals_the_served_range() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
+/// Live DX: with the stored dx.txt replayed, the job reports every 0x90 reply it reads as an
+/// `Event::Dx`, exactly the replies (and order) of the dx.txt it writes, and strip.raw is still
+/// the served range.
+#[test]
+fn dx_events_are_the_replies_of_dx_txt() {
+    let Some(ee) = eeprom_dir() else {
+        eprintln!("skipped: EEPROM backup not in work/eeprom-backup");
+        return;
+    };
+    let (dir, out) = (scratch("dx"), scratch("dx-out"));
+    fixture(&dir, 300);
+    // The stored scan's film started at line 1000; a guide record at TMR1 1090, then a code
+    // 35-3 (position 1184) and an empty reply: due at served lines 120 and 220.
+    let mut meta = std::fs::read_to_string(dir.join("scan.txt")).unwrap();
+    meta.push_str("end: FilmEnd; lines read 1400, stored 300, film Ended { start: 1000, end: 1300 }\n");
+    std::fs::write(dir.join("scan.txt"), meta).unwrap();
+    let pad = " 00".repeat(15);
+    let stored = format!(
+        "reply 04 4C 01 27 01 04 42 CC{pad} 00 00 00 00 00\nreply 04 B0 02 35 01 04 A0 CC 03 01 98 C6 08{pad}\nreply 04 B1 01 30 01 04 A0 CC{pad} 00 00 00 00 00\n"
+    );
+    std::fs::write(dir.join(crate::session::dx::FILE), &stored).unwrap();
+    let sim = Sim::open(&SimSource {
+        scan_dir: dir.clone(),
+        eeprom_dir: ee,
+        first_line: 40,
+        lines: Some(200),
+    })
+    .unwrap();
+    assert_eq!(sim.replay_dx().unwrap(), 3);
+    let mut c = job::open_sim(sim.clone());
+    let mut events = Vec::new();
+    let mode = sim.mode();
+    job::scan_to_dir(
+        &mut c,
+        ScanFiles::create(&out).unwrap(),
+        &ScanOpts { mode, limits: Limits::default() },
+        &StopToken::new(),
+        &mut |e| events.push(e),
+    )
+    .unwrap();
+    let live: Vec<Vec<u8>> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Dx(d) => Some(d.clone()),
+            _ => None,
+        })
+        .collect();
+    let written = crate::session::dx::replies_from_text(&std::fs::read_to_string(out.join("dx.txt")).unwrap()).unwrap();
+    assert_eq!(live, written);
+    let r = crate::session::dx::read(&live);
+    let v = r.vote.expect("the replayed code is read");
+    assert_eq!((v.product, v.generation, v.valid), (35, 3, 1));
+    let lb = scan::LINE_BYTES;
+    let all = std::fs::read(dir.join("strip.raw")).unwrap();
+    assert!(std::fs::read(out.join("strip.raw")).unwrap() == all[40 * lb..240 * lb]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// The fixture of `dx_events_are_the_replies_of_dx_txt` (300 lines, a stored code due at served
+/// lines 120 and 220), scanned at 4000 lines/s with `dx_raw` on or off. Returns the packets sent
+/// and the scan.txt.
+fn scan_dx_fixture(dir: &Path, out: &Path, ee: &Path, dx_raw: bool) -> (Vec<Vec<u8>>, String) {
+    let sim = Sim::open(&SimSource {
+        scan_dir: dir.to_path_buf(),
+        eeprom_dir: ee.to_path_buf(),
+        first_line: 40,
+        lines: Some(200),
+    })
+    .unwrap();
+    assert_eq!(sim.replay_dx().unwrap(), 3);
+    sim.set_pace(SimPace {
+        lines_per_sec: Some(4000.0),
+        ..Default::default()
+    });
+    let mut c = job::open_sim(sim.clone());
+    let mode = sim.mode();
+    let done = job::scan_to_dir(
+        &mut c,
+        ScanFiles::create(out).unwrap(),
+        &ScanOpts {
+            mode,
+            limits: Limits {
+                dx_raw,
+                ..Limits::default()
+            },
+        },
+        &StopToken::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(done.end, End::FilmEnd);
+    let lb = scan::LINE_BYTES;
+    let all = std::fs::read(dir.join("strip.raw")).unwrap();
+    assert!(std::fs::read(out.join("strip.raw")).unwrap() == all[40 * lb..240 * lb], "strip.raw = served range");
+    (sim.sent(), std::fs::read_to_string(out.join("scan.txt")).unwrap())
+}
+
+/// `--dx-raw`: the sampler adds 0x93 reads and nothing else (every other packet identical and
+/// in the same order as without it), all of them before the stop path; strip.raw and dx.txt are
+/// unchanged, and dx-raw.csv holds the simulator's empty-gate readings stamped with line counts.
+#[test]
+fn dx_raw_adds_only_sensor_reads_and_writes_the_csv() {
+    let Some(ee) = eeprom_dir() else {
+        eprintln!("skipped: EEPROM backup not in work/eeprom-backup");
+        return;
+    };
+    let (dir, off, on) = (scratch("dxraw"), scratch("dxraw-off"), scratch("dxraw-on"));
+    fixture(&dir, 300);
+    let mut meta = std::fs::read_to_string(dir.join("scan.txt")).unwrap();
+    meta.push_str("end: FilmEnd; lines read 1400, stored 300, film Ended { start: 1000, end: 1300 }\n");
+    std::fs::write(dir.join("scan.txt"), meta).unwrap();
+    let pad = " 00".repeat(15);
+    std::fs::write(
+        dir.join(crate::session::dx::FILE),
+        format!("reply 04 4C 01 27 01 04 42 CC{pad} 00 00 00 00 00\nreply 04 B0 02 35 01 04 A0 CC 03 01 98 C6 08{pad}\nreply 04 B1 01 30 01 04 A0 CC{pad} 00 00 00 00 00\n"),
+    )
+    .unwrap();
+    let (sent_off, txt_off) = scan_dx_fixture(&dir, &off, &ee, false);
+    let (sent_on, txt_on) = scan_dx_fixture(&dir, &on, &ee, true);
+    let live = dxdiag::live(0x40).packet.bytes().to_vec();
+    let others = |s: &[Vec<u8>]| s.iter().filter(|p| **p != live).cloned().collect::<Vec<_>>();
+    assert_eq!(others(&sent_on), others(&sent_off), "only 0x93 reads added");
+    let n93 = |s: &[Vec<u8>]| s.iter().filter(|p| **p == live).count();
+    let added = n93(&sent_on) - n93(&sent_off);
+    // The stop path (acquire off ... motor stop, front LED) follows the last sensor read.
+    let last93 = sent_on.iter().rposition(|p| *p == live).unwrap();
+    let acq_off = sent_on.iter().rposition(|p| *p == [2, 6, 0x44, 3, 0x82, 0, 0x60, 0]).unwrap();
+    let motor_stop = sent_on.iter().rposition(|p| *p == [4, 3, 0x44, 0, 0xA2]).unwrap();
+    assert!(last93 < acq_off && acq_off < motor_stop);
+    assert_eq!(std::fs::read(off.join("dx.txt")).unwrap(), std::fs::read(on.join("dx.txt")).unwrap());
+    assert!(!off.join(crate::session::dxraw::FILE).exists() && !txt_off.contains("dx-raw"));
+    let csv = std::fs::read_to_string(on.join(crate::session::dxraw::FILE)).unwrap();
+    let mut rows = csv.lines();
+    assert_eq!(rows.next(), Some(crate::session::dxraw::HEADER));
+    let rows: Vec<Vec<f64>> = rows.map(|r| r.split(',').map(|x| x.parse().unwrap()).collect()).collect();
+    // ≈ 0.07 s of data flow at 4000 lines/s; at least a few readings, all of them answered.
+    assert!(rows.len() >= 3 && rows.len() == added, "{} rows, {added} reads added", rows.len());
+    assert!(rows.iter().all(|r| r[3..] == [164.0, 140.0, 174.0, 141.0]));
+    assert!(rows.windows(2).all(|w| w[0][0] <= w[1][0] && w[0][1] <= w[1][1] && w[0][2] <= w[1][2]));
+    assert!(rows.last().unwrap()[1] <= 260.0 + 1.0);
+    let note = txt_on.lines().find(|l| l.starts_with("dx-raw:")).expect("scan.txt dx-raw line");
+    assert!(note.contains(&format!("{} samples", rows.len())) && note.contains("0 busy"), "{note}");
+    for d in [&dir, &off, &on] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// The acceptance case: a range of the real short strip (work/captures/scan5, colour negative,
 /// Base 16) comes back as the same bytes, with film start and end found.
 #[test]

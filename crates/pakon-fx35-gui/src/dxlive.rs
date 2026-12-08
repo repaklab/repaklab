@@ -1,0 +1,317 @@
+//! The film code (DX) of a running scan, live (docs/design/gui.md §2.6): the scan's PicL 0x90
+//! replies as they are read (`job::Event::Dx`, the same replies dx.txt gets), decoded again with
+//! `dx::read` after each one, and said in plain words; and the latest code drawn as the edge
+//! barcode from its decoded bits. (The drawn film-edge bands around the live picture were
+//! removed on 2026-12-08, user decision: no illustration of the edges until real sensor data
+//! shows them.)
+//!
+//! Everything here is display only: built from copies of the replies, never written to
+//! strip.raw, strip.png, the frames or an export.
+//!
+//! Where the barcode drawing comes from (inferred unless marked; report
+//! work/reports/gui-live-dx.txt):
+//! * The code's cells follow the PicL reader's rules (docs/re/pic-firmware.md §10.2): a long
+//!   start bar on the clock track (about five bit cells) with five data runs dark/bright/dark/
+//!   bright/dark beside it, then one bit per clock run (clock bright, dark, bright, ...; data dark
+//!   = 1), first the bit the reader shifts in first (bit 20 of a 21-bit code, `dx::decode_type3`),
+//!   two more bit cells the reader drops, then a short end bar (about three cells) with three
+//!   data runs. A code read film end first is the same pattern mirrored.
+
+use std::sync::OnceLock;
+
+use pakon_fx35::session::dx::{self, Code, ProdTable, Reading, Record, Reply};
+use pakon_fx35::session::mode::Mode;
+use pakon_fx35::session::scan;
+use slint::{Rgb8Pixel, SharedPixelBuffer};
+
+use crate::films;
+
+/// Start bar and end bar, in bit cells (inferred from the reader's sync windows).
+const START_CELLS: usize = 5;
+const END_CELLS: usize = 3;
+/// Bit cells the reader takes but drops at the code end.
+const DROPPED: usize = 2;
+
+/// Colours: Theme tokens (theme.slint) so the drawing stays in the design system.
+const BASE: Rgb8Pixel = Rgb8Pixel { r: 0x33, g: 0x33, b: 0x33 }; // Theme.raised: film base
+const BAR: Rgb8Pixel = Rgb8Pixel { r: 0xa3, g: 0xa3, b: 0xa3 }; // Theme.text-secondary: exposed bar
+const BAD_BAR: Rgb8Pixel = Rgb8Pixel { r: 0xc8, g: 0xa0, b: 0x50 }; // Theme.warning: failed parity
+
+/// Kodak's film table (bundled), loaded once.
+fn table() -> Option<&'static ProdTable> {
+    static T: OnceLock<Option<ProdTable>> = OnceLock::new();
+    T.get_or_init(|| ProdTable::bundled().ok()).as_ref()
+}
+
+/// The DX state of the running (or last) scan.
+#[derive(Debug, Clone, Default)]
+pub struct DxLive {
+    /// A scan was started (the section shows).
+    pub active: bool,
+    /// The scan job runs.
+    pub running: bool,
+    /// The scan's mode reads no DX (no 0x91 word, Base 8).
+    pub not_read: bool,
+    replies: Vec<Reply>,
+    records: Vec<Record>,
+    reading: Option<Reading>,
+}
+
+/// What the panel says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DxView {
+    pub title: String,
+    pub detail: String,
+    /// Small: DX product-generation and the code's fields.
+    pub code: String,
+    /// 0 neutral, 1 busy, 2 success, 3 warning (Tone order in app.slint).
+    pub tone: i32,
+}
+
+impl DxLive {
+    /// A scan starts in `mode`.
+    pub fn start(mode: Mode) -> DxLive {
+        DxLive {
+            active: true,
+            running: true,
+            not_read: scan::dx_word(mode.res).is_none(),
+            ..DxLive::default()
+        }
+    }
+
+    pub fn push(&mut self, reply: &[u8]) {
+        self.replies.push(reply.to_vec());
+        self.records = dx::parse_replies(&self.replies);
+        self.reading = Some(dx::read(&self.replies));
+    }
+
+    pub fn finish(&mut self) {
+        self.running = false;
+    }
+
+    pub fn replies(&self) -> usize {
+        self.replies.len()
+    }
+
+    fn codes(&self) -> &[Code] {
+        self.reading.as_ref().map_or(&[], |r| r.codes.as_slice())
+    }
+
+    /// The latest valid code (else the latest code), for the barcode drawing.
+    pub fn latest(&self) -> Option<Code> {
+        let c = self.codes();
+        c.iter().rev().find(|c| c.valid).or(c.last()).copied()
+    }
+
+    /// TMR1 of the film's leading edge at the DX sensors: the first guide-covered record.
+    fn edge(&self) -> Option<u32> {
+        self.records.iter().filter(|r| r.kind == 7).map(|r| r.pos).min()
+    }
+
+    /// The panel's words.
+    pub fn view(&self) -> DxView {
+        let v = |title: &str, detail: String, tone| DxView { title: title.into(), detail, code: String::new(), tone };
+        if !self.active {
+            return v("", String::new(), 0);
+        }
+        if self.not_read {
+            return v("Not read at this resolution", "The scanner reads the film edge code at Base 16 only.".into(), 0);
+        }
+        let codes = self.codes();
+        let Some(vote) = self.reading.as_ref().and_then(|r| r.vote) else {
+            if !codes.is_empty() {
+                let n = codes.len();
+                return v(
+                    "Codes seen but none could be read",
+                    format!("{n} {} read, none passed the check.", if n == 1 { "code" } else { "codes" }),
+                    3,
+                );
+            }
+            let last = self.records.last();
+            return match (self.running, last) {
+                (true, Some(r)) if r.kind == 5 => v(
+                    &format!("Code seen on the {}, reading...", side_name(r.side)),
+                    "The film edge code passes the sensors.".into(),
+                    1,
+                ),
+                (true, _) if self.edge().is_some() => {
+                    v("Waiting for the film edge code...", "The film has reached the code sensors.".into(), 1)
+                }
+                (true, _) => v("Waiting for the film edge code...", "It is read while the film moves through.".into(), 1),
+                (false, _) if self.records.iter().any(|r| r.kind == 5) => {
+                    v("Codes seen but none could be read", "Code starts were seen, no code was complete.".into(), 3)
+                }
+                (false, _) => v("No film edge code was read", "The film may have no DX code, or it was not seen.".into(), 0),
+            };
+        };
+        let name = table()
+            .and_then(|t| films::describe(t, vote.product, vote.generation))
+            .unwrap_or_else(|| format!("Film code {}-{} (not in the film list)", vote.product, vote.generation));
+        let latest = codes
+            .iter()
+            .rev()
+            .find(|c| c.valid && (c.product, c.generation) == (vote.product, vote.generation));
+        let mut detail = Vec::new();
+        if let Some(f) = latest.and_then(frame_text) {
+            detail.push(format!("Frame {f}"));
+        }
+        let agree = if vote.votes == 1 { "1 reading".to_string() } else { format!("{} readings agree", vote.votes) };
+        detail.push(if vote.total > vote.votes { format!("{agree} ({} read)", vote.total) } else { agree });
+        if let Some(c) = latest {
+            detail.push(side_name(c.side).into());
+        }
+        let confirmed = vote.votes >= dx::MIN_VOTES;
+        let (title, tone) = match (confirmed, self.running) {
+            (true, _) => (format!("Read: {name}"), 2),
+            (false, true) => (format!("Reading: {name}"), 1),
+            (false, false) => (format!("Read once: {name}"), 3),
+        };
+        let mut d = detail.join(" \u{b7} ");
+        if !confirmed {
+            d.push_str(&format!(". {} readings must agree before it is used.", dx::MIN_VOTES));
+        }
+        DxView {
+            title,
+            detail: d,
+            code: format!("DX {}-{}", vote.product, vote.generation),
+            tone,
+        }
+    }
+}
+
+fn side_name(side: u8) -> &'static str {
+    match side {
+        1 => "top sensors",
+        2 => "bottom sensors",
+        _ => "sensors",
+    }
+}
+
+/// "12", "12A"; the leader marks (fields above 121) as "leader".
+pub fn frame_text(c: &Code) -> Option<String> {
+    let (n, half) = c.frame()?;
+    Some(if n < 0 { "leader".into() } else { format!("{n}{}", if half { "A" } else { "" }) })
+}
+
+/// The code's cells in film order (the order the reader met them; a backward code mirrored):
+/// (clock dark, data dark) per bit cell.
+pub fn cells(c: &Code) -> Vec<(bool, bool)> {
+    let n = if c.kind == 3 { 21 } else { 12 };
+    let mut v = Vec::with_capacity(START_CELLS + n + DROPPED + END_CELLS);
+    for i in 0..START_CELLS {
+        v.push((true, i % 2 == 0));
+    }
+    for i in 0..n + DROPPED {
+        let bit = i < n && c.bits >> (n - 1 - i) & 1 == 1;
+        v.push((i % 2 == 1, bit));
+    }
+    for i in 0..END_CELLS {
+        v.push((true, i % 2 == 0));
+    }
+    if c.backward {
+        v.reverse();
+    }
+    v
+}
+
+/// The latest code drawn large for the panel: the two tracks (clock above, data below), cells
+/// of `cell` px, read in its printed direction (start bar left) whichever way the film ran.
+pub fn barcode(c: &Code, cell: usize) -> SharedPixelBuffer<Rgb8Pixel> {
+    let mut fwd = *c;
+    fwd.backward = false;
+    let cs = cells(&fwd);
+    let (m, track, gap) = (cell, 4 * cell, cell);
+    let (w, h) = (cs.len() * cell + 2 * m, 2 * track + gap + 2 * m);
+    let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(w as u32, h as u32);
+    let out = buf.make_mut_slice();
+    out.fill(BASE);
+    let bar = if c.valid { BAR } else { BAD_BAR };
+    for (k, &(clock, data)) in cs.iter().enumerate() {
+        for x in m + k * cell..m + (k + 1) * cell {
+            for (on, y0) in [(clock, m), (data, m + track + gap)] {
+                if on {
+                    for y in y0..y0 + track {
+                        out[y * w + x] = bar;
+                    }
+                }
+            }
+        }
+    }
+    buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pakon_fx35::session::mode::{FilmType, Resolution};
+
+    /// The 2026-12-07_2323 scan's dx.txt (three codes 35-3 on the top sensors).
+    const RUN: &str = "\
+reply 0C CF 01 27 01 0C 7F CC 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+reply 0C D2 01 20 01 0C 7F CC 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+reply 11 14 01 37 02 10 DF CC 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+reply 11 17 01 30 02 10 DF CC 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+reply 38 54 05 35 01 25 4F CC 03 01 98 C6 08 05 01 2B B8 CC 03 01 9D C6 08 05 01 31 D0 CC 00 00
+reply 38 57 02 33 01 A1 C6 08 05 01 38 3D CC 05 01 2B B8 CC 03 01 9D C6 08 05 01 31 D0 CC 00 00
+reply 38 5A 01 30 01 A1 C6 08 05 01 38 3D CC 05 01 2B B8 CC 03 01 9D C6 08 05 01 31 D0 CC 00 00
+";
+
+    fn base16() -> Mode {
+        Mode { res: Resolution::Base16, film: FilmType::Negative }
+    }
+
+    /// Replies in, words out: waiting, a guide record, the codes read and agreeing; the state
+    /// stays after the scan ends; Base 8 reads none.
+    #[test]
+    fn replies_to_status_and_code() {
+        let replies = dx::replies_from_text(RUN).unwrap();
+        let mut d = DxLive::start(base16());
+        assert_eq!(d.view().title, "Waiting for the film edge code...");
+        d.push(&replies[0]);
+        assert!(d.view().detail.contains("reached the code sensors"));
+        for r in &replies[1..] {
+            d.push(r);
+        }
+        d.finish();
+        let v = d.view();
+        assert_eq!(v.tone, 2, "{v:?}");
+        assert!(v.title.starts_with("Read: "), "{v:?}");
+        assert!(v.title.contains("SUPERIA") || v.title.contains("Fuji") || v.title.contains("35-3"), "{v:?}");
+        assert_eq!(v.code, "DX 35-3");
+        assert!(v.detail.contains("Frame 20") && v.detail.contains("3 readings agree") && v.detail.contains("top"), "{v:?}");
+        let c = d.latest().unwrap();
+        assert_eq!((c.product, c.generation, frame_text(&c).as_deref()), (35, 3, Some("20")));
+        // a position record alone: reading; then one code only: not confirmed yet
+        let mut one = DxLive::start(base16());
+        one.push(&replies[0]);
+        let mut r = replies[4].clone();
+        r[2] = 1;
+        one.push(&r);
+        assert_eq!(one.view().title, "Code seen on the top sensors, reading...");
+        r[2] = 2;
+        one.push(&r);
+        let v = one.view();
+        assert!(v.title.starts_with("Reading: ") && v.tone == 1, "{v:?}");
+        one.finish();
+        assert!(one.view().title.starts_with("Read once: "));
+        assert_eq!(DxLive::start(Mode { res: Resolution::Base8, ..base16() }).view().title, "Not read at this resolution");
+    }
+
+    /// The bars come from the bits: a code's cells hold its bits after the start bar.
+    #[test]
+    fn barcode_from_bits() {
+        let c = dx::decode_type3(1, [0x98, 0xC6, 0x08]);
+        let cs = cells(&c);
+        assert_eq!(cs.len(), START_CELLS + 21 + DROPPED + END_CELLS);
+        let bits: u32 = cs[START_CELLS..START_CELLS + 21].iter().fold(0, |a, &(_, d)| a << 1 | d as u32);
+        assert_eq!(bits, c.bits);
+        let mut b = c;
+        b.backward = true;
+        let mut rc = cells(&b);
+        rc.reverse();
+        assert_eq!(rc, cs);
+        let img = barcode(&c, 3);
+        assert_eq!(img.width() as usize, cs.len() * 3 + 6);
+        assert!(img.as_slice().contains(&BAR));
+    }
+}

@@ -168,6 +168,27 @@ pub enum Decision {
 
 /// Indexes of the clock levels (channel 0, channel 2) in the 8 levels bytes (EEPROM 2, 4).
 const CLOCK_IDX: [usize; 2] = [0, 2];
+/// Indexes of the data levels (channel 1, channel 3) in the 8 levels bytes (EEPROM 3, 5).
+const DATA_IDX: [usize; 2] = [1, 3];
+/// Valid range of a computed data level.
+pub const DATA_RANGE: std::ops::RangeInclusive<u8> = 16..=200;
+
+/// Data slicer from the data channel's empty-gate minimum: 0.4 x the reading, `(E * 2) / 5`.
+///
+/// Between codes the firmware compares the data channel with this plain RAM level whenever its
+/// minimum tracker has been reset (clock bright > 11 rounds; NL050A 0x5180-0x51C6 top,
+/// 0x546A-0x54B0 bottom; function_040 0x467E-0x46AC takes min(level, tracker + 16), the level
+/// alone for a reset tracker). The EEPROM levels (147 top, 63 bottom on this unit) lie above a
+/// Kodak Portra 160 film base (ch1 140-144, ch3 37-38): every gap then reads as a dark bar and
+/// no sync is found (work/reports/dx-reader-sim.txt; model decodes 95-14 with 97 / 27).
+pub fn data_for(emin: u8) -> u8 {
+    ((emin as u16 * 2) / 5) as u8
+}
+
+/// [`data_for`] if it lies in [`DATA_RANGE`], else `None` (keep the EEPROM level).
+pub fn data_checked(emin: u8) -> Option<u8> {
+    Some(data_for(emin)).filter(|d| DATA_RANGE.contains(d))
+}
 /// Valid range of a computed clock level (docs: work/reports/dx-read.txt 5.1).
 pub const CLOCK_RANGE: std::ops::RangeInclusive<u8> = 24..=96;
 
@@ -225,6 +246,14 @@ pub fn decide(ee: &[u8; 8], samples: &[[u8; 4]]) -> Decision {
             Some(lc) => {
                 if lc != ee[CLOCK_IDX[n]] {
                     levels[CLOCK_IDX[n]] = lc;
+                    changed = true;
+                }
+                // The data slicer of the same side, from its data channel (c + 1).
+                let dmin = samples.iter().map(|s| s[c + 1]).min().unwrap_or(0);
+                if let Some(ld) = data_checked(dmin)
+                    && ld != ee[DATA_IDX[n]]
+                {
+                    levels[DATA_IDX[n]] = ld;
                     changed = true;
                 }
             }
@@ -286,11 +315,13 @@ impl Guide {
             format!("{}..{}", v.clone().min().unwrap_or(0), v.max().unwrap_or(0))
         };
         let mut v = vec![format!(
-            "guide thresholds: EEPROM 2..9 = {}; {} samples, channel 0 {}, channel 2 {}",
+            "guide thresholds: EEPROM 2..9 = {}; {} samples, channel 0 {}, channel 1 {}, channel 2 {}, channel 3 {}",
             super::hex(&self.ee),
             self.readings.len(),
             range(0),
-            range(2)
+            range(1),
+            range(2),
+            range(3)
         )];
         match (&self.decision, self.thresholds()) {
             (Decision::Skip(why), _) => v.push(format!(
@@ -305,8 +336,8 @@ impl Guide {
                 Some((old, new)),
             ) => {
                 v.push(format!(
-                    "DX clock levels: top {} -> {}, bottom {} -> {} (RAM only)",
-                    self.ee[0], levels[0], self.ee[2], levels[2]
+                    "DX clock levels: top {} -> {}, bottom {} -> {}; data levels: top {} -> {}, bottom {} -> {} (RAM only)",
+                    self.ee[0], levels[0], self.ee[2], levels[2], self.ee[1], levels[1], self.ee[3], levels[3]
                 ));
                 for (n, c) in GUIDE_CH.into_iter().enumerate() {
                     if covered[n] {
@@ -399,6 +430,15 @@ fn sample_live<C: Channel>(
         ch.delay(gap);
     }
     Ok(v)
+}
+
+/// One live reading (0x93, read-only) of channels 0-3; `None` when the PIC answered busy.
+pub fn read_live<C: Channel>(
+    ch: &mut C,
+    l: u8,
+    report: &mut impl FnMut(&Step),
+) -> Result<Option<[u8; 4]>, ProbeError<C::Error>> {
+    Ok(soft(ch, &live(l), report)?.map(|(_, d)| [d[0], d[1], d[2], d[3]]))
 }
 
 /// One 0x90 read: `(byte 3, records)`; empty queue = `d2 <= 1` and bytes 4..8 zero.
@@ -596,11 +636,16 @@ mod tests {
             panic!("should apply")
         };
         assert_eq!(dx_off, [false, false]);
+        // Clock 51 / 54, data 0.4 x 140 / 141 = 56 / 56, thresholds 144 / 153.
         assert_eq!(
             super::super::hex(set_levels(0x40, &levels).packet.bytes()),
-            "02 0B 40 08 95 33 93 36 3F 90 F3 99 C7"
+            "02 0B 40 08 95 33 38 36 38 90 F3 99 C7"
         );
         assert_eq!((clock_for(164), clock_for(174)), (51, 54));
+        // 2026-12-08 empty gate ch1 242, ch3 67: data levels 96 / 26 (the model decodes the
+        // Portra 160 traces with these; the EEPROM's 147 / 63 decode nothing).
+        assert_eq!((data_for(242), data_for(67)), (96, 26));
+        assert_eq!((data_checked(39), data_checked(40), data_checked(255)), (None, Some(16), Some(102)));
         // Validity: a computed clock level outside 24..=96 keeps the EEPROM value and disables DX.
         assert_eq!(
             (clock_checked(76), clock_checked(77), clock_checked(255), clock_checked(60)),
@@ -631,7 +676,7 @@ mod tests {
         assert_eq!((covered, dx_off), ([false, true], [false, true]));
         assert_eq!(
             super::super::hex(set_levels(0x40, &levels).packet.bytes()),
-            "02 0B 40 08 95 32 93 58 3F 8F F3 D3 C7"
+            "02 0B 40 08 95 32 38 58 3F 8F F3 D3 C7"
         );
         assert!(skip(decide(&TODAY, &readings(100, 78))), "both covered");
         let mut low = TODAY;
@@ -644,6 +689,8 @@ mod tests {
         let mut same = low;
         same[0] = 51;
         same[2] = 54;
+        same[1] = 56;
+        same[3] = 56;
         assert!(skip(decide(&same, &readings(164, 174))), "nothing to change");
         let mut half = TODAY;
         half[4] = 100;
@@ -743,7 +790,7 @@ mod tests {
             .collect();
         assert_eq!(writes.iter().filter(|w| w.contains(" 95 ")).count(), 1);
         assert_eq!(writes.last().unwrap(), "02 05 40 02 06 00 20");
-        assert!(writes.contains(&"02 0B 40 08 95 33 93 36 3F 90 F3 99 C7".to_string()));
+        assert!(writes.contains(&"02 0B 40 08 95 33 38 36 38 90 F3 99 C7".to_string()));
         for p in &pic.sent {
             let ok = match p[0] {
                 3 => true,

@@ -23,6 +23,7 @@
 //! on-times 0, 0x80 = 0, confirmed by lamp status bit 4), ResetFifos, motor stop, front LED;
 //! each step is attempted even if an earlier one failed.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::capture::{
@@ -30,6 +31,7 @@ use super::capture::{
     MAX_TIMEOUTS, TRANSFER_BYTES, ack, fault, idx, reset_fifos, word,
 };
 use super::darkcal::{BodyErr, Entry, OFFSET_RANGE};
+use super::dxraw::{self, Gate, Shared};
 use super::init::{self, safe, write};
 use super::lamp::{DX_DRAIN_MAX, DX_READ, Tick, dx_has_record, switch_off, tick};
 use super::ledcal::{self, on_time_at};
@@ -66,9 +68,12 @@ pub const POLL_EVERY: usize = 64;
 /// Strip capacity in lines at Base 16 (TLB's value, the strip buffer's line count, is not
 /// decoded): 150 000 lines ≈ 1.76 m of film at ≈ 85 lines/mm, longer than a 36-exposure roll
 /// (≈ 1.6 m). Other resolutions: the same length ([`Resolution::max_lines`], Base 8 112 523).
+/// Counted on stored film lines, not on lines read: the empty gate while waiting for the film
+/// does not use it up.
 pub const MAX_LINES: usize = 150_000;
-/// Default and upper bound of the scan's wall-clock limit (data flow only).
-pub const DEFAULT_SECONDS: u64 = 360;
+/// Default and upper bound of the scan's wall-clock limit (data flow only, including the wait
+/// for the film). 360 s was too short: a hand-fed partial roll took 314 s (2026-12-07).
+pub const DEFAULT_SECONDS: u64 = 900;
 pub const MAX_SECONDS: u64 = 900;
 /// `bDriveMotorAdvanceFilm`'s clamp of the speed word (F-135 Plus).
 pub const SPEED_RANGE: std::ops::RangeInclusive<u32> = 1000..=32766;
@@ -310,6 +315,10 @@ pub struct Limits {
     /// `None` (the default, user's choice 2026-12-06): wait for the film until `max_seconds` or a
     /// user stop (Enter or Ctrl-C, both take the clean stop path).
     pub no_film: Option<Duration>,
+    /// Experimental, off by default: sample the DX/guide sensors (PicL 0x93, read-only) on a
+    /// second thread during the read loop ([`super::dxraw`]); the result is
+    /// [`Outcome::dx_raw`]. Off: not one packet differs.
+    pub dx_raw: bool,
 }
 
 impl Default for Limits {
@@ -318,6 +327,7 @@ impl Default for Limits {
             max_lines: MAX_LINES,
             max_seconds: Duration::from_secs(DEFAULT_SECONDS),
             no_film: None,
+            dx_raw: false,
         }
     }
 }
@@ -454,7 +464,7 @@ impl Tables {
 pub enum End {
     /// The gate was open again after the film (the normal end).
     FilmEnd,
-    /// [`Limits::max_lines`] lines read (TLB: `SCANW_MAX_FILM_LENGTH_EXCEEDED`).
+    /// [`Limits::max_lines`] film lines stored (TLB: `SCANW_MAX_FILM_LENGTH_EXCEEDED`).
     MaxLines,
     /// No film within [`Limits::no_film`] (TLB: `EC_NoFilmTimeOut` 0xC6).
     NoFilm,
@@ -501,6 +511,10 @@ pub enum Progress<'a> {
         tables: &'a Tables,
     },
     Scan(&'a Status),
+    /// One PicL 0x90 reply (data bytes) the scan just read, as it goes into
+    /// [`Outcome::dx_replies`]: each reply is reported once, in order, right after it was read
+    /// (poll ticks of the scan loop and the drain before the stop path). Nothing is sent for it.
+    Dx(&'a [u8]),
 }
 
 /// Result of a scan whose stop path and final probe succeeded.
@@ -524,6 +538,8 @@ pub struct Outcome {
     /// Raw data bytes of every PicL 0x90 reply read during the scan, in order
     /// ([`super::dx::read`] decodes them).
     pub dx_replies: Vec<Vec<u8>>,
+    /// The raw sensor capture, when [`Limits::dx_raw`] was set and the read loop ran.
+    pub dx_raw: Option<dxraw::Capture>,
     pub thresholds: (f64, f64),
     /// Correction tables of the calibration (empty if it did not get that far).
     pub tables: Tables,
@@ -569,6 +585,8 @@ struct Run<'a, R, T, P, S, K> {
     dx_on: bool,
     /// Raw data bytes of every 0x90 reply read during the scan.
     dx: Vec<Vec<u8>>,
+    /// The raw DX sensor capture ([`Limits::dx_raw`]).
+    dx_raw: Option<dxraw::Capture>,
 }
 
 fn data_of(r: Reply) -> (u8, Vec<u8>) {
@@ -664,7 +682,7 @@ where
     /// The scan proper (capture-scan.md §3): forced poll pass, ResetFifos, LampOn with the scan
     /// on-times (+ settle), motor speed, motor run, LED scan, transfers queued, acquire on, data.
     #[allow(clippy::too_many_arguments)]
-    fn scan<C: Channel, D: DataChannel>(
+    fn scan<C: Channel + Send, D: DataChannel>(
         &mut self,
         ch: &mut C,
         data: &mut D,
@@ -713,6 +731,7 @@ where
                 Ok(r) => {
                     let (_, d) = data_of(r);
                     let more = dx_has_record(&d);
+                    (self.progress)(Progress::Dx(&d));
                     self.dx.push(d);
                     if !more {
                         break;
@@ -723,9 +742,11 @@ where
         }
     }
 
-    /// The scan-line reader: every line must start with its marker; film start/end from the
-    /// corrected G mean; lines from film start to film end go to the sink.
-    fn read<C: Channel, D: DataChannel>(
+    /// The scan-line reader ([`Run::read_loop`]); with [`Limits::dx_raw`] the DX sensor sampler
+    /// runs beside it on a scoped thread, sharing EP1 per transaction ([`dxraw`]). The sampler
+    /// has ended (joined) when this returns, on every path, so the DX drain and the stop path
+    /// that follow have the channel to themselves.
+    fn read<C: Channel + Send, D: DataChannel>(
         &mut self,
         ch: &mut C,
         data: &mut D,
@@ -734,11 +755,51 @@ where
         st: &mut Status,
     ) -> Result<End, BodyErr<C, D>> {
         let t0 = Instant::now();
+        if !self.limits.dx_raw {
+            return self.read_loop(ch, data, tables, det, st, t0, None);
+        }
+        let gate = Gate::default();
+        let m = Mutex::new(ch);
+        let (l, limit) = (self.model.pic_l(), self.limits.max_seconds);
+        let (r, cap) = std::thread::scope(|s| {
+            let h = s.spawn(|| dxraw::sample(&m, &gate, l, t0, limit));
+            let r = self.read_loop(&mut Shared::new(&m), data, tables, det, st, t0, Some(&gate));
+            gate.done.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Joined here (bounded: the sampler checks `done` before every read, and a read
+            // in flight ends within the channel's transfer timeout); a panic ends sampling only.
+            let cap = h.join().unwrap_or_else(|_| dxraw::Capture {
+                ended: Some("sampler thread panicked".into()),
+                ..Default::default()
+            });
+            (r, cap)
+        });
+        self.dx_raw = Some(cap);
+        r
+    }
+
+    /// The scan-line reader: every line must start with its marker; film start/end from the
+    /// corrected G mean; lines from film start to film end go to the sink. With `gate` (the
+    /// DX sampler is running) the line counts are published per transfer and each poll tick
+    /// raises `gate.busy` while it uses the channel.
+    #[allow(clippy::too_many_arguments)]
+    fn read_loop<C: Channel, D: DataChannel>(
+        &mut self,
+        ch: &mut C,
+        data: &mut D,
+        tables: &Tables,
+        det: &mut Detector,
+        st: &mut Status,
+        t0: Instant,
+        gate: Option<&Gate>,
+    ) -> Result<End, BodyErr<C, D>> {
         // P × 3 samples per line: 6000 at Base 16, 4500 at Base 8.
         let line_samples = self.entry.p as usize * CHANNELS;
         let line_bytes = 2 * line_samples;
+        // The film-length bound counts stored (film) lines; the empty gate while waiting for the
+        // film is allowed as much again (seen on hardware: ~52 000 gate lines before a hand-fed
+        // roll), so the transfer bound covers both.
         let max_transfers =
-            ((self.limits.max_lines + 2) * line_bytes).div_ceil(TRANSFER_BYTES) + QUEUE_DEPTH + 16;
+            ((2 * self.limits.max_lines + 2) * line_bytes).div_ceil(TRANSFER_BYTES) + QUEUE_DEPTH + 16;
         let mut buf: Vec<u8> = Vec::with_capacity(TRANSFER_BYTES + line_bytes);
         let mut synced = false;
         let mut line = vec![0u16; line_samples];
@@ -808,22 +869,40 @@ where
                     }
                     Film::Gate => {}
                 }
-                if st.lines >= self.limits.max_lines {
+                if st.stored >= self.limits.max_lines {
                     return Ok(End::MaxLines);
                 }
             }
             buf.drain(..pos);
+            if let Some(g) = gate {
+                g.count(st.lines, st.stored);
+            }
             if poll {
                 n_tick += 1;
-                let t = tick(ch, self.model, n_tick, self.report).map_err(BodyError::Cmd)?;
+                // The sampler (if any) stays off the channel for the whole tick: it waits at
+                // most for the one 0x93 read already in flight.
+                let busy = |on: bool| {
+                    if let Some(g) = gate {
+                        g.set_busy(on)
+                    }
+                };
+                busy(true);
+                let t = tick(ch, self.model, n_tick, self.report);
+                busy(false);
+                let t = t.map_err(BodyError::Cmd)?;
+                for d in &t.dx {
+                    (self.progress)(Progress::Dx(d));
+                }
                 self.dx.extend(t.dx.iter().cloned());
                 (self.on_tick)(&t);
                 if let Some(why) = fault(self.model, &t) {
                     return Ok(End::Fault(why));
                 }
                 if !led_scanning {
-                    self.w(ch, &led_request(self.model, LED_SCANNING))
-                        .map_err(BodyError::Cmd)?;
+                    busy(true);
+                    let r = self.w(ch, &led_request(self.model, LED_SCANNING));
+                    busy(false);
+                    r.map_err(BodyError::Cmd)?;
                     led_scanning = true;
                 }
                 st.elapsed = t0.elapsed();
@@ -949,7 +1028,7 @@ pub fn tables_of(cal: &ledcal::Outcome) -> Result<(Tables, [f64; CHANNELS]), Str
 /// at Base 16, 4500 at Base 8). `stop` is checked per pass and per transfer. An unsupported
 /// mode (Base 4) is refused before anything is sent.
 #[allow(clippy::too_many_arguments)]
-pub fn run<C: Channel, D: DataChannel>(
+pub fn run<C: Channel + Send, D: DataChannel>(
     ch: &mut C,
     data: &mut D,
     unit: Unit,
@@ -991,7 +1070,7 @@ pub fn run<C: Channel, D: DataChannel>(
 /// film colour). Used by [`run`]; the replay and fake-device tests call it directly with given
 /// calibration results.
 #[allow(clippy::too_many_arguments)]
-pub fn scan_with<C: Channel, D: DataChannel>(
+pub fn scan_with<C: Channel + Send, D: DataChannel>(
     ch: &mut C,
     data: &mut D,
     unit: Unit,
@@ -1010,7 +1089,7 @@ pub fn scan_with<C: Channel, D: DataChannel>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish<C: Channel, D: DataChannel>(
+fn finish<C: Channel + Send, D: DataChannel>(
     ch: &mut C,
     data: &mut D,
     unit: Unit,
@@ -1044,6 +1123,7 @@ fn finish<C: Channel, D: DataChannel>(
         scanning: false,
         dx_on: cal.dx_started,
         dx: Vec::new(),
+        dx_raw: None,
     };
     let mut st = Status {
         lines: 0,
@@ -1124,6 +1204,7 @@ fn finish<C: Channel, D: DataChannel>(
         status: st,
         dx_started: run.dx_on,
         dx_replies: std::mem::take(&mut run.dx),
+        dx_raw: run.dx_raw.take(),
         thresholds: (det.white, det.film),
         tables,
     })

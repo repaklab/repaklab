@@ -1263,6 +1263,38 @@ Not verified on hardware [I]: everything of Base 8 after the corrections (scan w
 lines, the film speed matching the line rate), the corrections and film detection for B&W / B&W C41, and positive
 film's second 0x82. Captures 2, 4 and 5 of capture-scan.md §11.4 would verify them 1:1.
 
+### 11.10 Optional raw DX sensor capture (`scan --dx-raw`, experimental, 2026-12-08)
+
+Purpose: record the four DX/guide sensor channels raw during a scan, so DX barcodes can be decoded in our own
+software (e.g. `work/dxsim/dxsim.py`) instead of relying on the PicL reader. Off by default (`scan::Limits::dx_raw`;
+CLI `--dx-raw`; GUI check box "Record raw DX sensor data (experimental)"). Code: `session/dxraw.rs`, `scan.rs`
+`Run::read` / `read_loop`.
+
+- What is sent: only PicL READ 0x93 (`01 03 40 04 93`, read-only; the reading `dx-diag` and the original's Film
+  Track Test use). Nothing else changes: with the option off the scan sends exactly the same packets as before
+  (run-5 replay test unchanged); with it on, every packet other than the 0x93 reads is identical and in the same
+  order (test `sim::tests::dx_raw_adds_only_sensor_reads_and_writes_the_csv`).
+- When: a sampler thread (`std::thread::scope`) for the duration of the read loop only, from the first EP6 read
+  to the loop's end; it is joined before the DX drain and the stop path, which therefore run with EP1 to
+  themselves. Pace: one 0x93 read, then 2 ms pause (as `advance_watching`); about every 5 ms on hardware
+  [I: USB round trip + the PIC's I2C relay], every ~2.5 ms on the simulator.
+- Sharing EP1: the channel sits in a `Mutex`; the scan's side (`dxraw::Shared`, a `Channel`) takes the lock at
+  `send` and releases it after the matching `receive` (or a failed send), so a transaction of either side is never
+  interleaved with the other's. Each poll tick (and the one LED-scanning write) raises `Gate::busy`; the sampler
+  starts no read while it is up (checked before and again after taking the lock). Worst case for the scan: a tick
+  waits for the one 0x93 round trip already on the bus, once per tick. The EP6 data reads never touch the lock,
+  so the image data path never waits for the sampler.
+- Errors: a failed 0x93 transfer ends sampling (kept as "sampling ended early: ..." in scan.txt), never the scan;
+  a panicking sampler likewise. Busy (soft) PIC replies are counted and skipped. The sampler also stops by
+  itself at `max_seconds` + 60 s (bounded loop).
+- Output: `dx-raw.csv` in the scan folder, `ms,line,stored,ch0,ch1,ch2,ch3` (ms since the read loop started, 0.1 ms;
+  scan lines read and film lines stored when the reading came back; the four channels as read, nothing
+  corrected), and a scan.txt line `dx-raw: ... N samples, interval mean / max, K busy replies skipped`. The `ms`
+  and `ch0..ch3` columns match `dx-diag --watch N --run-film --out` (`ms,ch0,ch1,ch2,ch3`); `dx-diag --watch`
+  alone writes `ch0..ch3` only. Tools that read columns by name (dxsim.py: `csv.DictReader`, `float(ms)`) read
+  all three.
+- Requires `C: Send` for the scan's command channel (UsbChannel, SimChannel and the test fakes are).
+
 ## 12. Rendering colour negatives: TLB, Kodak's Ansel, ours
 
 Three renderings of the same TLB 12-bit planes (§11.8 steps 1-3), kept apart:

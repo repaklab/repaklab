@@ -5,8 +5,8 @@
 //   status line
 // All scanner traffic goes through Rust callbacks to the worker. Built only from components.slint.
 import { AboutSlint, Palette } from "std-widgets.slint";
-import { Button, ButtonKind, Canvas, Dialog, DialogFooter, EmptyState, FormField, Label, MessageLine, PanelHandle, ProgressBar, Section, Segmented, SidePanel, SliderRow, StatusChip, TextField, Theme, Tone, Toolbar } from "components.slint";
-import { BoxItem, FilmReel, FrameItem, FrameSection, MainFrameView, RollSection, RollState, TileItem } from "roll.slint";
+import { Button, ButtonKind, Canvas, Check,Dialog, DialogFooter, EmptyState, FormField, Label, MessageLine, PanelHandle, ProgressBar, Section, Segmented, SidePanel, SliderRow, StatusChip, TextField, Theme, Tone, Toolbar } from "components.slint";
+import { BoxItem, ExportSection, FilmReel, FrameItem, FrameSection, MainFrameView, RenderingSection, RollSection, RollState, TileItem } from "roll.slint";
 export { RollState, TileItem, BoxItem, FrameItem }
 
 export component AppWindow inherits Window {
@@ -32,12 +32,39 @@ export component AppWindow inherits Window {
     in property <bool> can-disconnect;
     in property <bool> can-lamp-off;
     in property <bool> can-stop;
+    in property <bool> can-advance;
+    // A message the user must see (an early scan end), kept until dismissed.
+    in property <string> notice-text;
     // job
     in property <string> activity;
     in property <string> message;
     in property <string> status-text;
     in property <float> fw-progress: -1;
     in property <string> modal-text;
+    // scan: settings (film 0 colour, 1 slide, 2 B&W; resolution 0 Base 16, 1 Base 8, 2 Base 4
+    // shown but not available), the running scan's step (-1 none; state.rs ScanPhase), the live
+    // picture of the newest part of the strip
+    in-out property <int> film-index: 0;
+    in-out property <bool> bw-c41: false;
+    // Experimental: record the raw DX sensor readings during a scan (dx-raw.csv).
+    in-out property <bool> dx-raw: false;
+    in-out property <int> res-index: 0;
+    in property <bool> can-scan;
+    in property <string> scan-note;
+    in property <int> scan-phase: -1;
+    in property <string> progress-text;
+    in property <image> live-image;
+    in property <bool> has-live;
+    // The film code (DX) of the running or last scan (dxlive.rs): words, tone (0 neutral, 1 busy,
+    // 2 success, 3 warning) and the latest code drawn from its bits.
+    in property <bool> dx-active;
+    in property <string> dx-title;
+    in property <string> dx-detail;
+    in property <string> dx-code;
+    in property <int> dx-tone;
+    in property <image> dx-barcode;
+    in property <bool> has-dx-barcode;
+    in property <string> dx-barcode-text;
     // settings
     in-out property <string> kodak-install;
     in-out property <string> firmware-file;
@@ -63,9 +90,13 @@ export component AppWindow inherits Window {
     callback disconnect();
     callback lamp-off();
     callback stop();
+    callback start-scan();
+    callback scan-settings-changed();
     callback settings-edited();
     callback settings-save();
     callback dismiss-modal();
+    callback advance();
+    callback dismiss-notice();
 
     // The context decides what the panels hold: a running scan or calibration is always the scan
     // context.
@@ -162,30 +193,56 @@ export component AppWindow inherits Window {
                             clicked => { root.disconnect(); }
                         }
                     }
+                    if root.connected: Button {
+                        text: "Advance film";
+                        enabled: root.can-advance;
+                        clicked => { root.advance(); }
+                    }
+                    if root.connected: Label {
+                        text: "Moves film out of the scanner (forward only, up to 30 s). Press Stop when it is out.";
+                        secondary: true;
+                        small: true;
+                    }
                 }
                 Section {
                     title: "Scan settings";
-                    badge: "Coming later";
                     FormField {
                         label: "Film";
+                        help: root.film-index == 1 ? "Slides are shown with plain colour; Kodak's slide colour is not available yet."
+                            : root.film-index == 2 ? "Tick C-41 for chromogenic black-and-white film (developed like colour film)." : "";
                         Segmented {
                             items: ["Colour", "Slide", "B&W"];
-                            current: 0;
-                            enabled: false;
+                            current: root.film-index;
+                            enabled: !root.can-stop;
+                            selected(i) => { root.film-index = i; root.scan-settings-changed(); }
                         }
+                    }
+                    if root.film-index == 2: Check {
+                        text: "C-41 black-and-white film";
+                        checked <=> root.bw-c41;
+                        enabled: !root.can-stop;
+                        toggled => { root.scan-settings-changed(); }
                     }
                     FormField {
                         label: "Resolution";
-                        help: "Base 16 is 3000 x 2000 pixels per frame, Base 8 is 1500 x 1000.";
+                        help: "Base 16 is 3000 x 2000 pixels per frame, Base 8 is 2250 x 1500. Base 4 is not available yet.";
                         Segmented {
-                            items: ["Base 16", "Base 8"];
-                            current: 0;
-                            enabled: false;
+                            items: ["Base 16", "Base 8", "Base 4"];
+                            enabled-count: 2;
+                            current: root.res-index;
+                            enabled: !root.can-stop;
+                            selected(i) => { root.res-index = i; root.scan-settings-changed(); }
                         }
                     }
-                    Label {
-                        text: "Scanning from this window arrives in a later version.";
-                        dim: true;
+                    Check {
+                        text: "Record raw DX sensor data (experimental)";
+                        checked <=> root.dx-raw;
+                        enabled: !root.can-stop;
+                        toggled => { root.scan-settings-changed(); }
+                    }
+                    if root.dx-raw: Label {
+                        text: "Saves the film-edge sensor readings to dx-raw.csv in the scan folder, for decoding film codes later.";
+                        secondary: true;
                         small: true;
                     }
                 }
@@ -205,11 +262,48 @@ export component AppWindow inherits Window {
             }
 
             // ---- main frame ----
-            if root.context == 0: Canvas {
+            if root.context == 0: live-canvas := Canvas {
                 horizontal-stretch: 1;
-                EmptyState {
+                if !root.has-live: EmptyState {
                     title: root.can-stop ? root.activity : "Live view";
-                    note: "The film appears here while it is scanned.";
+                    note: root.scan-phase == 2 ? "The scan starts by itself when the film reaches the lamp. Stop ends the scan at any time."
+                        : root.can-stop ? "The film appears here while it is scanned."
+                        : "Choose the film and resolution on the left, then Start scan. The film appears here while it is scanned.";
+                }
+                if root.has-live: VerticalLayout {
+                    padding: Theme.space-4;
+                    spacing: Theme.space-3;
+                    alignment: center;
+                    Text {
+                        text: root.can-stop ? root.activity : "Last scan";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-title;
+                        horizontal-alignment: center;
+                    }
+                    // The picture: full width, at most 420 px high.
+                    pic-box := Rectangle {
+                        property <float> aspect: root.live-image.width / max(1, root.live-image.height);
+                        property <length> pic-w: min(live-canvas.width - 2 * Theme.space-4, 420px * self.aspect);
+                        property <length> pic-h: max(1px, self.pic-w / max(0.01, self.aspect));
+                        height: self.pic-h;
+                        Image {
+                            x: (pic-box.width - pic-box.pic-w) / 2;
+                            y: 0;
+                            width: pic-box.pic-w;
+                            height: pic-box.pic-h;
+                            source: root.live-image;
+                            image-fit: fill;
+                            image-rendering: smooth;
+                            accessible-role: image;
+                            accessible-label: "The newest part of the film being scanned";
+                        }
+                    }
+                    Text {
+                        text: root.progress-text;
+                        color: Theme.text-disabled;
+                        font-size: Theme.font-body;
+                        horizontal-alignment: center;
+                    }
                 }
             }
             if root.context == 1: MainFrameView {
@@ -231,7 +325,8 @@ export component AppWindow inherits Window {
                         text: "Start scan";
                         kind: ButtonKind.primary;
                         large: true;
-                        enabled: false;
+                        enabled: root.can-scan;
+                        clicked => { root.start-scan(); }
                     }
                     Button {
                         text: "Stop";
@@ -240,10 +335,58 @@ export component AppWindow inherits Window {
                         enabled: root.can-stop;
                         clicked => { root.stop(); }
                     }
+                    // The steps of a scan; the current one strong, done ones dim.
+                    if root.scan-phase >= 0: VerticalLayout {
+                        spacing: 2px;
+                        for step[i] in ["Warming up", "Calibrating", "Waiting for film", "Scanning", "Finishing"]: MessageLine {
+                            text: step;
+                            tone: i == root.scan-phase ? Tone.busy : i < root.scan-phase ? Tone.success : Tone.neutral;
+                        }
+                    }
+                    if root.progress-text != "": Label {
+                        text: root.progress-text;
+                        small: true;
+                    }
                     Label {
-                        text: root.can-stop ? root.activity : "Stop turns the lamp off and stops the film at any time during a scan.";
+                        text: root.can-stop ? root.activity : root.scan-note != "" ? root.scan-note : "Stop turns the lamp off and stops the film at any time during a scan.";
                         secondary: true;
                         small: true;
+                    }
+                }
+                if root.dx-active: Section {
+                    title: "Film code (DX)";
+                    badge: root.dx-code;
+                    MessageLine {
+                        text: root.dx-title;
+                        small: false;
+                        tone: root.dx-tone == 1 ? Tone.busy : root.dx-tone == 2 ? Tone.success
+                            : root.dx-tone == 3 ? Tone.warning : Tone.neutral;
+                    }
+                    if root.dx-detail != "": Label {
+                        text: root.dx-detail;
+                        secondary: true;
+                        small: true;
+                    }
+                    if root.has-dx-barcode: VerticalLayout {
+                        spacing: Theme.space-1;
+                        Image {
+                            source: root.dx-barcode;
+                            width: min(self.source.width * 1px, parent.width);
+                            height: self.width * self.source.height / max(1, self.source.width);
+                            image-fit: fill;
+                            image-rendering: pixelated;
+                            accessible-role: image;
+                            accessible-label: "The latest film code drawn from its decoded bits";
+                        }
+                        Label {
+                            text: root.dx-barcode-text;
+                            small: true;
+                        }
+                        Label {
+                            text: "Drawn from the decoded bits, not a photo of the film: clock track above, data track below, start bar left.";
+                            secondary: true;
+                            small: true;
+                        }
                     }
                 }
                 Section {
@@ -258,6 +401,7 @@ export component AppWindow inherits Window {
             // roll context, right: the selected frame, adjustments, export
             if root.context == 1 && root.right-open: SidePanel {
                 panel-width: Theme.right-panel-width;
+                RenderingSection { }
                 FrameSection { }
                 Section {
                     title: "Adjustments";
@@ -269,19 +413,7 @@ export component AppWindow inherits Window {
                     SliderRow { label: "Tint"; enabled: false; }
                     SliderRow { label: "Saturation"; enabled: false; }
                 }
-                Section {
-                    title: "Export";
-                    badge: "Coming later";
-                    Label {
-                        text: "Save the frames marked Use as TIFF, JPEG or PNG files.";
-                        secondary: true;
-                        small: true;
-                    }
-                    Button {
-                        text: "Export...";
-                        enabled: false;
-                    }
-                }
+                ExportSection { }
             }
         }
 
@@ -389,6 +521,26 @@ export component AppWindow inherits Window {
             AboutSlint {
                 max-width: 160px;
                 max-height: 96px;
+            }
+        }
+    }
+    // An early scan end (or a failed advance): stays until dismissed, not only in the status line.
+    if root.notice-text != "" && root.modal-text == "": Dialog {
+        title: "Scan ended early";
+        close => { root.dismiss-notice(); }
+        Label { text: root.notice-text; }
+        DialogFooter {
+            if root.can-advance: Button {
+                text: "Advance film";
+                clicked => {
+                    root.dismiss-notice();
+                    root.advance();
+                }
+            }
+            Button {
+                text: "OK";
+                kind: ButtonKind.primary;
+                clicked => { root.dismiss-notice(); }
             }
         }
     }

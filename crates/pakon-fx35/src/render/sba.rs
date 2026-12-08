@@ -282,6 +282,7 @@ pub fn blocks(img: &[u16], w: usize, h: usize) -> Result<Box<[[i64; NB]; 6]>> {
 }
 
 /// The roll-independent part of one frame: feature runs and the model output.
+#[derive(Clone)]
 pub struct FrameAnalysis {
     pub planes: Box<[[i64; NB]; 6]>,
     pub mins: [i64; 3],
@@ -296,6 +297,7 @@ pub struct FrameAnalysis {
     pub cand: i64,
 }
 
+#[derive(Clone)]
 pub struct Mode2 {
     pub flags: Vec<u8>,
     pub in3: i64,

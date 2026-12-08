@@ -15,7 +15,8 @@
 //!   unread one of the same kind), and live-preview line blocks ([`job::Event::Lines`]) are
 //!   dropped when more than [`WorkerOpts::lines_queue`] of them are unread. strip.raw is written
 //!   by the job before the hand-off and does not depend on the queue. `Step` events are not
-//!   forwarded.
+//!   forwarded. DX replies ([`job::Event::Dx`]) are control events: never coalesced or dropped
+//!   (a few dozen per scan), so a display can re-run `dx::read` on exactly dx.txt's replies.
 //! * **Idle**: while connected and idle one poll tick (`lamp::poll_tick`: the same reads and
 //!   acknowledges as every session's poll tick) every [`WorkerOpts::poll_every`] gives a
 //!   [`Event::Status`]; a poll error ends the connection with [`Event::Disconnected`] (no retry
@@ -58,6 +59,7 @@ pub enum JobKind {
     Calibrate,
     Scan,
     LampOff,
+    Advance,
 }
 
 /// What the worker can be asked to do.
@@ -81,6 +83,9 @@ pub enum Command {
     Calibrate(Mode),
     /// Lamp off, confirmed by 0x83 bit 4.
     LampOff,
+    /// Advance the film forward for `ms` (Kodak's Advance Film); [`Worker::stop`] ends it early,
+    /// the motor stop is sent on every path.
+    Advance { ms: u32 },
     /// End the thread (queued after a running job, like `Disconnect`).
     Shutdown,
 }
@@ -95,6 +100,7 @@ impl Command {
             Command::Scan { .. } => Some(JobKind::Scan),
             Command::Calibrate(_) => Some(JobKind::Calibrate),
             Command::LampOff => Some(JobKind::LampOff),
+            Command::Advance { .. } => Some(JobKind::Advance),
             Command::Refresh | Command::Disconnect | Command::Shutdown => None,
         }
     }
@@ -120,6 +126,7 @@ pub enum JobDone {
     Calibrated(Box<ledcal::Outcome>),
     Scanned(ScanDone),
     LampOff(LampOff),
+    Advanced(crate::session::advance::Advanced),
 }
 
 /// The end of a job.
@@ -518,7 +525,14 @@ impl Runner {
             Command::Scan { dir, opts } => {
                 pending = self.on_conn(JobKind::Scan, rx, move |c, stop, ev| {
                     let files = ScanFiles::create(&dir)?;
-                    job::scan_to_dir_live(c, files, &opts, true, stop, ev).map(JobDone::Scanned)
+                    let r = job::scan_to_dir_live(c, files, &opts, true, stop, ev);
+                    // Ended cleanly (e.g. stopped) before any film line was stored: no empty folder
+                    // left. A failed scan keeps its folder: its scan.txt says what went wrong.
+                    // (The files are closed by now; a folder holding data is never touched.)
+                    if r.as_ref().is_ok_and(|d| d.status.stored == 0) {
+                        let _ = job::discard_if_no_film(&dir);
+                    }
+                    r.map(JobDone::Scanned)
                 })
             }
             Command::Calibrate(mode) => {
@@ -529,6 +543,11 @@ impl Runner {
             Command::LampOff => {
                 pending = self.on_conn(JobKind::LampOff, rx, |c, _, ev| {
                     job::lamp_off(c, ev).map(JobDone::LampOff)
+                })
+            }
+            Command::Advance { ms } => {
+                pending = self.on_conn(JobKind::Advance, rx, move |c, stop, ev| {
+                    job::advance_film(c, ms, stop, ev).map(JobDone::Advanced)
                 })
             }
         }

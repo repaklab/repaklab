@@ -16,6 +16,13 @@ pub struct Settings {
     pub firmware: String,
     /// Where scan folders go.
     pub output_root: String,
+    /// The Scan screen's film choice (0 colour, 1 slide, 2 B&W) and the B&W-as-colour flag.
+    pub film: i32,
+    pub bw_c41: bool,
+    /// The Scan screen's resolution (0 Base 16, 1 Base 8).
+    pub res: i32,
+    /// Experimental: record the raw DX sensor readings during a scan (dx-raw.csv). Off by default.
+    pub dx_raw: bool,
 }
 
 const FILE: &str = "settings.txt";
@@ -26,10 +33,16 @@ impl Settings {
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let v = v.trim().to_string();
+            // A value that is not one of the offered choices keeps the default.
+            let choice = |max: i32| v.parse::<i32>().ok().filter(|n| (0..=max).contains(n));
             match k.trim() {
-                "kodak_install" => s.kodak_install = v,
-                "firmware" => s.firmware = v,
-                "output_root" => s.output_root = v,
+                "kodak_install" => s.kodak_install = v.clone(),
+                "firmware" => s.firmware = v.clone(),
+                "output_root" => s.output_root = v.clone(),
+                "film" => s.film = choice(2).unwrap_or(0),
+                "res" => s.res = choice(1).unwrap_or(0),
+                "bw_c41" => s.bw_c41 = v == "1",
+                "dx_raw" => s.dx_raw = v == "1",
                 _ => {}
             }
         }
@@ -38,8 +51,14 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         format!(
-            "kodak_install = {}\nfirmware = {}\noutput_root = {}\n",
-            self.kodak_install, self.firmware, self.output_root
+            "kodak_install = {}\nfirmware = {}\noutput_root = {}\nfilm = {}\nbw_c41 = {}\nres = {}\ndx_raw = {}\n",
+            self.kodak_install,
+            self.firmware,
+            self.output_root,
+            self.film,
+            u8::from(self.bw_c41),
+            self.res,
+            u8::from(self.dx_raw)
         )
     }
 
@@ -167,9 +186,16 @@ mod tests {
             kodak_install: "C:\\Kodak copy".into(),
             firmware: String::new(),
             output_root: "D:\\scans".into(),
+            film: 2,
+            bw_c41: true,
+            res: 1,
+            dx_raw: true,
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);
+        // Garbage scan choices fall back to the defaults (colour, Base 16, no raw DX).
+        let g = Settings::parse("film = 9\nres = x\nbw_c41 = maybe\ndx_raw = yes");
+        assert_eq!((g.film, g.res, g.bw_c41, g.dx_raw), (0, 0, false, false));
         assert!(!dir.join("settings.txt.part").exists());
         // Unknown keys and junk lines are ignored.
         assert_eq!(Settings::parse("x = 1\njunk\nfirmware=a.hex").firmware, "a.hex");

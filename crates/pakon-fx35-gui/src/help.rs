@@ -4,7 +4,10 @@
 pub const LICENCE: &str = "pakon-fx35 is open source, licensed MIT OR Apache-2.0. It is an independent project and is not \
 affiliated with Kodak.\n\n\
 The user interface is built with Slint, used under the Slint Royalty-free Desktop, Mobile and Web \
-Applications License 2.0 (https://slint.dev).";
+Applications License 2.0 (https://slint.dev).\n\n\
+The film codes in the film list come from The Big Film Database (dxdatabase), © 2018 Dxdatabase, \
+licensed CC BY-SA 4.0 (github.com/dxdatabase/Open-source-film-database); a selection, with shortened \
+names. The list is shared under the same licence.";
 
 const WINDOWS: &str = "Windows needs a one-time driver set-up for the scanner.\n\n\
 1. Plug the scanner straight into the computer (not through a hub) and switch it on.\n\

@@ -9,10 +9,17 @@
 use super::capture::{CHANNELS, DataChannel, TRANSFER_BYTES};
 use super::{ledcal, scan};
 use super::{Channel, FX2, Packet, hex};
-use std::cell::RefCell;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// The state shared by the command and data sides (Send: the scan's optional DX sampler reads
+/// the command channel from its own thread).
+pub(crate) type Sh = Arc<Mutex<Shared>>;
+
+fn new_sh() -> Sh {
+    Arc::new(Mutex::new(Shared::default()))
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("replay")]
@@ -27,7 +34,7 @@ pub(crate) struct Shared {
 
 /// Command side: every write acked, PIC STATUS clear, a warm lamp (status bit 1).
 pub(crate) struct Scanner {
-    pub(crate) sh: Rc<RefCell<Shared>>,
+    pub(crate) sh: Sh,
     pub(crate) next: Vec<u8>,
     pub(crate) sent: Vec<Vec<u8>>,
 }
@@ -39,10 +46,10 @@ impl Channel for Scanner {
         let a = b[2];
         self.sent.push(b.clone());
         if b == [2, 4, FX2, 1, 0x84, 2] {
-            self.sh.borrow_mut().resets += 1;
+            self.sh.lock().unwrap().resets += 1;
         }
         if b[0] == 2 && a == 0x40 && b[4] == 0x81 {
-            self.sh.borrow_mut().currents_zero = b[5..10].iter().all(|x| *x == 0);
+            self.sh.lock().unwrap().currents_zero = b[5..10].iter().all(|x| *x == 0);
         }
         self.next = match b[0] {
             2 | 4 => vec![7, 2, a, 0],
@@ -60,7 +67,7 @@ impl Channel for Scanner {
                     (FX2, 0x03) => d.copy_from_slice(&[0x0F, 0x03]),
                     (0x40, 0x83) => {
                         d[0] = 0x02
-                            | if self.sh.borrow().currents_zero {
+                            | if self.sh.lock().unwrap().currents_zero {
                                 0x10
                             } else {
                                 0
@@ -89,7 +96,7 @@ impl Channel for Scanner {
 /// `sum / n + (j < sum % n)`). Two lines per transfer, the rest zero, so every transfer starts
 /// with a line marker and the original's own sample values (odd ones included) are kept.
 pub(crate) struct Data {
-    pub(crate) sh: Rc<RefCell<Shared>>,
+    pub(crate) sh: Sh,
     pub(crate) passes: Vec<(usize, Vec<u32>)>,
     pub(crate) line: usize,
     pub(crate) pass: usize,
@@ -101,7 +108,7 @@ impl DataChannel for Data {
         Ok(())
     }
     fn next(&mut self, _t: Duration) -> Result<Option<Vec<u8>>, ReplayErr> {
-        let k = self.sh.borrow().resets.saturating_sub(1);
+        let k = self.sh.lock().unwrap().resets.saturating_sub(1);
         if k != self.pass {
             self.pass = k;
             self.line = 0;
@@ -178,7 +185,7 @@ fn led_cal_replays_the_original() {
         .filter_map(|l| l.trim_start().split("  ").nth(1).map(str::to_string))
         .filter(|h| comparable(h))
         .collect();
-    let sh = Rc::new(RefCell::new(Shared::default()));
+    let sh = new_sh();
     let mut s = Scanner {
         sh: sh.clone(),
         next: vec![],
@@ -265,7 +272,7 @@ impl DataChannel for Stream {
 
 pub(crate) fn scanner() -> Scanner {
     Scanner {
-        sh: Rc::new(RefCell::new(Shared::default())),
+        sh: new_sh(),
         next: vec![],
         sent: vec![],
     }
@@ -568,7 +575,8 @@ fn scan_replays_run5_scan1() {
         panic!("no film found: {:?}", out.status.film)
     };
     assert!((50..200).contains(&start), "film start {start}");
-    assert_eq!(kept, 1000 - start);
+    // The line bound counts film lines only (the gate before the film does not use it up).
+    assert_eq!(kept, 1000);
     let mut ours: Vec<String> = writes(&s).into_iter().filter(|h| !skip(h)).collect();
     // Our one addition: after a clean end the front panel goes back to ready (0x0014, TLB's
     // idle value); the captured scan ended in LostSync, so TLB showed the error instead.
@@ -602,7 +610,7 @@ fn led_cal_base16_replays_run5() {
         .filter(|h| comparable(h))
         .skip_while(|h| h != window)
         .collect();
-    let sh = Rc::new(RefCell::new(Shared::default()));
+    let sh = new_sh();
     let mut s = Scanner {
         sh: sh.clone(),
         next: vec![],

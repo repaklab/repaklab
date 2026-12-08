@@ -17,12 +17,16 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use pakon_fx35::colour::Render;
-use pakon_fx35::roll::{self, Edits, FrameBox, OpenOpts, Orient, Origin, Roll};
+use pakon_fx35::roll::{self, Edits, FilmChoice, FrameBox, OpenOpts, Orient, Origin, Roll};
 use pakon_fx35::session::scan::display_lut8;
-use slint::{ComponentHandle, Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, VecModel};
+use slint::{ComponentHandle, Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
 use crate::boxes::{self, Grab, Limits};
+use crate::export::{self, Bal, ExportJob, ExportResult, Kd};
 use crate::{AppWindow, BoxItem, FrameItem, RollState, TileItem};
+
+/// Quiet time after the last box edit before the roll balance is made again.
+const BALANCE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// Overview columns per tile image (tiles stay far below the 4096 px texture limit).
 const TILE_COLS: usize = 1024;
@@ -56,6 +60,10 @@ impl Level {
 struct Ctx {
     roll: Roll,
     render: Render,
+    /// Kodak's rendering (colour negative only); `None` when not available.
+    kd: Option<Arc<Kd>>,
+    /// Why Kodak's data could not be loaded, if that was the reason.
+    kd_err: Option<String>,
 }
 
 struct Opened {
@@ -73,8 +81,12 @@ enum Msg {
     Opened(Box<Opened>),
     OpenFailed { epoch: u64, err: String },
     Tile { epoch: u64, col0: usize, cols: usize, buf: SharedPixelBuffer<Rgb8Pixel> },
-    Frame { epoch: u64, uid: u64, bepoch: u64, level: Level, buf: SharedPixelBuffer<Rgb8Pixel> },
+    /// `gen` 0: plain rendering; else Kodak's rendering with the roll balance of that generation.
+    Frame { epoch: u64, uid: u64, bepoch: u64, level: Level, bgen: u64, buf: SharedPixelBuffer<Rgb8Pixel> },
     FrameFailed { epoch: u64, err: String },
+    Balance { epoch: u64, bgen: u64, result: Result<Arc<Bal>, String> },
+    ExportProgress { epoch: u64, done: usize, total: usize, text: String },
+    ExportDone { epoch: u64, result: Box<ExportResult> },
 }
 
 // ---- render pool -------------------------------------------------------------------------
@@ -89,6 +101,8 @@ struct Job {
     bx: FrameBox,
     orient: Orient,
     ctx: Arc<Ctx>,
+    /// Kodak's rendering with this roll balance (generation, balance), else plain.
+    kodak: Option<(u64, Arc<Bal>)>,
 }
 
 struct Queue {
@@ -146,15 +160,25 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
                 }
             }
         };
-        let msg = match job.ctx.roll.frame_rgb8(&job.bx, &job.ctx.render, job.level.scale(), job.orient) {
+        let ctx = &job.ctx;
+        let t0 = Instant::now();
+        let (bgen, res) =match (&job.kodak, &ctx.kd) {
+            (Some((g, bal)), Some(kd)) => (*g,kd.render(&ctx.roll, &ctx.render, bal, &job.bx, job.level.scale(), job.orient)),
+            _ => (0, ctx.roll.frame_rgb8(&job.bx, &ctx.render, job.level.scale(), job.orient).map_err(|e| e.to_string())),
+        };
+        if job.level != Level::Thumb {
+            eprintln!("[render] {:?} view, {}: {:.0} ms", job.level, if bgen != 0 { "Kodak" } else { "plain" }, t0.elapsed().as_secs_f32() * 1000.0);
+        }
+        let msg = match res {
             Ok(img) => Msg::Frame {
                 epoch: job.epoch,
                 uid: job.uid,
                 bepoch: job.bepoch,
                 level: job.level,
+                bgen,
                 buf: SharedPixelBuffer::clone_from_slice(&img.rgb, img.w as u32, img.h as u32),
             },
-            Err(e) => Msg::FrameFailed { epoch: job.epoch, err: e.to_string() },
+            Err(e) => Msg::FrameFailed { epoch: job.epoch, err: e },
         };
         if tx.send(msg).is_err() {
             return;
@@ -188,8 +212,9 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
         Some(e) => (e, "Frame boxes: edited by you".to_string()),
         None => (
             Edits {
-                roll_orient: Orient::default(),
+                roll_orient: Orient::STANDARD,
                 boxes: auto.clone(),
+                film: FilmChoice::default(),
             },
             "Frame boxes: found automatically".to_string(),
         ),
@@ -201,7 +226,12 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
         }
     }
     let ov = a.overview;
-    let ctx = Arc::new(Ctx { roll, render: a.render });
+    let (kd, kd_err) = match Kd::new(&roll, &a.render) {
+        Some(Ok(k)) => (Some(Arc::new(k)), None),
+        Some(Err(e)) => (None, Some(e)),
+        None => (None, None),
+    };
+    let ctx = Arc::new(Ctx { roll, render: a.render, kd, kd_err });
     let (cols, rows, bin) = (ov.cols, ov.rows, ov.bin);
     eprintln!("[roll] strip read in {:.1} s", t0.elapsed().as_secs_f32());
     let send = |m: Msg| tx.send(m).map_err(|_| "window closed".to_string());
@@ -245,7 +275,24 @@ struct Entry {
     uid: u64,
     epoch: u64,
     bx: FrameBox,
-    thumb: Option<Image>,
+    /// Plain thumbnail, and Kodak's (with the balance generation it was made with; an older one
+    /// is shown until the new one arrives).
+    thumb_p: Option<Image>,
+    thumb_k: Option<(u64, Image)>,
+}
+
+impl Entry {
+    fn new(uid: u64, bx: FrameBox) -> Entry {
+        Entry { uid, epoch: 0, bx, thumb_p: None, thumb_k: None }
+    }
+}
+
+/// A finished screen-size view kept for re-showing (box, orientation, rendering).
+struct Cached {
+    uid: u64,
+    bepoch: u64,
+    bgen: u64,
+    img: Image,
 }
 
 struct Drag {
@@ -274,6 +321,20 @@ struct Loaded {
     add_mode: bool,
     drag: Option<Drag>,
     seq: u64,
+    /// The user's choice of rendering (Kodak when available).
+    kodak_on: bool,
+    /// Generation the roll balance should have (bumped by every edit of the set or geometry of
+    /// the frames marked Use), the balance in hand, and the bookkeeping to make a new one.
+    bal_gen: u64,
+    bal: Option<(u64, Arc<Bal>)>,
+    bal_due: Option<Instant>,
+    bal_busy: bool,
+    bal_tried: u64,
+    bal_err: Option<String>,
+    cache: Vec<Cached>,
+    /// The film choice of this roll (saved in edits.txt) and the picker's filter text.
+    film: FilmChoice,
+    film_query: String,
 }
 
 pub struct RollUi {
@@ -293,19 +354,43 @@ pub struct RollUi {
     pending_select: Option<usize>,
     pending_full: bool,
     script: Vec<String>,
+    export_cancel: Arc<AtomicBool>,
+    exporting: bool,
 }
 
+/// The orientation in words, relative to the standard one (film fed barcode up): it describes
+/// what the user changed, never judges how the film was fed.
 fn orient_text(o: Orient) -> String {
-    let mut t = match o.quarter_turns % 4 {
-        0 => "not rotated".to_string(),
-        1 => "rotated right".into(),
-        2 => "upside down".into(),
-        _ => "rotated left".into(),
-    };
-    if o.mirror {
-        t.push_str(", flipped");
+    // The user's change u with o = u applied after STANDARD: try the eight orientations.
+    let mut all = Vec::new();
+    for m in [false, true] {
+        for q in 0..4 {
+            all.push(Orient { quarter_turns: q, mirror: m });
+        }
     }
-    t
+    let after = |u: Orient| {
+        let mut r = Orient::STANDARD;
+        if u.mirror {
+            r = r.mirrored();
+        }
+        for _ in 0..u.quarter_turns {
+            r = r.rotated(true);
+        }
+        r
+    };
+    let Some(u) = all.into_iter().find(|&u| after(u) == o) else {
+        return "turned".into();
+    };
+    let mut t = match u.quarter_turns % 4 {
+        0 => String::new(),
+        1 => "turned right".into(),
+        2 => "turned 180\u{b0}".into(),
+        _ => "turned left".into(),
+    };
+    if u.mirror {
+        t = if t.is_empty() { "flipped".into() } else { format!("flipped, {t}") };
+    }
+    if t.is_empty() { "standard orientation".into() } else { t }
 }
 
 impl RollUi {
@@ -328,6 +413,8 @@ impl RollUi {
             pending_select: None,
             pending_full: false,
             script: Vec::new(),
+            export_cancel: Arc::new(AtomicBool::new(false)),
+            exporting: false,
         };
         let g = win.global::<RollState>();
         g.set_tiles(ModelRc::from(ui.tiles.clone()));
@@ -341,6 +428,14 @@ impl RollUi {
     pub fn open(&mut self, dir: &str) {
         let dir = PathBuf::from(dir.trim());
         self.epoch += 1;
+        self.export_cancel.store(true, Ordering::Relaxed);
+        self.exporting = false;
+        if let Some(w) = self.win.upgrade() {
+            let g = w.global::<RollState>();
+            g.set_export_busy(false);
+            g.set_export_progress(-1.0);
+            g.set_export_text("".into());
+        }
         self.loaded = None;
         self.tiles.set_vec(vec![]);
         self.boxes.set_vec(vec![]);
@@ -369,7 +464,7 @@ impl RollUi {
     /// Hidden, for development and screenshots: actions run once the roll has opened, separated by
     /// `;` (`select:N` 0-based, `drag:LINE:LINE` press and release at strip lines in the middle of
     /// the overview, `nudge:dx:dy[:resize]`, `rotate:cw|ccw`, `mirror`, `thisonly`, `remove`,
-    /// `add:LINE`, `include:N:0|1`, `reset`). They go through the same code as the pointer and the
+    /// `add:LINE`, `include:N:0|1`, `reset`, `export:DEST:tiff,jpeg,png,plain,selected`). They go through the same code as the pointer and the
     /// buttons.
     pub fn set_script(&mut self, s: &str) {
         self.script = s.split(';').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).rev().collect();
@@ -403,6 +498,38 @@ impl RollUi {
                 }
                 "include" => self.set_include(num(1) as usize, num(2) != 0.0),
                 "reset" => self.reset_auto(),
+                // film:scan | film:unknown | film:P-G | film:filter=TEXT (types in the picker's filter)
+                "film" => match p.get(1).copied().unwrap_or("") {
+                    "scan" => self.set_film(FilmChoice::FromScan),
+                    "unknown" => self.set_film(FilmChoice::Unknown),
+                    "other" => self.set_film(FilmChoice::Other),
+                    "open" => {
+                        if let Some(w) = self.win.upgrade() {
+                            w.global::<RollState>().set_film_popup(true);
+                        }
+                    }
+                    s => match s.strip_prefix("filter=") {
+                        Some(q) => self.film_filter(q),
+                        None => match s.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
+                            Some((a, b)) => self.set_film(FilmChoice::Code(a, b)),
+                            None => eprintln!("[roll] bad film action {s:?}"),
+                        },
+                    },
+                },
+                "export" => {
+                    // export:DEST:tiff,jpeg,png,plain,selected (DEST without a colon)
+                    if let Some(w) = self.win.upgrade() {
+                        let g = w.global::<RollState>();
+                        let has = |k: &str| p.get(2).is_some_and(|s| s.split(',').any(|x| x == k));
+                        g.set_export_dest(p.get(1).copied().unwrap_or("").into());
+                        g.set_export_tiff(has("tiff"));
+                        g.set_export_jpeg(has("jpeg"));
+                        g.set_export_png(has("png"));
+                        g.set_export_plain8(has("plain"));
+                        g.set_export_selected(has("selected"));
+                    }
+                    self.start_export();
+                }
                 other => eprintln!("[roll] unknown script action {other:?}"),
             }
         }
@@ -416,6 +543,14 @@ impl RollUi {
         g.set_has_selection(l.is_some_and(|l| l.selected.is_some()));
         g.set_add_mode(l.is_some_and(|l| l.add_mode));
         g.set_zoom_full(l.is_some_and(|l| l.zoom_full));
+        g.set_kodak_available(l.is_some_and(|l| l.ctx.kd.is_some()));
+        g.set_kodak_on(l.is_some_and(Self::want_kodak));
+        g.set_kodak_note(l.map_or_else(String::new, Self::kodak_note).into());
+        let (text, items, cur, note) = l.map_or_else(Default::default, Self::film_view);
+        g.set_film_text(text.into());
+        g.set_film_items(ModelRc::new(VecModel::from(items.into_iter().map(SharedString::from).collect::<Vec<_>>())));
+        g.set_film_current(cur);
+        g.set_film_note(note.into());
         g.set_status(self.status.clone().into());
         let progress = match self.opening {
             Some(_) => {
@@ -433,7 +568,7 @@ impl RollUi {
             let n = l.entries.len();
             g.set_info(
                 format!(
-                    "{name}\n{}, {n} frame{}, {} marked Use\n{}\nRoll {}",
+                    "{name}\n{}, {n} frame{}, {} marked Use\n{}\nRoll: {}",
                     l.ctx.roll.mode.res.name(),
                     if n == 1 { "" } else { "s" },
                     l.entries.iter().filter(|e| e.bx.include).count(),
@@ -463,9 +598,13 @@ impl RollUi {
 
     fn frame_item(l: &Loaded, i: usize) -> FrameItem {
         let e = &l.entries[i];
+        let thumb = match (Self::want_kodak(l), &e.thumb_k) {
+            (true, Some((_, k))) => Some(k.clone()),
+            _ => e.thumb_p.clone(),
+        };
         FrameItem {
-            thumb: e.thumb.clone().unwrap_or_default(),
-            has_thumb: e.thumb.is_some(),
+            has_thumb: thumb.is_some(),
+            thumb: thumb.unwrap_or_default(),
             label: format!("{}", i + 1).into(),
             info: "".into(),
             selected: l.selected == Some(i),
@@ -506,10 +645,42 @@ impl RollUi {
         l.entries[i].bx.orient.unwrap_or(l.roll_orient)
     }
 
+    /// Kodak's rendering is chosen and possible for this roll.
+    fn want_kodak(l: &Loaded) -> bool {
+        l.kodak_on && l.ctx.kd.is_some()
+    }
+
+    /// The roll balance, if frame `i` is part of it (frames not marked Use are not).
+    fn balance_for(l: &Loaded, i: usize) -> Option<(u64, Arc<Bal>)> {
+        let (g, b) = l.bal.as_ref()?;
+        b.index_of(&l.entries[i].bx).map(|_| (*g, b.clone()))
+    }
+
+    /// One line for the Rendering section.
+    fn kodak_note(l: &Loaded) -> String {
+        if l.ctx.kd.is_none() {
+            return match &l.ctx.kd_err {
+                Some(e) => format!("Kodak colour is not available: {e}"),
+                None => "Kodak colour is made for colour negative film only; this roll is shown plain.".into(),
+            };
+        }
+        if let Some(e) = &l.bal_err {
+            return format!("Kodak colour failed, showing plain: {e}");
+        }
+        match &l.bal {
+            None if l.entries.iter().any(|e| e.bx.include) => "Preparing Kodak colour for the roll...".into(),
+            None => "Mark at least one frame Use for Kodak colour.".into(),
+            Some((g, _)) if *g < l.bal_gen => "Updating Kodak colour for the roll...".into(),
+            Some(_) => "Kodak colour is balanced over the frames marked Use.".into(),
+        }
+    }
+
     fn queue(l: &mut Loaded, epoch: u64, i: usize, level: Level) {
         l.seq += 1;
+        let kodak = if Self::want_kodak(l) { Self::balance_for(l, i) } else { None };
         let e = &l.entries[i];
         l.pool.push(Job {
+            kodak,
             prio: if level == Level::Thumb { 1 } else { 0 },
             seq: if level == Level::Thumb { i as u64 } else { l.seq },
             epoch,
@@ -527,7 +698,56 @@ impl RollUi {
         let Some(l) = self.loaded.as_mut() else { return };
         if let Some(i) = l.selected {
             let level = if l.zoom_full { Level::Full } else { Level::Screen };
+            // A screen-size view already made for this box, orientation and balance is shown at once.
+            if level == Level::Screen {
+                let bgen = if Self::want_kodak(l) { Self::balance_for(l, i).map_or(0, |b| b.0) } else { 0 };
+                let e = &l.entries[i];
+                if let Some(c) = l.cache.iter().find(|c| c.uid == e.uid && c.bepoch == e.epoch && c.bgen == bgen) {
+                    let img = c.img.clone();
+                    self.show_view(i, level, bgen, img);
+                    return;
+                }
+            }
             Self::queue(l, epoch, i, level);
+        }
+    }
+
+    /// Shows a finished view of frame `i` in the main frame.
+    fn show_view(&mut self, i: usize, level: Level, bgen: u64, img: Image) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        let e = &l.entries[i];
+        let (uid, bepoch) = (e.uid, e.epoch);
+        if level == Level::Screen {
+            l.cache.retain(|c| !(c.uid == uid && c.bepoch == bepoch && c.bgen == bgen));
+            l.cache.push(Cached { uid, bepoch, bgen, img: img.clone() });
+            if l.cache.len() > 6 {
+                l.cache.remove(0);
+            }
+        }
+        // Full-size pixel dimensions as the frame is shown (after rotation).
+        let size = img.size();
+        let k = level.scale() as u32;
+        let how = if bgen != 0 {
+            "Kodak colour"
+        } else if Self::want_kodak(l) && l.entries[i].bx.include && l.bal_err.is_none() {
+            "plain for now, Kodak colour in progress"
+        } else {
+            "plain colour"
+        };
+        let note = format!(
+            "Frame {} of {}  \u{b7}  {} x {} pixels  \u{b7}  {}  \u{b7}  {how}",
+            i + 1,
+            l.entries.len(),
+            size.width * k,
+            size.height * k,
+            orient_text(Self::orient_of(l, i))
+        );
+        l.view = Some((uid, level, img.clone()));
+        if let Some(win) = self.win.upgrade() {
+            let g = win.global::<RollState>();
+            g.set_view_image(img);
+            g.set_view_ready(true);
+            g.set_view_note(note.into());
         }
     }
 
@@ -537,11 +757,167 @@ impl RollUi {
         if let Some(l) = self.loaded.as_mut() {
             for &i in idx {
                 l.entries[i].epoch += 1;
-                l.entries[i].thumb = None;
+                l.entries[i].thumb_p = None;
+                l.entries[i].thumb_k = None;
                 Self::queue(l, epoch, i, Level::Thumb);
             }
         }
         self.queue_view();
+    }
+
+    /// The frames marked Use, or their geometry, changed: the roll balance is made again after a
+    /// quiet moment (only the changed frames' statistics are recomputed).
+    fn geometry_changed(&mut self) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        if l.ctx.kd.is_none() {
+            return;
+        }
+        l.bal_gen += 1;
+        l.bal_err = None;
+        l.bal_due = Some(Instant::now() + BALANCE_DEBOUNCE);
+    }
+
+    /// Timer tick: starts the balance thread when due.
+    fn poll_balance(&mut self) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        let Some(kd) = l.ctx.kd.clone() else { return };
+        if l.bal_busy || l.bal_due.is_none_or(|t| Instant::now() < t) {
+            return;
+        }
+        l.bal_due = None;
+        if l.bal_gen <= l.bal_tried {
+            return;
+        }
+        let boxes: Vec<FrameBox> = l.entries.iter().filter(|e| e.bx.include).map(|e| e.bx).collect();
+        l.bal_tried = l.bal_gen;
+        if boxes.is_empty() {
+            l.bal = None;
+            return;
+        }
+        l.bal_busy = true;
+        let dx = kd.resolve(l.film).0;
+        let (ctx, tx, epoch, bgen) = (l.ctx.clone(), self.tx.clone(), self.epoch, l.bal_gen);
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let result = kd.balance(&ctx.roll, &ctx.render, &boxes, dx).map(Arc::new);
+            eprintln!("[roll] Kodak roll balance over {} frames in {:.1} s", boxes.len(), t0.elapsed().as_secs_f32());
+            let _ = tx.send(Msg::Balance { epoch, bgen, result });
+        });
+    }
+
+    /// Everything on screen is made again in the current rendering (thumbnails missing in it, and
+    /// the view first).
+    fn requeue_all(&mut self) {
+        let epoch = self.epoch;
+        if let Some(l) = self.loaded.as_mut() {
+            for i in 0..l.entries.len() {
+                let have = if Self::want_kodak(l) && Self::balance_for(l, i).is_some() {
+                    l.entries[i].thumb_k.as_ref().is_some_and(|k| Some(k.0) == l.bal.as_ref().map(|b| b.0))
+                } else {
+                    l.entries[i].thumb_p.is_some()
+                };
+                if !have {
+                    Self::queue(l, epoch, i, Level::Thumb);
+                }
+            }
+        }
+        self.queue_view();
+        self.refresh_all();
+    }
+
+    pub fn set_kodak(&mut self, on: bool) {
+        if let Some(l) = self.loaded.as_mut() {
+            l.kodak_on = on;
+            l.view = None;
+        }
+        self.requeue_all();
+    }
+
+    /// What the picker shows: button text, listed rows (Read from scan, Unknown, Other, then the
+    /// films matching the filter), the chosen row (-1 none) and the note under it.
+    fn film_view(l: &Loaded) -> (String, Vec<String>, i32, String) {
+        let Some(kd) = &l.ctx.kd else { return Default::default() };
+        let name = |p: u8, g: u8| crate::films::describe(&kd.table, p, g).unwrap_or_else(|| format!("code {p}-{g}"));
+        let scan = match kd.scan_code() {
+            Some((p, g)) => format!("Read from scan: {}", name(p as u8, g as u8)),
+            None => "Read from scan (none found)".to_string(),
+        };
+        let unknown = "Unknown (no film code)".to_string();
+        let other = "Other colour negative film".to_string();
+        let shown = crate::films::filter(&kd.films, &l.film_query);
+        let mut items = vec![scan.clone(), unknown.clone(), other.clone()];
+        items.extend(shown.iter().map(|&i| kd.films[i].title.clone()));
+        let (text, cur) = match l.film {
+            FilmChoice::FromScan => (scan, 0),
+            FilmChoice::Unknown => (unknown, 1),
+            FilmChoice::Other => (other, 2),
+            FilmChoice::Code(p, g) => {
+                let row = shown.iter().position(|&i| (kd.films[i].product, kd.films[i].generation) == (p, g));
+                (name(p, g), row.map_or(-1, |r| r as i32 + 3))
+            }
+        };
+        let has_code = match l.film {
+            FilmChoice::FromScan => kd.scan_code().is_some(),
+            FilmChoice::Unknown => false,
+            FilmChoice::Other | FilmChoice::Code(..) => true,
+        };
+        let note = if has_code {
+            match l.film {
+                FilmChoice::Code(..) | FilmChoice::Other => "Kodak's roll correction runs its film step for the film you chose.",
+                _ => "Kodak's roll correction uses the film code the scan read.",
+            }
+        } else {
+            "Without a film code Kodak's roll correction skips its film step, which leaves strong colour casts. Choose the film to restore it."
+        };
+        (text, items, cur, note.to_string())
+    }
+
+    /// The picker's filter text changed: list the matching films.
+    fn film_filter(&mut self, q: &str) {
+        if let Some(l) = self.loaded.as_mut() {
+            l.film_query = q.to_string();
+        }
+        if let Some(win) = self.win.upgrade() {
+            win.global::<RollState>().set_film_query(q.into());
+        }
+        self.publish_flags();
+    }
+
+    /// Row `i` of the picker's list was chosen.
+    fn film_pick(&mut self, i: usize) {
+        let Some(l) = self.loaded.as_ref() else { return };
+        let Some(kd) = &l.ctx.kd else { return };
+        let choice = match i {
+            0 => FilmChoice::FromScan,
+            1 => FilmChoice::Unknown,
+            2 => FilmChoice::Other,
+            n => {
+                let shown = crate::films::filter(&kd.films, &l.film_query);
+                match shown.get(n - 3) {
+                    Some(&k) => FilmChoice::Code(kd.films[k].product, kd.films[k].generation),
+                    None => return,
+                }
+            }
+        };
+        self.set_film(choice);
+    }
+
+    /// The film choice changes: saved with the roll's edits, the roll balance is made again.
+    fn set_film(&mut self, choice: FilmChoice) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        l.film_query.clear();
+        if let Some(win) = self.win.upgrade() {
+            win.global::<RollState>().set_film_query("".into());
+        }
+        if l.film != choice {
+            l.film = choice;
+            self.save();
+            self.geometry_changed();
+            if let Some(l) = self.loaded.as_mut() {
+                l.bal_due = Some(Instant::now());
+            }
+        }
+        self.publish_flags();
     }
 
     fn save(&mut self) {
@@ -549,6 +925,7 @@ impl RollUi {
         let e = Edits {
             roll_orient: l.roll_orient,
             boxes: l.entries.iter().map(|e| e.bx).collect(),
+            film: l.film,
         };
         self.status = match roll::write_edits(&l.dir, &e) {
             Ok(()) => "Changes saved.".into(),
@@ -614,7 +991,7 @@ impl RollUi {
             let b = boxes::new_box(line.max(0.0) as usize, l.ctx.roll.fmt.length, lim);
             let uid = self.next_uid;
             self.next_uid += 1;
-            l.entries.push(Entry { uid, epoch: 0, bx: b, thumb: None });
+            l.entries.push(Entry::new(uid, b));
             l.selected = Some(l.entries.len() - 1);
             self.resort();
             self.finish_edit(true);
@@ -634,6 +1011,24 @@ impl RollUi {
                 self.select(Some(i));
             }
             None => self.select(None),
+        }
+    }
+
+    /// Pointer over the strip with no button held: the cursor shows what a press would do (the
+    /// same hit-test as `press`). During a drag the grabbed edge's cursor stays.
+    fn hover(&mut self, x: f32, y: f32) {
+        let Some(l) = self.loaded.as_ref() else { return };
+        let c = match &l.drag {
+            Some(d) => boxes::cursor_for(Some(d.grab), false),
+            None => {
+                let (line, px) = Self::to_strip(l, x, y);
+                let tol = GRAB_PX * l.bin as f64 / OV_SCALE as f64;
+                let bxs: Vec<FrameBox> = l.entries.iter().map(|e| e.bx).collect();
+                boxes::cursor_for(boxes::hit(&bxs, line, px, tol, tol).map(|h| h.1), l.add_mode)
+            }
+        };
+        if let Some(w) = self.win.upgrade() {
+            w.global::<RollState>().set_cursor(c as i32);
         }
     }
 
@@ -682,6 +1077,7 @@ impl RollUi {
         if let Some(win) = self.win.upgrade() {
             win.global::<RollState>().set_view_ready(false);
         }
+        self.geometry_changed();
         self.save();
         self.refresh_all();
     }
@@ -693,6 +1089,7 @@ impl RollUi {
     }
 
     fn finish_edit_idx(&mut self, idx: Vec<usize>) {
+        self.geometry_changed();
         self.touched(&idx);
         self.save();
         self.refresh_all();
@@ -710,6 +1107,8 @@ impl RollUi {
         if let Some(e) = l.entries.get_mut(i) {
             e.bx.include = on;
         }
+        self.geometry_changed();
+        self.queue_view();
         self.save();
         self.refresh_all();
     }
@@ -746,18 +1145,85 @@ impl RollUi {
             .map(|b| {
                 let uid = self.next_uid;
                 self.next_uid += 1;
-                Entry { uid, epoch: 0, bx: *b, thumb: None }
+                Entry::new(uid, *b)
             })
             .collect();
-        l.roll_orient = Orient::default();
+        l.roll_orient = Orient::STANDARD;
         l.selected = if l.entries.is_empty() { None } else { Some(0) };
         l.view = None;
         for i in 0..l.entries.len() {
             Self::queue(l, epoch, i, Level::Thumb);
         }
+        self.geometry_changed();
         self.queue_view();
         self.save();
         self.refresh_all();
+    }
+
+    // ---- export ----
+
+    /// Starts writing the files chosen in the Export section (on its own thread; one at a time).
+    fn start_export(&mut self) {
+        let Some(win) = self.win.upgrade() else { return };
+        let g = win.global::<RollState>();
+        let say = |t: &str, failed: bool| {
+            g.set_export_text(t.into());
+            g.set_export_failed(failed);
+        };
+        let Some(l) = self.loaded.as_ref() else { return say("Open a roll first.", true) };
+        if self.exporting {
+            return;
+        }
+        let (tiff, jpeg, png) = (g.get_export_tiff(), g.get_export_jpeg(), g.get_export_png());
+        if !(tiff || jpeg || png) {
+            return say("Choose at least one file type.", true);
+        }
+        let dest = g.get_export_dest().to_string();
+        if dest.trim().is_empty() {
+            return say("Choose a folder for the files.", true);
+        }
+        let selected_only = g.get_export_selected();
+        let frames: Vec<(usize, FrameBox, Orient)> = l
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| if selected_only { l.selected == Some(*i) } else { e.bx.include })
+            .map(|(i, e)| (i, e.bx, Self::orient_of(l, i)))
+            .collect();
+        if frames.is_empty() {
+            return say(if selected_only { "Select a frame first." } else { "No frame is marked Use." }, true);
+        }
+        let job = ExportJob {
+            dir: PathBuf::from(dest.trim()),
+            tiff,
+            jpeg,
+            png,
+            quality: g.get_export_quality().round().clamp(1.0, 100.0) as u8,
+            kodak8: !g.get_export_plain8() && l.ctx.kd.is_some(),
+            film: l.film,
+            frames,
+            included: l.entries.iter().filter(|e| e.bx.include).map(|e| e.bx).collect(),
+        };
+        let (ctx, tx, epoch) = (l.ctx.clone(), self.tx.clone(), self.epoch);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.export_cancel = cancel.clone();
+        self.exporting = true;
+        g.set_export_busy(true);
+        g.set_export_failed(false);
+        g.set_export_progress(0.0);
+        g.set_export_text("Exporting...".into());
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let result = export::run_export(&job, &ctx.roll, &ctx.render, ctx.kd.as_deref(), &cancel, |done, total, text| {
+                let _ = tx.send(Msg::ExportProgress { epoch, done, total, text });
+            });
+            eprintln!("[export] {} in {:.1} s", result.text(), t0.elapsed().as_secs_f32());
+            let _ = tx.send(Msg::ExportDone { epoch, result: Box::new(result) });
+        });
+    }
+
+    fn cancel_export(&mut self) {
+        self.export_cancel.store(true, Ordering::Relaxed);
     }
 
     // ---- results ----
@@ -777,35 +1243,76 @@ impl RollUi {
                     w: cols as f32 * OV_SCALE,
                 });
             }
-            Msg::Frame { epoch, uid, bepoch, level, buf } if epoch == self.epoch => {
+            Msg::Frame { epoch, uid, bepoch, level, bgen, buf } if epoch == self.epoch => {
                 let img = Image::from_rgb8(buf);
                 let Some(l) = self.loaded.as_mut() else { return };
                 let Some(i) = l.entries.iter().position(|e| e.uid == uid) else { return };
                 if l.entries[i].epoch != bepoch {
                     return;
                 }
+                // What this frame should be showing now: Kodak's with the current balance, or plain.
+                let cur = if Self::want_kodak(l) { Self::balance_for(l, i).map_or(0, |b| b.0) } else { 0 };
                 if level == Level::Thumb {
-                    l.entries[i].thumb = Some(img);
-                    self.refresh_rows();
-                } else if l.selected == Some(i) && (level == Level::Full) == l.zoom_full {
-                    // Full-size pixel dimensions as the frame is shown (after rotation).
-                    let size = img.size();
-                    let k = level.scale() as u32;
-                    let note = format!(
-                        "Frame {} of {}  \u{b7}  {} x {} pixels  \u{b7}  {}",
-                        i + 1,
-                        l.entries.len(),
-                        size.width * k,
-                        size.height * k,
-                        orient_text(Self::orient_of(l, i))
-                    );
-                    l.view = Some((uid, level, img.clone()));
-                    if let Some(win) = self.win.upgrade() {
-                        let g = win.global::<RollState>();
-                        g.set_view_image(img);
-                        g.set_view_ready(true);
-                        g.set_view_note(note.into());
+                    // Until the screen-size view of the selected frame arrives, its thumbnail
+                    // (1/8, enlarged) stands in for it, so the main frame is not empty.
+                    let stand_in = l.selected == Some(i)
+                        && !l.zoom_full
+                        && l.view.as_ref().is_none_or(|v| v.0 != l.entries[i].uid || v.1 == Level::Thumb);
+                    if bgen == 0 {
+                        l.entries[i].thumb_p = Some(img.clone());
+                    } else if Some(bgen) == l.bal.as_ref().map(|b| b.0) {
+                        l.entries[i].thumb_k = Some((bgen, img.clone()));
                     }
+                    if stand_in {
+                        self.show_view(i, Level::Thumb, bgen, img);
+                    }
+                    self.refresh_rows();
+                } else if l.selected == Some(i) && (level == Level::Full) == l.zoom_full && bgen == cur {
+                    self.show_view(i, level, bgen, img);
+                }
+            }
+            Msg::Balance { epoch, bgen, result } if epoch == self.epoch => {
+                let Some(l) = self.loaded.as_mut() else { return };
+                l.bal_busy = false;
+                match result {
+                    Ok(b) => {
+                        l.bal = Some((bgen, b));
+                        l.bal_err = None;
+                        // Edits made while it ran: the next balance follows.
+                        if l.bal_gen > bgen {
+                            l.bal_due = Some(Instant::now());
+                        }
+                        self.requeue_all();
+                    }
+                    Err(e) => {
+                        eprintln!("[roll] Kodak balance failed: {e}");
+                        l.bal_err = Some(e);
+                        if l.bal_gen > bgen {
+                            l.bal_due = Some(Instant::now());
+                        }
+                        self.refresh_all();
+                    }
+                }
+            }
+            Msg::ExportProgress { epoch, done, total, text } if epoch == self.epoch => {
+                if let Some(win) = self.win.upgrade() {
+                    let g = win.global::<RollState>();
+                    g.set_export_progress(done as f32 / total.max(1) as f32);
+                    g.set_export_text(format!("Exporting: {text} ({done} of {total} done)").into());
+                }
+            }
+            Msg::ExportDone { epoch, result } if epoch == self.epoch => {
+                self.exporting = false;
+                if let Some(win) = self.win.upgrade() {
+                    let g = win.global::<RollState>();
+                    g.set_export_busy(false);
+                    g.set_export_progress(-1.0);
+                    let mut t = result.text();
+                    if let Some(n) = result.notes.first() {
+                        t.push_str(&format!(". {n}"));
+                    }
+                    g.set_export_failed(!result.failed.is_empty());
+                    g.set_export_text(t.into());
                 }
             }
             Msg::FrameFailed { epoch, err } if epoch == self.epoch => {
@@ -825,7 +1332,7 @@ impl RollUi {
             .map(|b| {
                 let uid = self.next_uid;
                 self.next_uid += 1;
-                Entry { uid, epoch: 0, bx: *b, thumb: None }
+                Entry::new(uid, *b)
             })
             .collect();
         let dir = o.ctx.roll.dir.clone();
@@ -851,11 +1358,29 @@ impl RollUi {
             add_mode: false,
             drag: None,
             seq: 0,
+            kodak_on: true,
+            bal_gen: 1,
+            bal: None,
+            bal_due: Some(Instant::now()),
+            bal_busy: false,
+            bal_tried: 0,
+            bal_err: None,
+            cache: Vec::new(),
+            film: o.edits.film,
+            film_query: String::new(),
         };
+        if let Some(e) = &l.ctx.kd_err {
+            eprintln!("[roll] Kodak data: {e}");
+        }
         for i in 0..l.entries.len() {
             Self::queue(&mut l, epoch, i, Level::Thumb);
         }
         self.loaded = Some(l);
+        if let Some(win) = self.win.upgrade() {
+            let g = win.global::<RollState>();
+            g.set_export_dest(self.loaded.as_ref().map_or_else(String::new, |l| l.dir.join("export").to_string_lossy().into_owned()).into());
+            g.set_export_text("".into());
+        }
         self.queue_view();
         self.refresh_all();
         self.run_script();
@@ -917,12 +1442,44 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
     hook!(on_press, |r, x, y| r.press(x, y));
     hook!(on_drag_to, |r, x, y| r.drag_to(x, y));
     hook!(on_release, |r| r.release());
+    hook!(on_hover, |r, x, y| r.hover(x, y));
     hook!(on_nudge, |r, dx, dy, resize| r.nudge(dx, dy, resize));
+    hook!(on_set_kodak, |r, on| r.set_kodak(on));
+    hook!(on_film_filter, |r, q| r.film_filter(&q));
+    hook!(on_film_pick, |r, i| r.film_pick(i.max(0) as usize));
+    hook!(on_export_start, |r| r.start_export());
+    hook!(on_export_cancel, |r| r.cancel_export());
+    {
+        // Export folder: the system folder picker, as Open roll...
+        let g2 = win.as_weak();
+        g.on_export_browse(move || {
+            let g3 = g2.clone();
+            let start = g2.upgrade().map(|w| w.global::<RollState>().get_export_dest().to_string()).and_then(|p| {
+                let p = PathBuf::from(p.trim());
+                p.ancestors().find(|a| a.is_dir()).map(Path::to_path_buf)
+            });
+            let picked = async move {
+                let mut d = rfd::AsyncFileDialog::new().set_title("Folder for the exported files");
+                if let Some(s) = start {
+                    d = d.set_directory(s);
+                }
+                if let Some(f) = d.pick_folder().await
+                    && let Some(w) = g3.upgrade()
+                {
+                    w.global::<RollState>().set_export_dest(f.path().to_string_lossy().as_ref().into());
+                }
+            };
+            if let Err(e) = slint::spawn_local(picked) {
+                eprintln!("[export] folder picker: {e}");
+            }
+        });
+    }
 
     let timer = slint::Timer::default();
     let u = ui.clone();
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
         let mut r = u.borrow_mut();
+        r.poll_balance();
         let mut any = false;
         for _ in 0..MSGS_PER_TICK {
             match r.rx.try_recv() {
@@ -938,4 +1495,19 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
         }
     });
     (ui, timer)
+}
+
+#[cfg(test)]
+mod orient_tests {
+    use super::*;
+
+    /// A new roll reads "standard orientation" (seen on hardware: the old text called a roll fed
+    /// as Kodak says "upside down"); the words describe the user's change from it.
+    #[test]
+    fn orientation_words_are_relative_to_the_standard() {
+        assert_eq!(orient_text(Orient::STANDARD), "standard orientation");
+        assert_eq!(orient_text(Orient::STANDARD.rotated(true).rotated(true)), "turned 180\u{b0}");
+        assert_eq!(orient_text(Orient::STANDARD.rotated(true)), "turned right");
+        assert_eq!(orient_text(Orient::STANDARD.mirrored()), "flipped");
+    }
 }

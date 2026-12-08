@@ -16,7 +16,8 @@
 //!   (nothing pending, so no acknowledge is ever needed), DevInfo, FX2 version, a warm lamp
 //!   (status 0x02 "stable", plus bit 4 whenever all three LED currents last written are zero,
 //!   setpoint 40.0 degC, lamp 40.1, board 31.0), the guide-threshold step's EEPROM bytes
-//!   (0xE6) and live guide readings (empty gate), an empty DX event buffer.
+//!   (0xE6) and live guide readings (empty gate), an empty DX event buffer (or, after
+//!   [`Sim::replay_dx`], the stored scan's dx.txt replies at their lines).
 //! * **EEPROM.** The four copies from a stored backup directory (`sectionA-primary.bin`, ...)
 //!   at their EEPROM addresses; only the select and IN requests of `eeprom::read_all`.
 //! * **EP 0x86.** Lines of 16-bit samples (R, G, B per pixel), the start-of-line marker (bit 0
@@ -83,6 +84,20 @@ pub struct SimSource {
     pub lines: Option<usize>,
 }
 
+/// Development pacing (GUI screenshots of each scan phase, manual checks). Off by default: the
+/// simulator then answers at once, as the tests expect. Pacing only adds sleeps; no reply, line
+/// or packet check changes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SimPace {
+    /// Each session delay (`Channel::delay`) sleeps this fraction of its length (0 = none); one
+    /// sleep is at most 2 s.
+    pub delay_scale: f64,
+    /// Open-gate lines served before the strip (`None`: [`LEAD_IN_LINES`]).
+    pub lead_in: Option<usize>,
+    /// Lines per second while the motor runs (`None`: as fast as they are read).
+    pub lines_per_sec: Option<f64>,
+}
+
 /// Everything the sensor model needs, fitted to the stored scan.
 struct Sensor {
     mode: Mode,
@@ -139,6 +154,14 @@ struct State {
     sent: Vec<Vec<u8>>,
     /// The scanner was "unplugged": every EP1 transfer fails from now on.
     unplugged: bool,
+    pace: SimPace,
+    scan_dir: PathBuf,
+    /// DX replay ([`Sim::replay_dx`]): the stored scan's 0x90 replies, each with its line
+    /// relative to the stored film start (TMR1 counts one per scan line, reset by the 0x91 at
+    /// acquire on, so a reply's TMR1 minus the stored scan's film-start line).
+    dx: VecDeque<(i64, Vec<u8>)>,
+    /// The last 0x90 reply served (an empty queue answers with its TMR1 and no record).
+    dx_last: Vec<u8>,
 }
 
 /// The simulated scanner. Cloning the handles (`channel`, `data`, `bus`) shares the state.
@@ -246,6 +269,10 @@ impl Sim {
             next_reply: Vec::new(),
             sent: Vec::new(),
             unplugged: false,
+            pace: SimPace::default(),
+            scan_dir: src.scan_dir.clone(),
+            dx: VecDeque::new(),
+            dx_last: Vec::new(),
         };
         Ok(Sim {
             state: Arc::new(Mutex::new(state)),
@@ -273,6 +300,43 @@ impl Sim {
     /// worker's poll-error handling).
     pub fn unplug(&self) {
         self.lock().unplugged = true;
+    }
+    /// Slow the simulator down to real-looking timing (development only, [`SimPace`]).
+    pub fn set_pace(&self, pace: SimPace) {
+        self.lock().pace = pace;
+    }
+    /// Development (live DX display): replay the stored scan's `dx.txt` during the scan, read
+    /// only. Each stored 0x90 reply is served, bytes unchanged and in order, once the simulated
+    /// scan reaches its line (TMR1 minus the stored film start from scan.txt's `end:` line, placed
+    /// at the same distance from the served strip's start; approximate, by line). While a
+    /// reply is due, PicL reg 2 reads interrupt pending with flag 0x20 (the PIC's queue flag),
+    /// so the session drains the queue as on hardware. Returns the replies loaded (0 without a
+    /// dx.txt). Off unless called: the tests' packet sequences stay as they are.
+    pub fn replay_dx(&self) -> Result<usize, SimError> {
+        let mut st = self.lock();
+        let dir = st.scan_dir.clone();
+        let text = match std::fs::read_to_string(dir.join(super::dx::FILE)) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return err(format!("{}: {e}", dir.join(super::dx::FILE).display())),
+        };
+        let replies = super::dx::replies_from_text(&text).map_err(SimError)?;
+        let meta = std::fs::read_to_string(dir.join("scan.txt")).unwrap_or_default();
+        let film_start = film_start_of(&meta).unwrap_or(0) as i64;
+        let (mut wraps, mut last) = (0i64, 0u16);
+        st.dx.clear();
+        for d in replies {
+            if d.len() < 3 {
+                continue;
+            }
+            let now = u16::from_be_bytes([d[0], d[1]]);
+            if now < last {
+                wraps += 1;
+            }
+            last = now;
+            st.dx.push_back(((wraps << 16 | now as i64) - film_start, d));
+        }
+        Ok(st.dx.len())
     }
     pub(crate) fn channel(&self) -> SimChannel {
         SimChannel(self.clone())
@@ -362,6 +426,16 @@ fn check_allowed(b: &[u8], irq: [u8; 2]) -> Result<(), String> {
         if b[2] == l && b[4] == 0x95 && b.len() == 13 {
             return Ok(());
         }
+        // the scan's DX session start: only the captured words (the stop 0x92 is never allowed)
+        if b[2] == l
+            && b[4] == 0x91
+            && super::mode::Resolution::ALL
+                .iter()
+                .filter_map(|r| scan::dx_word(*r))
+                .any(|w| scan::dx_start_request(m, w).packet.bytes() == b)
+        {
+            return Ok(());
+        }
     }
     Err("not in any allow-list".into())
 }
@@ -409,6 +483,16 @@ impl State {
         (n, scale(image.saturating_sub(a)))
     }
 
+    /// The next replayed DX reply is due: the motor runs and the served lines have reached its
+    /// place (the strip is served after the lead-in, from its `first` line on).
+    fn dx_due(&self) -> bool {
+        let Some((rel, _)) = self.dx.front() else {
+            return false;
+        };
+        let lead = self.pace.lead_in.unwrap_or(LEAD_IN_LINES) as i64;
+        self.hw.motor && self.scan_line as i64 >= lead + rel - self.strip.first as i64
+    }
+
     fn reset_stream(&mut self) {
         self.buf.clear();
         self.lead = true;
@@ -429,7 +513,7 @@ impl State {
             }
             let j = self.scan_line;
             self.scan_line += 1;
-            if j >= LEAD_IN_LINES && self.src_left > 0 {
+            if j >= self.pace.lead_in.unwrap_or(LEAD_IN_LINES) && self.src_left > 0 {
                 self.src_left -= 1;
                 let mut b = vec![0u8; n * CHANNELS * 2];
                 self.strip
@@ -471,7 +555,12 @@ impl Channel for SimChannel {
         Ok(r)
     }
 
-    fn delay(&mut self, _ms: u64) {}
+    fn delay(&mut self, ms: u64) {
+        let scale = self.0.lock().pace.delay_scale;
+        if scale > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64((ms as f64 * scale / 1000.0).min(2.0)));
+        }
+    }
 }
 
 /// Apply a write or command, then build the reply to `b`.
@@ -483,11 +572,20 @@ fn reply(st: &mut State, b: &[u8]) -> Result<Vec<u8>, SimError> {
             apply(st, b);
             Ok(vec![7, 2, a, 0])
         }
+        // FX2 STATUS bit 7: a PIC interrupt is pending (only the DX replay raises one)
+        STATUS if a == FX2 && st.dx_due() => Ok(vec![3, 2, a, 0x80]),
         STATUS => Ok(vec![3, 2, a, 0]),
         READ => {
             let n = b[3] as usize;
             let mut d = vec![0u8; n];
+            let mut header = 0x08u8;
             match (a, b[4]) {
+                (0x40, 0x02) if n == 1 && st.dx_due() => {
+                    // DX replay: the queue flag, interrupt pending
+                    d[0] = 0x20;
+                    header |= 0x80;
+                    st.irq[0] = d[0];
+                }
                 (0x40, 0x07) if n == 12 => d.copy_from_slice(b"\x0F\x0A\x05\x00\x0012345\x00\x00"),
                 (0x40, 0x07) if n == 1 => d[0] = guide_eeprom(st.hw.ee_addr),
                 (0x44, 0x07) if n == 12 => d.copy_from_slice(b"\x10\x06\x05\x00\x0012345\x00\x00"),
@@ -502,16 +600,40 @@ fn reply(st: &mut State, b: &[u8]) -> Result<Vec<u8>, SimError> {
                 }
                 (0x40, 0x84) if n == 2 => d.copy_from_slice(&0x0280u16.to_le_bytes()),
                 (0x40, 0x88) if n == 4 => d.copy_from_slice(&[0x82, 0x02, 0xEE, 0x01]),
-                (0x40, 0x90) => {}
+                (0x40, 0x90) => {
+                    if st.dx_due() {
+                        let (_, r) = st.dx.pop_front().expect("due");
+                        st.dx_last = r;
+                        let k = n.min(st.dx_last.len());
+                        d[..k].copy_from_slice(&st.dx_last[..k]);
+                    } else if st.dx_last.len() >= 3 {
+                        // nothing new: the last TMR1, no record (type nibbles 0)
+                        let k = n.min(st.dx_last.len());
+                        d[..k].copy_from_slice(&st.dx_last[..k]);
+                        for s in 0..5 {
+                            if let Some(t) = d.get_mut(3 + 5 * s) {
+                                *t &= 0xF0;
+                            }
+                        }
+                    }
+                }
                 (0x40, 0x93) if n == 4 => d.copy_from_slice(&[164, 140, 174, 141]),
                 _ => return err(format!("no model for the read {}", super::hex(b))),
             }
-            let mut v = vec![1, n as u8 + 2, a, 0x08];
+            let mut v = vec![1, n as u8 + 2, a, header];
             v.extend(d);
             Ok(v)
         }
         _ => err("unknown packet kind"),
     }
+}
+
+/// The film-start line of a stored scan's scan.txt (`end: ... film Ended { start: N, ...` or
+/// `Film { start: N }`).
+fn film_start_of(meta: &str) -> Option<usize> {
+    let l = meta.lines().find(|l| l.starts_with("end:"))?;
+    let at = l.find("start: ")? + "start: ".len();
+    l[at..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
 /// The data-EEPROM byte the guide-threshold step reads (levels all 0xE6, as the bench unit).
@@ -603,7 +725,19 @@ impl DataChannel for SimData {
             st.buf.extend(l);
         }
         st.transfer += 1;
-        Ok(Some(st.buf.drain(..len).collect()))
+        let out: Vec<u8> = st.buf.drain(..len).collect();
+        let pause = match st.pace.lines_per_sec {
+            Some(lps) if lps > 0.0 && st.hw.motor => {
+                let line_bytes = (st.sensor.p * CHANNELS * 2) as f64;
+                Some(Duration::from_secs_f64((len as f64 / line_bytes / lps).min(2.0)))
+            }
+            _ => None,
+        };
+        drop(st);
+        if let Some(d) = pause {
+            std::thread::sleep(d);
+        }
+        Ok(Some(out))
     }
 
     fn stop(&mut self) -> Result<(), SimError> {

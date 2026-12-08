@@ -128,6 +128,7 @@ pub struct Kodak {
 }
 
 /// What the roll analysis keeps of one frame.
+#[derive(Clone)]
 pub struct FrameStats {
     pub sba: sba::FrameAnalysis,
     /// Raw (unbalanced) analysis image.

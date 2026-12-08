@@ -4,6 +4,9 @@
 # Analysis working files (Ghidra projects, firmware dumps, captures of the vendor stack)
 /work/
 
+# Firmware build scratch (firmware/build.py --obj default); the .hex images next to build.py are committed
+/firmware/build/
+
 # Rust
 /target/
 **/*.rs.bk

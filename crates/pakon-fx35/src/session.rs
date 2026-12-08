@@ -17,10 +17,12 @@
 //! only other places that can build a `Packet`); no table has a packet to a PIC bootloader
 //! address.
 
+pub mod advance;
 pub mod capture;
 pub mod darkcal;
 pub mod dx;
 pub mod dxdiag;
+pub mod dxraw;
 pub mod init;
 pub mod lamp;
 pub mod ledcal;
@@ -668,6 +670,21 @@ fn run_with<C: Channel>(
     Ok(model)
 }
 
+/// The FX2 node only (0x10): status, version, status. Nothing goes to a PIC address, so it suits
+/// our HW-1/HW-2 bring-up firmware, which has no I2C (docs/design/firmware.md §16).
+pub const FX2_ONLY_PLAN: [&Request; 3] = [&FX2_STATUS, &FX2_VERSION, &FX2_STATUS];
+
+/// Run [`FX2_ONLY_PLAN`]. Stops at the first error.
+pub fn run_fx2_only<C: Channel>(
+    ch: &mut C,
+    mut report: impl FnMut(&Step),
+) -> Result<(), ProbeError<C::Error>> {
+    for req in FX2_ONLY_PLAN {
+        step(ch, req, &mut report)?;
+    }
+    Ok(())
+}
+
 /// PicM at 0x44 (F-135 Plus), else at 0x24 (F-135), as `bDrvFindPicControllers` 1000afd0.
 fn find_picm<C: Channel>(
     ch: &mut C,
@@ -737,6 +754,22 @@ mod tests {
         fn receive(&mut self) -> Result<Vec<u8>, ModelErr> {
             Ok(std::mem::take(&mut self.next))
         }
+    }
+
+    /// The FX2-only probe (HW-1/HW-2 bring-up) sends nothing but packets to node 0x10, and
+    /// accepts the replies our HW-1 image gives in the emulator (firmware/test/test_stages.py).
+    #[test]
+    fn fx2_only_probe_stays_on_node_0x10() {
+        let mut s = Scanner {
+            sent: vec![],
+            next: vec![],
+        };
+        let mut answers = Vec::new();
+        run_fx2_only(&mut s, |st| answers.push(st.answer.clone())).unwrap();
+        assert_eq!(s.sent, [vec![3, 1, 0x10], vec![1, 3, 0x10, 2, 3], vec![3, 1, 0x10]]);
+        assert_eq!(answers.len(), 3);
+        let version = parse_reply(&FX2_VERSION.packet, &[0x01, 0x04, 0x10, 0x08, 0x0F, 0x03]).unwrap();
+        assert!(interpret(&FX2_VERSION, &version).is_ok());
     }
 
     /// The executor sends only allow-listed packets, never a WRITE or a bootloader address,

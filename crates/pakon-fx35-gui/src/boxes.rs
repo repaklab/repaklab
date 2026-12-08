@@ -46,6 +46,41 @@ pub fn hit(boxes: &[FrameBox], line: f64, px: f64, tol_l: f64, tol_p: f64) -> Op
     None
 }
 
+/// The pointer shape over the strip band (the `cursor` of `RollState`): what a press there would
+/// do. Film travel (lines) runs along x, pixels along y.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cursor {
+    Default = 0,
+    Move = 1,
+    /// Left or right edge.
+    ResizeEw = 2,
+    /// Top or bottom edge.
+    ResizeNs = 3,
+    /// Top-left or bottom-right corner.
+    ResizeNwse = 4,
+    /// Top-right or bottom-left corner.
+    ResizeNesw = 5,
+    /// Add-box mode: a click places a box.
+    Crosshair = 6,
+}
+
+/// The cursor for what [`hit`] found (`None`: no box there).
+pub fn cursor_for(hit: Option<Grab>, add_mode: bool) -> Cursor {
+    if add_mode {
+        return Cursor::Crosshair;
+    }
+    let Some(g) = hit else { return Cursor::Default };
+    let side = g.left || g.right;
+    let end = g.top || g.bottom;
+    match (side, end) {
+        (false, false) => Cursor::Move,
+        (true, false) => Cursor::ResizeEw,
+        (false, true) => Cursor::ResizeNs,
+        _ if (g.left && g.top) || (g.right && g.bottom) => Cursor::ResizeNwse,
+        _ => Cursor::ResizeNesw,
+    }
+}
+
 fn clamp_i(v: i64, lo: i64, hi: i64) -> i64 {
     v.max(lo).min(hi.max(lo))
 }
@@ -131,5 +166,28 @@ mod tests {
         // Added box: nominal length, inside the strip.
         let n = new_box(11_990, 3000, lim);
         assert_eq!((n.first_line, n.last_line, n.origin), (9000, 11_999, Origin::User));
+    }
+
+    /// The cursor follows the same hit-test a press uses: edges resize, corners resize both
+    /// ways, inside moves, outside nothing, add mode a crosshair.
+    #[test]
+    fn cursor_matches_the_hit_test() {
+        let boxes = [bx(100, 3099)];
+        let at = |l: f64, p: f64| cursor_for(hit(&boxes, l, p, 20.0, 20.0).map(|h| h.1), false);
+        assert_eq!(at(100.0, 1000.0), Cursor::ResizeEw);
+        assert_eq!(at(3100.0, 1000.0), Cursor::ResizeEw);
+        assert_eq!(at(1500.0, 0.0), Cursor::ResizeNs);
+        assert_eq!(at(1500.0, 2000.0), Cursor::ResizeNs);
+        assert_eq!(at(100.0, 0.0), Cursor::ResizeNwse);
+        assert_eq!(at(3100.0, 2000.0), Cursor::ResizeNwse);
+        assert_eq!(at(3100.0, 0.0), Cursor::ResizeNesw);
+        assert_eq!(at(100.0, 2000.0), Cursor::ResizeNesw);
+        assert_eq!(at(1500.0, 1000.0), Cursor::Move);
+        assert_eq!(at(5000.0, 1000.0), Cursor::Default);
+        assert_eq!(cursor_for(None, true), Cursor::Crosshair);
+        // A corner drag really moves both edges it shows.
+        let g = hit(&boxes, 3100.0, 0.0, 20.0, 20.0).unwrap().1;
+        let d = drag(&boxes[0], g, 50, 30, Limits { lines: 12_000, px: 2000 });
+        assert_eq!((d.last_line, d.first_px), (3149, 30));
     }
 }

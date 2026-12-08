@@ -93,6 +93,12 @@ pub struct Code {
     pub valid: bool,
     /// Position of the code (see [`pair_positions`]), if one was paired.
     pub pos: Option<u32>,
+    /// The code's bits as the record holds them (21 for type 3, 12 for type 4; bit 0 = the
+    /// record's `b2` bit 0), for drawing the code.
+    pub bits: u32,
+    /// Read film end first (the PIC's flag bit 7 seen at or before it): its position record
+    /// follows the code instead of preceding it.
+    pub backward: bool,
 }
 
 impl Code {
@@ -118,6 +124,8 @@ pub fn decode_type3(side: u8, b: [u8; 3]) -> Code {
         field: Some(f),
         valid: raw.count_ones() % 2 == 0 && raw >> 13 & 1 == 0,
         pos: None,
+        bits: raw,
+        backward: false,
     }
 }
 
@@ -133,6 +141,8 @@ pub fn decode_type4(side: u8, b: [u8; 3]) -> Code {
         field: None,
         valid: bits.count_ones() % 2 == 0 && b[1] & 0x20 == 0,
         pos: None,
+        bits,
+        backward: false,
     }
 }
 
@@ -159,6 +169,7 @@ pub fn pair_positions(records: &[Record]) -> Vec<Code> {
                 } else {
                     decode_type4(r.side, r.b)
                 };
+                c.backward = backward;
                 if let Some(p) = pending_pos[s].take() {
                     c.pos = Some(p);
                 } else if backward {

@@ -7,12 +7,14 @@
 //! at the worker while it is busy are refused there; a refusal (a `JobFinished` with no
 //! `JobStarted`) only settles the state again.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pakon_fx35::job;
 use pakon_fx35::session::mode::Mode;
 use pakon_fx35::session::{Model, scan};
 use pakon_fx35::worker::{Command, DeviceEntry, DeviceStatus, Event, JobDone, JobError, JobKind, JobResult};
+
+use crate::dxlive::DxLive;
 
 /// Shown whenever the stop path failed.
 pub const STOP_FAILED_ADVICE: &str =
@@ -45,6 +47,8 @@ pub enum State {
     Calibrating,
     Scanning,
     LampOff,
+    /// The film transport runs forward (Advance film).
+    Advancing,
     /// A stop was requested; waiting for the job's `JobFinished`.
     Stopping,
     /// The PIC fault is latched (this thread's latch): only Lamp off and Disconnect.
@@ -66,6 +70,7 @@ impl State {
             State::Calibrating => "Calibrating...",
             State::Scanning => "Scanning",
             State::LampOff => "Turning lamp off...",
+            State::Advancing => "Advancing film...",
             State::Stopping => "Stopping...",
             State::Fault => "Problem: restart scanner",
         }
@@ -83,6 +88,54 @@ impl State {
             _ => 1,
         }
     }
+}
+
+/// Where a scan job is, in the words the window uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanPhase {
+    WarmingUp,
+    Calibrating,
+    WaitingForFilm,
+    Scanning,
+    Finishing,
+}
+
+impl ScanPhase {
+    pub fn text(self) -> &'static str {
+        match self {
+            ScanPhase::WarmingUp => "Warming up the lamp...",
+            ScanPhase::Calibrating => "Calibrating: measuring the lamp and the sensor...",
+            ScanPhase::WaitingForFilm => "Feed the film into the scanner now.",
+            ScanPhase::Scanning => "Scanning the film...",
+            ScanPhase::Finishing => "Finishing: saving the scan...",
+        }
+    }
+    /// 0..4, for the step list in the window.
+    pub fn index(self) -> i32 {
+        self as i32
+    }
+}
+
+/// A new scan folder in `root` named `stamp` (`YYYY-MM-DD_HHMM`), or `stamp_2`, `stamp_3`, ...
+/// if that exists: an existing folder is never reused.
+pub fn new_scan_dir(root: &Path, stamp: &str) -> Option<PathBuf> {
+    (1..1000).map(|i| if i == 1 { root.join(stamp) } else { root.join(format!("{stamp}_{i}")) }).find(|p| !p.exists())
+}
+
+/// Why a scan ended, in plain words (`None` for the normal end).
+fn end_words(e: &scan::End) -> Option<String> {
+    use scan::End as E;
+    Some(match e {
+        E::FilmEnd => return None,
+        E::UserStop => "stopped by you".into(),
+        E::MaxLines => "the film was longer than the scanner's limit".into(),
+        E::TimeLimit => "the scan reached its time limit".into(),
+        E::NoFilm => "no film arrived".into(),
+        E::MarkerLost { .. } | E::DataTimeout | E::TransferBound => "the picture data from the scanner stopped".into(),
+        E::Fault(w) => format!("the scanner reported a problem ({w})"),
+        E::Output(w) => format!("the scan could not be saved ({w})"),
+        E::Calibration(w) => format!("calibration did not succeed ({w})"),
+    })
 }
 
 /// The scanner's name as the user knows it (the library's `Display` adds technical detail).
@@ -115,6 +168,9 @@ pub struct AppState {
     pub message: String,
     /// A text that stays until dismissed (the stop path failed).
     pub modal: Option<String>,
+    /// A message the user must see, kept until dismissed: a scan that ended for another reason
+    /// than the film's end or the user's Stop (the status line alone was missed on hardware).
+    pub notice: Option<String>,
     /// Firmware state for the device bar.
     pub firmware: String,
     /// Load the firmware and connect by themselves when a scanner shows up. Off after the user
@@ -123,6 +179,17 @@ pub struct AppState {
     pub auto: bool,
     /// The firmware file an automatic load uses (from the settings).
     pub firmware_path: Option<PathBuf>,
+    /// Where the running scan job is (`None` when no scan runs).
+    pub scan_phase: Option<ScanPhase>,
+    /// The running (or last) scan's mode and folder.
+    pub scan_mode: Option<Mode>,
+    pub scan_dir: Option<PathBuf>,
+    /// The scan's last data-flow status.
+    pub scan_status: Option<scan::Status>,
+    /// The running (or last) scan's film code reading (kept after the scan ends).
+    pub dx: DxLive,
+    /// A finished scan to open on the Roll screen (taken by the window).
+    open_roll: Option<PathBuf>,
 }
 
 impl Default for AppState {
@@ -142,9 +209,16 @@ impl Default for AppState {
             activity: String::new(),
             message: String::new(),
             modal: None,
+            notice: None,
             firmware: "not loaded".into(),
             auto: true,
             firmware_path: None,
+            scan_phase: None,
+            scan_mode: None,
+            scan_dir: None,
+            scan_status: None,
+            dx: DxLive::default(),
+            open_roll: None,
         }
     }
 }
@@ -184,7 +258,7 @@ fn classify(list: &[DeviceEntry]) -> Seen {
 
 impl AppState {
     pub fn state(&self) -> State {
-        if self.stop_requested && matches!(self.started, Some(JobKind::Scan | JobKind::Calibrate)) {
+        if self.stop_requested && matches!(self.started, Some(JobKind::Scan | JobKind::Calibrate | JobKind::Advance)) {
             return State::Stopping;
         }
         match self.pending {
@@ -193,6 +267,7 @@ impl AppState {
             Some(JobKind::Calibrate) => return State::Calibrating,
             Some(JobKind::Scan) => return if self.scanning { State::Scanning } else { State::Calibrating },
             Some(JobKind::LampOff) => return State::LampOff,
+            Some(JobKind::Advance) => return State::Advancing,
             None => {}
         }
         if self.connected {
@@ -225,9 +300,13 @@ impl AppState {
     pub fn can_lamp_off(&self) -> bool {
         matches!(self.state(), State::Ready | State::Fault)
     }
-    /// Stop: while a scan or calibration runs (also while stopping).
+    /// Stop: while a scan, calibration or film advance runs (also while stopping).
     pub fn can_stop(&self) -> bool {
-        matches!(self.started, Some(JobKind::Scan | JobKind::Calibrate))
+        matches!(self.started, Some(JobKind::Scan | JobKind::Calibrate | JobKind::Advance))
+    }
+    /// Advance film: when ready (not during a job).
+    pub fn can_advance(&self) -> bool {
+        self.state() == State::Ready
     }
     pub fn can_scan(&self) -> bool {
         self.state() == State::Ready
@@ -282,14 +361,57 @@ impl AppState {
         Some(Command::LampOff)
     }
 
-    /// Scan screen is a placeholder in milestone 6; the machine is complete for milestone 9.
-    #[allow(dead_code)]
+    /// Advance film: run the transport forward for up to `ms` (Kodak's Advance Film); Stop ends
+    /// it early.
+    pub fn advance(&mut self, ms: u32) -> Option<Command> {
+        if !self.can_advance() {
+            return None;
+        }
+        self.begin(JobKind::Advance, "Advancing the film: press Stop when it is out.");
+        self.notice = None;
+        Some(Command::Advance { ms })
+    }
+
+    pub fn dismiss_notice(&mut self) {
+        self.notice = None;
+    }
+
+    /// Start scan: into `dir` (a new folder, see [`new_scan_dir`]).
     pub fn scan(&mut self, dir: PathBuf, opts: job::ScanOpts) -> Option<Command> {
         if !self.can_scan() {
             return None;
         }
         self.begin(JobKind::Scan, "Starting the scan...");
+        self.scan_phase = Some(ScanPhase::WarmingUp);
+        self.scan_mode = Some(opts.mode);
+        self.scan_dir = Some(dir.clone());
+        self.scan_status = None;
+        self.dx = DxLive::start(opts.mode);
+        self.message.clear();
         Some(Command::Scan { dir, opts })
+    }
+
+    /// The scan's progress in plain words (empty when there is nothing to say).
+    pub fn progress_text(&self) -> String {
+        let (Some(ph), Some(s)) = (self.scan_phase, &self.scan_status) else {
+            return String::new();
+        };
+        let t = s.elapsed.as_secs();
+        let clock = format!("{}:{:02}", t / 60, t % 60);
+        match ph {
+            ScanPhase::WaitingForFilm => format!("Waiting for film: {clock}"),
+            ScanPhase::Scanning | ScanPhase::Finishing => {
+                let pitch = self.scan_mode.map(|m| m.res.format().pitch).unwrap_or(1).max(1);
+                let frames = s.stored as f64 / pitch as f64;
+                format!("About {frames:.1} frames of film scanned, {clock}")
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// A finished scan the window should open on the Roll screen (once).
+    pub fn take_open_roll(&mut self) -> Option<PathBuf> {
+        self.open_roll.take()
     }
 
     /// Calibrate at a mode's resolution (milestone 9 UI).
@@ -404,6 +526,9 @@ impl AppState {
                 self.pending = None;
                 self.started = None;
                 self.stop_requested = false;
+                self.scanning = false;
+                self.scan_phase = None;
+                self.dx.finish();
                 self.activity.clear();
                 self.message = format!("Disconnected: {why}");
                 Some(Command::Refresh)
@@ -411,6 +536,9 @@ impl AppState {
             Event::JobStarted(kind) => {
                 self.pending = Some(*kind);
                 self.started = Some(*kind);
+                if *kind == JobKind::Scan {
+                    self.set_phase(ScanPhase::WarmingUp);
+                }
                 None
             }
             Event::Job(j) => {
@@ -437,18 +565,52 @@ impl AppState {
             J::Eeprom { .. } => self.activity = "Connecting: reading the scanner's calibration...".into(),
             J::ScanStarted(_) => {
                 self.scanning = true;
-                self.activity = "Scanning: waiting for film...".into();
+                self.set_phase(ScanPhase::WaitingForFilm);
             }
             J::ScanProgress(s) => {
-                self.activity = format!("Scanning: {:.0} s", s.elapsed.as_secs_f64());
+                self.scan_status = Some(s.clone());
+                if !matches!(s.film, scan::Film::Gate) && self.scan_phase == Some(ScanPhase::WaitingForFilm) {
+                    self.set_phase(ScanPhase::Scanning);
+                }
             }
-            J::Phase(_) => {
-                if !self.scanning && !self.stop_requested {
+            J::Phase(p) => {
+                if self.scan_phase.is_some() {
+                    match p {
+                        job::Phase::Guide(_) => {}
+                        _ => {
+                            if self.scan_phase == Some(ScanPhase::WarmingUp) {
+                                self.set_phase(ScanPhase::Calibrating);
+                            }
+                        }
+                    }
+                } else if !self.scanning && !self.stop_requested {
                     self.activity = "Calibrating: warming up the lamp and measuring...".into();
                 }
             }
+            // A scan's summary lines come after its stop path: the files are being written.
+            J::Note(_) if self.scanning => self.set_phase(ScanPhase::Finishing),
             J::Warning(w) => self.message = format!("Warning: {w}"),
-            J::Step(_) | J::Tick(_) | J::Note(_) | J::Lines(_) => {}
+            // A job's own poll ticks keep the status panel current while it runs (the idle poll
+            // pauses then). The fault latch is the worker thread's: keep the last one reported.
+            J::Tick(t) => {
+                let fault_latched = self.status.as_ref().and_then(|s| s.fault_latched.clone());
+                self.status = Some(DeviceStatus {
+                    fx2_status: t.fx2_status,
+                    lamp: t.reading,
+                    leds_off_confirmed: t.reading.status & pakon_fx35::session::lamp::LAMP_STATUS_CURRENTS_ZERO != 0,
+                    conditions: t.conditions.clone(),
+                    fault_latched,
+                });
+            }
+            J::Dx(d) => self.dx.push(d),
+            J::Step(_) | J::Note(_) | J::Lines(_) => {}
+        }
+    }
+
+    fn set_phase(&mut self, p: ScanPhase) {
+        self.scan_phase = Some(p);
+        if !self.stop_requested {
+            self.activity = p.text().into();
         }
     }
 
@@ -462,12 +624,16 @@ impl AppState {
             return;
         }
         let was_stopping = self.stop_requested;
+        if r.kind == JobKind::Scan {
+            self.dx.finish();
+        }
         self.pending = None;
         self.started = None;
         self.scanning = false;
         self.stop_requested = false;
         self.fw_progress = None;
         self.activity.clear();
+        self.scan_phase = None;
         match &r.outcome {
             Ok(done) => self.on_done(done, was_stopping),
             Err(e) => self.on_error(r.kind, e),
@@ -493,21 +659,63 @@ impl AppState {
             JobDone::LampOff(_) => {
                 self.message = "Lamp off (confirmed by the scanner).".into();
             }
+            JobDone::Advanced(a) => {
+                self.message = format!(
+                    "Film advanced for {:.1} s{}; the motor is stopped.",
+                    a.ran_ms as f64 / 1000.0,
+                    if a.stopped { " (stopped by you)" } else { "" }
+                );
+            }
             JobDone::Calibrated(_) => {
                 self.message = if was_stopping { "Calibration stopped; lamp off." } else { "Calibration done." }.into();
             }
-            JobDone::Scanned(_) => {
-                self.message = if was_stopping {
-                    "Scan stopped by the user; lamp off, film stopped.".into()
-                } else {
-                    "Scan finished.".into()
+            JobDone::Scanned(d) => {
+                let folder = d.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let head = match (was_stopping, end_words(&d.end)) {
+                    (true, _) => "Scan stopped by the user; lamp off, film stopped".to_string(),
+                    (false, None) => "Scan finished".to_string(),
+                    (false, Some(w)) => format!("Scan ended: {w}"),
                 };
+                self.message = if d.frameable {
+                    self.open_roll = Some(d.dir.clone());
+                    format!("{head}. Saved in the folder {folder}.")
+                } else if d.status.stored == 0 {
+                    format!("{head}. No film was scanned (folder {folder}).")
+                } else {
+                    format!("{head}. Too little film was scanned to find frames (folder {folder}).")
+                };
+                // An unexpected end must be seen: a notice that stays until dismissed.
+                if !was_stopping && let Some(w) = end_words(&d.end) {
+                    // The film had started and did not run out: part of it may still be inside.
+                    let film_left = d.status.stored > 0;
+                    self.notice = Some(format!(
+                        "The scan ended early: {w}.\n\nWhat was scanned is saved in the folder {folder}.{}",
+                        if film_left {
+                            "\n\nThe rest of the film may still be in the scanner: use Advance film to move it out."
+                        } else {
+                            ""
+                        }
+                    ));
+                }
             }
         }
     }
 
     fn on_error(&mut self, kind: JobKind, e: &JobError) {
         self.message = e.to_string();
+        // The session's text names packets and registers: it goes to the log; the window says
+        // what happened in plain words (the stop path's own failure is the modal below).
+        if matches!(kind, JobKind::Scan | JobKind::Calibrate) && matches!(e, JobError::Failed(_) | JobError::File { .. }) {
+            eprintln!("[job] {kind:?} failed: {e}");
+            self.message = format!(
+                "The {} stopped because of a problem; the lamp was turned off and the film stopped. The details are in the log.",
+                if kind == JobKind::Scan { "scan" } else { "calibration" }
+            );
+            self.notice = Some(self.message.clone());
+        }
+        if kind == JobKind::Advance && !matches!(e, JobError::StopFailed(_)) {
+            self.notice = Some(format!("The film could not be advanced: {e}"));
+        }
         // A failed load or connect is not retried by itself (no retry loop): the buttons stay.
         if matches!(kind, JobKind::LoadFirmware | JobKind::Connect) {
             self.auto = false;
@@ -775,6 +983,75 @@ mod tests {
         assert!(s.message.contains("stopped by the user"));
     }
 
+    /// Seen on hardware: a scan that ended on its line limit only said so in the status line, and
+    /// the film stayed half inside. An early end is now a notice that stays until dismissed and
+    /// points at Advance film; Advance film runs as a job that Stop ends.
+    #[test]
+    fn early_end_notice_and_advance_film() {
+        let mut s = connected_ready();
+        let opts = job::ScanOpts { mode: Mode::default(), limits: scan::Limits::default() };
+        s.scan("out".into(), opts).unwrap();
+        s.on_event(&Event::JobStarted(JobKind::Scan));
+        s.on_event(&finished(
+            JobKind::Scan,
+            Ok(JobDone::Scanned(job::ScanDone {
+                dir: "out".into(),
+                model: Model::Plus,
+                end: scan::End::MaxLines,
+                status: scan::Status {
+                    lines: 150_000,
+                    stored: 97_701,
+                    film: scan::Film::Film { start: 52_299 },
+                    transfers: 1,
+                    timeouts: 0,
+                    elapsed: Duration::from_secs(295),
+                    markers_ok: true,
+                },
+                frameable: true,
+            })),
+        ));
+        let n = s.notice.clone().expect("an early end is a notice");
+        assert!(n.contains("longer than") && n.contains("Advance film"), "{n}");
+
+        let Some(Command::Advance { ms: 30_000 }) = s.advance(30_000) else { panic!("advance command") };
+        assert!(s.notice.is_none() && s.state() == State::Advancing);
+        assert!(!s.stop(), "not yet started at the worker");
+        s.on_event(&Event::JobStarted(JobKind::Advance));
+        assert!(s.stop());
+        assert_eq!(s.state(), State::Stopping);
+        s.on_event(&finished(
+            JobKind::Advance,
+            Ok(JobDone::Advanced(pakon_fx35::session::advance::Advanced { model: Model::Plus, ran_ms: 4200, stopped: true })),
+        ));
+        assert_eq!(s.state(), State::Ready);
+        assert!(s.message.contains("4.2 s") && s.message.contains("stopped by you"), "{}", s.message);
+
+        // The user's own Stop is not an early end.
+        let opts = job::ScanOpts { mode: Mode::default(), limits: scan::Limits::default() };
+        s.scan("out2".into(), opts).unwrap();
+        s.on_event(&Event::JobStarted(JobKind::Scan));
+        s.stop();
+        s.on_event(&finished(
+            JobKind::Scan,
+            Ok(JobDone::Scanned(job::ScanDone {
+                dir: "out2".into(),
+                model: Model::Plus,
+                end: scan::End::UserStop,
+                status: scan::Status {
+                    lines: 10,
+                    stored: 0,
+                    film: scan::Film::Gate,
+                    transfers: 1,
+                    timeouts: 0,
+                    elapsed: Duration::from_secs(1),
+                    markers_ok: true,
+                },
+                frameable: false,
+            })),
+        ));
+        assert!(s.notice.is_none());
+    }
+
     /// The window speaks plain words: the state chip and the readings carry no USB IDs, register
     /// bits or hex (docs/design/gui.md, "Visual design system", wording rules).
     #[test]
@@ -803,6 +1080,79 @@ mod tests {
                 assert!(!t.contains(bad), "{t:?} contains {bad:?}");
             }
         }
+    }
+
+    /// A scan walks through its phases in plain words, and a frameable result is opened once.
+    #[test]
+    fn scan_phases_and_the_roll_opened_after() {
+        let mut s = connected_ready();
+        let opts = job::ScanOpts { mode: Mode::default(), limits: scan::Limits::default() };
+        s.scan("out/2026-12-07_1200".into(), opts).unwrap();
+        s.on_event(&Event::JobStarted(JobKind::Scan));
+        assert_eq!(s.scan_phase, Some(ScanPhase::WarmingUp));
+        s.on_event(&Event::Job(job::Event::Phase(job::Phase::LampReady { ticks: 3 })));
+        assert_eq!(s.scan_phase, Some(ScanPhase::Calibrating));
+        let mut st = scan::Status {
+            lines: 10,
+            stored: 0,
+            film: scan::Film::Gate,
+            transfers: 1,
+            timeouts: 0,
+            elapsed: Duration::from_secs(65),
+            markers_ok: true,
+        };
+        s.on_event(&Event::Job(job::Event::ScanStarted(scan_start_example())));
+        s.on_event(&Event::Job(job::Event::ScanProgress(st.clone())));
+        assert_eq!(s.scan_phase, Some(ScanPhase::WaitingForFilm));
+        assert!(s.activity.contains("Feed the film"));
+        assert_eq!(s.progress_text(), "Waiting for film: 1:05");
+        st.film = scan::Film::Film { start: 3 };
+        st.stored = 6000;
+        s.on_event(&Event::Job(job::Event::ScanProgress(st.clone())));
+        assert_eq!(s.scan_phase, Some(ScanPhase::Scanning));
+        assert!(s.progress_text().starts_with("About 1."), "{}", s.progress_text());
+        s.on_event(&Event::Job(job::Event::Note("lines 6000".into())));
+        assert_eq!(s.scan_phase, Some(ScanPhase::Finishing));
+        s.on_event(&finished(
+            JobKind::Scan,
+            Ok(JobDone::Scanned(job::ScanDone {
+                dir: "out/2026-12-07_1200".into(),
+                model: Model::Plus,
+                end: scan::End::FilmEnd,
+                status: st,
+                frameable: true,
+            })),
+        ));
+        assert_eq!(s.state(), State::Ready);
+        assert!(s.scan_phase.is_none());
+        assert!(s.message.starts_with("Scan finished") && s.message.contains("2026-12-07_1200"), "{}", s.message);
+        assert_eq!(s.take_open_roll(), Some(PathBuf::from("out/2026-12-07_1200")));
+        assert!(s.take_open_roll().is_none());
+    }
+
+    fn scan_start_example() -> job::ScanStart {
+        job::ScanStart {
+            mode: Mode::default(),
+            pixels: 2000,
+            stagger: 8,
+            on_times: [1, 1, 1],
+            open_gate: None,
+            speed: 1000,
+            tables: std::sync::Arc::new(scan::Tables { dark: Default::default(), bright: Default::default() }),
+            matrix: EXAMPLE_UNIT.neg_matrix,
+        }
+    }
+
+    #[test]
+    fn scan_folders_are_never_reused() {
+        let root = std::env::temp_dir().join(format!("pakon-gui-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let a = new_scan_dir(&root, "2026-12-07_1200").unwrap();
+        assert!(a.ends_with("2026-12-07_1200"));
+        std::fs::create_dir_all(&a).unwrap();
+        let b = new_scan_dir(&root, "2026-12-07_1200").unwrap();
+        assert!(b.ends_with("2026-12-07_1200_2"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

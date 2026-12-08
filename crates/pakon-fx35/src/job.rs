@@ -26,7 +26,7 @@ use crate::roll;
 use crate::session::capture::DataChannel;
 use crate::session::lamp::{self, Condition, LampReading, Tick};
 use crate::session::mode::{FilmType, Mode, Resolution};
-use crate::session::{Channel, Model, Step, darkcal, dxdiag, ledcal, scan};
+use crate::session::{Channel, Model, Step, advance, darkcal, dxdiag, ledcal, scan};
 use crate::usb;
 
 type Source = Box<dyn std::error::Error + Send + Sync>;
@@ -151,6 +151,10 @@ pub enum Event {
     Warning(String),
     /// Raw strip lines for a live preview (only when [`scan_to_dir_live`] was asked for them).
     Lines(LineBlock),
+    /// One PicL 0x90 reply (the DX event queue, data bytes) read during the scan, in order: the
+    /// same replies, in the same order, that end up in dx.txt (`session::dx::read` decodes
+    /// them). A copy for display; reading them changes nothing in what is sent or stored.
+    Dx(Vec<u8>),
 }
 
 /// Lines per [`Event::Lines`] block (design §2.6).
@@ -400,6 +404,41 @@ where
     }
 }
 
+/// `advance`: run the film transport forward for `ms` (Kodak's Advance Film, eject after a scan;
+/// `session::advance`), ending early on `stop`; the motor stop is sent on every path.
+pub fn advance_film(
+    c: &mut Connected,
+    ms: u32,
+    stop: &StopToken,
+    ev: &mut dyn FnMut(Event),
+) -> Result<advance::Advanced, JobError> {
+    let mut report = |s: &Step| ev(Event::Step(s.clone()));
+    let flag = || stop.is_requested();
+    let r = match &mut c.backend {
+        Backend::Usb { ch, .. } => advance_core(ch, ms, flag, &mut report),
+        #[cfg(feature = "sim")]
+        Backend::Sim(s) => advance_core(&mut s.channel(), ms, flag, &mut report),
+    }?;
+    c.model = Some(r.model);
+    Ok(r)
+}
+
+fn advance_core<C: Channel>(
+    ch: &mut C,
+    ms: u32,
+    stop: impl FnMut() -> bool,
+    report: &mut impl FnMut(&Step),
+) -> Result<advance::Advanced, JobError>
+where
+    C::Error: Send + Sync,
+{
+    match advance::advance(ch, ms, stop, report) {
+        Ok(a) => Ok(a),
+        Err(e @ advance::AdvanceError::Stop(..)) => Err(JobError::StopFailed(Box::new(e))),
+        Err(e) => Err(JobError::Failed(Box::new(e))),
+    }
+}
+
 /// The scan's stop path without its session (`session::scan::emergency_stop`: acquire off, LEDs
 /// off confirmed by 0x83 bit 4, ResetFifos, motor stop, and with `scanning` the front LED), for
 /// after a job unwound. Needs the model (known once `connect`/any job ran).
@@ -560,6 +599,43 @@ impl ScanFiles {
     }
 }
 
+/// After a scan that ended without storing film: remove its folder, but only if it holds nothing
+/// except files this scan creates (strip.raw, scan.txt, strip.png, negmatrix.txt, dx.txt, dx-raw.csv, the
+/// dark_/bright_ tables) and strip.raw has no data. Anything else (a strip.raw with bytes, a file
+/// or sub-folder we did not create) leaves the folder untouched. `Ok(true)` = removed.
+pub fn discard_if_no_film(dir: &Path) -> std::io::Result<bool> {
+    let ours = |n: &str| {
+        matches!(
+            n,
+            "strip.raw"
+                | "scan.txt"
+                | "strip.png"
+                | roll::NEG_MATRIX_FILE
+                | crate::session::dx::FILE
+                | crate::session::dxraw::FILE
+        )
+            || ((n.starts_with("dark_") || n.starts_with("bright_"))
+                && (n.ends_with(".u16") || n.ends_with(".u32")))
+    };
+    let mut names = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let n = e.file_name().to_string_lossy().into_owned();
+        if !e.file_type()?.is_file() || !ours(&n) {
+            return Ok(false);
+        }
+        if n == "strip.raw" && e.metadata()?.len() > 0 {
+            return Ok(false);
+        }
+        names.push(e.path());
+    }
+    for p in names {
+        std::fs::remove_file(p)?;
+    }
+    std::fs::remove_dir(dir)?;
+    Ok(true)
+}
+
 /// A scan that ran and whose stop path and final probe succeeded.
 #[derive(Debug, Clone)]
 pub struct ScanDone {
@@ -645,7 +721,7 @@ where
 }
 
 #[cfg(test)]
-fn scan_core<C: Channel, D: DataChannel>(
+fn scan_core<C: Channel + Send, D: DataChannel>(
     ch: &mut C,
     data: &mut D,
     from: ScanFrom,
@@ -662,7 +738,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_core_live<C: Channel, D: DataChannel>(
+fn scan_core_live<C: Channel + Send, D: DataChannel>(
     ch: &mut C,
     data: &mut D,
     from: ScanFrom,
@@ -722,6 +798,7 @@ where
             }))
         }
         scan::Progress::Scan(s) => emit(Event::ScanProgress(s.clone())),
+        scan::Progress::Dx(d) => emit(Event::Dx(d.to_vec())),
     };
     let stop_fn = || stop.is_requested();
     // Live preview hand-off: a copy of every stored line into a block of LINES_PER_BLOCK, sent
@@ -912,6 +989,12 @@ where
         "{}: the unit's NegMatrix (EEPROM section A +0x26)",
         roll::NEG_MATRIX_FILE
     ));
+    // The guide-threshold step of the calibration (sensor readings, DX clock levels): what the
+    // DX reading below ran with.
+    match &o.cal.guide {
+        Some(g) => g.lines().into_iter().for_each(&mut line),
+        None => line("guide thresholds: step not run".into()),
+    }
     // DX edge codes: the raw 0x90 replies for `frames` and the CLI's report.
     if o.dx_started {
         create_new(&dir, crate::session::dx::FILE)?
@@ -933,6 +1016,13 @@ where
             "dx: not read (no captured PicL 0x91 word at {}, DX session not started)",
             o.mode.res.name()
         ));
+    }
+    // The optional raw DX sensor capture (`Limits::dx_raw`): as read, busy replies counted.
+    if let Some(cap) = &o.dx_raw {
+        create_new(&dir, crate::session::dxraw::FILE)?
+            .write_all(cap.to_csv().as_bytes())
+            .map_err(file_err(format!("writing {}", crate::session::dxraw::FILE)))?;
+        line(cap.summary());
     }
     meta_file
         .write_all(meta.as_bytes())

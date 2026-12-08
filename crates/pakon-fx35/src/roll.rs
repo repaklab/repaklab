@@ -12,7 +12,7 @@ pub mod edits;
 pub mod export;
 
 pub use analysis::{Analysis, OpenOpts, Overview, Rgb8, Roll};
-pub use edits::{Edits, FrameBox, Orient, Origin, read_edits, read_frames_txt, write_edits};
+pub use edits::{Edits, FilmChoice, FrameBox, Orient, Origin, read_edits, read_frames_txt, write_edits};
 
 use std::fs::File;
 use std::path::Path;

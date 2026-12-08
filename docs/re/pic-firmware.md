@@ -143,11 +143,11 @@ Count is the number of data bytes. Reply bytes are written to the reply buffer.
 | **0xDC**, **0xDE** | write two words (4 bytes) to RAM 0x10E / 0x112 *and* write ten bytes to data EEPROM: DC -> addresses 0x17-0x20, DE -> 0x21-0x2A (derived values stored five times over, with a checksum byte) [C]. Readme firmware 09 mentions "light timers" [I: these are the lamp-hours counters] | **EE** |
 | **0xDF** | `{n}` -> RAM 0x118 and EEPROM address 0x2B; **[Corrected]** values below 5 are raised to 5 (`n <= 4` -> 5) [C 0x44EA]. 0x118 is the lamp **inactivity timeout** (section 8.4), default 0x90, 0xFF = off | **EE** |
 | 0x90 | DX event buffer: replies with TMR1 and moves queued event bytes into the reply, consuming them (pops the queue count in RAM) [C]. **Consumes a RAM queue**; no EEPROM, no hardware | RAM |
-| 0x91 | `{word}` sets a DX sample parameter (RAM 0xAF/0xB0) and a mode flag, then a helper at 0x34AC [C], meaning [I] | RAM |
+| 0x91 | `{word}` sets a DX sample parameter (RAM 0xAF/0xB0) and a mode flag, then a helper at 0x34AC [C], meaning [I]. **[Added 2026-12-08]** It starts a DX session: round period = 0x1829 / word Timer0 ticks (§10.1), session flag 0x10D.1, all reader state reset | RAM |
 | **0x92** | DX stop + calibration. **[Corrected 2026-12-06]** Clears the DX-session flag (0x10D.1). Only if at least 22 DX frames were decoded in the session (RAM 0x210 > 21) and a side was detected (0x1B2 = 1 top, 2 bottom) does it do more: guide threshold T = M - (M >> 4) (M = the highest clock-channel reading since power-up, RAM 0x214 / 0x215) if M exceeds the highest reading seen inside decoded DX frames by more than 32 **and T is below the current threshold** -> RAM 0x16A / 0x16C and EEPROM 6 / 8 (it only ever lowers); the DX levels in RAM 0x166-0x169 are averaged with EEPROM 2-5 when they differ by more than 12. Then the DX-session reset (queue and flags 0x04 / 0x20 / 0x80 cleared) [C 0x3B94-0x3D68; function 0x148C calls at 0x3BDE, 0x3C2A, 0x3C7A, 0x3CBC, 0x3D08, 0x3D58]. Run 5's two 0x92 could not have written (gate not reached) | **EE** |
 | 0x93 | read 4 bytes = RAM 0x1B7-0x1BA, the latest readings of ADC channels 0-3 (channels 0 and 2 are the film-guide sensors, capture-xp.md §4.2); **[Corrected]** answered only when the sample index 0x1B6 is > 3, otherwise the error exit [C 0x3D6C] | R |
 | **0x94** | 8 data bytes -> data EEPROM addresses 2-9 [C 0x3D8E] | **EE** |
-| 0x95 | the same 8 bytes -> RAM 0x166-0x16D only, in order (same layout as EEPROM 2-9), no other effect; 0x94 is this plus the EEPROM write [C 0x3E0E]. RAM 0x166 / 0x168 = clock-channel (ch0 / ch2) level seeds, 0x167 / 0x169 = data-channel slicers (re-adapted at each DX frame end, 0x5882 / 0x5964), **0x16A / 0x16C = the guide thresholds of ch0 / ch2**; 0x16B / 0x16D (EEPROM 7 / 9) are read by nothing after the power-up load. Send the other bytes with the values read back from EEPROM 2-9 so that only the thresholds change. Our `dxdiag::set_levels` is the only builder (session.md §10.11) | RAM |
+| 0x95 | the same 8 bytes -> RAM 0x166-0x16D only, in order (same layout as EEPROM 2-9), no other effect; 0x94 is this plus the EEPROM write [C 0x3E0E]. RAM 0x166 / 0x168 = clock-channel (ch0 / ch2) level seeds, 0x167 / 0x169 = data-channel slicers (re-adapted at each DX frame end, 0x5882 / 0x5964), **0x16A / 0x16C = the guide thresholds of ch0 / ch2**; 0x16B / 0x16D (EEPROM 7 / 9) are read by nothing after the power-up load. Send the other bytes with the values read back from EEPROM 2-9 so that only the thresholds change. **[Corrected 2026-12-08]** That rule only existed because of 0x92 (never sent by us). The clock levels 0x166 / 0x168 are the clock slicers themselves, and the data levels 0x167 / 0x169 are the data slicers between codes; both must sit inside the film's swing, see §10.3. Our `dxdiag::set_levels` is the only builder (session.md §10.11) | RAM |
 | 0x96 | 4 bytes -> RAM 0x271-0x274 and a helper at 0x120C (clamps and stores the DX offset values into RAM 0x21B-0x21E, as far as read) [C/I] | RAM |
 | **0x97** | `{mask}`: for every set bit n (0-3), **EEPROM[0x0A + n] = RAM[0x21B + n]** [C 0x369C]. Persists what 0x96 loaded | **EE** |
 
@@ -373,3 +373,68 @@ Temperatures are in 1/16 degC.
   sets status bit5 (0x106.5). Nothing clears it by itself. TLB sends D2 01 only after the film-track test.
 - Packets TLB sends at scan time (forced pass, ResetFifos, 0x82, motor set-up, 0x91 DX writes) change nothing thermal;
   0x91 writes only DX RAM (handler 0x3B5A). PIC commands reload the inactivity counter, so our per-tick reads do too.
+
+## 10. DX edge-code reader, PicL NL050A (added 2026-12-08, from an offline model run on 0x93 traces) [C unless tagged]
+
+Two sensor pairs read the DX barcode on the film edge: top = ch0 clock / ch1 data, bottom = ch2 clock / ch3 data. A
+session runs from 0x91 to 0x92 (we never send 0x92). Records reach the host through 0x90 (type 5 = code position,
+type 3 = 21-bit code; layouts in work/reports/dx-read.txt §1.7). An offline model of everything below, with addresses,
+is work/dxsim/dxsim.py.
+
+### 10.1 Round clock
+- The sampler (0x4548) runs once per **Timer0 overflow**, polled in the main loop at 0x6690. T0CON = 0xC0 (0x27D2):
+  8-bit, Fosc/4, prescaler 1:2, never reloaded, so one tick = 512 instruction cycles = 2048 / Fosc. Ticks are lost
+  only when one main-loop pass takes longer than a tick [I].
+- A round converts ch0-ch4 (two ticks per channel) and restarts when the tick count reaches 0x218 = 0x1829 / word
+  (0x34AC). Base 16 word 0x3C gives 103 ticks per round.
+- Oscillator: CONFIG1H = 0x26 means HS with the 4x PLL [C]. The crystal is not in the code. 10 MHz (Fosc = 40 MHz, the
+  part's maximum) fits all the evidence: the Base-16 round is then 103 x 51.2 us = **5.27 ms**; at that period the start
+  pattern's last two data runs are 22-27 rounds on a Base-16-speed trace, which is the PLL's target of 24, so Kodak's
+  word matches the scan speed; and the model reproduces the scans' bottom-pair behaviour only for a start period of
+  4.5-7.0 ms (32 MHz would give 6.6 ms, 20 MHz 10.5 ms) [I, strong].
+- PLL (function_043 at 0x4A16, run at each sync): new period = period x (last data dark + bright run) / 24, limited
+  to +10 % (0x4AD2) and -5 % (0x4B66) per sync.
+
+### 10.2 Binarising, runs, sync, bits
+- bit = 1 (dark) when ADC < level (function_040). Clock channels always use 0x166 / 0x168. Data channels between
+  codes use min(0x167 / 0x169, data minimum tracker + 16); the tracker is reset to "invalid" whenever the clock has
+  been bright for more than 11 rounds (0x51BC, 0x54A6), so **in the gap between codes the data channel is sliced at
+  the plain RAM level 0x167 / 0x169**. Inside a code the data slicer is 0x213 (clock dark) or 0x212 (clock bright),
+  set at the sync from the data minimum, maximum and maximum-while-clock-dark (function_044); this cancels the clock
+  crosstalk visible on the data channels.
+- Run lengths (function_042): signed, +n dark / -n bright, saturating at +126 / -127; history R0..R5 per channel.
+  The state code runs only in rounds after some channel changed (edge flags 0x1A6).
+- Sync search in state 0, when the clock has been bright for more than 5 rounds after a dark bar of 30-83 rounds
+  preceded by more than 5 bright rounds, and the data is bright for 1-17 rounds:
+  - **backward** (state 5, no record): data runs R1..R3 dark/bright/dark, each 1-25 rounds, sum within 17 of the bar,
+    bar at most 50 rounds, and the data bright run before them (R4) longer than 5 rounds (0x52B8-0x52F4);
+  - **forward** (state 4, type-5 record): five data runs R1..R5 (dark/bright/dark/bright/dark, each 1-25 rounds),
+    sum within 17 of the bar, bar **at least 50** rounds (0x5336) (correction to dx-read §1.6, which had "<= 49").
+  - On this film (Kodak Portra 160 at Base-16 speed) the long start bar is ~340 ms with five data runs and the end bar
+    ~200 ms with three; forward reading syncs on the long bar, reading the film end-first syncs backward on the short one.
+- Bits: one per clock run, taken in its 6th round, 1 when the data run is dark. A clock run of 5 rounds or less aborts;
+  more than 23 rounds without a bit times out. A clock dark run of more than 25 rounds ends the code: the last two bits
+  are dropped, and the code counts only with 21 (type 3) or 12 bits. A backward code end clears only one of the two
+  dropped bits (0x4F10-0x4F62); the stale bit is bit 21, outside the 21 decoded bits.
+- Level adaptation: clock level -1 or +1 at each bit towards 50 % duty (0x4E1A-0x4E46); data level = (min + max) / 2
+  at each valid code end (0x5862, 0x5944), so it corrects itself only after a first code has been read.
+- After the first valid code the session stays on that side (0x1B2 is only cleared while no code has been decoded).
+  A code end with a bad bit count before any valid code clears the side, and state 6 then waits for its timeout of
+  184 rounds instead of the next clock edge [C 0x58CC, 0x59C0].
+
+### 10.3 Rule: the data levels must be below the film-base reading of the data channel
+- On 2026-12-08 a Portra 160 roll decoded nothing at Base 16 with data levels 147 / 63 (EEPROM). Base 16 0x93 traces
+  (work/captures/dx-run-up.csv, dx-run-down.csv) show film base at 140-144 on ch1 and 37-38 on ch3, below those
+  levels. Between codes the data channel therefore reads dark throughout, the first data run of the start pattern
+  merges with the gap and saturates, and both sync sums fail. Top: no sync at all. Bottom (film read end first): the
+  backward sync fails, the forward sync fires on the long bar at the code's far end and the "code" after it is the gap.
+  This is exactly what the scans recorded: no type 5 with the barcode up, a type 5 at every code and no type 3 with it
+  down [V model against both scans].
+- Not the round period: no start period from 2 to 15 ms decodes with 147 / 63, and with data levels 97 / 27 every start period
+  from 4.5 to 7.0 ms decodes on both traces (top alone: 3.5-7.0 ms) (model).
+- With data levels anywhere in 60-140 (top) and 15-37 (bottom) the model reads 95-14 (DX 115344) from both traces at
+  40 and 32 MHz: 8 forward codes on top (frame fields 126, 127, 0, 0, 2-5) and 4 backward codes on the bottom
+  (73-70). About 0.4 x the empty-gate reading of the data channel (242 -> 97, 67 -> 27) sits mid-window on both
+  pairs. Clear-base films read higher, so they stay above the level.
+- RAM only through 0x95, sent before the 0x91. The ch3 empty reading has varied between sessions (67, 116, 141-152), so
+  take it fresh at each scan.

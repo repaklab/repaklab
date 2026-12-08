@@ -604,9 +604,11 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
 - **Context**, chosen from the app state, not a docking system: `context = scan` while a scan or calibration runs
   (Stop reachable), else the user's choice in the top bar (`screen` 0 = scan, 1 or 2 = roll).
 - **Scan context**: left = Scanner (name, manual Start scanner / Connect / Disconnect, shown only when possible),
-  Scan settings (film, resolution; disabled, "Coming later"); main = live view (empty state until milestone 9);
-  right = Scan (Start scan, large red Stop, not collapsible), Scanner status (lamp state and temperatures in
-  plain words).
+  Scan settings (film: Colour / Slide / B&W with a "C-41" tick; resolution: Base 16 / Base 8, Base 4 shown but
+  not selectable); main = live view (the newest 2.5 frame pitches of the strip, empty state with the phase text
+  before the film); right = Scan (Start scan, large red Stop, not collapsible, the five steps Warming up /
+  Calibrating / Waiting for film / Scanning / Finishing, a progress line), Scanner status (lamp state and
+  temperatures in plain words; during a job from the job's own poll ticks). See §7.5 for milestone 9 as built.
 - **Roll context**: left = Roll (scan folder, Open, summary, Reset frames to automatic); main = header (frame
   name and size, Show strip, Fit / 100 %), the strip band with the frame boxes (drag, resize, add, keys), the
   selected frame; right = Frame (rotate left / right, flip, apply to this frame or the whole roll, add / remove
@@ -616,6 +618,72 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
 - The device bar holds one device action that follows the state: Stop (danger) while a job runs, else Start
   scanner / Connect (secondary) or Disconnect (quiet), hidden when none applies; firmware load and connect are
   automatic (`state.rs` `auto_step`), so these rarely show. Lamp off (danger) shows while connected and idle.
+
+### 7.5 As built: milestone 9 (live scan, 2026-12-07)
+
+- Start scan: mode from the scan settings, folder = "Save scans in" + `YYYY-MM-DD_HHMM` (local time), `_2`, `_3`
+  ... when it exists (an existing folder is never reused; the job's `create_new` still guards every file);
+  `Limits::for_res`. The F-135 (not Plus) cannot start a scan (the library refuses it).
+- Phases come from the job's events: `JobStarted` = warming up, the first `Phase` other than `Guide` = calibrating,
+  `ScanStarted` = waiting for film ("Feed the film into the scanner now."), a `ScanProgress` with film =
+  scanning, the scan's `Note` lines (written after the stop path) = finishing. The progress line counts frame
+  pitches of stored film and the elapsed time.
+- Live view (`src/live.rs`): the UI thread drains the worker queue (≤ 32 unread line blocks, drops counted there)
+  and hands `ScanStarted` and each `Lines` block to a `LiveFeed` (its own bound, 32 blocks, never blocks, drops
+  counted), read by one preview thread per scan: `correct14`, registration by the stagger, `bin` = stagger
+  columns (as the roll overview), display fit `colour::Render::fit` on every picture until 2000 film lines, then
+  every 10 000; a picture at most every 200 ms. Dropped blocks become empty columns; strip.raw is written by the
+  job before the hand-off (test `live::full_live_feed_drops_previews_not_strip_raw`, feature `sim`).
+- Frames are not found during the scan (the library's framing is a whole-strip pass); when the scan ends with
+  `frameable`, the window switches to the Roll context and opens the folder (framing and Kodak colour as m7/m8).
+  The GUI does not write `frames/` (the CLI's frame files); export does that on request.
+- Job failures (`Failed`, `File`) of a scan or calibration show a plain sentence; the session's text goes to the
+  log. `StopFailed` stays the modal.
+- Strip band (roll context): the pointer shape shows what a press does (same hit-test as the drag): edges
+  ew/ns-resize, corners nwse/nesw-resize, inside move, add mode crosshair; kept during a drag.
+- Development flags (simulator only, refused without `--simulate`): `--sim-pace` (SimPace: settles at 1/10,
+  6000 gate lines before the film, 2000 lines/s), `--sim-scan`, `--stop-after S`, `--close-after S`; also
+  `--out-root DIR` and `--shots PREFIX T1,T2,...` (several screenshots, then quit through the bounded shutdown).
+
+### 7.5.1 Live film code (DX) (2026-12-08)
+
+- Library: every PicL 0x90 reply the scan reads (poll ticks and the drain before the stop path) is reported once,
+  right after it is read, as `scan::Progress::Dx` -> `job::Event::Dx(Vec<u8>)`: exactly dx.txt's replies in
+  dx.txt's order (test `sim::tests::dx_events_are_the_replies_of_dx_txt`). Nothing sent, no timing and no file
+  changes. The worker forwards them as control events (never coalesced or dropped).
+- GUI (`src/dxlive.rs`): the replies of the current scan are kept and `dx::read` runs again after each; the Scan
+  context's right panel has a "Film code (DX)" section (shown from Start scan on, kept after the scan): waiting /
+  code seen on a side / read (name from `films::describe`, frame, agreeing readings against `dx::MIN_VOTES`,
+  side) / codes seen but none read / not read at Base 8; the badge holds `DX product-generation`. Below it the
+  latest code is drawn from its decoded bits (clock track above, data track below, start bar left), labelled
+  as drawn, not photographed.
+- Removed (user decision, 2026-12-08): the drawn film-edge illustration (rebate bands with sprocket holes and the
+  codes at their lines above and below the live picture, its "Show film edge" toggle and caption). It looked
+  like a scan of the edge but was drawn; there is no edge illustration until real sensor data shows the edges
+  (see the optional raw DX capture, session.md §11.10, and "Record raw DX sensor data" below). The live
+  picture is back to its earlier layout (full width, at most 420 px high). The DX section and its barcode stay.
+- Facts kept from that work: TMR1 counts one per scan line from the scan's 0x91 (last reply 16417 vs 16415 lines
+  read, run 2026-12-07_2323); the DX sensors sat 261 lines upstream of the CCD in that run (guide-covered record
+  at 3199, film start 3460).
+- Scan settings: check box "Record raw DX sensor data (experimental)" (`Check`, off by default, saved as
+  `dx_raw` in settings.txt like film/resolution; disabled while a scan runs) sets `scan::Limits::dx_raw`; a
+  small caption names dx-raw.csv when it is on.
+- Simulator: `Sim::replay_dx` (opt-in, the GUI's `--simulate` calls it) serves the stored dx.txt replies, bytes
+  unchanged, once the served lines reach them, raising FX2 STATUS bit 7 and PicL flag 0x20 so the session drains
+  them as on hardware.
+
+### 7.6 Film picker (Colour section)
+
+- This unit cannot read DX codes, and without a film code Kodak's roll correction skips its film step (strong
+  casts). The Colour section has a "Film" drop-down (component `Picker`: button, popup with a filter field and a
+  list): "Read from scan" (the voted `dx.txt` code if any; default), "Unknown" (no code), and the products of
+  the bundled `common-ProdCodeTable.dpi`, one row per product and film speed ("ISO 400 - KODAK GOLD 400 GEN 9
+  (96-1)"; only the table's own labels, "Product N" where it has none; the lowest generation of a speed stands for
+  the others). Kodak's roll correction only tests that a code is present; the product/generation value does not
+  change the result, the choice matters as present / absent (checked in `render/sba.rs` `pass_refs`).
+- Saved per roll as one `film` line in `edits.txt` (`film unknown` or `film P G`; no line = from scan), read by
+  `roll::Edits::film` (`FilmChoice`). Changing it saves and makes the roll balance again in the background;
+  export uses the same choice (and says so in export.txt).
 
 ### 7.4 Rules
 

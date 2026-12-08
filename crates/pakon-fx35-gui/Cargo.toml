@@ -31,6 +31,10 @@ slint = { version = "1.19", default-features = false, features = [
 ] }
 # The system's own folder picker (Open roll...), cross-platform.
 rfd = "0.15"
+# JPEG export (pure Rust; PNG and TIFF come from the library's writers).
+jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
+# Local date and time for new scan folder names (already in the tree through Slint).
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [build-dependencies]
 slint-build = "1.19"

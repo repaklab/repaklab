@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use pakon_fx35::eeprom;
+use pakon_fx35::firmware::OwnStage;
 use pakon_fx35::ihex::{Image, parse_records};
 use pakon_fx35::job::{self, Event, Phase};
 use pakon_fx35::loader;
@@ -31,8 +32,17 @@ enum Command {
     LoadFirmware {
         /// The firmware from your own copy of the original driver, e.g. Pakon7.hex from
         /// program files\Pakon\F-135\F135Driver. Only known images are accepted.
+        #[arg(long, required_unless_present = "own", conflicts_with = "own")]
+        firmware: Option<PathBuf>,
+        /// Load our own firmware, embedded in this program (docs/design/firmware.md), instead
+        /// of a file.
         #[arg(long)]
-        firmware: PathBuf,
+        own: bool,
+        /// With --own: a hardware bring-up build instead of the release image (design §16):
+        /// hw1 = USB and the FX2's own node only, hw2 = + pins, IFCLK and GPIF; neither talks
+        /// to the PICs. Bring-up only, not for scanning.
+        #[arg(long, requires = "own", value_parser = ["hw1", "hw2", "full"])]
+        stage: Option<String>,
         /// Print every control transfer of the load and exit; no USB access at all.
         #[arg(long)]
         dry_run: bool,
@@ -55,6 +65,10 @@ enum Command {
     /// version, PicM presence, PIC status, interrupt, lamp and temperature reads
     /// (docs/design/session.md). Stops at the first error.
     Probe {
+        /// Talk only to the FX2 node (0x10): status, version, status; nothing to the PICs.
+        /// For our bring-up firmware without I2C (HW-1/HW-2, docs/design/firmware.md §16).
+        #[arg(long)]
+        fx2_only: bool,
         /// Print the packets and exit; no USB access at all.
         #[arg(long)]
         dry_run: bool,
@@ -87,6 +101,17 @@ enum Command {
     /// sets (docs/design/session.md §7.9).
     LampOff {
         /// Print the planned sequence and exit; no USB access at all.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Advance the film: run the transport forward at full speed (Kodak's Advance Film / eject:
+    /// PicM A5 7FFE, A0, wait, A2; never reverse), to move a strip out of the scanner. Enter or
+    /// Ctrl-C stops it early; the motor stop always runs.
+    Advance {
+        /// How long to run, ms (1..=30000; PSI's eject is 500, TLX's button 30000).
+        #[arg(long, default_value_t = 3000)]
+        ms: u32,
+        /// Print the packets and exit; no USB access at all.
         #[arg(long)]
         dry_run: bool,
     },
@@ -169,6 +194,17 @@ enum Command {
         /// CSV file for `--watch`.
         #[arg(long, requires = "watch")]
         out: Option<PathBuf>,
+        /// EXPERIMENTAL, with `--watch` (at most 30 s): run the film transport forward at
+        /// `--speed` while reading, so the strip passes the sensors as in a scan (Advance film's
+        /// motor commands; the motor stop on every path; Enter or Ctrl-C stop early). Feed the
+        /// strip at the entry once it starts. The CSV gets a first column `ms`.
+        #[arg(long, requires = "watch")]
+        run_film: bool,
+        /// Motor speed for `--run-film` (Kodak's clamp 1000..=32766; default this unit's Base-16
+        /// scan speed, 5860).
+        #[arg(long, requires = "run_film", default_value_t = session::advance::WATCH_SPEED,
+              value_parser = clap::value_parser!(u16).range(1000..=32766))]
+        speed: u16,
         /// Print the packets and exit; no USB access at all.
         #[arg(long)]
         dry_run: bool,
@@ -199,6 +235,11 @@ enum Command {
         /// Wall-clock limit of the data flow, 1..=900 s.
         #[arg(long, default_value_t = session::scan::DEFAULT_SECONDS)]
         max_seconds: u64,
+        /// EXPERIMENTAL: also record the four DX/guide sensors raw during the scan (PicL 0x93
+        /// reads only, about every 5 ms on a second thread, between the scan's own commands) to
+        /// dx-raw.csv (ms,line,stored,ch0,ch1,ch2,ch3), for decoding the DX codes offline.
+        #[arg(long)]
+        dx_raw: bool,
         /// The framing after the scan also writes the Kodak-style rendering (as `frames
         /// --kodak`), with Kodak's bundled data.
         #[arg(long)]
@@ -315,14 +356,28 @@ fn main() -> Result<()> {
         Command::FwInfo { hex } => fw_info(&hex),
         Command::LoadFirmware {
             firmware,
+            own,
+            stage,
             dry_run,
             verify,
-        } => load_firmware(&firmware, dry_run, verify),
+        } => {
+            let source = match (firmware, own) {
+                (Some(path), false) => FirmwareSource::File(path),
+                (None, true) => FirmwareSource::Own(match stage.as_deref() {
+                    Some("hw1") => OwnStage::Hw1,
+                    Some("hw2") => OwnStage::Hw2,
+                    _ => OwnStage::Full,
+                }),
+                _ => bail!("give either --firmware <hex> or --own"),
+            };
+            load_firmware(&source, dry_run, verify)
+        }
         Command::EepromBackup { out, dry_run } => eeprom_backup(&out, dry_run),
-        Command::Probe { dry_run } => probe(dry_run),
+        Command::Probe { fx2_only, dry_run } => probe(fx2_only, dry_run),
         Command::Init { dry_run } => init(dry_run),
         Command::LampTest { seconds, dry_run } => lamp_test(seconds, dry_run),
         Command::LampOff { dry_run } => lamp_off_cmd(dry_run),
+        Command::Advance { ms, dry_run } => advance_cmd(ms, dry_run),
         Command::LampCheckOn { current, dry_run } => lamp_check_on_cmd(&current, dry_run),
         Command::DarkRead {
             lines,
@@ -337,6 +392,7 @@ fn main() -> Result<()> {
             film,
             ir,
             max_seconds,
+            dx_raw,
             kodak,
             kodak_install,
             dry_run,
@@ -349,15 +405,19 @@ fn main() -> Result<()> {
             let simulated = simulate.map(|d| (d, simulate_eeprom));
             #[cfg(not(feature = "sim"))]
             let simulated: Option<(PathBuf, PathBuf)> = None;
-            scan(&out, &res, &film, ir, max_seconds, kodak, kodak_install.as_deref(), dry_run, simulated)
+            scan(&out, &res, &film, ir, max_seconds, dx_raw, kodak, kodak_install.as_deref(), dry_run, simulated)
         }
         Command::DxDiag {
             set_thresholds,
             watch,
             out,
+            run_film,
+            speed,
             dry_run,
         } => {
-            if let Some(secs) = watch {
+            if let (Some(secs), true) = (watch, run_film) {
+                dx_watch_running(secs, speed, out.as_deref(), dry_run)
+            } else if let Some(secs) = watch {
                 dx_watch(secs, out.as_deref(), dry_run)
             } else if set_thresholds {
                 dx_set_thresholds(dry_run)
@@ -445,20 +505,38 @@ fn fw_info(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn load_firmware(path: &Path, dry_run: bool, verify: bool) -> Result<()> {
-    let (text, image) = read_image(path)?;
-    let records = parse_records(&text).with_context(|| format!("parsing {}", path.display()))?;
+/// Where `load-firmware` takes the image from.
+enum FirmwareSource {
+    /// A `.hex` file (the user's copy of Kodak's firmware, or any image in the allow-list).
+    File(PathBuf),
+    /// Our own firmware, embedded in the library.
+    Own(OwnStage),
+}
+
+fn load_firmware(source: &FirmwareSource, dry_run: bool, verify: bool) -> Result<()> {
+    let (label, text, image) = match source {
+        FirmwareSource::File(path) => {
+            let (text, image) = read_image(path)?;
+            (path.display().to_string(), text, image)
+        }
+        FirmwareSource::Own(stage) => {
+            let text = stage.hex().to_string();
+            let image = Image::parse(&text).context("parsing the embedded firmware")?;
+            (format!("(embedded) {}", stage.file_name()), text, image)
+        }
+    };
+    let records = parse_records(&text).with_context(|| format!("parsing {label}"))?;
     let plan = loader::plan(&records, verify);
 
     if dry_run {
         let known = pakon_fx35::firmware::identify(&image)?;
         println!(
             "firmware {} = {} for bcdDevice {:04x} ({})",
-            path.display(),
-            known.name,
-            known.bcd_device,
-            known.note
+            label, known.name, known.bcd_device, known.note
         );
+        if known.bring_up {
+            println!("bring-up build (docs/design/firmware.md §16): not for scanning");
+        }
         println!("dry run: no USB access; the board check (bcdDevice) happens on a real load");
         println!(
             "{} control transfers, bmRequestType bRequest wValue wIndex wLength data:",
@@ -507,6 +585,16 @@ fn load_firmware(path: &Path, dry_run: bool, verify: bool) -> Result<()> {
         d.after.as_secs_f32(),
         d.driver.as_deref().unwrap_or("-")
     );
+    if let FirmwareSource::Own(stage) = source
+        && d.bcd_device != stage.arrives_as()
+    {
+        println!(
+            "note: {} should arrive as rev {:04x}; rev {:04x} is another firmware",
+            stage.file_name(),
+            stage.arrives_as(),
+            d.bcd_device
+        );
+    }
     Ok(())
 }
 
@@ -569,7 +657,7 @@ fn eeprom_backup(out: &Path, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-fn probe(dry_run: bool) -> Result<()> {
+fn probe(fx2_only: bool, dry_run: bool) -> Result<()> {
     if dry_run {
         println!(
             "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each.",
@@ -577,6 +665,13 @@ fn probe(dry_run: bool) -> Result<()> {
             session::EP_IN,
             session::TIMEOUT.as_millis()
         );
+        if fx2_only {
+            println!("\nFX2 node only (0x10), nothing to the PICs:");
+            for (i, r) in session::FX2_ONLY_PLAN.iter().enumerate() {
+                println!("  {i:2}  {:<16} {}", r.packet.to_string(), r.name);
+            }
+            return Ok(());
+        }
         for model in session::Model::ALL {
             println!("\nIf PicM answers as {model}:");
             for (i, r) in session::plan(model).iter().enumerate() {
@@ -591,7 +686,7 @@ fn probe(dry_run: bool) -> Result<()> {
     }
 
     let (link, mut ch) = usb::open_command_channel()?;
-    let result = session::run(&mut ch, |s| {
+    let show = |s: &session::Step| {
         println!(
             "{:<34} -> {:<16} <- {}",
             s.request.name,
@@ -599,7 +694,16 @@ fn probe(dry_run: bool) -> Result<()> {
             session::hex(&s.raw)
         );
         println!("{:<34}    {}", "", s.answer);
-    });
+    };
+    if fx2_only {
+        let result = session::run_fx2_only(&mut ch, show);
+        drop(ch);
+        drop(link);
+        result?;
+        println!("FX2 node probe complete");
+        return Ok(());
+    }
+    let result = session::run(&mut ch, show);
     drop(ch);
     drop(link);
     let model = result?;
@@ -744,6 +848,37 @@ fn lamp_cmd_dry_run(check_on: Option<[u32; 3]>) {
             .join("/"),
         init::ZERO_CURRENTS[0].packet
     );
+}
+
+fn advance_cmd(ms: u32, dry_run: bool) -> Result<()> {
+    use session::advance;
+    let ms = ms.clamp(1, advance::MAX_MS);
+    if dry_run {
+        let m = session::Model::Plus;
+        println!("dry run: no USB access. The PicM ping for the model (as init), then:");
+        print_request("", &session::scan::motor_speed_request(m, advance::SPEED));
+        print_request("", &session::scan::motor_run_request(m));
+        println!("      wait {ms} ms (20 ms steps; Enter or Ctrl-C ends it early)");
+        println!("      04 03 44 00 A2             PicM motor stop (command 0xA2), on every path");
+        return Ok(());
+    }
+    let stop = stop_flag()?;
+    println!("advancing the film for up to {ms} ms; press Enter or Ctrl-C to stop (the motor stop still runs)");
+    let mut c = job::open_loaded()?;
+    let result = job::advance_film(&mut c, ms, &stop, &mut |e| {
+        if let Event::Step(s) = e {
+            print_step(&s)
+        }
+    });
+    drop(c);
+    let a = result?;
+    println!(
+        "film advanced: {}, motor ran {} ms{}, motor stopped",
+        a.model,
+        a.ran_ms,
+        if a.stopped { " (stopped early)" } else { "" }
+    );
+    Ok(())
 }
 
 fn lamp_off_cmd(dry_run: bool) -> Result<()> {
@@ -922,9 +1057,15 @@ fn dx_watch(secs: u32, out: Option<&Path>, dry_run: bool) -> Result<()> {
         std::fs::write(p, t).with_context(|| format!("writing {}", p.display()))?;
         println!("samples written to {}", p.display());
     }
+    print_channel_stats(&s);
+    Ok(())
+}
+
+/// Per-channel range and a histogram in steps of 16, for the watch commands.
+fn print_channel_stats(s: &[[u8; 4]]) {
     for c in 0..4 {
         let mut h = [0usize; 16];
-        for v in &s {
+        for v in s {
             h[(v[c] >> 4) as usize] += 1;
         }
         let min = s.iter().map(|v| v[c]).min().unwrap_or(0);
@@ -932,6 +1073,55 @@ fn dx_watch(secs: u32, out: Option<&Path>, dry_run: bool) -> Result<()> {
         let bins: Vec<String> = h.iter().map(|n| format!("{n:5}")).collect();
         println!("  ch{c} {min:3}..{max:3}  per 16: {}", bins.join(""));
     }
+}
+
+/// `dx-diag --watch N --run-film`: the film runs forward while the sensors are read.
+fn dx_watch_running(secs: u32, speed: u16, out: Option<&Path>, dry_run: bool) -> Result<()> {
+    use session::{advance, dxdiag, scan};
+    let ms = (secs * 1000).clamp(1, advance::MAX_MS);
+    let m = session::Model::Plus;
+    if dry_run {
+        println!("dry run: no USB access. EXPERIMENTAL. The PicM ping for the model, then (F-135 Plus addresses):");
+        print_request("1", &scan::motor_speed_request(m, speed));
+        print_request("2", &scan::motor_run_request(m));
+        println!("  then for {} ms, as fast as the bus allows (2 ms pause):", ms);
+        print_request("3", &dxdiag::live(m.pic_l()));
+        print_request("4", &advance::stop_request(m));
+        println!("The motor stop (4) is sent on every path once (1) may have gone out; Enter or Ctrl-C stop early.");
+        return Ok(());
+    }
+    let stop = stop_flag()?;
+    let (link, mut ch) = usb::open_command_channel()?;
+    println!(
+        "EXPERIMENTAL: the film transport runs forward at speed {speed} for {} s while the DX sensors are read. Feed the strip at the entry now; Enter or Ctrl-C stops.",
+        ms / 1000
+    );
+    // The thousands of 0x93 reads go to the CSV, not the console.
+    let result = advance::advance_watching(&mut ch, ms, speed, || stop.is_requested(), |s: &session::Step| {
+        if s.request.packet.bytes() != dxdiag::live(0x40).packet.bytes() {
+            print_step(s)
+        }
+    });
+    drop(ch);
+    drop(link);
+    let (done, s) = result?;
+    println!(
+        "{}: motor ran {} ms{}, then stopped; {} samples",
+        done.model,
+        done.ran_ms,
+        if done.stopped { " (stopped by you)" } else { "" },
+        s.len()
+    );
+    if let Some(p) = out {
+        let mut t = String::from("ms,ch0,ch1,ch2,ch3\n");
+        for (ms, v) in &s {
+            t.push_str(&format!("{ms},{},{},{},{}\n", v[0], v[1], v[2], v[3]));
+        }
+        std::fs::write(p, t).with_context(|| format!("writing {}", p.display()))?;
+        println!("samples written to {}", p.display());
+    }
+    let v: Vec<[u8; 4]> = s.iter().map(|x| x.1).collect();
+    print_channel_stats(&v);
     Ok(())
 }
 
@@ -1974,6 +2164,7 @@ fn scan(
     film: &str,
     ir: bool,
     max_seconds: u64,
+    dx_raw: bool,
     kodak: bool,
     kodak_install: Option<&Path>,
     dry_run: bool,
@@ -2159,6 +2350,18 @@ fn scan(
                 .collect::<Vec<_>>()
                 .join("/")
         );
+        if dx_raw {
+            println!(
+                "\n--dx-raw (EXPERIMENTAL): during the data flow only (from the first EP6 read to the end of the read loop, before the DX drain and the stop path), a second thread sends, about every {} ms + one round trip, only:",
+                session::dxraw::GAP_MS
+            );
+            print_request("", &session::dxdiag::live(model.pic_l()));
+            println!(
+                "      each read is one whole transaction (the scan's own transactions never interleave with it; a poll tick waits for at most one such read); results to {} ({}).",
+                session::dxraw::FILE,
+                session::dxraw::HEADER
+            );
+        }
         return Ok(());
     }
 
@@ -2193,6 +2396,7 @@ fn scan(
     );
     let limits = sc::Limits {
         max_seconds: Duration::from_secs(max_seconds),
+        dx_raw,
         ..sc::Limits::for_res(mode.res)
     };
     let mut last = Instant::now();

@@ -5,7 +5,11 @@ application ships without any Kodak firmware. Our loader (`docs/design/loader.md
 Pakon7 today; the scanner then re-enumerates as `0F05:F135`, and our host driver (`crates/pakon-fx35`) talks to it
 unchanged. Nothing is ever written to the FX2 boot EEPROM, the calibration EEPROM or the PIC flash.
 
-Status: **design only**. No firmware code exists yet and nothing here has run on hardware.
+Status: milestones F1-F4 implemented in `firmware/` and verified in the emulator only (`firmware/test/`: enumeration,
+EP1 engine and node 0x10, I2C relay with the §5.6 choke point and the A4/A9 read path, image path/pins/start-up/suspend
+with a differential run against Pakon7, §15.1). F5 done (host integration, §13) together with the bring-up stage
+builds HW-1/HW-2 (§16), verified in the emulator and by `cargo test`; F6 onwards open. Nothing here has run on
+hardware.
 
 Sources: `docs/re/fx2-firmware.md` (Pakon7 analysis), `docs/re/host-stack.md` (TLB, the forbidden list §7),
 `docs/re/pic-firmware.md` §2 (the PICs' I2C slave), `docs/re/capture-xp.md` (captures of the original),
@@ -82,7 +86,7 @@ but the size budget is a design goal (§12).
 | Item | Value |
 |---|---|
 | Device | USB 2.00, class/subclass/protocol 0/0/0, EP0 max packet 64, VID `0x0F05`, PID `0xF135`, iManufacturer 1, iProduct 2, iSerial 3, 1 configuration |
-| bcdDevice | Pakon7: `0x0002`. Ours: a distinct value, `0x01xx` (`xx` = our firmware version in BCD), so the host can tell the firmwares apart at enumeration (§3.4) |
+| bcdDevice | Pakon7: `0x0002`. Ours: a distinct value, `0x01xx` (`xx` = our firmware version in BCD), so the host can tell the firmwares apart at enumeration (§3.4). Release image `0x0101`; bring-up builds (§16) `0x01F1` (HW-1) and `0x01F2` (HW-2), never a BCD version |
 | Device qualifier | USB 2.00, EP0 64, 1 other-speed configuration |
 | High-speed configuration | 1 interface, bmAttributes `0xA0` (bus-powered + remote wakeup, as declared by Pakon7), MaxPower 100 mA; interface 0 alt 0, class `0xFF`, 3 endpoints: `0x01` bulk OUT 512, `0x81` bulk IN 512, `0x86` bulk IN 512 |
 | Full-speed configuration | same, but only `0x01` / `0x81`, 64 bytes each; **no EP6** (imaging needs high speed) |
@@ -103,7 +107,7 @@ order 0x01, 0x81, 0x86.
 | EP6FIFOCFG | 0x4D | INFM1, AUTOIN, ZEROLENIN, WORDWIDE (16-bit FD bus) |
 | EP6AUTOINLEN | 0x0200 | the GPIF commits 512-byte packets on its own |
 | EP6GPIFPFSTOP | 0 | the GPIF does not stop on the programmable flag |
-| EP6GPIFFLGSEL, EP6FIFOPF* | **not written** by Pakon7: power-on defaults. Ours writes their TRM power-on values explicitly, so the meaning is the same and visible in the source | [C, I for relevance] |
+| EP6GPIFFLGSEL, EP6FIFOPF* | **not written** by Pakon7: power-on defaults. ~~Ours writes their TRM power-on values explicitly~~ **Correction (F4):** ours does not write them either: neither the boot ROM nor the loader touches them, so they hold their power-on values under both firmwares, and writing a value from memory of the TRM could only introduce a difference | [C, I for relevance] |
 | FIFORESET | 0x80, then 2, 4, 6, 8, then 0 | NAK all, reset each FIFO, release; the TRM's synchronisation delay between these writes |
 
 ### 3.3 Standard requests
@@ -258,6 +262,18 @@ can emit a forbidden frame:
 - Bootloader addresses (`0x22, 0x26, 0x42, 0x46`, and any other address) are refused for every type.
 - Refusal: reply `07 02 addr 02`, nothing on the wire.
 
+As implemented (F3, `firmware/src/i2c.c` `i2c_frame`, verified in the emulator) [C ours, V emulator]: `i2c_frame` is
+the only code that writes `I2CS.START`; its rule check runs first and a refused frame returns before any register is
+touched. Details the list above leaves open: an EEPROM read frame (`0xA5`) is allowed only as the very next frame after
+an acknowledged two-byte offset write (a flag that every frame start clears); the offset's high byte must be `< 0x20`;
+a PIC write frame needs at least two bytes (header and command); an odd address byte from the host is refused (the
+direction bit is the firmware's); `0x97` passes to `0x44`/`0x24` with any data. The relay additionally refuses
+malformed messages (type 1: `len` 3, `N` 1..30; type 2: `n` 1..29 and `len = n + 3`; type 3: `len` 1; type 4: `len` 3,
+header 0) with code 2 before any I2C. `I2CS` is always written whole (one control bit, the others 0), never
+read-modify-write, so a stale `LASTRD` cannot carry into the next frame. Proof: `firmware/test/test_relay.py` replays
+captures run 2 and run 4 (724 PIC relays, 32 EEPROM requests) and checks every frame on the wire with an independent
+implementation of these rules (`firmware/test/i2cmodel.py` `policy_violations`).
+
 This is a deny-list for commands (so a newly approved read such as dx-diag's `0x0B`/`0x93`/`0x95` needs no firmware
 change) and an allow-list for addresses. The host's allow-lists stay the primary control; this layer catches host
 bugs and any other program that opens the device.
@@ -288,6 +304,7 @@ Timing seen on the original: one transaction every 8-15 ms during init, STATUS p
 | type 0 leaves the engine stuck; type 5 echoes the receive buffer; types 6/8 reset | type 0 and 5: code 2; 6/8: code 8 and reset | |
 | relay to any address, including bootloader and EEPROM addresses | §5.6 refusal | safety |
 | type 3 to 0x10 takes its length from the previous command | fixed | |
+| relays PicL COMMAND `04 03 40 00 92` (DX stop + calibration; may write the PIC's EEPROM, pic-firmware.md §3.2), which TLB sends once in capture run 4 | §5.6 refusal `07 02 40 02` | on the never-list; our host never sends it [C `FORBIDDEN_CMDS`]; found by the F3 replay [V emulator] |
 
 ---
 
@@ -317,6 +334,9 @@ FPGA interface; the register values are † unless noted.
 
 Keep this order: the GPIF is fully configured before IFCLK appears on the pin.
 
+Black-box addition (F4 differential, [V emulator]): between steps 7 and 8 Pakon7 also writes `0x11` to 0xE6F4
+(GPIFREADYSTAT, read-only in the TRM: no effect). Ours does not write it.
+
 ### 6.2 Waveform 0 (FIFO read), as a state table † [C for the encoded values, I for what the FPGA means by them]
 
 IFCLK cycles at 48 MHz. CTL levels listed as CTL5..CTL0.
@@ -327,6 +347,11 @@ IFCLK cycles at 48 MHz. CTL levels listed as CTL5..CTL0.
 | S1 | decision + data | **read FD[15:0] into the EP6 FIFO** (one 16-bit word) | `11 0110` (CTL0 and CTL3 low: CTL0 is the FX2's strobe/acknowledge [I]) | test the **FIFO flag** selected for EP6 (TRM term code 6; selection at its power-on default, §3.2): true → S0, false → IDLE |
 | S2-S6 | wait | 256 IFCLK cycles each, no data | `11 0111` | S3, S4, S5, S6, then IDLE (S2-S6 = 1280 cycles = **26.7 µs**) |
 | IDLE | | transaction ends: GPIFDONE | GPIFIDLECTL levels | (re-trigger, §6.4) |
+
+Encoding notes (F4, [V emulator] by the differential run): OUTPUT bits 7-6 (no pins with GPIFCTLCFG = 0) are set, as
+in Pakon7 (`F7`/`F6`); the eighth entry of each array (the IDLE slot, not executed) holds `07`/`00`/`F7`/`3F`, as in
+Pakon7. The only difference in waveform 0's 32 bytes: the LOGIC entries of the non-decision states S2-S6, which the GPIF
+does not evaluate; ours writes 0 there, Pakon7 has leftover values. HW-5 confirms.
 
 So RDY2 is the front end's "word available" [I], each S1 pass moves one word, and when RDY2 has been low for a
 sample the waveform ends after ~27 µs and must be re-triggered by the firmware. The emulator's GPIF timing runs
@@ -354,6 +379,17 @@ EP6 read and in every stop path [C, V].
 
 The CTL steps 3-8 look like a reset/restart handshake with the front end (several control lines low, then released
 one by one) [I]. Keep the levels, the order and waits of at least 0.5 ms; exact durations are not known to matter.
+
+**Corrections from the F4 differential run** (Pakon7 and ours in the emulator, [V emulator], firmware-f4 report):
+- Pakon7 writes `GPIFREADYCFG = 0x60` once more between steps 3 and 4 (same value, no effect). Ours does the same.
+- On `0x84` Pakon7's waits are **~5.4 ms each, not 0.5 ms** (the whole `0x84` takes ~16.8 ms; the boot arm 1.6 ms).
+  Cause: step 2 aborts a running GPIF, which raises GPIFDONE; Pakon7's handler, seeing "arming", clears GPIFIRQ but not
+  the INT4 request in EXIF, so INT4 re-enters continuously (7430 entries in one `0x84`) and the wait loop runs at ~10 %
+  speed. When "arming" is cleared, the still-pending INT4 re-triggers at once: a second abort + trigger ~4 µs after
+  step 11. At boot the GPIF is idle, so no GPIFDONE and the waits are 0.5 ms. The front end has therefore only ever
+  seen ~5.4 ms steps after a `0x84`; **ours waits 5.5 ms on `0x84` and 0.5 ms at boot**, and its handler clears the
+  INT4 request in both paths (no interrupt storm, no double trigger). [I: that real hardware storms the same way
+  follows from the TRM's EXIF.IE4 being cleared only by firmware.]
 After step 8 the idle levels are 0x37, not the 0xF7 of §6.1 (bits 6-7 have no pins; same CTL levels). The data seen
 on hardware after this sequence: line markers every 12000 bytes from the first lines on [V session.md §8.9].
 
@@ -396,6 +432,13 @@ inverted idle level. Ours follows the **fx35install** behaviour: identical to th
 low at boot, and the right thing if the board pulls it high. The host only ever sends `0x8F 0` [C]. Reading PA2's
 boot level is one of the bring-up observations (§18).
 
+**As observed and implemented (F4, [V emulator] differential run).** Exact order: PE4 `OEE |= 0x10` then
+`IOE &= ~0x10` (read-modify-write: the latches of PE input pins take the pins' levels, so PE7's later "low pulse"
+exists only if PE7 reads low at that moment); at step 7: PA2 sampled as an input, `OEA = 0xF4` (PA2 and PA4-7 driven
+from their latches, 0), then **one write sets PA7, PA5 and PA2 high** and PA4/PA6 low, **then PA2 is set to its sampled
+level**: on a board whose PA2 reads low at boot, PA2 goes low, high (~1 µs), low; then `OEE |= 0x80`, `IOE |= 0x80`.
+Ours does exactly this (same read-modify-write pattern, so the same latch contents whatever the reset state).
+
 The original pin order, including the brief low pulses, is reproduced in the baseline (conservative: identical pin
 waveforms). Driving the levels before enabling the outputs would be cleaner; it is listed in §11 as not worth the risk
 until the pins' functions are known.
@@ -424,7 +467,8 @@ All of steps 2-8 complete within a few milliseconds of the start, while the boot
 
 | Source | Use |
 |---|---|
-| INT4 (GPIF/FIFO) | GPIFDONE re-trigger (§6.4); highest priority of ours |
+| INT4 (GPIF/FIFO) | GPIFDONE re-trigger (§6.4); highest priority of ours. As implemented (F4): `INTSETUP = 0x02` (INT4SRC, no autovector), `GPIFIE = 0x01`, EX4 + PX4, handler in `crt0.asm` (A and DPTR only) |
+| Resume (vector 0x33) | ends the 8051 idle of a suspend (§8.2); ERESI on, the handler clears RESI |
 | INT2 (USB) | optional: SUDAV, USBRESET, HISPEED, SUSPEND may be polled in the main loop instead (as our stage-1 does); EP0 timing is not critical at millisecond scale |
 | INT3 (I2C) | optional: the I2C master may be polled with bounded waits, since only the GPIF path is time-critical |
 
@@ -450,9 +494,9 @@ independent of everything else. Main-loop period without I2C activity: < 100 µs
 | Query write → reply read (PIC) | ~0.5 ms † [C] | 0.5 ms | busy replies handled by the host |
 | I2C wait bound | ~0.1-0.3 s [I] | 20 ms per phase | 2000 ms per transaction |
 | Worst-case EP1 transaction | a few ms [I] | < 50 ms target | 2000 ms |
-| GPIFDONE → re-trigger | ~2-3 µs † [C] | < 5 µs | FPGA buffering unknown |
+| GPIFDONE → re-trigger | ~2-3 µs † [C] | 2.9 µs max, entry → trigger 2.6 µs [V emulator, also under I2C + EP0 load] | FPGA buffering unknown |
 | GPIF no-data timeout | 26.7 µs † [C] | same (waveform) | |
-| Arm sequence (`0x84`) | ~1.5 ms † [C] | ≥ 1.5 ms | |
+| Arm sequence (`0x84`) | ~~about 1.5 ms~~ ~16.8 ms (boot arm ~1.6 ms) [V emulator, §6.3 correction] | 16.6 ms (boot 1.5 ms) | 2000 ms |
 | STATUS bit 7 freshness | every main-loop pass | every pass and before every reply | host polls every 200 ms |
 
 ---
@@ -523,7 +567,7 @@ inherent to enumeration (I7, I8, I10), which the host detects from the descripto
 
 | # | Improvement | Benefit | Risk to PICs / FPGA / lamp | Host change | Switch / detect | Priority |
 |---|---|---|---|---|---|---|
-| I1 | Identity: distinct bcdDevice, `0xC0` capabilities, `0x02` identity string, error counters (I2C NAK/timeout/checksum, GPIF re-triggers, EP6-full events, EP1 framing errors) in a `0xC2` read | the host and logs know which firmware runs; field diagnosis | none (reads of FX2 RAM) | read and log on connect | bcdDevice; `0xC0` | first; part of the baseline milestone F2 (invisible to the current host) |
+| I1 | Identity: distinct bcdDevice, `0xC0` capabilities, `0x02` identity string, error counters (I2C NAK/timeout/checksum, GPIF re-triggers, EP6-full events, EP1 framing errors) in a `0xC2` read. As implemented (F2-F4), `01 03 10 07 C2` returns 7 bytes: I2C NAK, I2C timeout, I2C checksum (saturating), GPIF re-triggers (wrapping, counted by the GPIFDONE handler), EP6 full (always 0 so far), EP1 framing (saturating), PA2's boot level (0/1, §18 q1) | the host and logs know which firmware runs; field diagnosis | none (reads of FX2 RAM) | read and log on connect | bcdDevice; `0xC0` | first; part of the baseline milestone F2 (invisible to the current host) |
 | I2 | **Host-loss safety ("dead-man")**: once armed with a timeout T (e.g. 10 s), if no EP1 message arrives for T, or on USB reset, suspend or SET_CONFIGURATION 0, the firmware itself sends **exactly** the verified stop packets: PicL `0x81` zeros, `0x82` zeros, `0x80 = 0`, PicM `0xA2` (session.md §7.9 lamp-off, motor stop), then records "dead-man fired" in STATUS/caps | the LEDs and the film motor no longer stay on when the host crashes, is killed, or the cable is pulled (the lamp-off hazard: the LEDs only go dark when the currents are zeroed) | firmware-originated PIC writes, but only these fixed, approved packets, through the §5.6 choke point, only when the EP1 engine is idle; never on by default | arm with timeout at session start, disarm at clean exit; the 200 ms poll tick is the keep-alive; report "fired" to the user | enable bit + `0xC3 {T}`; caps | **high**: real safety gain |
 | I3 | Recoverable EP1 errors (no permanent stall) | no power cycle after a malformed packet | none | none | — | in the baseline (§5.8) |
 | I4 | **EP6 overrun reporting**: set STATUS bit 1 (TLB's own meaning, "FIFO overflow", host-stack §3.3 [C]) and count events when the front end signals data (RDY2) while EP6 is full; cleared by `0x81` (Pakon7's clear for bit 1) | a scan that lost data (host too slow, OS hiccup) is detected instead of producing a silently sheared strip | none (reads GPIF/FIFO flags only) | scan/capture: check bit 1 on every tick, end or mark the strip; our host currently uses only bit 7, so the bit is harmless when not enabled | enable bit; caps | high; needs an emulator/hardware check that RDY2-while-full is observable from the 8051 [I] |
@@ -556,7 +600,7 @@ inherent to enumeration (I7, I8, I10), which the host detects from the descripto
 | Compiler | **SDCC 4.5.0** (mcs51 port; current release line; pin the exact version, record `sdcc --version` in the build log). Portable install in `D:\Tools\sdcc-4.5.0` (extract the Windows release; verify against the checksums SourceForge publishes for the file, record the SHA-256 in `firmware/TOOLCHAIN.txt`). Linux/macOS: the same version from the source tarball or a distro package of that version |
 | Assembler / linker | SDCC's `sdas8051` / `sdld` (same package). Fallback for an all-assembler build: ASEM-51 V1.3, already in `D:\Tools\asem51` (used by the decompilation; its use there does not taint our sources) |
 | Libraries | none: no SDCC library calls in the time-critical code; our own FX2 register header from the TRM; SDCC's mcs51 runtime (GPL with linking exception) only if the compiler pulls helpers in |
-| Model | `--model-small`, `--code-loc 0x0000 --code-size 0x1B40`, `--xram-loc 0xE000 --xram-size 0x0200`, `--iram-size 256`; descriptors at a fixed, even address in code space (code space is on-chip RAM on the FX2) |
+| Model | `--model-small`, ~~`--code-loc 0x0000`~~ **`--code-loc 0x0100`** (vectors, start-up and the INT4 entry are an absolute area at 0x0000-0x007F, F1), `--code-size 0x1B40`, `--xram-loc 0xE000 --xram-size 0x0200`, `--iram-size 256`; descriptors at fixed, even addresses in code space (code space is on-chip RAM on the FX2): **0x19E0-0x1B35** since F4 (`descr.h` `DESC_BASE`), so the code can grow from 0x0100 to 0x19DF; F4's image is 4558 bytes, code ends near 0x1190 |
 | Why C | readable against this spec, reviewable by the main session, unit-testable logic; the GPIF ISR and start-up in assembler for exact latency |
 | Size budget | ≤ 6 KB code + descriptors (the Cypress-framework stage-1 with all of Vend_Ax is 4.4 KB; our feature set is smaller) |
 
@@ -580,6 +624,23 @@ the loader holds the 8051 in reset during the whole `A0` pass, so the reset vect
 - `loader::select` already checks the board's bcdDevice: our image is accepted only for `AA07` [C].
 - CLI/GUI: `load-firmware` without `--firmware` loads `OWN` (milestone F10); `--firmware <Kodak hex>` stays for the
   Pakon7 fallback, with the same digest allow-list.
+
+**As built (F5)** [C ours; tests]:
+- `firmware.rs`: `KnownFirmware` gained `bring_up: bool`. Three entries for our images, all for the board's boot-ROM
+  rev `AA07`: `pakon-fx35-fw` (release), `pakon-fx35-fw-hw1` and `pakon-fx35-fw-hw2` (bring-up only, §16).
+  `OWN`, `OWN_HW1`, `OWN_HW2` are `include_str!` of `firmware/pakon-fx35-fw.hex`, `-hw1.hex`, `-hw2.hex`;
+  `OwnStage::{Full, Hw1, Hw2}` gives each image's text, file name and the bcdDevice it arrives with (`0x0101`,
+  `0x01F1`, `0x01F2`). Test `own_images_are_known_and_in_range`: each embedded image parses, its digest is in the
+  table (for `AA07`), every segment lies in 0x0000-0x1B3F, 0x1F92/0x3F92 are not in it, and its load plan has only
+  `A0` transfers. **A rebuilt image changes its digest: update the table with it** (the test fails until then).
+- CLI: `load-firmware --own [--stage hw1|hw2|full] [--dry-run] [--verify]` loads the embedded image through the same
+  path as a file (`loader::plan`, `job::load_firmware`, `loader::select`); `--firmware <hex>` is unchanged and the
+  two are mutually exclusive (one is required). The dry-run prints the same lines as for Pakon7, labelled
+  `(embedded) <file name>`, plus a "bring-up build" line for HW-1/HW-2. Plans: release 324 transfers, HW-1 180, HW-2
+  229, all `A0` (resets, our stage-1, the image; no `A3` pass, since nothing is above 0x1B3F). The loader still loads
+  and starts the stage-1 first, as for Pakon7; skipping it is improvement I9 (milestone I-d). After a real load the
+  CLI notes it if the arriving bcdDevice is not the one the image should report.
+- Not yet: the default without `--firmware` stays an error until F10; the GUI's firmware picker is unchanged.
 - Session code: unchanged for the baseline. After F10, `session` reads `0xC0` when bcdDevice is ours (I1).
 - The emulator harness (§15) is ours and may move from `work/decomp/firmware/tools/` to `firmware/test/` for the
   firmware's own tests; runs that load Pakon7 stay in `work/`.
@@ -630,6 +691,25 @@ classic descriptor types [I, TRM check in F-I7].
 | Emulator, differential (work/ only) | the same stimuli to Pakon7 (user's copy) and to ours | same | equal: EP1 replies, I2C wire bytes, final values of every FX2 register in §3.2/§6.1, WAVEDATA for waveform 0, pin levels and their order; listed differences only |
 | Host | `cargo test`, `cargo clippy --all-targets`; the session replays (`session/replay.rs`) and the simulator are unchanged | cargo | green before and after |
 
+### 15.1 F4 differential result (Pakon7 fx35install copy vs ours, emulator, [V emulator])
+
+Equal: the come-up pin trajectory (PA2 high and PA2 low boards), the pins after enumeration and after `0x8F 0/1/0`,
+the order and values of §6.1 steps 1-12 and §3.2/§6.1 step 13, the `0x84` register sequence and its timing (16.6 vs
+16.8 ms), the suspend writes (WAKEUPCS, SUSPEND, PCON.0). Waveform 0: equal except the don't-care LOGIC entries of
+S2-S6 (§6.2). Listed differences in the final register state, all deliberate:
+
+| Register | Pakon7 | Ours | Why |
+|---|---|---|---|
+| USBIE 3D, EPIE 0C, USBERRIE 01, INTSETUP 0B, EIE 07 | interrupt-driven USB/EP1/I2C | INTSETUP 02, EIE 04 (INT4 only), USBIE/EPIE 0 | polled USB and I2C (§8.1) |
+| GPIFIE | 03 (DONE + WF) | 01 | GPIFWF unused (§6.4) |
+| EIP | 00 | 04 | PX4: GPIFDONE highest (§8.1) |
+| EP2CFG/EP4CFG/EP8CFG | 20/20/60 | 00 | valid bit clear in both (unused endpoints) |
+| BREAKPT, BPADDRH/L (0xE605-7) | 06, B1A2 | power-on | debug breakpoint on a data address (fx2-firmware.md register table: "debug aid, harmless") |
+| 0xE6F4 GPIFREADYSTAT | 11 written | not written | read-only register (§6.1) |
+| TOGCTL | 00 | 36 | ours resets toggles on SET_CONFIGURATION (§3.4) |
+| CKCON | 00 (MOVX stretch 0, set after renumeration) | 01 (power-on) | ours keeps the default; I2C wait bounds are calibrated with it |
+| `0x84` | INT4 storm while arming, double trigger after | one trigger, handler clears INT4 | §6.3 corrections |
+
 Is the emulator trustworthy? It is ours, it runs Pakon7's whole come-up and matches the hardware where comparable
 (renumeration at 3.05 s, loader.md §10) [V]. It does not model USB electrical timing, real GPIF/FPGA timing, the hub or
 Windows; those are hardware stages. The SDCC simulator `ucsim` (s51) models a plain 8051 without FX2 peripherals, so
@@ -645,7 +725,7 @@ the relay works. Nothing in any stage writes non-volatile memory.
 
 | Stage | Firmware build | Host action | Pass | Extra fallback |
 |---|---|---|---|---|
-| HW-1 | "local only": enumeration, EP0, EP1 engine, FX2 node; **no I2C, no pin set-up, no IFCLK, no GPIF** (the board stays as the boot ROM left it: pins inputs, no IFCLK) | load; `list`; FX2 STATUS and version only (a probe variant for node 0x10) | arrives as `0F05:F135` rev 0x01xx on the root-hub port; `03 02 10 S`, `01 04 10 08 0F 03` | |
+| HW-1 | "local only": enumeration, EP0, EP1 engine, FX2 node; **no I2C, no pin set-up, no IFCLK, no GPIF** (the board stays as the boot ROM left it: pins inputs, no IFCLK) | `load-firmware --own --stage hw1`; `list`; `probe --fx2-only` (FX2 STATUS, version, STATUS; nothing to a PIC address) | arrives as `0F05:F135` rev 0x01xx on the root-hub port; `03 02 10 S`, `01 04 10 08 0F 03` | |
 | HW-2 | + pins, IFCLK, GPIF arm (§6, §7), still no I2C | same; observe PA2's boot level via `0xC2`; LEDs/front panel unchanged by eye | stable for 10 min of STATUS polls; bit 7 follows the PICs' line | |
 | HW-3 | + I2C relay, read-only use | `probe` | every reply equal in shape and value to session.md §5 (Pakon7) | |
 | HW-4 | full baseline | `init`, `lamp-off`, then `lamp-test --seconds 10` | writes acked, `0x83` bit 4 after lamp-off, temperatures as with Pakon7 | `lamp-off` with Pakon7 after a power cycle if unsure |
@@ -655,6 +735,43 @@ the relay works. Nothing in any stage writes non-volatile memory.
 
 Port: a USB 2.0 port on the chipset's root hub (fx2-firmware.md §9.4). HW-1 on the ASMedia-hub port as well, once, to
 see whether our come-up behaves differently there (§18).
+
+### 16.1 Stage builds HW-1 and HW-2 (as built) [C ours, V emulator]
+
+`python -I firmware/build.py --stage hw1|hw2|full` (default `full`). The stages are preprocessor switches, so excluded
+code is not compiled in at all: `firmware/src/stage.h` turns `FW_STAGE` (passed as `-DFW_STAGE=1`/`2`; the full build
+passes nothing) into `FW_HAS_GPIF` and `FW_HAS_I2C`; build.py also leaves `gpif.c` (HW-1) and `i2c.c` (HW-1, HW-2) out
+of the link, and assembles `crt0.asm` with the symbol `FW_NO_GPIF` for HW-1 (a generated wrapper in the scratch
+directory, since `sdas8051` has no `-D`): the GPIFDONE handler and its flag are then absent and the INT4 vector is a
+bare `RETI`. build.py checks the linker map: a stage image that links any excluded symbol (`_i2c_frame`,
+`_gpif_init`, `_gpif_done_isr`, ...) fails the build. The full image is byte-identical to the image before the switch
+existed (whole-file compare).
+
+| Build | File | bcdDevice | Contains | Left out |
+|---|---|---|---|---|
+| HW-1 | `firmware/pakon-fx35-fw-hw1.hex` (2254 B) | `0x01F1` | start-up with `CPUCS = 0x10` (the delays are calibrated for 48 MHz), endpoint configuration (REVCTL, EP1/EP2/4/8/EP6 CFG, FIFORESET), EP0 standard requests, renumeration, suspend, EP6 stall watchdog, EP1 engine, FX2 node 0x10 | I2C; PE4, port A, PE7; IFCONFIG; GPIF registers and WAVEDATA; EP6FIFOCFG, GPIFREADYCFG, EP6AUTOINLEN, EP6GPIFPFSTOP; INT4 (INTSETUP, GPIFIE, GPIFIRQ, EIE/EIP); the arm sequence |
+| HW-2 | `firmware/pakon-fx35-fw-hw2.hex` (3045 B) | `0x01F2` | HW-1 + everything of §6, §7 and §8.1 exactly as in the full image | I2C (`I2CTL` is not even written) |
+| full | `firmware/pakon-fx35-fw.hex` | `0x0101` | everything | |
+
+Behaviour of the stage builds where they differ from the full image:
+- **Relays** (any address other than 0x10, every type) get the §5.6 refusal **`07 02 addr 02`** (code 2), with
+  nothing else done. Our host reports it as code 2, "format error" (`session.rs` `host_code_name`).
+- Vendor `A4`/`A9` STALL (no calibration EEPROM without I2C), as any unsupported request (§4).
+- HW-1: local opcodes `0x84` and `0x8F` are unknown opcodes (STATUS bit 5, normal `07 02 10 00` reply), nothing is
+  touched. Op `0xC2` returns 0 for the I2C counters (both stages) and for the re-trigger count and PA2's boot level
+  (HW-1); in HW-2 byte 6 is PA2's boot level, the §18 q1 observation.
+- Op `0x02` identity: `pakon-fx35-fw 0.2 hw1` / `... hw2`.
+
+Load: `pakon-fx35 load-firmware --own --stage hw1` (or `hw2`), `--dry-run` first (§13). Both images are in the
+host's allow-list marked bring-up only (`KnownFirmware.bring_up`).
+
+Proof (`firmware/test/test_stages.py`, emulator, [V emulator]): two builds per stage byte-identical and equal to the
+committed files; HW-1 enumerates as `0F05:F135` rev `01F1`, answers `03 01 10` → `03 02 10 00` and `01 03 10 02 03`
+→ `01 04 10 08 0F 03`, STATUS bit 7 follows PA0, every relay type gets `07 02 addr 02`; and from reset through all of
+that the register-write log has no write to any pin, IFCLK, GPIF, FIFO-interface, INT4 or I2C register and the I2C
+bus monitor sees no frame (HW-1 writes only CPUCS, FIFORESET, REVCTL, EP1-EP8 CFG, USBIRQ, USBCS, TOGCTL,
+EP1OUTBC/EP1INBC, EP0CS, SUDPTRH/L, SUDPTRCTL). HW-2: rev `01F2`; its 170 pin/IFCLK/GPIF/WAVEDATA writes from reset
+to renumeration, and those of one `0x84`, equal the full image's in order and value; no I2C register write, no frame.
 
 ---
 
@@ -667,8 +784,8 @@ see whether our come-up behaves differently there (§18).
 | F2 | EP1 engine and FX2 node (§5.1-5.4, §5.8), op `0x02`/`0xC0` identity (I1) | worker | emulator replays the node-0x10 packets of captures run 2/4: replies equal (STATUS length excepted) |
 | F3 | I2C master, relay types 1-4, the 0.5 ms query wait, bounded waits, §5.6 choke point, `A4`/`A9` read-only | **escalation** (safety-critical) | emulator with PIC models: full init + run-4 calibration command streams give the captured replies; I2C monitor: no forbidden frame; refusal vectors; EEPROM model: reads only, no data byte ever written |
 | F4 | IFCLK/GPIF/EP6 (§6), pins (§7), start-up order (§8), suspend; GPIFDONE ISR in assembler | **escalation** | differential against Pakon7 in the emulator: register state, WAVEDATA (waveform 0), pin trajectories equal; ISR latency < 5 µs under load |
-| F5 | Host: `firmware.rs` entry + embedded `OWN`, digest/range test, `load-firmware --own` (default unchanged), dry-run | worker | `cargo test`, `cargo clippy --all-targets` clean; dry-run lists only `A0` records for our image |
-| F6 | **HW-1, HW-2** | main + user | §16 rows |
+| F5 | Host: `firmware.rs` entry + embedded `OWN`, digest/range test, `load-firmware --own` (default unchanged), dry-run. **Done** (§13 as built), together with the HW-1/HW-2 stage builds and `--own --stage hw1\|hw2` (§16.1) | worker | `cargo test`, `cargo clippy --all-targets` clean; dry-run lists only `A0` records for our image [V: 324/180/229 transfers, all `A0`]; `firmware/test/test_stages.py` |
+| F6 | **HW-1, HW-2** (images: §16.1) | main + user | §16 rows |
 | F7 | **HW-3, HW-4** | main + user | §16 rows; logs in `work/captures/` |
 | F8 | **HW-5** | main + user | §16 row |
 | F9 | **HW-6**: baseline done | main + user | §16 row |

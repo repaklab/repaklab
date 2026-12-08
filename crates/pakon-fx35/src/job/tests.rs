@@ -177,6 +177,65 @@ fn stop_mid_scan_takes_the_stop_path() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// (b2) The same stop with the raw DX sampler running: the same writes in the same order as
+/// without it (the stop path complete and last), every sensor read before the stop path, and
+/// dx-raw.csv written.
+#[test]
+fn stop_mid_scan_with_the_dx_sampler_takes_the_stop_path() {
+    let run = |dx_raw: bool| {
+        let mut s = rp::scanner();
+        let mut d = Stream {
+            bytes: film_stream(),
+            pos: 0,
+        };
+        let dir = scratch(if dx_raw { "mid-scan-dxraw" } else { "mid-scan-plain" });
+        let files = ScanFiles::create(&dir).unwrap();
+        let stop = StopToken::new();
+        let from = ScanFrom::With {
+            unit: scan::EXAMPLE_UNIT,
+            cal: Box::new(rp::calibrated([0.98, 0.96, 0.87])),
+        };
+        let limits = scan::Limits {
+            dx_raw,
+            ..Default::default()
+        };
+        let done = scan_core(&mut s, &mut d, from, limits, files, &stop, &mut |e| {
+            if matches!(e, Event::ScanProgress(_)) {
+                // Give the sampler time to run beside the read loop before the stop.
+                std::thread::sleep(Duration::from_millis(30));
+                stop.request();
+            }
+        })
+        .unwrap();
+        assert_eq!(done.end, scan::End::UserStop);
+        let csv = std::fs::read_to_string(dir.join(crate::session::dxraw::FILE)).ok();
+        let _ = std::fs::remove_dir_all(&dir);
+        (s.sent, csv)
+    };
+    let (plain, none) = run(false);
+    let (with, csv) = run(true);
+    assert!(none.is_none());
+    let live = crate::session::dxdiag::live(0x40).packet.bytes().to_vec();
+    let hexes = |s: &[Vec<u8>]| {
+        s.iter()
+            .filter(|p| **p != live)
+            .map(|p| crate::session::hex(p))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hexes(&with), hexes(&plain));
+    let w = hexes(&with);
+    let at = stop_path_at(&w);
+    // Every sensor read came before the stop path's first packet (acquire off).
+    let acq_off = with
+        .iter()
+        .rposition(|p| crate::session::hex(p) == "02 06 44 03 82 00 60 00")
+        .unwrap();
+    let last93 = with.iter().rposition(|p| *p == live).expect("the sampler read the sensors");
+    assert!(last93 < acq_off && at[0] < at[5]);
+    let csv = csv.expect("dx-raw.csv written");
+    assert!(csv.starts_with(crate::session::dxraw::HEADER) && csv.lines().count() >= 2, "{csv}");
+}
+
 /// (c) The lamp-off job: PicM ping, then exactly the three lamp-off writes and the 0x83
 /// confirmation; a PicL that never reports bit 4 maps to `StopFailed`.
 #[test]
@@ -281,4 +340,28 @@ fn scan_event_stream() {
     // Existing files are never overwritten: a second scan into the same directory is refused.
     assert!(matches!(ScanFiles::create(&dir), Err(JobError::File { .. })));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_scan_folder_without_film_is_removed_but_never_one_with_data_or_foreign_files() {
+    let base = std::env::temp_dir().join(format!("pakon-discard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    // What a stop before film leaves: the three empty files.
+    let empty = base.join("a");
+    drop(ScanFiles::create(&empty).unwrap());
+    assert!(discard_if_no_film(&empty).unwrap());
+    assert!(!empty.exists());
+    // Film data in strip.raw: kept.
+    let data = base.join("b");
+    drop(ScanFiles::create(&data).unwrap());
+    std::fs::write(data.join("strip.raw"), [1u8; 12]).unwrap();
+    assert!(!discard_if_no_film(&data).unwrap());
+    assert!(data.join("strip.raw").exists());
+    // A file the app did not create: kept, nothing deleted.
+    let foreign = base.join("c");
+    drop(ScanFiles::create(&foreign).unwrap());
+    std::fs::write(foreign.join("notes.txt"), "mine").unwrap();
+    assert!(!discard_if_no_film(&foreign).unwrap());
+    assert!(foreign.join("strip.png").exists() && foreign.join("notes.txt").exists());
+    let _ = std::fs::remove_dir_all(&base);
 }

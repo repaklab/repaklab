@@ -23,6 +23,17 @@ pub struct Orient {
 }
 
 impl Orient {
+    /// The standard orientation of a new roll: the film fed as Kodak's instructions say (DX
+    /// barcode at the top) gives frame images that are a top-to-bottom mirror of the scene; Kodak's
+    /// saved files are our frames with the rows reversed, and text in them reads correctly
+    /// (work/reports/kodak-compare.txt, kodak-match.txt item 5: "BEWARE SNAKES" lettering).
+    /// Mirror left-right then 180 degrees = rows reversed. Presentation only: strip.raw and the
+    /// CLI's frame files stay as scanned.
+    pub const STANDARD: Orient = Orient {
+        quarter_turns: 2,
+        mirror: true,
+    };
+
     /// The orientation after the user turns the displayed image a quarter turn.
     pub fn rotated(self, clockwise: bool) -> Orient {
         let d = if clockwise { 1 } else { 3 };
@@ -108,19 +119,38 @@ impl FrameBox {
     }
 }
 
+/// Which film code Kodak's roll correction uses (this unit cannot read DX codes itself).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FilmChoice {
+    /// The code the scan read (`dx.txt`), if any: the default.
+    #[default]
+    FromScan,
+    /// No code: the roll correction runs without the film-based step.
+    Unknown,
+    /// A colour negative film that is not in the list: the roll correction runs with its film
+    /// step, which needs a code to be present but does not depend on which (`render::analyse_roll`).
+    Other,
+    /// A product / generation code from the film list, chosen by the user.
+    Code(u8, u8),
+}
+
 /// The user's boxes and the roll's orientation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Edits {
     pub roll_orient: Orient,
     pub boxes: Vec<FrameBox>,
+    /// The film choice; the `film` line of `edits.txt` is written only when it is not `FromScan`.
+    pub film: FilmChoice,
 }
 
 impl Edits {
-    /// Boxes from the auto framing, all included, roll orientation as is.
+    /// Boxes from the auto framing, all included, the roll in the standard orientation
+    /// ([`Orient::STANDARD`]).
     pub fn from_framing(f: &Framing) -> Edits {
         Edits {
-            roll_orient: Orient::default(),
+            roll_orient: Orient::STANDARD,
             boxes: f.frames.iter().map(|fr| auto_box(fr.first_line, fr.last_line, fr.first_px, fr.last_px)).collect(),
+            film: FilmChoice::default(),
         }
     }
 
@@ -136,6 +166,12 @@ impl Edits {
 
     pub fn to_text(&self) -> String {
         let mut t = format!("{HEADER}\nroll_orient {} {}\n", self.roll_orient.quarter_turns, self.roll_orient.mirror as u8);
+        match self.film {
+            FilmChoice::FromScan => {}
+            FilmChoice::Unknown => t.push_str("film unknown\n"),
+            FilmChoice::Other => t.push_str("film other\n"),
+            FilmChoice::Code(p, g) => t.push_str(&format!("film {p} {g}\n")),
+        }
         for (k, b) in self.boxes.iter().enumerate() {
             let o = match b.orient {
                 None => "default".to_string(),
@@ -175,6 +211,16 @@ impl Edits {
             match f.as_slice() {
                 [] => {}
                 ["roll_orient", q, m] => e.roll_orient = orient(q, m)?,
+                ["film", "scan"] => e.film = FilmChoice::FromScan,
+                ["film", "unknown"] => e.film = FilmChoice::Unknown,
+                ["film", "other"] => e.film = FilmChoice::Other,
+                ["film", p, g] => {
+                    let (p, g) = (num(p)?, num(g)?);
+                    if p > 127 || g > 15 {
+                        return Err(bad());
+                    }
+                    e.film = FilmChoice::Code(p as u8, g as u8);
+                }
                 ["box", _id, org, a, b, c, d, "include", inc, "orient", rest @ ..] => {
                     let origin = match *org {
                         "auto" => Origin::Auto,
@@ -286,6 +332,7 @@ mod tests {
             runs: vec![],
         });
         e.roll_orient = Orient::default().rotated(true).mirrored();
+        e.film = FilmChoice::Code(96, 1);
         let mut b = e.boxes[0];
         b.first_line = 3300;
         b.last_line = 6299;
@@ -297,6 +344,13 @@ mod tests {
         assert!(!dir.join("edits.txt.part").exists());
         assert_eq!(read_edits(&dir).unwrap().unwrap(), e);
         assert_eq!(read_edits(&dir.join("none")).unwrap(), None);
+        // Unknown and Other round-trip; the default writes no film line (old files stay as they were).
+        e.film = FilmChoice::Unknown;
+        assert_eq!(Edits::from_text(&e.to_text()).unwrap(), e);
+        e.film = FilmChoice::Other;
+        assert_eq!(Edits::from_text(&e.to_text()).unwrap(), e);
+        e.film = FilmChoice::FromScan;
+        assert!(!e.to_text().contains("film"));
         std::fs::remove_dir_all(&dir).ok();
 
         // 2 x 1 image, pixels a b: quarter turn clockwise puts a above b; mirror swaps them.
@@ -310,6 +364,10 @@ mod tests {
         assert_eq!((w2, h2, flipped), o.mirrored().apply(&img, 2, 1));
         let four = Orient::default().rotated(true).rotated(true).rotated(true).rotated(true);
         assert_eq!(four, Orient::default());
+        // The standard orientation is Kodak's: the rows reversed, columns kept (2 x 2: a b / c d
+        // becomes c d / a b).
+        let sq = [1u8, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4];
+        assert_eq!(Orient::STANDARD.apply(&sq, 2, 2), (2, 2, vec![3, 3, 3, 4, 4, 4, 1, 1, 1, 2, 2, 2]));
     }
 
     #[test]

@@ -9,7 +9,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod boxes;
+mod dxlive;
+mod export;
+mod films;
 mod help;
+mod live;
 mod roll_view;
 mod settings;
 mod state;
@@ -17,11 +21,16 @@ mod state;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pakon_fx35::worker::{Command, EventRx, Worker, WorkerOpts};
+use pakon_fx35::job;
+use pakon_fx35::session::mode::{FilmType, Mode, Resolution};
+use pakon_fx35::session::scan;
+use pakon_fx35::worker::{Command, Event, EventRx, JobKind, Worker, WorkerOpts};
 use slint::ComponentHandle;
 
+use live::{LiveFeed, LiveMsg};
 use settings::Settings;
 use state::{AppState, CLOSE_WAIT_SECS, Close};
 
@@ -41,6 +50,91 @@ struct App {
     /// The close wait ran out and was reported: the next close goes through.
     close_forced: bool,
     simulated: bool,
+    /// The live picture's feed of the running (or last) scan.
+    live: Option<Arc<LiveFeed>>,
+    /// The number of DX replies the barcode drawing was last made for.
+    dx_drawn: Option<usize>,
+    /// Hidden, development: scans go here instead of the settings' folder.
+    out_root: Option<PathBuf>,
+}
+
+/// The DX drawing (display only, never stored): the latest code as a barcode, made again only
+/// when the replies changed.
+fn draw_dx(win: &AppWindow, a: &mut App) {
+    let key = a.state.dx.replies();
+    if a.dx_drawn == Some(key) {
+        return;
+    }
+    a.dx_drawn = Some(key);
+    let dx = &a.state.dx;
+    match dx.latest() {
+        Some(c) => {
+            win.set_dx_barcode(slint::Image::from_rgb8(dxlive::barcode(&c, 6)));
+            let f = dxlive::frame_text(&c).map(|f| format!(" \u{b7} frame {f}")).unwrap_or_default();
+            let check = if c.valid { "" } else { " \u{b7} failed the check" };
+            win.set_dx_barcode_text(
+                format!("Product {} \u{b7} generation {}{f}{check}", c.product, c.generation).into(),
+            );
+            win.set_has_dx_barcode(true);
+        }
+        None => win.set_has_dx_barcode(false),
+    }
+}
+
+/// The scan mode the window's settings stand for; `Err` = refused before anything is sent.
+fn mode_from_window(win: &AppWindow) -> Result<Mode, &'static str> {
+    let res = match win.get_res_index() {
+        0 => Resolution::Base16,
+        1 => Resolution::Base8,
+        _ => Resolution::Base4,
+    };
+    let film = match win.get_film_index() {
+        0 => FilmType::Negative,
+        1 => FilmType::Positive,
+        _ if win.get_bw_c41() => FilmType::BwC41,
+        _ => FilmType::Bw,
+    };
+    res.supported().map_err(|_| "Base 4 is not available yet.")?;
+    Ok(Mode { res, film })
+}
+
+/// Start scan: a new folder under "Save scans in", the live feed, the worker command.
+fn start_scan(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
+    let mode = match mode_from_window(win) {
+        Ok(m) => m,
+        Err(e) => {
+            a.state.message = e.into();
+            return;
+        }
+    };
+    let root = a.out_root.clone().unwrap_or_else(|| PathBuf::from(a.settings.output_root.trim()));
+    if root.as_os_str().is_empty() {
+        a.state.message = "Choose where scans are saved under Settings first.".into();
+        win.set_overlay(1);
+        return;
+    }
+    let stamp = chrono::Local::now().format("%Y-%m-%d_%H%M").to_string();
+    let Some(dir) = state::new_scan_dir(&root, &stamp) else {
+        a.state.message = format!("No free folder name for {stamp} in {}.", root.display());
+        return;
+    };
+    let opts = job::ScanOpts {
+        mode,
+        limits: scan::Limits { dx_raw: win.get_dx_raw(), ..scan::Limits::for_res(mode.res) },
+    };
+    if let Some(c) = a.state.scan(dir, opts) {
+        if let Some(old) = a.live.take() {
+            old.close();
+        }
+        let feed = LiveFeed::new(live::LIVE_QUEUE);
+        match live::spawn(feed.clone()) {
+            Ok(_) => a.live = Some(feed),
+            Err(e) => eprintln!("[live] no preview thread: {e}"),
+        }
+        win.set_has_live(false);
+        a.dx_drawn = None;
+        send(worker, c);
+    }
 }
 
 type Shared = Rc<RefCell<App>>;
@@ -73,6 +167,27 @@ fn refresh(win: &AppWindow, app: &App) {
     win.set_can_disconnect(st.can_disconnect());
     win.set_can_lamp_off(st.can_lamp_off());
     win.set_can_stop(st.can_stop());
+    win.set_can_advance(st.can_advance());
+    let mode_ok = mode_from_window(win).is_ok();
+    // The library scans the F-135 Plus only (it would refuse the F-135 before sending anything).
+    win.set_can_scan(st.can_scan() && mode_ok && st.model != Some(pakon_fx35::session::Model::F135));
+    win.set_scan_phase(st.scan_phase.map_or(-1, |p| p.index()));
+    win.set_progress_text(st.progress_text().into());
+    let dx = st.dx.view();
+    win.set_dx_active(st.dx.active);
+    win.set_dx_title(dx.title.into());
+    win.set_dx_detail(dx.detail.into());
+    win.set_dx_code(dx.code.into());
+    win.set_dx_tone(dx.tone);
+    let note = if st.can_scan() && st.model == Some(pakon_fx35::session::Model::F135) {
+        "Scanning needs the F-135 Plus; this scanner is an F-135.".to_string()
+    } else if st.can_scan() {
+        let root = app.out_root.clone().unwrap_or_else(|| PathBuf::from(app.settings.output_root.trim()));
+        format!("Each scan is saved in a new folder in {}.", root.display())
+    } else {
+        String::new()
+    };
+    win.set_scan_note(note.into());
     win.set_activity(st.activity.clone().into());
     let message = if st.message.is_empty() && s == state::State::Unloaded && st.firmware_path.is_none() {
         "The scanner is on but cannot be started yet: choose the Kodak software folder under Settings > Advanced."
@@ -87,6 +202,7 @@ fn refresh(win: &AppWindow, app: &App) {
         _ => -1.0,
     });
     win.set_modal_text(st.modal.clone().unwrap_or_default().into());
+    win.set_notice_text(st.notice.clone().unwrap_or_default().into());
     win.set_settings_note(app.settings_note.clone().into());
 }
 
@@ -100,6 +216,10 @@ fn settings_from_window(win: &AppWindow) -> Settings {
         kodak_install: win.get_kodak_install().to_string(),
         firmware: win.get_firmware_file().to_string(),
         output_root: win.get_output_root().to_string(),
+        film: win.get_film_index(),
+        bw_c41: win.get_bw_c41(),
+        res: win.get_res_index().min(1),
+        dx_raw: win.get_dx_raw(),
     }
 }
 
@@ -112,8 +232,21 @@ struct Args {
     roll_select: Option<usize>,
     roll_full: bool,
     roll_do: Option<String>,
-    shot: Option<(PathBuf, u64)>,
+    /// Screenshots: (PNG path, seconds after start); the program quits after the last one.
+    shots: Vec<(PathBuf, f64)>,
     size: Option<(f32, f32)>,
+    /// Hidden, development: scans go into this folder instead of the settings' one.
+    out_root: Option<PathBuf>,
+    /// Hidden, with --simulate: press Start scan once the simulated scanner is ready.
+    sim_scan: bool,
+    /// Hidden, with --simulate: real-looking timing (lamp settles, film fed after a pause).
+    sim_pace: bool,
+    /// Hidden, with --sim-pace: film lines a second.
+    sim_rate: Option<f64>,
+    /// Hidden, with --simulate: press Stop this many seconds after the start.
+    stop_after: Option<f64>,
+    /// Hidden, with --simulate: close the window (the close button's path) after these seconds.
+    close_after: Option<f64>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -125,8 +258,14 @@ fn parse_args() -> Result<Args, String> {
         roll_select: None,
         roll_full: false,
         roll_do: None,
-        shot: None,
+        shots: Vec::new(),
         size: None,
+        out_root: None,
+        sim_scan: false,
+        sim_pace: false,
+        sim_rate: None,
+        stop_after: None,
+        close_after: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -149,7 +288,29 @@ fn parse_args() -> Result<Args, String> {
             "--shot" => {
                 let p: PathBuf = it.next().ok_or("--shot needs a PNG path and seconds")?.into();
                 let s = it.next().and_then(|s| s.parse().ok()).ok_or("--shot needs a PNG path and seconds")?;
-                a.shot = Some((p, s));
+                a.shots.push((p, s));
+            }
+            // Hidden: several screenshots, PREFIX_<seconds>.png at each of the given times.
+            "--shots" => {
+                let prefix = it.next().ok_or("--shots needs a path prefix and seconds,seconds,...")?;
+                let times = it.next().ok_or("--shots needs a path prefix and seconds,seconds,...")?;
+                for t in times.split(',') {
+                    let s: f64 = t.trim().parse().map_err(|_| format!("--shots: {t:?} is not a number of seconds"))?;
+                    a.shots.push((format!("{prefix}_{}.png", t.trim()).into(), s));
+                }
+            }
+            "--out-root" => a.out_root = Some(it.next().ok_or("--out-root needs a directory")?.into()),
+            "--sim-scan" => a.sim_scan = true,
+            "--sim-pace" => a.sim_pace = true,
+            // Hidden, with --sim-pace: film lines a second (default 2000; a real Base-16 scan is ~400).
+            "--sim-rate" => {
+                a.sim_rate = Some(it.next().and_then(|s| s.parse().ok()).ok_or("--sim-rate needs lines a second")?)
+            }
+            "--stop-after" => {
+                a.stop_after = Some(it.next().and_then(|s| s.parse().ok()).ok_or("--stop-after needs seconds")?)
+            }
+            "--close-after" => {
+                a.close_after = Some(it.next().and_then(|s| s.parse().ok()).ok_or("--close-after needs seconds")?)
             }
             "--simulate" => a.simulate = Some(it.next().ok_or("--simulate needs a scan directory")?.into()),
             "--sim-eeprom" => a.eeprom_dir = it.next().ok_or("--sim-eeprom needs a directory")?.into(),
@@ -168,12 +329,16 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other:?}; usage: pakon-fx35-gui")),
         }
     }
+    // Never press buttons by script on a real scanner.
+    if (a.sim_scan || a.sim_pace || a.sim_rate.is_some() || a.stop_after.is_some() || a.close_after.is_some()) && a.simulate.is_none() {
+        return Err("--sim-scan, --sim-pace, --sim-rate, --stop-after and --close-after need --simulate".into());
+    }
     Ok(a)
 }
 
 #[cfg(feature = "sim")]
-fn sim_command(dir: &std::path::Path, eeprom: &std::path::Path) -> Result<Command, String> {
-    use pakon_fx35::session::sim::{Sim, SimSource};
+fn sim_command(dir: &std::path::Path, eeprom: &std::path::Path, pace: bool, rate: Option<f64>) -> Result<Command, String> {
+    use pakon_fx35::session::sim::{Sim, SimPace, SimSource};
     let sim = Sim::open(&SimSource {
         scan_dir: dir.to_path_buf(),
         eeprom_dir: eeprom.to_path_buf(),
@@ -181,12 +346,35 @@ fn sim_command(dir: &std::path::Path, eeprom: &std::path::Path) -> Result<Comman
         lines: None,
     })
     .map_err(|e| e.to_string())?;
+    if pace {
+        // The sessions' own settle delays at their length, about 3 s of open gate before the
+        // film, then about 2000 lines a second.
+        sim.set_pace(SimPace { delay_scale: 1.0, lead_in: Some(6000), lines_per_sec: Some(rate.unwrap_or(2000.0)) });
+    }
+    // The stored scan's DX replies at their lines, for the live DX display (read only).
+    let n = sim.replay_dx().map_err(|e| e.to_string())?;
+    eprintln!("[sim] DX replay: {n} stored 0x90 replies");
     Ok(Command::ConnectSim(sim))
 }
 
 #[cfg(not(feature = "sim"))]
-fn sim_command(_: &std::path::Path, _: &std::path::Path) -> Result<Command, String> {
+fn sim_command(_: &std::path::Path, _: &std::path::Path, _: bool, _: Option<f64>) -> Result<Command, String> {
     Err("this build has no simulator (build with --features sim)".into())
+}
+
+/// Hidden: a PNG of the window (screenshots without a screen grab).
+fn write_shot(w: &AppWindow, path: &std::path::Path) {
+    match w.window().take_snapshot() {
+        Ok(buf) => {
+            let rgb: Vec<u8> = buf.as_slice().iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+            let f = std::fs::File::create(path).map(std::io::BufWriter::new);
+            match f.map(|f| pakon_fx35::roll::export::png8(f, buf.width() as usize, buf.height() as usize, &rgb)) {
+                Ok(Ok(())) => eprintln!("[shot] wrote {}", path.display()),
+                other => eprintln!("[shot] cannot write {}: {other:?}", path.display()),
+            }
+        }
+        Err(e) => eprintln!("[shot] snapshot failed: {e}"),
+    }
 }
 
 fn main() {
@@ -198,7 +386,7 @@ fn main() {
         }
     };
     let sim_cmd = match &args.simulate {
-        Some(dir) => match sim_command(dir, &args.eeprom_dir) {
+        Some(dir) => match sim_command(dir, &args.eeprom_dir, args.sim_pace, args.sim_rate) {
             Ok(c) => Some(c),
             Err(e) => {
                 eprintln!("--simulate: {e}");
@@ -221,6 +409,10 @@ fn main() {
     win.set_kodak_install(loaded.kodak_install.clone().into());
     win.set_firmware_file(loaded.firmware.clone().into());
     win.set_output_root(loaded.output_root.clone().into());
+    win.set_film_index(loaded.film);
+    win.set_bw_c41(loaded.bw_c41);
+    win.set_res_index(loaded.res);
+    win.set_dx_raw(loaded.dx_raw);
     win.set_driver_help(help::driver_help().into());
     win.set_licence_text(help::LICENCE.into());
     refresh_settings_checks(&win, &loaded);
@@ -241,24 +433,22 @@ fn main() {
     }
     // Hidden: write a PNG of the window after N seconds, then quit (screenshots without a screen
     // grab).
-    let _shot_timer = args.shot.as_ref().map(|(path, secs)| {
-        let (path, weak) = (path.clone(), win.as_weak());
+    let _shot_timer = (!args.shots.is_empty()).then(|| {
+        let mut shots = args.shots.clone();
+        shots.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut shots: std::collections::VecDeque<_> = shots.into();
+        let (weak, t0) = (win.as_weak(), Instant::now());
         let t = slint::Timer::default();
-        t.start(slint::TimerMode::SingleShot, Duration::from_secs(*secs), move || {
-            if let Some(w) = weak.upgrade() {
-                match w.window().take_snapshot() {
-                    Ok(buf) => {
-                        let rgb: Vec<u8> = buf.as_slice().iter().flat_map(|p| [p.r, p.g, p.b]).collect();
-                        let f = std::fs::File::create(&path).map(std::io::BufWriter::new);
-                        match f.map(|f| pakon_fx35::roll::export::png8(f, buf.width() as usize, buf.height() as usize, &rgb)) {
-                            Ok(Ok(())) => eprintln!("[shot] wrote {}", path.display()),
-                            other => eprintln!("[shot] cannot write {}: {other:?}", path.display()),
-                        }
-                    }
-                    Err(e) => eprintln!("[shot] snapshot failed: {e}"),
-                }
+        t.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
+            let Some(w) = weak.upgrade() else { return };
+            while shots.front().is_some_and(|s| t0.elapsed().as_secs_f64() >= s.1) {
+                let (path, _) = shots.pop_front().expect("checked");
+                write_shot(&w, &path);
             }
-            let _ = slint::quit_event_loop();
+            if shots.is_empty() {
+                // A running job still gets its stop path: Worker::shutdown after the loop.
+                let _ = slint::quit_event_loop();
+            }
         });
         t
     });
@@ -268,7 +458,7 @@ fn main() {
             let mut s = AppState::default();
             // Automatic load and connect for a real scanner; the simulator connects itself.
             // (and not for a screenshot run, which must never touch the scanner).
-            s.auto = !simulated && args.shot.is_none();
+            s.auto = !simulated && args.shots.is_empty();
             s.firmware_path = loaded.firmware_path();
             if args.show == 4 {
                 s.close_timed_out();
@@ -281,6 +471,9 @@ fn main() {
         closing_since: None,
         close_forced: false,
         simulated,
+        live: None,
+        dx_drawn: None,
+        out_root: args.out_root.clone(),
     }));
 
     // The worker. While simulating, the OS device list is not read at all (no USB enumeration).
@@ -366,6 +559,61 @@ fn main() {
         });
     }
     {
+        let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
+        win.on_start_scan(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            start_scan(&win, &mut a, &worker);
+            refresh(&win, &a);
+        });
+    }
+    {
+        let (app, weak) = (app.clone(), win.as_weak());
+        win.on_scan_settings_changed(move || {
+            let Some(win) = weak.upgrade() else { return };
+            // Remember the choice for the next run (only the scan keys change; the dialog's
+            // unsaved edits are not saved by this).
+            {
+                let mut a = app.borrow_mut();
+                let (film, bw_c41, res, dx_raw) =
+                    (win.get_film_index(), win.get_bw_c41(), win.get_res_index().min(1), win.get_dx_raw());
+                if (a.settings.film, a.settings.bw_c41, a.settings.res, a.settings.dx_raw) != (film, bw_c41, res, dx_raw) {
+                    a.settings.film = film;
+                    a.settings.bw_c41 = bw_c41;
+                    a.settings.res = res;
+                    a.settings.dx_raw = dx_raw;
+                    if let Some(d) = a.cfg_dir.clone()
+                        && let Err(e) = a.settings.save(&d)
+                    {
+                        eprintln!("[settings] not saved: {e}");
+                    }
+                }
+            }
+            refresh(&win, &app.borrow());
+        });
+    }
+    {
+        let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
+        win.on_advance(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            // Kodak's Advance Film button: up to 30 s, Stop ends it early.
+            if let Some(c) = a.state.advance(pakon_fx35::session::advance::MAX_MS) {
+                send(&worker, c);
+            }
+            refresh(&win, &a);
+        });
+    }
+    {
+        let (app, weak) = (app.clone(), win.as_weak());
+        win.on_dismiss_notice(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            a.state.dismiss_notice();
+            refresh(&win, &a);
+        });
+    }
+    {
         let (app, weak) = (app.clone(), win.as_weak());
         win.on_dismiss_modal(move || {
             let Some(win) = weak.upgrade() else { return };
@@ -423,7 +671,9 @@ fn main() {
     // ---- event pump: the UI thread only polls, bounded per tick ----
     let timer = slint::Timer::default();
     {
-        let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
+        let (app, worker, weak, roll_ui) = (app.clone(), worker.clone(), win.as_weak(), roll_ui.clone());
+        let (t0, mut sim_scan, mut stop_after) = (Instant::now(), args.sim_scan, args.stop_after);
+        let mut close_after = args.close_after;
         timer.start(slint::TimerMode::Repeated, TICK, move || {
             let Some(win) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();
@@ -431,9 +681,62 @@ fn main() {
             for _ in 0..EVENTS_PER_TICK {
                 let Some(ev) = rx.try_recv() else { break };
                 changed = true;
+                // The live picture's hand-off: a copy, never blocking; strip.raw is already
+                // written by the job.
+                if let Some(feed) = &a.live {
+                    match &ev {
+                        Event::Job(job::Event::ScanStarted(s)) => feed.push(LiveMsg::Start(Box::new(s.clone()))),
+                        Event::Job(job::Event::Lines(b)) => feed.push(LiveMsg::Lines(b.clone())),
+                        Event::JobFinished(r) if r.kind == JobKind::Scan => feed.close(),
+                        _ => {}
+                    }
+                }
                 if let Some(cmd) = a.state.on_event(&ev) {
                     send(&worker, cmd);
                 }
+            }
+            if let Some(s) = a.live.as_ref().and_then(|f| f.take_snapshot()) {
+                win.set_live_image(slint::Image::from_rgb8(s.image));
+                win.set_has_live(true);
+            }
+            if a.state.dx.active {
+                draw_dx(&win, &mut a);
+            }
+            if let Some(dir) = a.state.take_open_roll()
+                && a.closing_since.is_none()
+            {
+                let dropped = a.live.as_ref().map_or(0, |f| f.dropped());
+                eprintln!("[live] scan ended; preview blocks dropped by the live view: {dropped}");
+                win.set_screen(1);
+                roll_ui.borrow_mut().open(&dir.to_string_lossy());
+                changed = true;
+            }
+            // Hidden development aids, simulator only (parse_args refuses them otherwise).
+            if sim_scan && a.state.can_scan() {
+                sim_scan = false;
+                start_scan(&win, &mut a, &worker);
+                changed = true;
+            }
+            if stop_after.is_some_and(|s| t0.elapsed().as_secs_f64() >= s) && a.state.can_stop() {
+                stop_after = None;
+                eprintln!("[sim] Stop pressed (--stop-after)");
+                if a.state.stop()
+                    && let Some(w) = worker.borrow().as_ref()
+                {
+                    w.stop();
+                }
+                changed = true;
+            }
+            if close_after.is_some_and(|s| t0.elapsed().as_secs_f64() >= s) {
+                close_after = None;
+                eprintln!("[sim] window closed (--close-after)");
+                // The close button's path, after this tick has released the state.
+                let weak = win.as_weak();
+                slint::Timer::single_shot(Duration::ZERO, move || {
+                    if let Some(w) = weak.upgrade() {
+                        w.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
+                    }
+                });
             }
             if let Some(t0) = a.closing_since {
                 if a.state.ready_to_close() {

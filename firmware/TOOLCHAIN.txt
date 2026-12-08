@@ -1,0 +1,40 @@
+Toolchain for the own FX2 firmware (docs/design/firmware.md section 12)
+=====================================================================
+
+Compiler:   SDCC 4.5.0 (mcs51 port), portable copy in D:\Tools\sdcc-4.5.0
+  sdcc --version, first line:
+    SDCC : mcs51/z80/z180/r2k/r2ka/r3ka/sm83/tlcs90/ez80_z80/z80n/r800/ds390/pic16/pic14/TININative/ds400/hc08/s08/stm8/pdk13/pdk14/pdk15/mos6502/mos65c02/f8 TD- 4.5.0 #15242 (MINGW64)
+  Source of the install: sdcc-4.5.0-x64-setup.exe from SourceForge (sdcc project), extracted with 7-Zip, not installed.
+  Installer hashes (match the values SourceForge publishes):
+    sha256 f459effe986f4c09f0efa64877a753d44d3b78355c36b5055854a032f543aec5
+    sha1   fe688b106d2432cdbe94bcd66275a0458255cb94
+    md5    73e9583e1c17b19aca88d89e3b932e6c
+  sha256 of the extracted tools actually used (for a quick local check of the unpacked tree):
+    bin\sdcc.exe      3fdb1efa25e73872e1ccfecdb011dafae5b1b4d4e55195474995630214c584eb
+    bin\sdas8051.exe  2c5a54b44906edaaf21a85da7cf75bed9ef938696f47410d71212e25591ccd72
+    bin\sdld.exe      c43e4ee7e9fb56cd22ffcd0f6402b41a294236d3cba341e8faa6140aeeb2b786
+    bin\sdcpp.exe     85b90111948f9f873a0e5cfcdfca0635f3ef42313a65f9662a917a09f58b08ee
+
+Where build.py looks: environment variable PAKON_SDCC (the install directory holding bin\sdcc), else
+D:\Tools\sdcc-4.5.0. It refuses any compiler whose version line does not contain "4.5.0 #15242".
+
+Build:      python -I firmware/build.py [--stage hw1|hw2|full] [--out FILE] [--obj DIR]   (Python 3 standard library only)
+  --stage (default full) selects the bring-up builds firmware/pakon-fx35-fw-hw1.hex / -hw2.hex (design section 16.1:
+  -DFW_STAGE=1/2, gpif.c/i2c.c left out of the link, crt0.asm through a generated wrapper defining FW_NO_GPIF for hw1).
+  The full build uses exactly the commands below; firmware/test/test_stages.py checks the stage builds.
+  Output firmware/pakon-fx35-fw.hex: standard Intel HEX, 16-byte records in address order, one end record. The build copies
+  src/ and include/ into the scratch directory (default firmware/build/obj, wiped first), assembles src/crt0.asm with
+  sdas8051, compiles the C files with
+      sdcc -mmcs51 --model-small -Iinclude -c <file>
+  and links with
+      sdcc -mmcs51 --model-small -Iinclude --code-loc 0x0100 --code-size 0x1B40 --xram-loc 0xE000 --xram-size 0x0200
+           --iram-size 256 crt0.rel main.rel descr.rel ep1.rel -o own.ihx
+  The .ihx has no timestamps or paths; build.py re-packs it. It then checks: all bytes below 0x1B40, nothing at 0x1F92 or
+  0x3F92, no SDCC start-up/initialised-data code linked in (our crt0 provides the start-up; the entry function is called
+  fw_main so SDCC does not add its own crt).
+
+Known assembler behaviour (sdas8051 in this build): ".org" inside a relocatable area crashes the assembler (exit code
+0xC0000028, no message); vectors and start-up therefore sit in an ABS area (crt0.asm).
+
+Reproducibility proof: firmware/test/test_enum.py builds twice into different scratch directories and compares the two
+hex files whole-file, then compares with the committed firmware/pakon-fx35-fw.hex (test_ep1.py does the same).

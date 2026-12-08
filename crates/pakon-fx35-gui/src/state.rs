@@ -576,7 +576,7 @@ impl AppState {
             J::Phase(p) => {
                 if self.scan_phase.is_some() {
                     match p {
-                        job::Phase::Guide(_) => {}
+                        job::Phase::Guide(g) => self.dx.guide(g),
                         _ => {
                             if self.scan_phase == Some(ScanPhase::WarmingUp) {
                                 self.set_phase(ScanPhase::Calibrating);

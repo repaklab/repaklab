@@ -23,8 +23,16 @@ use slint::{Rgb8Pixel, SharedPixelBuffer};
 
 /// Unread line blocks kept for the preview thread (design: 32 blocks of 64 lines).
 pub const LIVE_QUEUE: usize = 32;
-/// The picture is made again at most this often.
-pub const RENDER_EVERY: Duration = Duration::from_millis(200);
+/// The picture is made again at most this often (about 30 per second, for smooth motion).
+pub const RENDER_EVERY: Duration = Duration::from_millis(33);
+/// The view's right edge (the "play head") trails the newest line by this much film time, so it
+/// can move at the measured film speed between the bursts in which lines arrive (blocks of 64
+/// lines, ~0.13 s at Base 16) instead of jumping with each one.
+const PLAY_LAG_S: f64 = 0.35;
+/// How fast the play head closes a gap to its target lag (per second).
+const PLAY_CATCH_UP: f64 = 1.5;
+/// A new display fit is eased in over about this long instead of switching at once.
+const FIT_EASE_S: f64 = 0.5;
 // The display mapping is fitted on every picture until the fit has seen one frame pitch of
 // film, then again every half pitch. A fit on less than a frame can be mostly clear film base
 // (the strip's start, the gap before frame 1): its span is then tiny and every frame blows out
@@ -148,34 +156,31 @@ impl LiveFeed {
 pub fn spawn(feed: Arc<LiveFeed>) -> std::io::Result<JoinHandle<()>> {
     std::thread::Builder::new().name("live-preview".into()).spawn(move || {
         let mut p: Option<Preview> = None;
-        let mut dirty = false;
         let mut last = Instant::now() - RENDER_EVERY;
         loop {
-            let m = feed.next(Duration::from_millis(100));
-            match m {
-                Ok(Some(LiveMsg::Start(s))) => {
-                    p = Some(Preview::new(&s));
-                    dirty = false;
-                }
+            // Wake for the next picture even without new lines: the play head keeps moving.
+            let wait = RENDER_EVERY.saturating_sub(last.elapsed()).max(Duration::from_millis(2));
+            match feed.next(wait) {
+                Ok(Some(LiveMsg::Start(s))) => p = Some(Preview::new(&s)),
                 Ok(Some(LiveMsg::Lines(b))) => {
                     if let Some(p) = p.as_mut() {
                         p.push(&b);
-                        dirty = true;
                     }
                 }
                 Ok(None) => {}
                 Err(()) => {
-                    if let (Some(p), true) = (p.as_mut(), dirty) {
+                    // The scan has ended: the whole strip up to its last line.
+                    if let Some(p) = p.as_mut() {
+                        p.catch_up();
                         *lock(&feed.latest) = Some(p.snapshot());
                     }
                     return;
                 }
             }
-            if dirty && last.elapsed() >= RENDER_EVERY {
-                if let Some(p) = p.as_mut() {
+            if last.elapsed() >= RENDER_EVERY {
+                if let Some(p) = p.as_mut().filter(|p| p.moving()) {
                     *lock(&feed.latest) = Some(p.snapshot());
                 }
-                dirty = false;
                 last = Instant::now();
             }
         }
@@ -206,6 +211,18 @@ pub struct Preview {
     pitch: usize,
     view_cols: usize,
     lut: Vec<u8>,
+    /// The display mapping a new fit eases towards ([`FIT_EASE_S`]).
+    target: Option<colour::Display>,
+    /// Right edge of the view in columns (fractional; `None` until the first picture).
+    head: Option<f64>,
+    /// Measured film speed in columns per second, and where it was last measured.
+    rate: f64,
+    rate_ref: Option<(Instant, usize)>,
+    last_snap: Option<Instant>,
+    /// Rendered columns (`rows` pixels each) and the display generation each was made with.
+    col_rgb: Vec<Rgb8Pixel>,
+    col_gen: Vec<u32>,
+    fit_gen: u32,
 }
 
 impl Preview {
@@ -230,7 +247,87 @@ impl Preview {
             pitch,
             view_cols: ((VIEW_FRAMES * pitch as f64) / bin as f64).round().max(rows as f64) as usize,
             lut: display_lut8(),
+            target: None,
+            head: None,
+            rate: 0.0,
+            rate_ref: None,
+            last_snap: None,
+            col_rgb: Vec::new(),
+            col_gen: Vec::new(),
+            fit_gen: 1,
         }
+    }
+
+    /// Whether a new picture would differ: lines not yet shown, or a fit still easing in.
+    pub fn moving(&self) -> bool {
+        let cols = self.gap.len() as f64;
+        self.head.is_none_or(|h| h < cols) && cols > 0.0
+            || self.target.is_some_and(|t| self.render.as_ref().and_then(|r| r.display) != Some(t))
+    }
+
+    /// Show everything received (the scan has ended).
+    pub fn catch_up(&mut self) {
+        self.head = Some(self.gap.len() as f64);
+        if let (Some(r), Some(t)) = (self.render.as_mut(), self.target) {
+            r.display = Some(t);
+            self.fit_gen += 1;
+        }
+    }
+
+    /// The film speed, measured over at least half a second of arriving columns.
+    fn measure_rate(&mut self) {
+        let now = Instant::now();
+        let cols = self.gap.len();
+        match self.rate_ref {
+            None => self.rate_ref = Some((now, cols)),
+            Some((t, c)) => {
+                let dt = now.duration_since(t).as_secs_f64();
+                if dt >= 0.5 {
+                    let inst = (cols - c) as f64 / dt;
+                    self.rate = if self.rate == 0.0 { inst } else { 0.7 * self.rate + 0.3 * inst };
+                    self.rate_ref = Some((now, cols));
+                }
+            }
+        }
+    }
+
+    /// Move the play head: at the film speed, closing in on its target lag behind the newest
+    /// column, never past it.
+    fn advance_head(&mut self, now: Instant) {
+        let cols = self.gap.len() as f64;
+        let dt = self.last_snap.map_or(0.0, |t| now.duration_since(t).as_secs_f64()).min(0.5);
+        let head = match self.head {
+            // The first picture shows what is there.
+            None => cols,
+            Some(h) => {
+                let target = cols - self.rate * PLAY_LAG_S;
+                let h = h + dt * self.rate + (target - h) * (dt * PLAY_CATCH_UP).min(1.0);
+                h.clamp(0.0, cols)
+            }
+        };
+        self.head = Some(head);
+    }
+
+    /// Ease the shown display mapping towards the newest fit.
+    fn ease_fit(&mut self, dt: f64) {
+        let (Some(r), Some(t)) = (self.render.as_mut(), self.target) else { return };
+        let Some(cur) = r.display else {
+            r.display = Some(t);
+            self.fit_gen += 1;
+            return;
+        };
+        if cur == t {
+            return;
+        }
+        let a = (dt / FIT_EASE_S).clamp(0.05, 1.0);
+        let base: [u16; 3] = std::array::from_fn(|k| {
+            let v = cur.base[k] as f64 + (t.base[k] as f64 - cur.base[k] as f64) * a;
+            v.round() as u16
+        });
+        let span = cur.span + (t.span - cur.span) * a as f32;
+        let close = (0..3).all(|k| base[k].abs_diff(t.base[k]) <= 1) && (span - t.span).abs() <= t.span * 0.005;
+        r.display = Some(if close { t } else { colour::Display { base, span, ..t } });
+        self.fit_gen += 1;
     }
 
     /// Columns made so far.
@@ -271,6 +368,7 @@ impl Preview {
             self.push_line(line);
         }
         self.next_line = self.next_line.max(b.first + b.data.len() / n);
+        self.measure_rate();
     }
 
     fn push_line(&mut self, line: Vec<u16>) {
@@ -340,33 +438,59 @@ impl Preview {
         if samples.len() < MIN_FIT_SAMPLES {
             // No film yet: nothing to fit (the canvas stays empty instead of black).
             self.render = None;
+            self.target = None;
             return;
         }
         self.fit_samples = samples.len() * step;
-        self.render = Some(Render::fit(self.path, self.start.matrix, &samples));
+        let new = Render::fit(self.path, self.start.matrix, &samples);
+        match self.render.as_mut() {
+            // A refit: keep showing the current mapping and ease towards the new one.
+            Some(r) if r.display.is_some() && new.display.is_some() => self.target = new.display,
+            _ => {
+                self.target = new.display;
+                self.render = Some(new);
+                self.fit_gen += 1;
+            }
+        }
     }
 
-    /// The newest `view_cols` columns, right-aligned, film travel left to right.
+    /// The `view_cols` columns up to the play head, right-aligned, film travel left to right.
     pub fn snapshot(&mut self) -> Snapshot {
+        let now = Instant::now();
+        let dt = self.last_snap.map_or(0.0, |t| now.duration_since(t).as_secs_f64());
         self.fit();
+        self.ease_fit(dt);
+        self.advance_head(now);
+        self.last_snap = Some(now);
         let (w, h) = (self.view_cols, self.rows);
         let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(w as u32, h as u32);
         let out = buf.make_mut_slice();
         out.fill(CANVAS);
-        let ncols = self.gap.len();
-        let shown = ncols.min(w);
+        let end = (self.head.unwrap_or(0.0).floor() as usize).min(self.gap.len());
+        let shown = end.min(w);
         if let Some(r) = &self.render {
+            // Each column is coloured once per display mapping and cached.
+            self.col_rgb.resize(self.gap.len() * h, CANVAS);
+            self.col_gen.resize(self.gap.len(), 0);
             for k in 0..shown {
-                let c = ncols - shown + k;
+                let c = end - shown + k;
                 if self.gap[c] {
                     continue;
                 }
+                if self.col_gen[c] != self.fit_gen {
+                    for y in 0..h {
+                        let o = (c * h + y) * 3;
+                        let v = r.x([self.cols[o], self.cols[o + 1], self.cols[o + 2]]);
+                        let q = |f: f32| self.lut[(f * 4095.0).round().clamp(0.0, 4095.0) as usize];
+                        self.col_rgb[c * h + y] = Rgb8Pixel { r: q(v[0]), g: q(v[1]), b: q(v[2]) };
+                    }
+                    self.col_gen[c] = self.fit_gen;
+                }
                 let x = w - shown + k;
+                // Drawn in the Roll screen's standard orientation (Orient::STANDARD: the
+                // frame's rows reversed, Kodak's reading of film fed barcode up).
                 for y in 0..h {
-                    let o = (c * h + y) * 3;
-                    let v = r.x([self.cols[o], self.cols[o + 1], self.cols[o + 2]]);
-                    let q = |f: f32| self.lut[(f * 4095.0).round().clamp(0.0, 4095.0) as usize];
-                    out[y * w + x] = Rgb8Pixel { r: q(v[0]), g: q(v[1]), b: q(v[2]) };
+                    out[(h - 1 - y) * w + x] = self.col_rgb[c * h + y];
                 }
             }
         }
@@ -437,6 +561,45 @@ mod tests {
         let base = p.render.as_ref().and_then(|r| r.display).expect("fitted on film").base_x14;
         assert!(base.iter().all(|&v| v < GATE_X14), "film base from film, not the gate: {base:?}");
         assert_ne!(s.image.as_slice()[w - 1], CANVAS, "film drawn at once");
+    }
+
+    /// The play head moves at the film speed between the bursts lines arrive in, trails the
+    /// newest column by about PLAY_LAG_S of film, catches up when far behind and never passes
+    /// the data.
+    #[test]
+    fn play_head_moves_steadily_and_never_passes_the_data() {
+        let mut p = Preview::new(&start());
+        let mut at = 0;
+        while at < 2048 {
+            p.push(&block(at, 64));
+            at += 64;
+        }
+        let cols = p.gap.len() as f64;
+        p.rate = 60.0;
+        let t0 = Instant::now();
+        // Steady: at the target lag, 0.1 s later the head has moved about rate x 0.1.
+        p.head = Some(cols - 60.0 * PLAY_LAG_S);
+        p.last_snap = Some(t0);
+        p.advance_head(t0 + Duration::from_millis(100));
+        let moved = p.head.unwrap() - (cols - 60.0 * PLAY_LAG_S);
+        assert!((moved - 6.0).abs() < 1.0, "moved {moved} columns in 0.1 s at 60/s");
+        // No new data for a long time: it stops at the newest column.
+        p.last_snap = Some(t0);
+        for k in 1..40 {
+            p.advance_head(t0 + Duration::from_millis(100 * k));
+            p.last_snap = Some(t0 + Duration::from_millis(100 * k));
+        }
+        assert_eq!(p.head, Some(cols), "never past the data");
+        // Far behind: it closes the gap faster than the film speed alone.
+        p.head = Some(cols - 200.0);
+        p.last_snap = Some(t0);
+        p.advance_head(t0 + Duration::from_millis(100));
+        assert!(p.head.unwrap() - (cols - 200.0) > 6.0 + 10.0, "catches up");
+        // The first picture shows the newest column.
+        let mut q = Preview::new(&start());
+        q.push(&block(0, 640));
+        q.snapshot();
+        assert_eq!(q.head, Some(q.gap.len() as f64));
     }
 
     /// Seen on hardware: a strip starting with clear film base was fitted on the base alone, so

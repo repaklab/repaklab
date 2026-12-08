@@ -20,6 +20,7 @@
 use std::sync::OnceLock;
 
 use pakon_fx35::session::dx::{self, Code, ProdTable, Reading, Record, Reply};
+use pakon_fx35::session::dxdiag;
 use pakon_fx35::session::mode::Mode;
 use pakon_fx35::session::scan;
 use slint::{Rgb8Pixel, SharedPixelBuffer};
@@ -52,6 +53,9 @@ pub struct DxLive {
     pub running: bool,
     /// The scan's mode reads no DX (no 0x91 word, Base 8).
     pub not_read: bool,
+    /// Per side (top, bottom): the setup step found film over that side's sensor, so the DX
+    /// levels there stayed at values that may not read the film (dxdiag `covered`).
+    covered: [bool; 2],
     replies: Vec<Reply>,
     records: Vec<Record>,
     reading: Option<Reading>,
@@ -89,6 +93,28 @@ impl DxLive {
         self.running = false;
     }
 
+    /// The calibration's guide/DX-level step finished.
+    pub fn guide(&mut self, g: &dxdiag::Guide) {
+        if let dxdiag::Decision::Apply { covered, .. } = g.decision {
+            self.covered = covered;
+        } else if g.readings.iter().all(|s| s[0] < dxdiag::EMPTY_MIN && s[2] < dxdiag::EMPTY_MIN) && !g.readings.is_empty() {
+            self.covered = [true, true];
+        }
+    }
+
+    /// A warning when film lay over a DX sensor at the start: that side may not read the code.
+    fn covered_note(&self) -> Option<String> {
+        let side = match self.covered {
+            [true, true] => "both sides",
+            [true, false] => "the top sensors",
+            [false, true] => "the bottom sensors",
+            [false, false] => return None,
+        };
+        Some(format!(
+            "Film was already over {side} when the scan started, so the code may not be read there. For the film code, start with the film path empty and feed the film after pressing Start scan."
+        ))
+    }
+
     pub fn replies(&self) -> usize {
         self.replies.len()
     }
@@ -119,6 +145,10 @@ impl DxLive {
         }
         let codes = self.codes();
         let Some(vote) = self.reading.as_ref().and_then(|r| r.vote) else {
+            if let Some(note) = self.covered_note() {
+                let title = if self.running { "Film code may not be read" } else { "No film edge code was read" };
+                return v(title, note, 3);
+            }
             if !codes.is_empty() {
                 let n = codes.len();
                 return v(
@@ -295,6 +325,40 @@ reply 38 5A 01 30 01 A1 C6 08 05 01 38 3D CC 05 01 2B B8 CC 03 01 9D C6 08 05 01
         one.finish();
         assert!(one.view().title.starts_with("Read once: "));
         assert_eq!(DxLive::start(Mode { res: Resolution::Base8, ..base16() }).view().title, "Not read at this resolution");
+    }
+
+    /// Seen on hardware (2026-12-08_2218): film lay over the bottom sensor at the start, the
+    /// bottom kept its old levels and read nothing. The panel says why, and a code read on the
+    /// other side still wins.
+    #[test]
+    fn film_over_a_sensor_at_the_start_is_explained() {
+        let guide = |covered| dxdiag::Guide {
+            ee: [0x83, 0x93, 0x58, 0x3F, 0xE6, 0xF3, 0xD3, 0xC7],
+            readings: vec![[162, 243, 69, 52]; 16],
+            decision: dxdiag::Decision::Apply { levels: [0; 8], dx_off: covered, covered },
+            flag_seen: false,
+            events: vec![],
+            acked: false,
+            state: None,
+            check: None,
+            confirmed: Some(true),
+        };
+        let mut d = DxLive::start(base16());
+        d.guide(&guide([false, true]));
+        let v = d.view();
+        assert_eq!((v.title.as_str(), v.tone), ("Film code may not be read", 3));
+        assert!(v.detail.contains("bottom sensors") && v.detail.contains("film path empty"), "{v:?}");
+        d.finish();
+        assert_eq!(d.view().title, "No film edge code was read");
+        let mut read = DxLive::start(base16());
+        read.guide(&guide([false, true]));
+        for r in &dx::replies_from_text(RUN).unwrap() {
+            read.push(r);
+        }
+        assert!(read.view().title.starts_with("Read: "));
+        let mut fine = DxLive::start(base16());
+        fine.guide(&guide([false, false]));
+        assert_eq!(fine.view().title, "Waiting for the film edge code...");
     }
 
     /// The bars come from the bits: a code's cells hold its bits after the start bar.

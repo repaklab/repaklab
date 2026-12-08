@@ -235,13 +235,13 @@ export component AppWindow inherits Window {
                         }
                     }
                     Check {
-                        text: "Record raw DX sensor data (experimental)";
+                        text: "Record raw DX sensor data";
                         checked <=> root.dx-raw;
                         enabled: !root.can-stop;
                         toggled => { root.scan-settings-changed(); }
                     }
                     if root.dx-raw: Label {
-                        text: "Saves the film-edge sensor readings to dx-raw.csv in the scan folder, for decoding film codes later.";
+                        text: "Experimental. Saves the film-edge sensor readings to dx-raw.csv in the scan folder, for decoding film codes later.";
                         secondary: true;
                         small: true;
                     }

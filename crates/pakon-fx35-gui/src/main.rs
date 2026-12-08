@@ -38,7 +38,8 @@ slint::include_modules!();
 
 /// Events handled per timer tick (bounded work per tick).
 const EVENTS_PER_TICK: usize = 200;
-const TICK: Duration = Duration::from_millis(50);
+/// UI tick: also how often a new live picture is picked up (the preview renders ~30 a second).
+const TICK: Duration = Duration::from_millis(30);
 
 struct App {
     state: AppState,

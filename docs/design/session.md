@@ -1373,6 +1373,15 @@ same strip ≈ 3200; nominal 3206), frames not stretched. DX: chip 6/6 valid 35-
 `frames --ir-clean` at 3000 × 2000: 2.3-3.3 % of each frame masked, all filled; scratches and dust removed while the
 picture's real point lights stay (work/b4ir/b16_crop01.png).
 
+**IR light in the visible channels** [V hardware, work/b4ir/leak_compare.py: hw6-b16 (Base 16, no IR) against b16ir-1
+(Base 16 + IR), same strip, corrected values per frame and channel]: an IR scan reads an additive ~100-130 counts higher
+in R, G and B (dense frames' low percentiles up to +20-24 %); separately B reads ~3-3.5 % lower everywhere (a gain
+difference, cause not found). The IR-lag tables (visible off, IR on, scan on-times) measure the leak: used as the dark
+level (`roll::load_tables`, max(dark, irlag) per pixel, only when irlag_*.u16 exist) R and B agree with the plain scan
+within ~1 % in the dense areas; G stays ~50 counts high (+7-9 % at its low percentiles): its IR-lag table (mean 54 over
+dark) under-measures the scan's G leak (~125). Open: why G (its +8-line stagger relative to the IR pulse is a guess),
+and the B gain difference.
+
 ### 11.10 Optional raw DX sensor capture (`scan --dx-raw`, experimental, 2026-12-08)
 
 Purpose: record the four DX/guide sensor channels raw during a scan, so DX barcodes can be decoded in our own

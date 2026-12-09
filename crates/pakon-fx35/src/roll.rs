@@ -102,9 +102,43 @@ pub fn load_tables(dir: &Path, tables: Option<&Path>, pixels: usize) -> Result<O
                 d.display()
             )));
         }
-        return Ok(Some((t, format!("tables from {}", d.display()))));
+        let mut note = format!("tables from {}", d.display());
+        if ir_lag_as_dark(d, &mut t)? {
+            note.push_str("; IR scan: the IR-lag tables are the dark level (IR light leaking into R, G, B removed)");
+        }
+        return Ok(Some((t, note)));
     }
     Ok(None)
+}
+
+/// In an IR scan the IR LED is lit while the visible channels integrate, and some of its light
+/// reaches R, G and B: an additive offset per pixel. The calibration's IR-lag pass measures it
+/// (visible LEDs off, IR on, the scan's on-times: `irlag_{r,g,b}.u16` = dark level + IR leak),
+/// so for an IR scan each pixel's dark level is the larger of its dark and IR-lag entries.
+/// Measured on hardware 2026-12-09 (work/b4ir/leak_compare.py, Base 16 with and without IR, same
+/// strip): the dense parts read up to 20-24 % high without this; with it R and B agree within
+/// ~1 %, G still reads ~50 counts high (its IR-lag table under-measures the leak; not explained).
+/// Returns whether the IR-lag tables were found and applied.
+fn ir_lag_as_dark(d: &Path, t: &mut Tables) -> Result<bool, RollError> {
+    let names = ["r", "g", "b"];
+    if !names.iter().all(|c| d.join(format!("irlag_{c}.u16")).exists()) {
+        return Ok(false);
+    }
+    for (c, n) in names.iter().enumerate() {
+        let f = format!("irlag_{n}.u16");
+        let lag: Vec<u16> = std::fs::read(d.join(&f))
+            .map_err(|e| RollError::io(format!("reading {f}"), e))?
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        if lag.len() != t.dark[c].len() {
+            return Err(RollError::Bad(format!("{}: {f} has {} entries, dark {}", d.display(), lag.len(), t.dark[c].len())));
+        }
+        for (dk, l) in t.dark[c].iter_mut().zip(lag) {
+            *dk = (*dk).max(l);
+        }
+    }
+    Ok(true)
 }
 
 /// The files `scan` keeps for the tables: `(name, bytes)` for `dark_{r,g,b}.u16` (LE u16) and

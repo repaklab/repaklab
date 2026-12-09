@@ -128,6 +128,7 @@ pub fn new_box(centre_line: usize, nominal: usize, lim: Limits) -> FrameBox {
         origin: Origin::User,
         orient: None,
         include: true,
+        adjust: None,
     }
 }
 
@@ -144,6 +145,7 @@ mod tests {
             origin: Origin::Auto,
             orient: None,
             include: true,
+            adjust: None,
         }
     }
 

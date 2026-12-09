@@ -16,6 +16,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use pakon_fx35::adjust::{Adjust, CONTROLS, Domain};
 use pakon_fx35::colour::Render;
 use pakon_fx35::ir::Cleaner;
 use pakon_fx35::roll::{self, Edits, FilmChoice, FrameBox, OpenOpts, Orient, Origin, Roll};
@@ -73,6 +74,18 @@ struct Ctx {
     dx: Option<Vec<pakon_fx35::dxframes::Entry>>,
     /// The roll was read backward: shown and exported in film order (reversed).
     backward: bool,
+    /// The last view's image before the adjustments, keyed by (entry, box epoch, balance
+    /// generation, scale, IR): one entry, so slider moves re-run only the adjustments.
+    prepared: Mutex<Option<(PrepKey, Arc<Prep>)>>,
+}
+
+type PrepKey = (u64, u64, u64, usize, bool);
+
+/// A frame image before the adjustments: Kodak's 12 bits after balance and falloff, or the plain
+/// display values; not turned.
+enum Prep {
+    Kodak(pakon_fx35::render::Image12),
+    Plain(usize, usize, Vec<f32>),
 }
 
 /// Kodak's film frame label of every box (`DX_ERROR` without DX), from the boxes as they are
@@ -102,7 +115,8 @@ enum Msg {
     OpenFailed { epoch: u64, err: String },
     Tile { epoch: u64, col0: usize, cols: usize, buf: SharedPixelBuffer<Rgb8Pixel> },
     /// `gen` 0: plain rendering; else Kodak's rendering with the roll balance of that generation.
-    Frame { epoch: u64, uid: u64, bepoch: u64, level: Level, bgen: u64, buf: SharedPixelBuffer<Rgb8Pixel> },
+    /// `aepoch`: the frame's adjustment generation the image was made with; `adj` the settings.
+    Frame { epoch: u64, uid: u64, bepoch: u64, aepoch: u64, adj: Adjust, level: Level, bgen: u64, buf: SharedPixelBuffer<Rgb8Pixel> },
     FrameFailed { epoch: u64, err: String },
     /// Dust removal failed for a frame (it is shown as scanned).
     IrFailed { epoch: u64, err: String },
@@ -127,6 +141,9 @@ struct Job {
     kodak: Option<(u64, Arc<Bal>)>,
     /// Remove dust and scratches with the IR plane (`ctx.ir`).
     ir: bool,
+    /// The adjustments to apply and the entry's adjustment generation when queued.
+    adjust: Adjust,
+    aepoch: u64,
 }
 
 struct Queue {
@@ -186,27 +203,64 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
         };
         let ctx = &job.ctx;
         let t0 = Instant::now();
-        // The frame's cleaned pixels (made once per box geometry, then from the cleaner's cache).
-        let patch = match export::ir_patch(&ctx.roll, ctx.ir.as_ref().filter(|_| job.ir), &job.bx) {
-            Ok(p) => p,
-            Err(err) => {
-                eprintln!("[render] {err}");
-                if tx.send(Msg::IrFailed { epoch: job.epoch, err }).is_err() {
-                    return;
-                }
-                None
+        let scale = job.level.scale();
+        let bgen = match (&job.kodak, &ctx.kd) {
+            (Some((g, _)), Some(_)) => *g,
+            _ => 0,
+        };
+        // The view keeps its image before the adjustments: a slider move re-runs only the
+        // adjustments and the output step (docs/design/gui.md §7.8).
+        let key = (job.uid, job.bepoch, bgen, scale, job.ir);
+        let cached = if job.level == Level::Thumb {
+            None
+        } else {
+            ctx.prepared.lock().ok().and_then(|c| c.as_ref().filter(|(k, _)| *k == key).map(|(_, p)| p.clone()))
+        };
+        let hit = cached.is_some();
+        let prep = match cached {
+            Some(p) => Ok(p),
+            None => {
+                // The frame's cleaned pixels (made once per box geometry, then from the cleaner's cache).
+                let patch = match export::ir_patch(&ctx.roll, ctx.ir.as_ref().filter(|_| job.ir), &job.bx) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        eprintln!("[render] {err}");
+                        if tx.send(Msg::IrFailed { epoch: job.epoch, err }).is_err() {
+                            return;
+                        }
+                        None
+                    }
+                };
+                let p = match (&job.kodak, &ctx.kd) {
+                    (Some((_, bal)), Some(kd)) => kd.prepared(&ctx.roll, &ctx.render, bal, &job.bx, scale, patch.as_deref()).map(Prep::Kodak),
+                    _ => ctx
+                        .roll
+                        .frame_x(&job.bx, &ctx.render, scale, patch.as_deref(), &Adjust::NONE)
+                        .map(|(w, h, x)| Prep::Plain(w, h, x))
+                        .map_err(|e| e.to_string()),
+                };
+                p.map(|p| {
+                    let p = Arc::new(p);
+                    if job.level != Level::Thumb
+                        && let Ok(mut c) = ctx.prepared.lock()
+                    {
+                        *c = Some((key, p.clone()));
+                    }
+                    p
+                })
             }
         };
-        let (bgen, res) = match (&job.kodak, &ctx.kd) {
-            (Some((g, bal)), Some(kd)) => (*g, kd.render(&ctx.roll, &ctx.render, bal, &job.bx, job.level.scale(), job.orient, patch.as_deref())),
-            _ => (0, ctx.roll.frame_rgb8(&job.bx, &ctx.render, job.level.scale(), job.orient, patch.as_deref()).map_err(|e| e.to_string())),
-        };
+        let res = prep.map(|p| match (&*p, &ctx.kd) {
+            (Prep::Kodak(img), Some(kd)) => kd.finish(img.clone(), job.orient, &job.adjust, scale),
+            (Prep::Plain(w, h, x), _) => export::plain_finish(&ctx.render, *w, *h, x.clone(), job.orient, &job.adjust, scale),
+            (Prep::Kodak(_), None) => unreachable!("Kodak image without Kodak data"),
+        });
         if job.level != Level::Thumb {
             eprintln!(
                 "[render] {:?} view, {}{}: {:.0} ms",
                 job.level,
                 if bgen != 0 { "Kodak" } else { "plain" },
-                if patch.is_some() { ", IR-cleaned" } else { "" },
+                if hit { ", adjustments only" } else { "" },
                 t0.elapsed().as_secs_f32() * 1000.0
             );
         }
@@ -215,6 +269,8 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
                 epoch: job.epoch,
                 uid: job.uid,
                 bepoch: job.bepoch,
+                aepoch: job.aepoch,
+                adj: job.adjust,
                 level: job.level,
                 bgen,
                 buf: SharedPixelBuffer::clone_from_slice(&img.rgb, img.w as u32, img.h as u32),
@@ -283,7 +339,7 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
     // The DX index list (film frame numbers, Kodak's labels); none without DX codes.
     let dx = pakon_fx35::dxframes::for_dir(dir, &roll.fmt, roll.reg_lines, &[]).map(|n| n.list);
     let backward = dx.as_deref().is_some_and(pakon_fx35::dxframes::descending);
-    let ctx = Arc::new(Ctx { roll, render: a.render, kd, kd_err, ir, ir_err, dx, backward });
+    let ctx = Arc::new(Ctx { roll, render: a.render, kd, kd_err, ir, ir_err, dx, backward, prepared: Mutex::new(None) });
     let (cols, rows, bin) = (ov.cols, ov.rows, ov.bin);
     eprintln!("[roll] strip read in {:.1} s", t0.elapsed().as_secs_f32());
     let send = |m: Msg| tx.send(m).map_err(|_| "window closed".to_string());
@@ -326,6 +382,11 @@ fn read_frames_txt_or_none(dir: &Path) -> Option<Vec<FrameBox>> {
 struct Entry {
     uid: u64,
     epoch: u64,
+    /// Bumped by every change of the frame's adjustments (a slider move); unlike `epoch` it does
+    /// not throw away a view made with older settings, so the view keeps up while dragging.
+    aepoch: u64,
+    /// The adjustment generation of the view now shown (a view is replaced only by a newer one).
+    shown_aepoch: u64,
     bx: FrameBox,
     /// Plain thumbnail, and Kodak's (with the balance generation it was made with; an older one
     /// is shown until the new one arrives).
@@ -335,15 +396,16 @@ struct Entry {
 
 impl Entry {
     fn new(uid: u64, bx: FrameBox) -> Entry {
-        Entry { uid, epoch: 0, bx, thumb_p: None, thumb_k: None }
+        Entry { uid, epoch: 0, aepoch: 0, shown_aepoch: 0, bx, thumb_p: None, thumb_k: None }
     }
 }
 
-/// A finished screen-size view kept for re-showing (box, orientation, rendering).
+/// A finished screen-size view kept for re-showing (box, orientation, rendering, adjustments).
 struct Cached {
     uid: u64,
     bepoch: u64,
     bgen: u64,
+    adj: Adjust,
     img: Image,
 }
 
@@ -390,6 +452,12 @@ struct Loaded {
     /// Dust and scratch removal (IR) chosen for this roll (saved in edits.txt; used only when
     /// the roll has an IR plane).
     ir_on: bool,
+    /// The roll's adjustments (frames without their own), the view shown without adjustments
+    /// (before/after), the copied settings, and the neutral picker waiting for a click.
+    roll_adjust: Adjust,
+    before: bool,
+    clip: Option<Adjust>,
+    picking: bool,
 }
 
 pub struct RollUi {
@@ -532,6 +600,27 @@ impl RollUi {
             let Some(bin) = self.loaded.as_ref().map(|l| l.bin as f32) else { return };
             let x = |line: f32| line / bin * OV_SCALE;
             match p[0] {
+                // waitbal: the rest of the script runs once Kodak's roll balance is in hand.
+                "waitbal" => {
+                    if self.loaded.as_ref().is_some_and(|l| l.ctx.kd.is_some() && l.bal.is_none()) {
+                        self.script.push(cmd);
+                        return;
+                    }
+                }
+                // waitview: the rest runs once the selected frame's view with its current
+                // settings is on screen (timing a slider drag).
+                "waitview" => {
+                    let ready = self.loaded.as_ref().is_some_and(|l| {
+                        l.selected.is_some_and(|i| {
+                            let e = &l.entries[i];
+                            l.view.as_ref().is_some_and(|v| v.0 == e.uid && v.1 != Level::Thumb) && e.shown_aepoch == e.aepoch
+                        })
+                    });
+                    if !ready {
+                        self.script.push(cmd);
+                        return;
+                    }
+                }
                 "select" => self.select(Some(num(1) as usize)),
                 "drag" => {
                     self.press(x(num(1)), 40.0);
@@ -554,6 +643,24 @@ impl RollUi {
                 "include" => self.set_include(num(1) as usize, num(2) != 0.0),
                 "reset" => self.reset_auto(),
                 "ir" => self.set_ir(num(1) != 0.0),
+                // Adjustments: adj:KEY:VALUE (released), adjmode:frame|roll, before:0|1,
+                // pick:FX:FY (fractions of the shown frame), copy, paste, adjreset.
+                "adj" => match CONTROLS.iter().position(|c| Some(&c.key) == p.get(1)) {
+                    Some(k) => self.set_adjust(k, num(2), true),
+                    None => eprintln!("[roll] unknown adjustment {:?}", p.get(1)),
+                },
+                "adjmode" => {
+                    if let Some(w) = self.win.upgrade() {
+                        w.global::<RollState>().set_adj_this_only(p.get(1) != Some(&"roll"));
+                    }
+                    self.publish_adjust();
+                }
+                "before" => self.set_before(num(1) != 0.0),
+                "kodak" => self.set_kodak(num(1) != 0.0),
+                "pick" => self.pick_neutral(num(1), num(2)),
+                "copy" => self.adjust_copy(),
+                "paste" => self.adjust_paste(),
+                "adjreset" => self.adjust_reset_all(),
                 // film:scan | film:unknown | film:P-G | film:filter=TEXT (types in the picker's filter)
                 "film" => match p.get(1).copied().unwrap_or("") {
                     "scan" => self.set_film(FilmChoice::FromScan),
@@ -758,11 +865,25 @@ impl RollUi {
         }
     }
 
+    /// The adjustments frame `i` is shown and exported with.
+    fn adjust_of(l: &Loaded, i: usize) -> Adjust {
+        l.entries[i].bx.adjust.unwrap_or(l.roll_adjust)
+    }
+
+    /// What a render of frame `i` at `level` applies: the frame's adjustments, none for the view
+    /// while "before" is on (thumbnails always show the adjusted frame).
+    fn shown_adjust(l: &Loaded, i: usize, level: Level) -> Adjust {
+        if l.before && level != Level::Thumb { Adjust::NONE } else { Self::adjust_of(l, i) }
+    }
+
     fn queue(l: &mut Loaded, epoch: u64, i: usize, level: Level) {
         l.seq += 1;
         let kodak = if Self::want_kodak(l) { Self::balance_for(l, i) } else { None };
+        let adjust = Self::shown_adjust(l, i, level);
         let e = &l.entries[i];
         l.pool.push(Job {
+            adjust,
+            aepoch: e.aepoch,
             kodak,
             prio: if level == Level::Thumb { 1 } else { 0 },
             seq: if level == Level::Thumb { i as u64 } else { l.seq },
@@ -805,10 +926,12 @@ impl RollUi {
             // A screen-size view already made for this box, orientation and balance is shown at once.
             if level == Level::Screen {
                 let bgen = if Self::want_kodak(l) { Self::balance_for(l, i).map_or(0, |b| b.0) } else { 0 };
+                let adj = Self::shown_adjust(l, i, level);
                 let e = &l.entries[i];
-                if let Some(c) = l.cache.iter().find(|c| c.uid == e.uid && c.bepoch == e.epoch && c.bgen == bgen) {
+                if let Some(c) = l.cache.iter().find(|c| c.uid == e.uid && c.bepoch == e.epoch && c.bgen == bgen && c.adj == adj) {
                     let img = c.img.clone();
-                    self.show_view(i, level, bgen, img);
+                    l.entries[i].shown_aepoch = l.entries[i].aepoch;
+                    self.show_view(i, level, bgen, adj, img);
                     return;
                 }
             }
@@ -817,13 +940,13 @@ impl RollUi {
     }
 
     /// Shows a finished view of frame `i` in the main frame.
-    fn show_view(&mut self, i: usize, level: Level, bgen: u64, img: Image) {
+    fn show_view(&mut self, i: usize, level: Level, bgen: u64, adj: Adjust, img: Image) {
         let Some(l) = self.loaded.as_mut() else { return };
         let e = &l.entries[i];
         let (uid, bepoch) = (e.uid, e.epoch);
         if level == Level::Screen {
-            l.cache.retain(|c| !(c.uid == uid && c.bepoch == bepoch && c.bgen == bgen));
-            l.cache.push(Cached { uid, bepoch, bgen, img: img.clone() });
+            l.cache.retain(|c| !(c.uid == uid && c.bepoch == bepoch && c.bgen == bgen && c.adj == adj));
+            l.cache.push(Cached { uid, bepoch, bgen, adj, img: img.clone() });
             if l.cache.len() > 6 {
                 l.cache.remove(0);
             }
@@ -847,7 +970,13 @@ impl RollUi {
             size.height * k,
             orient_text(Self::orient_of(l, i)),
             if Self::want_ir(l) { ", dust removed (IR)" } else { "" }
-        );
+        ) + if l.before && level != Level::Thumb && !Self::adjust_of(l, i).is_none() {
+            "  \u{b7}  before adjustments"
+        } else if !adj.is_none() {
+            "  \u{b7}  adjusted"
+        } else {
+            ""
+        };
         l.view = Some((uid, level, img.clone()));
         if let Some(win) = self.win.upgrade() {
             let g = win.global::<RollState>();
@@ -1033,6 +1162,7 @@ impl RollUi {
             boxes: l.entries.iter().map(|e| e.bx).collect(),
             film: l.film,
             ir_clean: l.ir_on,
+            roll_adjust: l.roll_adjust,
         };
         self.status = match roll::write_edits(&l.dir, &e) {
             Ok(()) => "Changes saved.".into(),
@@ -1078,10 +1208,12 @@ impl RollUi {
             if l.selected != i {
                 l.selected = i;
                 l.view = None;
+                l.picking = false;
             }
         }
         self.queue_view();
         self.refresh_all();
+        self.publish_adjust();
         if self.loaded.as_ref().is_some_and(|l| l.selected.is_none())
             && let Some(win) = self.win.upgrade()
         {
@@ -1341,6 +1473,7 @@ impl RollUi {
             frames,
             included,
             ir_clean: Self::want_ir(l),
+            roll_adjust: l.roll_adjust,
         };
         let (ctx, tx, epoch) = (l.ctx.clone(), self.tx.clone(), self.epoch);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1381,12 +1514,23 @@ impl RollUi {
                     w: cols as f32 * OV_SCALE,
                 });
             }
-            Msg::Frame { epoch, uid, bepoch, level, bgen, buf } if epoch == self.epoch => {
+            Msg::Frame { epoch, uid, bepoch, aepoch, adj, level, bgen, buf } if epoch == self.epoch => {
                 let img = Image::from_rgb8(buf);
                 let Some(l) = self.loaded.as_mut() else { return };
                 let Some(i) = l.entries.iter().position(|e| e.uid == uid) else { return };
                 if l.entries[i].epoch != bepoch {
                     return;
+                }
+                // Thumbnails only with the current settings (they are queued again when a slider
+                // is let go); a view made with older settings still replaces an even older one.
+                if level == Level::Thumb && aepoch != l.entries[i].aepoch {
+                    return;
+                }
+                if level != Level::Thumb {
+                    if aepoch < l.entries[i].shown_aepoch {
+                        return;
+                    }
+                    l.entries[i].shown_aepoch = aepoch;
                 }
                 // What this frame should be showing now: Kodak's with the current balance, or plain.
                 let cur = if Self::want_kodak(l) { Self::balance_for(l, i).map_or(0, |b| b.0) } else { 0 };
@@ -1402,11 +1546,14 @@ impl RollUi {
                         l.entries[i].thumb_k = Some((bgen, img.clone()));
                     }
                     if stand_in {
-                        self.show_view(i, Level::Thumb, bgen, img);
+                        self.show_view(i, Level::Thumb, bgen, adj, img);
                     }
                     self.refresh_rows();
                 } else if l.selected == Some(i) && (level == Level::Full) == l.zoom_full && bgen == cur {
-                    self.show_view(i, level, bgen, img);
+                    self.show_view(i, level, bgen, adj, img);
+                    if !self.script.is_empty() {
+                        self.run_script();
+                    }
                 }
             }
             Msg::Balance { epoch, bgen, result } if epoch == self.epoch => {
@@ -1421,6 +1568,7 @@ impl RollUi {
                             l.bal_due = Some(Instant::now());
                         }
                         self.requeue_all();
+                        self.run_script();
                     }
                     Err(e) => {
                         eprintln!("[roll] Kodak balance failed: {e}");
@@ -1511,6 +1659,10 @@ impl RollUi {
             film: o.edits.film,
             film_query: String::new(),
             ir_on: o.edits.ir_clean,
+            roll_adjust: o.edits.roll_adjust,
+            before: false,
+            clip: None,
+            picking: false,
         };
         if let Some(e) = &l.ctx.ir_err {
             l.note.push_str(&format!("\nDust removal not available: {e}"));
@@ -1530,7 +1682,198 @@ impl RollUi {
         }
         self.queue_view();
         self.refresh_all();
+        self.publish_adjust();
         self.run_script();
+    }
+
+    // ---- adjustments (docs/design/gui.md §7.8) ----
+
+    fn adj_this_only(&self) -> bool {
+        self.win.upgrade().is_none_or(|w| w.global::<RollState>().get_adj_this_only())
+    }
+
+    /// The settings the sliders show: the selected frame's ("This frame"), else the roll's.
+    fn panel_adjust(&self) -> Adjust {
+        let Some(l) = &self.loaded else { return Adjust::NONE };
+        match (self.adj_this_only(), l.selected) {
+            (true, Some(i)) => Self::adjust_of(l, i),
+            _ => l.roll_adjust,
+        }
+    }
+
+    /// Slider values, the note under them and the button states.
+    fn publish_adjust(&self) {
+        let Some(win) = self.win.upgrade() else { return };
+        let g = win.global::<RollState>();
+        let a = self.panel_adjust();
+        let v = |k: usize| a.get(k) as f32;
+        g.set_adj_brightness(v(0));
+        g.set_adj_contrast(v(1));
+        g.set_adj_highlights(v(2));
+        g.set_adj_shadows(v(3));
+        g.set_adj_red(v(4));
+        g.set_adj_green(v(5));
+        g.set_adj_blue(v(6));
+        g.set_adj_saturation(v(7));
+        g.set_adj_sharpness(v(8));
+        let l = self.loaded.as_ref();
+        g.set_adj_can_paste(l.is_some_and(|l| l.clip.is_some()));
+        g.set_adj_before(l.is_some_and(|l| l.before));
+        g.set_adj_picking(l.is_some_and(|l| l.picking));
+        let note = match l {
+            None => String::new(),
+            Some(l) => {
+                let own = l.entries.iter().filter(|e| e.bx.adjust.is_some()).count();
+                if self.adj_this_only() {
+                    match l.selected {
+                        None => "Select a frame to adjust it.".into(),
+                        Some(i) if l.entries[i].bx.adjust.is_some() => "This frame has its own settings.".into(),
+                        Some(_) => "This frame uses the roll's settings; a change gives it its own.".into(),
+                    }
+                } else if own > 0 {
+                    format!("A change applies to every frame ({own} with own settings keep their other values).")
+                } else {
+                    "A change applies to every frame.".into()
+                }
+            }
+        };
+        g.set_adj_note(note.into());
+    }
+
+    /// Settings `f` changed for the frames they apply to: the view follows at once, thumbnails and
+    /// the saved file when `done` (the slider was let go, or a button).
+    fn adjust_change(&mut self, f: impl Fn(&mut Adjust), done: bool) {
+        let this_only = self.adj_this_only();
+        let epoch = self.epoch;
+        let Some(l) = self.loaded.as_mut() else { return };
+        let idx: Vec<usize> = match (this_only, l.selected) {
+            (true, Some(i)) => {
+                let mut a = Self::adjust_of(l, i);
+                f(&mut a);
+                l.entries[i].bx.adjust = Some(a);
+                vec![i]
+            }
+            (true, None) => return,
+            (false, _) => {
+                f(&mut l.roll_adjust);
+                for e in &mut l.entries {
+                    if let Some(a) = e.bx.adjust.as_mut() {
+                        f(a);
+                    }
+                }
+                (0..l.entries.len()).collect()
+            }
+        };
+        // A frame whose own settings equal the roll's goes back to the roll's.
+        let roll = l.roll_adjust;
+        for e in &mut l.entries {
+            if e.bx.adjust == Some(roll) {
+                e.bx.adjust = None;
+            }
+        }
+        for &i in &idx {
+            l.entries[i].aepoch += 1;
+            if done {
+                Self::queue(l, epoch, i, Level::Thumb);
+            }
+        }
+        self.queue_view();
+        if done {
+            self.save();
+            self.publish_adjust();
+            self.refresh_all();
+        }
+    }
+
+    /// One slider moved (`done`: let go).
+    fn set_adjust(&mut self, k: usize, v: f32, done: bool) {
+        let v = v.round() as i16;
+        if !done && self.panel_adjust().get(k) == v {
+            return;
+        }
+        self.adjust_change(|a| a.set(k, v), done);
+    }
+
+    fn adjust_reset_all(&mut self) {
+        self.adjust_change(|a| *a = Adjust::NONE, true);
+    }
+
+    fn adjust_copy(&mut self) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        if let Some(i) = l.selected {
+            l.clip = Some(Self::adjust_of(l, i));
+            self.status = "Adjustments copied.".into();
+        }
+        self.publish_adjust();
+        self.publish_flags();
+    }
+
+    fn adjust_paste(&mut self) {
+        let Some(c) = self.loaded.as_ref().and_then(|l| l.clip) else { return };
+        self.adjust_change(|a| *a = c, true);
+    }
+
+    pub fn set_before(&mut self, on: bool) {
+        if let Some(l) = self.loaded.as_mut() {
+            l.before = on;
+            l.view = None;
+        }
+        self.queue_view();
+        self.publish_adjust();
+    }
+
+    fn set_picking(&mut self, on: bool) {
+        if let Some(l) = self.loaded.as_mut() {
+            l.picking = on && l.selected.is_some();
+            if l.picking {
+                self.status = "Click something in the frame that should be grey or white.".into();
+            }
+        }
+        self.publish_adjust();
+        self.publish_flags();
+    }
+
+    /// The neutral picker: (fx, fy) is a point of the shown frame (fractions of its width and
+    /// height); the colour keys are set so that it comes out grey.
+    fn pick_neutral(&mut self, fx: f32, fy: f32) {
+        let base = self.panel_adjust();
+        let Some(l) = self.loaded.as_mut() else { return };
+        l.picking = false;
+        let Some(i) = l.selected else { return };
+        if !(0.0..=1.0).contains(&fx) || !(0.0..=1.0).contains(&fy) {
+            self.publish_adjust();
+            return;
+        }
+        let b = l.entries[i].bx;
+        let (sx, sy) = Self::orient_of(l, i).source_frac(fx as f64, fy as f64);
+        let line = b.first_line + ((sx * b.lines() as f64) as usize).min(b.lines() - 1);
+        let px = b.first_px + ((sy * b.pixels() as f64) as usize).min(b.pixels() - 1);
+        let ctx = l.ctx.clone();
+        let kodak = if Self::want_kodak(l) { Self::balance_for(l, i) } else { None };
+        // The keys must be found in the rendering shown: not while Kodak colour is on its way.
+        if Self::want_kodak(l) && kodak.is_none() && b.include && l.bal_err.is_none() {
+            self.status = "Kodak colour is still being prepared; pick again in a moment.".into();
+            self.publish_adjust();
+            self.publish_flags();
+            return;
+        }
+        let (p, dom) = match (&kodak, &ctx.kd) {
+            (Some((_, bal)), Some(kd)) => (kd.sample(&ctx.roll, &ctx.render, bal, &b, line, px), kd.adjust_domain()),
+            _ => (export::sample_plain(&ctx.roll, &ctx.render, &b, line, px), Domain::plain(&ctx.render)),
+        };
+        match p {
+            Ok(p) => {
+                let n = base.neutral_at(p, &dom);
+                eprintln!("[adjust] neutral picked at line {line} px {px}: values {p:?} -> keys {} {} {}", n.red, n.green, n.blue);
+                self.status = "Colour set from the picked point.".into();
+                self.adjust_change(|a| (a.red, a.green, a.blue) = (n.red, n.green, n.blue), true);
+            }
+            Err(e) => {
+                self.status = format!("Could not pick the colour: {e}");
+                self.publish_adjust();
+            }
+        }
+        self.publish_flags();
     }
 }
 
@@ -1593,6 +1936,15 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
     hook!(on_nudge, |r, dx, dy, resize| r.nudge(dx, dy, resize));
     hook!(on_set_kodak, |r, on| r.set_kodak(on));
     hook!(on_set_ir, |r, on| r.set_ir(on));
+    hook!(on_adjust, |r, k, v| r.set_adjust(k.max(0) as usize, v, false));
+    hook!(on_adjust_done, |r, k, v| r.set_adjust(k.max(0) as usize, v, true));
+    hook!(on_adjust_reset_all, |r| r.adjust_reset_all());
+    hook!(on_adjust_copy, |r| r.adjust_copy());
+    hook!(on_adjust_paste, |r| r.adjust_paste());
+    hook!(on_adjust_mode, |r| r.set_picking(false));
+    hook!(on_set_before, |r, on| r.set_before(on));
+    hook!(on_set_picking, |r, on| r.set_picking(on));
+    hook!(on_pick_neutral_at, |r, fx, fy| r.pick_neutral(fx, fy));
     hook!(on_film_filter, |r, q| r.film_filter(&q));
     hook!(on_film_pick, |r, i| r.film_pick(i.max(0) as usize));
     hook!(on_export_start, |r| r.start_export());

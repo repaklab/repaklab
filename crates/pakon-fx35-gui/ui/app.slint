@@ -6,7 +6,7 @@
 // All scanner traffic goes through Rust callbacks to the worker. Built only from components.slint.
 import { AboutSlint, Palette } from "std-widgets.slint";
 import { Button, ButtonKind, Canvas, Check,Dialog, DialogFooter, EmptyState, FormField, Label, MessageLine, PanelHandle, ProgressBar, Section, Segmented, SidePanel, SliderRow, StatusChip, TextField, Theme, Tone, Toolbar } from "components.slint";
-import { BoxItem, ExportSection, FilmReel, FrameItem, FrameSection, MainFrameView, RenderingSection, RollSection, RollState, TileItem } from "roll.slint";
+import { AdjustSection, BoxItem, ExportSection, FilmReel, FrameItem, FrameSection, MainFrameView, RenderingSection, RollSection, RollState, TileItem } from "roll.slint";
 export { RollState, TileItem, BoxItem, FrameItem }
 
 export component AppWindow inherits Window {
@@ -433,16 +433,7 @@ export component AppWindow inherits Window {
                 panel-width: Theme.right-panel-width;
                 RenderingSection { }
                 FrameSection { }
-                Section {
-                    title: "Adjustments";
-                    badge: "Coming later";
-                    expanded: false;
-                    SliderRow { label: "Exposure"; enabled: false; }
-                    SliderRow { label: "Contrast"; enabled: false; }
-                    SliderRow { label: "Temperature"; enabled: false; }
-                    SliderRow { label: "Tint"; enabled: false; }
-                    SliderRow { label: "Saturation"; enabled: false; }
-                }
+                AdjustSection { }
                 ExportSection { }
             }
         }

@@ -458,8 +458,9 @@ queue in it and coalesces `Status`/`ScanProgress` to the latest.
 pakon-fx35 edits 1
 roll_orient 0 0                       quarter turns (0-3), mirror (0/1)
 ir_clean 0                            only when IR dust removal was turned off (§7.7)
+roll_adjust brightness 2 red -1       only when the roll has adjustments (§7.8)
 box 01 auto 1 3021 0 1999 include 1 orient default
-box 02 user 3315 6314 0 1999 include 1 orient 2 0
+box 02 user 3315 6314 0 1999 include 1 orient 2 0 adjust contrast 5 sharpness 30
 ```
 
 If `edits.txt` is absent, boxes come from the auto framing. "Reset to auto" rewrites it from frames.txt.
@@ -598,8 +599,9 @@ The fixed set; screens use nothing else (plus layouts, and `Image` elements insi
   sections), `PanelHandle` (12 px edge strip that hides or shows a side panel).
 - `Canvas` (dark image well), `EmptyState` (centred title + note on a canvas).
 - `FormField` (label, input, help or validation text with a tone), `TextField`, `Check`.
-- `Slider` (compact, double-click resets to the default) and `SliderRow` (label, value readout, slider) for the
-  adjustments that will come; today they appear only disabled in the "Adjustments" section, wired to nothing.
+- `Slider` (compact, a click jumps to the position, double-click resets to the default, `changed` while
+  dragging and `released` when let go) and `SliderRow` (label, value readout, slider; `signed` shows a "+";
+  the label brightens when the value is off its default): the Adjustments section (§7.8).
 - `ProgressBar` (thin, accent), `Tile` (film-reel thumbnail: image, number, "Use" check, accent ring when
   selected; excluded frames dimmed).
 - `Dialog` (scrim, card sized to its content up to the window, header with title and close button, Escape closes
@@ -718,6 +720,81 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
   by the switch). strip.raw and strip-ir.raw are only read. Release build: about 0.65 s per Base 16 frame
   (2000 x 3000 px, CLI `frames --ir-clean` on b16ir-1), so a roll's thumbnails fill in over a few seconds.
 - Script action `ir:0|1` (development, `--roll-do`).
+
+### 7.8 Image adjustments (2026-12-09)
+
+User request: a modern set of the adjustments film-lab software commonly has, at least as good as
+the original Kodak software's. Presentation and export only: strip.raw, strip-ir.raw and the tables
+are only read.
+
+**Kodak's set (docs/re/ansel.md §14).** Per picture: Red, Green, Blue, Brightness, Contrast,
+Sharpness (each -1000..1000, one click 25), Saturation (-5..+5, ICC effect profiles), B&W effect
+(neutral / warm / cold / sepia profiles), red-eye. Colour and brightness are offsets on TLB's 12-bit
+printing-density values, contrast a slope about 1550, sharpness an unsharp mask with a 3-tap kernel,
+all after the scene balance and before the ICC transform.
+
+**Our set** (library `pakon_fx35::adjust`, `Adjust`, `CONTROLS`; integer steps):
+
+| Control | Range | What it does | Kodak |
+|---|---|---|---|
+| Brightness | -40..40 | + (step x 25.6) code values on all channels | Brightness, same unit (one click) |
+| Contrast | -40..40 | slope 1 + 0.0125 x step about the pivot (0.5..1.5) | Contrast, same formula |
+| Highlights | -100..100 % | shifts the light tones (smooth ramp pivot..white, on the neutral so colour is kept), up to 35 % of pivot..white | ours |
+| Shadows | -100..100 % | the same for the dark tones (black..pivot) | ours |
+| Cyan - Red, Magenta - Green, Yellow - Blue | -40..40 | + (step x 25.6) on one channel: printer-style colour keys | Red / Green / Blue, same unit |
+| Pick neutral | button | click a grey or white spot of the frame: the three colour keys are set so it comes out grey (other controls kept) | ours |
+| Saturation | -100..100 % | distance from the pixel's neutral density x (1 + s/100) | Saturation (Kodak: 11 ICC profiles, about +-15 %) |
+| Sharpness | 0..100 | unsharp mask on the neutral (no colour fringes), Kodak's (1/4, 1/2, 1/4) kernel, amount 0..2 (100 = Kodak's 200 units) | Sharpness (Kodak per channel) |
+
+Order per pixel: shadows/highlights, contrast, brightness + colour, saturation, then sharpening.
+
+**Where they apply.** All controls work on values linear in density with print-positive sense, so
+they act like a printer's density and colour keys whichever rendering is chosen:
+- Kodak colour: `render::Kodak::render_adjusted`, on the 12-bit values after the balance LUT,
+  falloff and tone stage, right before the ICC chain (where Kodak applies its own settings). Pivot
+  1550; black and white ends where the ICC chain's grey output reaches 5 % / 95 % (12-bit 1000 and
+  2040 with the bundled profiles).
+- Plain: `Roll::frame_x` / `frame_rgb8_adjusted`, on the display value x converted to code values
+  (x x span: film base 0, span = white), pivot at x = 0.3 (mid grey after the display gamma);
+  positive film (linear transmission) through its density 1000 x log10(x), pivot 18 %.
+- Sharpening is exact at full size (100 % view, export); the fit view (1/2) gets half the amount,
+  thumbnails none.
+
+**UI** (right panel, section "Adjustments", component `AdjustSection` in roll.slint, built from
+`SliderRow`/`Segmented`/`Button`/`Check`): "Apply to: This frame / Whole roll" (own state, default
+This frame), groups Light / Colour / Detail, a value readout per slider (the label turns bright when
+moved), double-click resets one control, a click jumps to the position, Pick neutral (crosshair on the
+frame, Fit or 100 %), Copy / Paste / Reset all, "Show before adjustments" (the view only; the note line
+says "before adjustments" / "adjusted"), and a note saying whose settings are shown.
+- This frame: the frame gets its own settings (`FrameBox::adjust`). Whole roll: the roll's settings
+  change, and the moved control is set on every frame with its own settings too (their other
+  controls stay). A frame whose own settings equal the roll's goes back to the roll's.
+- Live preview: a slider move re-renders only the shown frame (the pool's latest-wins view job is the
+  debounce: one render runs, the newest waits); a view made with older settings still replaces an
+  even older one (`Entry::aepoch`), so the view keeps up while dragging. The render threads keep the
+  last view's image before the adjustments (`Ctx::prepared`: Kodak's 12 bits after balance and
+  falloff, or the plain display values; keyed by box, balance generation, scale and IR), so a slider
+  move re-runs only the adjustments and the output step: release build, Base 16 fit view 35-48 ms
+  against 130-155 ms for a full render. Thumbnails and the saved file follow when the slider is let
+  go. The screen-size view cache is keyed by the settings too.
+- The neutral picker reads a 9 x 9 pixel square at the clicked point (orientation undone,
+  `Orient::source_frac`) in the rendering shown: Kodak's balanced 12-bit values (falloff left out) or
+  the plain code values; it waits while Kodak colour is still being prepared.
+- Script actions (development, `--roll-do`): `adj:KEY:V`, `adjmode:frame|roll`, `before:0|1`,
+  `pick:FX:FY`, `copy`, `paste`, `adjreset`, `kodak:0|1`, and `waitbal` / `waitview` (the rest of
+  the script runs once the roll balance / the selected frame's current view is in).
+
+**Storage** (`edits.txt`, backwards compatible: old files have no such words and read as none):
+`roll_adjust brightness 2 red -1` (only when set) and, on a box line after its orientation,
+`adjust contrast 5 sharpness 30` or `adjust none` (own settings, all neutral). The settings live on
+the box, so they stay with the physical frame when the display order is reversed (§4.7) or boxes
+are re-sorted. "Reset frames to automatic" makes new boxes (their own settings go; the roll's stay).
+
+**Export.** TIFF (plain 16-bit), PNG/JPEG (Kodak or plain) all apply the frame's settings;
+export.txt has a line per frame `NAME: adjustments none | brightness +6, red +2`.
+
+**Not done (follow-up):** B&W effect / toning, noise and grain reduction (Kodak's PNR is not
+decoded), red-eye, a tone curve, crop/straighten beyond the frame box, an undo stack, vibrance.
 
 ### 7.4 Rules
 

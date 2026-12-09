@@ -83,6 +83,35 @@ export global RollState {
     in property <string> export-text;
     in property <bool> export-failed;
 
+    // Adjustments (docs/design/gui.md §7.8): the values the sliders show (the selected frame's or
+    // the roll's, set from Rust; a slider writes its own), where a change applies, before/after,
+    // the neutral picker waiting for a click on the frame, and a note.
+    in-out property <float> adj-brightness;
+    in-out property <float> adj-contrast;
+    in-out property <float> adj-highlights;
+    in-out property <float> adj-shadows;
+    in-out property <float> adj-red;
+    in-out property <float> adj-green;
+    in-out property <float> adj-blue;
+    in-out property <float> adj-saturation;
+    in-out property <float> adj-sharpness;
+    in-out property <bool> adj-this-only: true;
+    in property <bool> adj-before;
+    in property <bool> adj-picking;
+    in property <bool> adj-can-paste;
+    in property <string> adj-note;
+    // A slider moved (control index as in pakon_fx35::adjust::CONTROLS) / was let go.
+    callback adjust(int, float);
+    callback adjust-done(int, float);
+    callback adjust-reset-all();
+    callback adjust-copy();
+    callback adjust-paste();
+    callback adjust-mode();
+    callback set-before(bool);
+    callback set-picking(bool);
+    // A click on the shown frame while picking: fractions of the image's width and height.
+    callback pick-neutral-at(float, float);
+
     callback set-kodak(bool);
     callback set-ir(bool);
     callback film-filter(string);
@@ -239,6 +268,16 @@ export component MainFrameView inherits VerticalLayout {
             height: parent.height - 2 * Theme.space-2;
             source: RollState.view-image;
             image-fit: contain;
+            // Neutral picker: the image drawn inside this element (contain), point as fractions.
+            if RollState.adj-picking: TouchArea {
+                property <length> iw: RollState.view-image.width * 1px;
+                property <length> ih: RollState.view-image.height * 1px;
+                property <float> s: min(self.width / max(1px, iw), self.height / max(1px, ih));
+                mouse-cursor: crosshair;
+                clicked => {
+                    RollState.pick-neutral-at((self.mouse-x - (self.width - iw * s) / 2) / max(1px, iw * s), (self.mouse-y - (self.height - ih * s) / 2) / max(1px, ih * s));
+                }
+            }
         }
         if RollState.view-ready && RollState.has-selection && RollState.zoom-full: ScrollView {
             content-width: RollState.view-image.width * 1px;
@@ -249,6 +288,12 @@ export component MainFrameView inherits VerticalLayout {
                 width: RollState.view-image.width * 1px;
                 height: RollState.view-image.height * 1px;
                 source: RollState.view-image;
+                if RollState.adj-picking: TouchArea {
+                    mouse-cursor: crosshair;
+                    clicked => {
+                        RollState.pick-neutral-at(self.mouse-x / max(1px, self.width), self.mouse-y / max(1px, self.height));
+                    }
+                }
             }
         }
     }
@@ -390,6 +435,155 @@ export component FrameSection inherits Section {
     }
     Label {
         text: "Drag a box on the strip to move it, or its edges to resize it.";
+        dim: true;
+        small: true;
+    }
+}
+
+// A group heading inside the Adjustments section.
+component AdjGroup inherits Label {
+    secondary: true;
+    small: true;
+    strong: true;
+}
+
+// Right panel while reviewing: the image adjustments of the selected frame or the whole roll
+// (docs/design/gui.md §7.8). Double-click a slider to reset it.
+export component AdjustSection inherits Section {
+    title: "Adjustments";
+    property <bool> on: RollState.has-roll && (RollState.has-selection || !RollState.adj-this-only);
+    HorizontalLayout {
+        spacing: Theme.space-2;
+        Label {
+            text: "Apply to";
+            secondary: true;
+            small: true;
+        }
+        Segmented {
+            horizontal-stretch: 1;
+            items: ["This frame", "Whole roll"];
+            current: RollState.adj-this-only ? 0 : 1;
+            enabled: RollState.has-roll;
+            selected(i) => {
+                RollState.adj-this-only = i == 0;
+                RollState.adjust-mode();
+            }
+        }
+    }
+    AdjGroup { text: "Light"; }
+    SliderRow {
+        label: "Brightness";
+        minimum: -40;
+        maximum: 40;
+        enabled: root.on;
+        value <=> RollState.adj-brightness;
+        changed(v) => { RollState.adjust(0, v); }
+        released(v) => { RollState.adjust-done(0, v); }
+    }
+    SliderRow {
+        label: "Contrast";
+        minimum: -40;
+        maximum: 40;
+        enabled: root.on;
+        value <=> RollState.adj-contrast;
+        changed(v) => { RollState.adjust(1, v); }
+        released(v) => { RollState.adjust-done(1, v); }
+    }
+    SliderRow {
+        label: "Highlights";
+        enabled: root.on;
+        value <=> RollState.adj-highlights;
+        changed(v) => { RollState.adjust(2, v); }
+        released(v) => { RollState.adjust-done(2, v); }
+    }
+    SliderRow {
+        label: "Shadows";
+        enabled: root.on;
+        value <=> RollState.adj-shadows;
+        changed(v) => { RollState.adjust(3, v); }
+        released(v) => { RollState.adjust-done(3, v); }
+    }
+    AdjGroup { text: "Colour"; }
+    SliderRow {
+        label: "Cyan  \u{2013}  Red";
+        minimum: -40;
+        maximum: 40;
+        enabled: root.on;
+        value <=> RollState.adj-red;
+        changed(v) => { RollState.adjust(4, v); }
+        released(v) => { RollState.adjust-done(4, v); }
+    }
+    SliderRow {
+        label: "Magenta  \u{2013}  Green";
+        minimum: -40;
+        maximum: 40;
+        enabled: root.on;
+        value <=> RollState.adj-green;
+        changed(v) => { RollState.adjust(5, v); }
+        released(v) => { RollState.adjust-done(5, v); }
+    }
+    SliderRow {
+        label: "Yellow  \u{2013}  Blue";
+        minimum: -40;
+        maximum: 40;
+        enabled: root.on;
+        value <=> RollState.adj-blue;
+        changed(v) => { RollState.adjust(6, v); }
+        released(v) => { RollState.adjust-done(6, v); }
+    }
+    Button {
+        text: RollState.adj-picking ? "Click a grey or white spot..." : "Pick neutral";
+        kind: RollState.adj-picking ? ButtonKind.primary : ButtonKind.secondary;
+        enabled: RollState.has-selection;
+        clicked => { RollState.set-picking(!RollState.adj-picking); }
+    }
+    SliderRow {
+        label: "Saturation";
+        enabled: root.on;
+        value <=> RollState.adj-saturation;
+        changed(v) => { RollState.adjust(7, v); }
+        released(v) => { RollState.adjust-done(7, v); }
+    }
+    AdjGroup { text: "Detail"; }
+    SliderRow {
+        label: "Sharpness";
+        minimum: 0;
+        maximum: 100;
+        signed: false;
+        enabled: root.on;
+        value <=> RollState.adj-sharpness;
+        changed(v) => { RollState.adjust(8, v); }
+        released(v) => { RollState.adjust-done(8, v); }
+    }
+    HorizontalLayout {
+        spacing: Theme.space-1;
+        Button {
+            text: "Copy";
+            enabled: RollState.has-selection;
+            horizontal-stretch: 1;
+            clicked => { RollState.adjust-copy(); }
+        }
+        Button {
+            text: "Paste";
+            enabled: root.on && RollState.adj-can-paste;
+            horizontal-stretch: 1;
+            clicked => { RollState.adjust-paste(); }
+        }
+        Button {
+            text: "Reset all";
+            enabled: root.on;
+            horizontal-stretch: 1;
+            clicked => { RollState.adjust-reset-all(); }
+        }
+    }
+    Check {
+        text: "Show before adjustments";
+        checked: RollState.adj-before;
+        enabled: RollState.has-selection;
+        toggled(on) => { RollState.set-before(on); }
+    }
+    Label {
+        text: RollState.adj-note;
         dim: true;
         small: true;
     }

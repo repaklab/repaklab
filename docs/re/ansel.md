@@ -368,3 +368,31 @@ evaluation (per-pixel Newton), compared with our 12-bit image before the tone st
   - Remaining on the clean run: per-frame neutral offsets (frame with people: Kodak about 20 levels
     lighter; our flesh step finds no skin under the no-FOS colours, with FOS it adds +128; another frame
     about 15 levels darker in Kodak), not explained.
+
+## 14. The user's colour settings (step 5, and the effect profiles of step 6) [C]
+
+What the client's per-picture settings do (TLB and `PakonIMAu.dll`, static reading, 2026-12-09); our
+adjustments built on it are `crates/pakon-fx35/src/adjust.rs`, docs/design/gui.md §7.8.
+
+- COM (TLA typelib): `PutPictureColorSettings(index, Red, Green, Blue, Brightness, Contrast,
+  Sharpness)` and `...Differential` (adds to the current values); `ISavePictures2.PutPictureSaturation
+  (index, -5..+5)`, `PutPictureBnWEffect(index, 0 | 1 | 2 | 4)`; red-eye and lighting-direction calls.
+  Index -1 / -2 / -3 address all / selected pictures (loop in `CiTLAMain` 1003b920, 1003cd20).
+- TLB `CiColorCorrection` 1000c600 clamps each of the six values to -1000..1000 (user set);
+  1000c6d0 holds a second set read per film product from `Config/ColorCorrection/defaults.ini`
+  (sections by product number; the shipped file has only empty sections and a commented example).
+  `CiImage::bApplyColorAdjustments` passes the SUM of both sets to `PIColorAdjustPlanar` (PakonIMAu
+  ordinal 189, 10013bc0) [C]. The ini's comment gives the client's step: one click = 25 units for
+  R/G/B/Brightness/Contrast (4 clicks = 100, 20 clicks = 500) [D].
+- `PIColorAdjustPlanar` on the 12-bit planes [C]:
+  - contrast LUT `v -> (v - 1550) * (1000 + C/2) / 1000 + 1550` (integer, C = contrast units: slope
+    0.5..1.5 about 1550, the SBA aim point);
+  - per channel `v += (colour + Brightness) * 4096 / 4000`, clamped to 0..4095 (one click = 25.6
+    code values; + = more of that colour / lighter, checked on the ICC chain: higher values print
+    lighter [V]);
+  - Sharpness != 0: an unsharp mask (`ImaConvolutionUnsharpMaskOp`) with the separable kernel
+    (0.25, 0.5, 0.25) and amount Sharpness / 100.
+- Saturation and B&W effect are ICC "effect" profiles in the combined transform (§12):
+  `Config/ColorCorrection/satminus03..15.pf`, `satplus03..15.pf` (steps of 3), and `cold_bw.pf`,
+  `warm_bw_*.pf`, `sepia_*.pf`; `unity.pf` at defaults. Which profile each value selects is not
+  traced [I: -5..+5 to minus15..plus15].

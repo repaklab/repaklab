@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::edits::{FrameBox, Orient};
 use super::{RollError, SAMPLE_LINE_STEP, StripFile, load_matrix, load_tables, read_mode, x14};
+use crate::adjust::Adjust;
 use crate::colour::{NegMatrix, Path as ColourPath, Render};
 use crate::frames::{self as fr, Format, Framing, Statistic};
 use crate::ir::Patch;
@@ -209,11 +210,26 @@ impl Roll {
     /// the width before turning.
     /// With `patch` (IR cleaning, [`crate::ir::Patch`]) its pixels replace the scanned ones.
     pub fn frame_rgb8(&self, b: &FrameBox, render: &Render, scale: usize, orient: Orient, patch: Option<&Patch>) -> Result<Rgb8, RollError> {
+        self.frame_rgb8_adjusted(b, render, scale, orient, patch, &Adjust::NONE)
+    }
+
+    /// [`Self::frame_rgb8`] with the user's adjustments ([`crate::adjust`]) on the display values.
+    pub fn frame_rgb8_adjusted(&self, b: &FrameBox, render: &Render, scale: usize, orient: Orient, patch: Option<&Patch>, adj: &Adjust) -> Result<Rgb8, RollError> {
+        let scale = scale.max(1);
+        let (w, h, x) = self.frame_x(b, render, scale, patch, adj)?;
+        let lut = display_lut8();
+        let data: Vec<u8> = x.iter().map(|v| lut[(v * 4095.0).round().clamp(0.0, 4095.0) as usize]).collect();
+        let (w, h, rgb) = orient.apply(&data, w, h);
+        Ok(Rgb8 { w, h, rgb })
+    }
+
+    /// The frame's display values 0..=1 (`colour::Render::x`) at 1/`scale` size, interleaved RGB,
+    /// film travel along the width (not turned), with the adjustments applied.
+    pub fn frame_x(&self, b: &FrameBox, render: &Render, scale: usize, patch: Option<&Patch>, adj: &Adjust) -> Result<(usize, usize, Vec<f32>), RollError> {
         let scale = scale.max(1);
         let (fw, fh) = (b.lines(), b.pixels());
         let (w, h) = ((fw / scale).max(1), (fh / scale).max(1));
-        let lut = display_lut8();
-        let mut data = vec![0u8; w * h * 3];
+        let mut data = vec![0f32; w * h * 3];
         self.box_x14(b, scale, patch, |x, line| {
             let x = x / scale;
             if x >= w {
@@ -229,12 +245,12 @@ impl Roll {
                     }
                 }
                 for c in 0..3 {
-                    data[(y * w + x) * 3 + c] = lut[((acc[c] / n as f32) * 4095.0).round().clamp(0.0, 4095.0) as usize];
+                    data[(y * w + x) * 3 + c] = acc[c] / n as f32;
                 }
             }
         })?;
-        let (w, h, rgb) = orient.apply(&data, w, h);
-        Ok(Rgb8 { w, h, rgb })
+        adj.apply_display(&mut data, w, h, render, scale);
+        Ok((w, h, data))
     }
 
     /// Calls `f(x, line)` for registered lines `first_line + x` of box `b`, every `step`-th

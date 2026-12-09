@@ -340,6 +340,7 @@ mod tests {
             origin: crate::roll::Origin::User,
             orient: None,
             include: true,
+            adjust: None,
         };
         let t0 = std::time::Instant::now();
         let p = cl.patch(&roll.strip, &roll.tables, &b).unwrap();

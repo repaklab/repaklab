@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use pakon_fx35::adjust::{Adjust, Domain};
 use pakon_fx35::colour::{Path as ColourPath, Render};
 use pakon_fx35::render::{FrameStats, Image12, Kodak, RollBalance, ScpLut};
 use pakon_fx35::ir::{Cleaner, Patch};
@@ -60,21 +61,48 @@ pub fn frame12(roll: &Roll, render: &Render, b: &FrameBox, scale: usize, patch: 
 }
 
 /// The display values of the frame as 16 bits (what the `frames` TIFFs hold), full size; with
-/// `patch` IR-cleaned.
-pub fn plain16(roll: &Roll, render: &Render, b: &FrameBox, patch: Option<&Patch>) -> Result<(usize, usize, Vec<u16>), String> {
-    let (w, h) = (b.lines(), b.pixels());
-    let mut data = vec![0u16; w * h * 3];
-    roll.box_x14(b, 1, patch, |x, line| {
-        for (y, p) in line.iter().enumerate() {
-            let v = render.x(*p);
-            let i = (y * w + x) * 3;
-            for c in 0..3 {
-                data[i + c] = (v[c] * 65535.0).round() as u16;
-            }
-        }
-    })
-    .map_err(|e| e.to_string())?;
-    Ok((w, h, data))
+/// `patch` IR-cleaned, with the user's adjustments `adj`.
+pub fn plain16(roll: &Roll, render: &Render, b: &FrameBox, patch: Option<&Patch>, adj: &Adjust) -> Result<(usize, usize, Vec<u16>), String> {
+    let (w, h, x) = roll.frame_x(b, render, 1, patch, adj).map_err(|e| e.to_string())?;
+    Ok((w, h, x.iter().map(|v| (v * 65535.0).round() as u16).collect()))
+}
+
+/// The plain rendering's display values (from `Roll::frame_x` without adjustments) with the
+/// adjustments, to 8-bit display RGB, turned (as `Roll::frame_rgb8_adjusted`).
+pub fn plain_finish(render: &Render, w: usize, h: usize, mut x: Vec<f32>, orient: Orient, adj: &Adjust, scale: usize) -> Rgb8 {
+    adj.apply_display(&mut x, w, h, render, scale);
+    let lut = pakon_fx35::session::scan::display_lut8();
+    let data: Vec<u8> = x.iter().map(|v| lut[(v * 4095.0).round().clamp(0.0, 4095.0) as usize]).collect();
+    let (w, h, rgb) = orient.apply(&data, w, h);
+    Rgb8 { w, h, rgb }
+}
+
+/// A square of up to 9 x 9 pixels of box `b` around strip line `line`, pixel `px`.
+fn sample_box(b: &FrameBox, line: usize, px: usize) -> FrameBox {
+    let (l, p) = (line.clamp(b.first_line, b.last_line), px.clamp(b.first_px, b.last_px));
+    FrameBox {
+        first_line: l.saturating_sub(4).max(b.first_line),
+        last_line: (l + 4).min(b.last_line),
+        first_px: p.saturating_sub(4).max(b.first_px),
+        last_px: (p + 4).min(b.last_px),
+        ..*b
+    }
+}
+
+fn mean3(v: impl Iterator<Item = f32>) -> [f32; 3] {
+    let (mut s, mut n) = ([0f32; 3], 0usize);
+    for (k, x) in v.enumerate() {
+        s[k % 3] += x;
+        n += 1;
+    }
+    s.map(|t| t / (n / 3).max(1) as f32)
+}
+
+/// The plain rendering's code values (before the adjustments) around strip line `line`, pixel
+/// `px` of box `b` (the neutral picker on the plain rendering).
+pub fn sample_plain(roll: &Roll, render: &Render, b: &FrameBox, line: usize, px: usize) -> Result<[f32; 3], String> {
+    let (_, _, x) = roll.frame_x(&sample_box(b, line, px), render, 1, None, &Adjust::NONE).map_err(|e| e.to_string())?;
+    Ok(Domain::plain(render).to_cv(mean3(x.into_iter())))
 }
 
 /// The IR patch of box `b` when cleaning is asked for and the roll has an IR plane.
@@ -125,6 +153,11 @@ impl Kd {
             let films = films::list();
             Ok(Kd { kodak, base, scan_dx, scan_note, table, films, stats: Mutex::new(HashMap::new()) })
         }))
+    }
+
+    /// Where the adjustments work in Kodak's rendering (from its ICC chain).
+    pub fn adjust_domain(&self) -> Domain {
+        self.kodak.adjust_domain
     }
 
     /// The film code the scan itself read, if any.
@@ -204,13 +237,36 @@ impl Kd {
     /// The frame in Kodak's rendering at 1/`scale` size, 8-bit sRGB, turned by `orient`. The
     /// balance is the roll's (made at full size); a reduced frame only sets the pixel count.
     /// With `patch` the IR-cleaned pixels go in.
+    /// `adj`: the user's adjustments, applied before Kodak's ICC step (pakon_fx35::adjust).
     #[allow(clippy::too_many_arguments)]
-    pub fn render(&self, roll: &Roll, render: &Render, bal: &Bal, b: &FrameBox, scale: usize, orient: Orient, patch: Option<&Patch>) -> Result<Rgb8, String> {
+    pub fn render(&self, roll: &Roll, render: &Render, bal: &Bal, b: &FrameBox, scale: usize, orient: Orient, patch: Option<&Patch>, adj: &Adjust) -> Result<Rgb8, String> {
+        let img = self.prepared(roll, render, bal, b, scale, patch)?;
+        Ok(self.finish(img, orient, adj, scale))
+    }
+
+    /// The frame through Kodak's steps before the adjustments (balance, falloff), not turned.
+    pub fn prepared(&self, roll: &Roll, render: &Render, bal: &Bal, b: &FrameBox, scale: usize, patch: Option<&Patch>) -> Result<Image12, String> {
         let i = bal.index_of(b).ok_or("the frame is not part of the roll balance")?;
         let mut img = frame12(roll, render, b, scale, patch)?;
-        let (rgb, _op) = self.kodak.render(&mut img, &bal.rb, i, false)?;
+        self.kodak.prepare(&mut img, &bal.rb, i, false)?;
+        Ok(img)
+    }
+
+    /// A [`Self::prepared`] image with the adjustments, to 8-bit sRGB, turned.
+    pub fn finish(&self, mut img: Image12, orient: Orient, adj: &Adjust, scale: usize) -> Rgb8 {
+        let rgb = self.kodak.finish(&mut img, adj, scale);
         let (w, h, rgb) = orient.apply(&rgb, img.w, img.h);
-        Ok(Rgb8 { w, h, rgb })
+        Rgb8 { w, h, rgb }
+    }
+
+    /// The balanced 12-bit values (before the adjustments) around strip line `line`, pixel `px`
+    /// of box `b`: the mean over a small square (the neutral picker). Lens falloff is left out.
+    pub fn sample(&self, roll: &Roll, render: &Render, bal: &Bal, b: &FrameBox, line: usize, px: usize) -> Result<[f32; 3], String> {
+        let i = bal.index_of(b).ok_or("the frame is not part of the roll balance")?;
+        let sb = sample_box(b, line, px);
+        let mut img = frame12(roll, render, &sb, 1, None)?;
+        Kodak::balance(&mut img, &bal.rb, i);
+        Ok(mean3(img.data.iter().map(|&v| v as f32)))
     }
 }
 
@@ -267,6 +323,8 @@ pub struct ExportJob {
     pub included: Vec<FrameBox>,
     /// Remove dust and scratches with the roll's IR plane (when it has one).
     pub ir_clean: bool,
+    /// The roll's adjustments, for frames without their own (`FrameBox::adjust`).
+    pub roll_adjust: Adjust,
     /// File stem per entry of `frames` (`frame_17A`, `frame_03`, `frame_17A_2`); empty = derive
     /// them from the boxes of `frames` and the roll's DX codes ([`stems_of`]).
     pub names: Vec<String>,
@@ -398,7 +456,9 @@ pub fn run_export(
             break;
         }
         let name = names[n].clone();
+        let adj = b.adjust.unwrap_or(job.roll_adjust);
         progress(n, total, format!("Frame {}", pos + 1));
+        log.push_str(&format!("{name}: adjustments {}\n", adj.describe()));
         let step = |what: &str, r: Result<bool, String>, res: &mut ExportResult, log: &mut String| match r {
             Ok(true) => {
                 res.written += 1;
@@ -422,7 +482,7 @@ pub fn run_export(
             let r = if path.exists() {
                 Ok(false)
             } else {
-                patch().and_then(|p| plain16(roll, render, b, p.as_deref())).and_then(|(w, h, d)| {
+                patch().and_then(|p| plain16(roll, render, b, p.as_deref(), &adj)).and_then(|(w, h, d)| {
                     let (w, h, d) = orient.apply(&d, w, h);
                     publish(&path, |part| wr::tiff16(part, w, h, &d, roll.fmt.pixels).map_err(|e| e.to_string()))
                 })
@@ -446,11 +506,11 @@ pub fn run_export(
                 let img = patch().and_then(|p| {
                     if kodak_here {
                         match (&bal, kd) {
-                            (Some(Ok(bl)), Some(kd)) => kd.render(roll, render, bl, b, 1, *orient, p.as_deref()),
+                            (Some(Ok(bl)), Some(kd)) => kd.render(roll, render, bl, b, 1, *orient, p.as_deref(), &adj),
                             _ => Err("no balance".into()),
                         }
                     } else {
-                        roll.frame_rgb8(b, render, 1, *orient, p.as_deref()).map_err(|e| e.to_string())
+                        roll.frame_rgb8_adjusted(b, render, 1, *orient, p.as_deref(), &adj).map_err(|e| e.to_string())
                     }
                 });
                 match img {
@@ -565,6 +625,7 @@ mod tests {
             included: boxes.clone(),
             ir_clean: true,
             names: Vec::new(),
+            roll_adjust: Adjust::NONE,
         };
         let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
         assert!(r.failed.is_empty() && r.skipped == 0, "{r:?}");
@@ -616,6 +677,7 @@ mod tests {
                 included: boxes.clone(),
                 ir_clean: false,
                 names: Vec::new(),
+                roll_adjust: Adjust::NONE,
             };
             let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
             assert!(r.failed.is_empty(), "{r:?}");
@@ -626,6 +688,62 @@ mod tests {
         assert!(log.contains("KODAK GOLD 400 GEN 9"), "{log}");
         let (unknown, _) = run(FilmChoice::Unknown, "test-film-unknown");
         assert_ne!(chosen, unknown);
+    }
+
+    /// Adjustments reach every file: with a frame's own settings the TIFF, the plain PNG and the
+    /// Kodak PNG differ from the neutral export (which `export_equals_cli_output` holds equal to
+    /// the CLI), lighter for a brightness step up, and export.txt lists them.
+    #[test]
+    fn adjustments_reach_the_export() {
+        let scan = root().join("work/captures/scan9-bali");
+        if !scan.join("strip.raw").exists() {
+            eprintln!("skipping: no scan");
+            return;
+        }
+        let roll = Roll::open(&scan, &OpenOpts::default()).unwrap();
+        let a = roll.analyse(None).unwrap();
+        let boxes = pakon_fx35::roll::read_frames_txt(&scan).expect("frames.txt");
+        let kd = Kd::new(&roll, &a.render).expect("colour negative").unwrap();
+        let run = |adj: Option<Adjust>, kodak8: bool| {
+            let out = root().join(format!("target/test-gui-adjust-{}-{kodak8}-{}", adj.is_some(), std::process::id()));
+            let _ = std::fs::remove_dir_all(&out);
+            let mut b = boxes[0];
+            b.adjust = adj;
+            let job = ExportJob {
+                dir: out.clone(),
+                tiff: !kodak8,
+                jpeg: false,
+                png: true,
+                quality: 90,
+                kodak8,
+                film: FilmChoice::FromScan,
+                frames: vec![(0, b, Orient::default())],
+                included: boxes.clone(),
+                ir_clean: false,
+                names: vec!["f".into()],
+                roll_adjust: Adjust::NONE,
+            };
+            let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
+            assert!(r.failed.is_empty(), "{r:?}");
+            let png = if kodak8 { "f_kodak.png" } else { "f.png" };
+            let got = (std::fs::read(out.join(png)).unwrap(), std::fs::read(out.join("f.tif")).unwrap_or_default());
+            let log = std::fs::read_to_string(out.join("export.txt")).unwrap();
+            let _ = std::fs::remove_dir_all(&out);
+            (got, log)
+        };
+        let up = Adjust { brightness: 6, red: 2, ..Adjust::NONE };
+        for kodak8 in [false, true] {
+            let ((p0, t0), log0) = run(None, kodak8);
+            let ((p1, t1), log1) = run(Some(up), kodak8);
+            assert_ne!(p0, p1, "png, kodak {kodak8}");
+            assert!(log0.contains("adjustments none") && log1.contains("adjustments brightness +6, red +2"), "{log1}");
+            if !kodak8 {
+                assert_ne!(t0, t1);
+                // The 16-bit samples (the header is a tiny part of the file) are lighter on average.
+                let mean = |t: &[u8]| t.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c) as f64).sum::<f64>() / (t.len() / 2) as f64;
+                assert!(mean(&t1) > mean(&t0));
+            }
+        }
     }
 
     /// A roll with an IR plane (the Base 4 + IR capture; skipped when absent): the export with
@@ -659,6 +777,7 @@ mod tests {
                 included: vec![b],
                 ir_clean: on,
                 names: vec!["frame_01".into()],
+                roll_adjust: Adjust::NONE,
             };
             let r = run_export(&job, &roll, &a.render, None, Some(&ir), &AtomicBool::new(false), |_, _, _| {});
             assert!(r.failed.is_empty() && r.written == 2, "{r:?}");

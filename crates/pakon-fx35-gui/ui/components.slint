@@ -577,6 +577,8 @@ export component Slider inherits Rectangle {
     in-out property <float> value;
     in property <bool> enabled: true;
     callback changed(float);
+    // The pointer let go (or a double-click reset): the value is final.
+    callback released(float);
     height: 16px;
     min-width: 60px;
     property <float> frac: (value - minimum) / max(0.0001, maximum - minimum);
@@ -618,9 +620,19 @@ export component Slider inherits Rectangle {
                 root.changed(root.value);
             }
         }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.value = clamp(root.minimum + (self.mouse-x - 5px) / (self.width - 10px) * (root.maximum - root.minimum), root.minimum, root.maximum);
+                root.changed(root.value);
+            }
+            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                root.released(root.value);
+            }
+        }
         double-clicked => {
             root.value = root.default-value;
             root.changed(root.value);
+            root.released(root.value);
         }
     }
 }
@@ -633,17 +645,22 @@ export component SliderRow inherits VerticalLayout {
     in property <float> default-value: 0;
     in-out property <float> value;
     in property <bool> enabled: true;
+    // Show a "+" before positive values (controls centred on 0).
+    in property <bool> signed: true;
+    // The value differs from the default: the label is drawn in the main text colour.
+    property <bool> moved: round(root.value) != round(root.default-value);
     callback changed(float);
+    callback released(float);
     spacing: 2px;
     HorizontalLayout {
         Text {
             text: root.label;
-            color: root.enabled ? Theme.text-secondary : Theme.text-disabled;
+            color: !root.enabled ? Theme.text-disabled : root.moved ? Theme.text : Theme.text-secondary;
             font-size: Theme.font-small;
             horizontal-stretch: 1;
         }
         Text {
-            text: (root.value > 0 ? "+" : "") + round(root.value);
+            text: (root.signed && root.value > 0 ? "+" : "") + round(root.value);
             color: root.enabled ? Theme.text : Theme.text-disabled;
             font-size: Theme.font-small;
             horizontal-alignment: right;
@@ -656,6 +673,7 @@ export component SliderRow inherits VerticalLayout {
         value <=> root.value;
         enabled: root.enabled;
         changed(v) => { root.changed(v); }
+        released(v) => { root.released(v); }
     }
 }
 

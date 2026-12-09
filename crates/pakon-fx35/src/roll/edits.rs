@@ -7,6 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use super::RollError;
+use crate::adjust::Adjust;
 use crate::frames::Framing;
 
 /// File name of the user's boxes and orientation in the roll folder.
@@ -49,6 +50,20 @@ impl Orient {
             quarter_turns: (4 - self.quarter_turns % 4) % 4,
             mirror: !self.mirror,
         }
+    }
+
+    /// Where a point of the turned image lies in the image before turning, both as fractions
+    /// 0..1 of width and height (the inverse of [`Self::apply`]; the neutral picker).
+    pub fn source_frac(self, fx: f64, fy: f64) -> (f64, f64) {
+        let (mut x, mut y) = (fx, fy);
+        for _ in 0..self.quarter_turns % 4 {
+            // Undo one clockwise turn: the turned image's (x', y') came from (y', 1 - x').
+            (x, y) = (y, 1.0 - x);
+        }
+        if self.mirror {
+            x = 1.0 - x;
+        }
+        (x, y)
     }
 
     /// Turns a `w` x `h` image of 3-channel pixels (row-major, interleaved). Returns the new
@@ -103,6 +118,9 @@ pub struct FrameBox {
     /// This frame's own orientation; `None` = the roll's.
     pub orient: Option<Orient>,
     pub include: bool,
+    /// This frame's own adjustments ([`crate::adjust`]); `None` = the roll's. They travel with the
+    /// box (its geometry), not with a list position.
+    pub adjust: Option<Adjust>,
 }
 
 impl FrameBox {
@@ -144,6 +162,8 @@ pub struct Edits {
     /// Dust and scratch removal with the scan's IR plane (`crate::ir`), for rolls that have one:
     /// on by default; `edits.txt` says `ir_clean 0` only when the user turned it off.
     pub ir_clean: bool,
+    /// The roll's adjustments (frames without their own); `roll_adjust` line only when set.
+    pub roll_adjust: Adjust,
 }
 
 impl Default for Edits {
@@ -153,6 +173,7 @@ impl Default for Edits {
             boxes: Vec::new(),
             film: FilmChoice::default(),
             ir_clean: true,
+            roll_adjust: Adjust::NONE,
         }
     }
 }
@@ -173,6 +194,11 @@ impl Edits {
         self.boxes[i].orient.unwrap_or(self.roll_orient)
     }
 
+    /// The adjustments box `i` is shown and exported with.
+    pub fn adjust_of(&self, i: usize) -> Adjust {
+        self.boxes[i].adjust.unwrap_or(self.roll_adjust)
+    }
+
     /// Keeps the boxes in film order.
     pub fn sort(&mut self) {
         self.boxes.sort_by_key(|b| (b.first_line, b.first_px));
@@ -189,13 +215,22 @@ impl Edits {
         if !self.ir_clean {
             t.push_str("ir_clean 0\n");
         }
+        if !self.roll_adjust.is_none() {
+            t.push_str(&format!("roll_adjust {}\n", self.roll_adjust.to_words()));
+        }
         for (k, b) in self.boxes.iter().enumerate() {
             let o = match b.orient {
                 None => "default".to_string(),
                 Some(o) => format!("{} {}", o.quarter_turns, o.mirror as u8),
             };
+            // A frame's own adjustments follow its box; `adjust none` = its own, all neutral.
+            let a = match b.adjust {
+                None => String::new(),
+                Some(a) if a.is_none() => " adjust none".into(),
+                Some(a) => format!(" adjust {}", a.to_words()),
+            };
             t.push_str(&format!(
-                "box {:02} {} {} {} {} {} include {} orient {o}\n",
+                "box {:02} {} {} {} {} {} include {} orient {o}{a}\n",
                 k + 1,
                 if b.origin == Origin::Auto { "auto" } else { "user" },
                 b.first_line,
@@ -232,6 +267,7 @@ impl Edits {
                 ["film", "unknown"] => e.film = FilmChoice::Unknown,
                 ["film", "other"] => e.film = FilmChoice::Other,
                 ["ir_clean", v] => e.ir_clean = num(v)? != 0,
+                ["roll_adjust", rest @ ..] => e.roll_adjust = Adjust::from_words(rest).map_err(|x| format!("{}: {x}", bad()))?,
                 ["film", p, g] => {
                     let (p, g) = (num(p)?, num(g)?);
                     if p > 127 || g > 15 {
@@ -245,10 +281,19 @@ impl Edits {
                         "user" => Origin::User,
                         _ => return Err(bad()),
                     };
+                    let (rest, adj) = match rest.iter().position(|w| *w == "adjust") {
+                        Some(k) => (&rest[..k], Some(&rest[k + 1..])),
+                        None => (rest, None),
+                    };
                     let orient = match rest {
                         ["default"] => None,
                         [q, m] => Some(orient(q, m)?),
                         _ => return Err(bad()),
+                    };
+                    let adjust = match adj {
+                        None => None,
+                        Some(["none"]) => Some(Adjust::NONE),
+                        Some(w) => Some(Adjust::from_words(w).map_err(|x| format!("{}: {x}", bad()))?),
                     };
                     let bx = FrameBox {
                         first_line: num(a)?,
@@ -258,6 +303,7 @@ impl Edits {
                         origin,
                         orient,
                         include: num(inc)? != 0,
+                        adjust,
                     };
                     if bx.last_line < bx.first_line || bx.last_px < bx.first_px {
                         return Err(bad());
@@ -280,6 +326,7 @@ fn auto_box(first_line: usize, last_line: usize, first_px: usize, last_px: usize
         origin: Origin::Auto,
         orient: None,
         include: true,
+        adjust: None,
     }
 }
 
@@ -377,6 +424,19 @@ mod tests {
         assert!(e.to_text().contains("ir_clean 0"));
         assert_eq!(Edits::from_text(&e.to_text()).unwrap(), e);
         assert!(Edits::from_text(&format!("{HEADER}\nir_clean 1\n")).unwrap().ir_clean);
+        // Adjustments: the roll's line only when set; a box's own after its orientation, `adjust
+        // none` for its own neutral settings; old files (no such words) read as none.
+        assert!(!e.to_text().contains("adjust"));
+        e.roll_adjust = Adjust { brightness: 2, red: -1, ..Adjust::NONE };
+        e.boxes[0].adjust = Some(Adjust { contrast: 5, sharpness: 30, ..Adjust::NONE });
+        e.boxes[1].adjust = Some(Adjust::NONE);
+        let t = e.to_text();
+        assert!(t.contains("roll_adjust brightness 2 red -1\n") && t.contains("adjust none\n"), "{t}");
+        let back = Edits::from_text(&t).unwrap();
+        assert_eq!(back, e);
+        assert_eq!(back.adjust_of(0).contrast, 5);
+        e.boxes[1].adjust = None;
+        assert_eq!(Edits::from_text(&e.to_text()).unwrap().adjust_of(1), e.roll_adjust);
         std::fs::remove_dir_all(&dir).ok();
 
         // 2 x 1 image, pixels a b: quarter turn clockwise puts a above b; mirror swaps them.
@@ -388,6 +448,21 @@ mod tests {
         let (w, h, shown) = o.apply(&img, 2, 1);
         let (w2, h2, flipped) = Orient::default().mirrored().apply(&shown, w, h);
         assert_eq!((w2, h2, flipped), o.mirrored().apply(&img, 2, 1));
+        // source_frac inverts apply: each pixel of a 3 x 2 image found back from its turned place.
+        let src: Vec<u8> = (0..6u8).flat_map(|v| [v; 3]).collect();
+        for m in [false, true] {
+            for q in 0..4 {
+                let o = Orient { quarter_turns: q, mirror: m };
+                let (w, h, d) = o.apply(&src, 3, 2);
+                for y in 0..h {
+                    for x in 0..w {
+                        let (sx, sy) = o.source_frac((x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64);
+                        let (i, j) = ((sx * 3.0) as usize, (sy * 2.0) as usize);
+                        assert_eq!(d[(y * w + x) * 3], src[(j * 3 + i) * 3], "{o:?}");
+                    }
+                }
+            }
+        }
         let four = Orient::default().rotated(true).rotated(true).rotated(true).rotated(true);
         assert_eq!(four, Orient::default());
         // The standard orientation is Kodak's: the rows reversed, columns kept (2 x 2: a b / c d

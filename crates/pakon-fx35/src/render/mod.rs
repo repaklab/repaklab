@@ -125,6 +125,19 @@ pub struct Kodak {
     pub falloff: falloff::Falloff,
     pub icc: icc::Chain,
     pub tone: tone::Params,
+    /// Where the user's adjustments work in this rendering ([`crate::adjust`]), from the ICC chain.
+    pub adjust_domain: crate::adjust::Domain,
+}
+
+/// Black and white ends for the adjustments: the 12-bit grey levels where the ICC chain's grey
+/// output (mean of the 8-bit channels) first reaches 5 % and 95 %.
+fn adjust_domain(icc: &icc::Chain) -> crate::adjust::Domain {
+    let grey = |v: u16| {
+        let o = icc.pixel([v; 3]);
+        (o[0] as f32 + o[1] as f32 + o[2] as f32) / 3.0
+    };
+    let find = |level: f32| (0..4096u16).step_by(8).find(|&v| grey(v) >= level).unwrap_or(4095) as f32;
+    crate::adjust::Domain::kodak(find(0.05 * 255.0), find(0.95 * 255.0))
 }
 
 /// What the roll analysis keeps of one frame.
@@ -187,11 +200,13 @@ impl Kodak {
 
     /// Loads from any data source.
     pub fn from_source(src: &data::Source) -> Result<Kodak> {
+        let icc = icc::Chain::load(src)?;
         Ok(Kodak {
             sba: sba::Sba::load(src)?,
             flesh: flesh::Params::load(src)?,
             falloff: falloff::Falloff::load(src)?,
-            icc: icc::Chain::load(src)?,
+            adjust_domain: adjust_domain(&icc),
+            icc,
             tone: tone::Params::load(src)?,
             origin: src.describe(),
         })
@@ -258,6 +273,27 @@ impl Kodak {
     /// expanded up to 1.8x, shadows lifted), while Kodak's low-pass transfer is close to linear;
     /// without the stage our output is closer to Kodak's.
     pub fn render(&self, img: &mut Image12, roll: &RollBalance, i: usize, with_tone: bool) -> Result<(Vec<u8>, tone::Op)> {
+        self.render_adjusted(img, roll, i, with_tone, &crate::adjust::Adjust::NONE, 1)
+    }
+
+    /// [`Self::render`] with the user's adjustments applied where Kodak applies its own colour
+    /// settings: on the 12-bit values after the tone stage, before the ICC chain. `scale`: how
+    /// much `img` is reduced from the scan (for the unsharp mask).
+    pub fn render_adjusted(&self, img: &mut Image12, roll: &RollBalance, i: usize, with_tone: bool, adj: &crate::adjust::Adjust, scale: usize) -> Result<(Vec<u8>, tone::Op)> {
+        let op = self.prepare(img, roll, i, with_tone)?;
+        Ok((self.finish(img, adj, scale), op))
+    }
+
+    /// The user's adjustments, then the ICC chain to 8-bit sRGB: the last step of
+    /// [`Self::render_adjusted`] (a view that keeps the prepared image re-runs only this).
+    pub fn finish(&self, img: &mut Image12, adj: &crate::adjust::Adjust, scale: usize) -> Vec<u8> {
+        adj.apply12(&mut img.data, img.w, img.h, &self.adjust_domain, scale);
+        self.to_srgb(img)
+    }
+
+    /// The steps of [`Self::render`] before the user's adjustments, in place: balance LUT,
+    /// falloff, tone stage (only with `with_tone`).
+    pub fn prepare(&self, img: &mut Image12, roll: &RollBalance, i: usize, with_tone: bool) -> Result<tone::Op> {
         let b = &roll.frames[i];
         let op = if with_tone {
             // Tone analysis image: the raw frame plus the balance shifts, clipped (no film LUT
@@ -273,7 +309,21 @@ impl Kodak {
         } else {
             tone::Op::None
         };
-        // Balance LUT: film LUT (identity) -> SCPLut -> clamp(v + T + delta), cascaded.
+        Self::balance(img, roll, i);
+        // Falloff only when the scene exposure level (the "sba" pass's) is within the dpi's
+        // [exposure_min, exposure_max]; without an SBA result the context's initial 0 applies.
+        let level = b.pass_a.map_or(0.0, |a| a.exposure);
+        if (self.falloff.exposure_min..=self.falloff.exposure_max).contains(&level) {
+            self.falloff.apply(&mut img.data, img.w, img.h);
+        }
+        tone::apply(&op, img);
+        Ok(op)
+    }
+
+    /// The balance LUT of frame `i` in place: film LUT (identity) -> SCPLut -> clamp(v + T +
+    /// delta), cascaded (the first step of [`Self::render`]; also the neutral picker's values).
+    pub fn balance(img: &mut Image12, roll: &RollBalance, i: usize) {
+        let b = &roll.frames[i];
         let luts: Vec<Vec<u16>> = (0..3)
             .map(|k| (0..4096).map(|v| (roll.lut[k][v] as i64 + b.fin[k]).clamp(0, 4095) as u16).collect())
             .collect();
@@ -282,14 +332,6 @@ impl Kodak {
                 px[k] = luts[k][(px[k] as usize).min(4095)];
             }
         }
-        // Falloff only when the scene exposure level (the "sba" pass's) is within the dpi's
-        // [exposure_min, exposure_max]; without an SBA result the context's initial 0 applies.
-        let level = b.pass_a.map_or(0.0, |a| a.exposure);
-        if (self.falloff.exposure_min..=self.falloff.exposure_max).contains(&level) {
-            self.falloff.apply(&mut img.data, img.w, img.h);
-        }
-        tone::apply(&op, img);
-        Ok((self.to_srgb(img), op))
     }
 
     /// The ICC chain over a whole image (threads over rows).

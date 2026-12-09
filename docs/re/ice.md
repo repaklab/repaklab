@@ -108,7 +108,10 @@ All float values are IEEE single precision; "f32(...)" means rounded to single.
 y = x + 0.5 (double); if y > FS then y = FS; n = trunc(y) (toward zero, the C runtime
 `_ftol`); result = ((HI[(n >> 8) & 255] · LO[n & 255]) >> 20) - 1 with a signed 64-bit
 product and arithmetic shift; the low 16 bits are stored. So the output depends only on the
-integer n: LUT and AntiLog are inverses on whole log values (AntiLog(0) = 0).
+integer n. AntiLog(n) is about floor(10^(n/S)) - 1, so it inverts LUT only to within one
+code: AntiLog(0) = 0, but code 1 (LUT 1170.2, n = 1170, 10^(n/S) = 1.99986) comes back as 0,
+and log full scale gives 16382, not 16383 (HI[63] = 225394, LO[255] = 76221) **[C, values
+checked with Python decimal arithmetic; correction 2026-12-09, ice-port]**.
 
 ### 3.3 Gain tables (`CDice::FillGain @ 10002130`) [C]
 

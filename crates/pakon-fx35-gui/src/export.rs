@@ -364,10 +364,9 @@ pub fn run_export(
     if let Some(kd) = kd {
         log.push_str(&format!("{}\n", kd.resolve(job.film).1));
     }
-    if let Some(c) = ir {
+    if ir.is_some() {
         log.push_str(&format!(
-            "dust and scratch removal (IR, ours, docs/design/ir-clean.md): on, {:?}; strip.raw and {} unchanged\n",
-            c.params,
+            "dust and scratch removal (IR): on, Kodak Digital ICE reimplemented (docs/re/ice.md); strip.raw and {} unchanged\n",
             pakon_fx35::ir::IR_FILE
         ));
     }
@@ -466,7 +465,14 @@ pub fn run_export(
             }
         }
         if let Some(Ok(Some(p))) = pc.get() {
-            log.push_str(&format!("{name}: dust removal filled {} pixels ({} unfilled)\n", p.masked, p.unfilled));
+            log.push_str(&format!(
+                "{name}: ICE rebuilt {} pixels (crosstalk k {:.4}, mean IR {:.1}, threshold {:.1}, {})\n",
+                p.masked,
+                p.report.k,
+                p.report.m,
+                p.report.threshold,
+                if p.report.wide { "wide" } else { "narrow" }
+            ));
         }
         progress(n + 1, total, format!("Frame {}", pos + 1));
     }
@@ -638,7 +644,7 @@ mod tests {
         let ((tif_off, png_off), log_off) = run(false);
         assert_ne!(tif_on, tif_off);
         assert_ne!(png_on, png_off);
-        assert!(log_on.contains("dust removal filled") && !log_off.contains("dust"), "{log_on}");
+        assert!(log_on.contains("ICE rebuilt") && !log_off.contains("dust"), "{log_on}");
         assert_eq!((len("strip.raw"), len(pakon_fx35::ir::IR_FILE)), lens);
     }
 }

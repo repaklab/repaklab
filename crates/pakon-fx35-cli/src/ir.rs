@@ -1,6 +1,6 @@
 //! `ir` and `frames --ir-clean`: the infrared plane of a Base 4 + IR scan (offline, no USB).
-//! The cleaning itself is `pakon_fx35::ir` (ours, docs/design/ir-clean.md); strip.raw and
-//! strip-ir.raw are only read.
+//! The cleaning itself is `pakon_fx35::ir` (Kodak's Digital ICE reimplemented from
+//! docs/re/ice.md); strip.raw and strip-ir.raw are only read.
 
 use std::path::Path;
 
@@ -45,7 +45,10 @@ pub fn ir(dir: &Path, out: Option<&Path>) -> Result<()> {
     let strip = StripFile::open(dir, px, fmt.decimation)?;
     let irf = IrFile::open(dir, px)?;
     let it = IrTables::load(dir, px)?;
-    let p = Params::default();
+    let Some((t, _)) = pakon_fx35::roll::load_tables(dir, None, px)? else {
+        bail!("{}: no dark/bright tables (ICE needs the visible planes)", dir.display());
+    };
+    let p = Params;
     let lines = (strip.lines.saturating_sub(2 * fmt.decimation)).min(irf.lines.saturating_sub(ir::IR_LINE_OFFSET));
     if lines == 0 {
         bail!("{}: no registered lines", dir.display());
@@ -54,7 +57,7 @@ pub fn ir(dir: &Path, out: Option<&Path>) -> Result<()> {
     let mut first = 0;
     while first < lines {
         let last = (first + CHUNK - 1).min(lines - 1);
-        let d = ir::defects(&irf, &it, first, last, &p)?;
+        let d = ir::defects(&strip, &irf, &t, &it, first, last, &p)?;
         irv.extend_from_slice(&d.ir);
         mask.extend_from_slice(&d.mask);
         first = last + 1;
@@ -71,15 +74,15 @@ pub fn ir(dir: &Path, out: Option<&Path>) -> Result<()> {
     })?;
     grey_png(&out.join("ir-mask.png"), lines, px, |i| if mask[i] { 255 } else { 0 })?;
     let txt = format!(
-        "{mode_src}: {}\nIR plane {} (registered line j = IR strip line j + {}), corrected with {} / {} (open gate 64000)\n\
+        "{mode_src}: {}\nIR plane {} (registered line j = IR strip line j + {}), corrected with {} / {} (TLB's 14-bit correction)\n\
          {lines} registered lines x {px} px; corrected IR median {med}; ir.png = IR / median, {SHOW_LO}..{SHOW_HI} -> 0..255\n\
-         mask: {:?}; {masked} pixels masked ({:.3} %)\n",
+         mask: pixels Kodak's ICE rebuilds (docs/re/ice.md), run per {CHUNK}-line band over the full width; \
+         {masked} pixels ({:.3} %)\n",
         fmt.name,
         ir::IR_FILE,
         ir::IR_LINE_OFFSET,
         ir::DARK_IR_FILE,
         ir::BRIGHT_IR_FILE,
-        p,
         100.0 * masked as f64 / (lines * px) as f64
     );
     print!("{txt}");
@@ -101,15 +104,13 @@ impl Clean {
         if !dir.join(ir::IR_FILE).exists() {
             bail!("--ir-clean: {} has no {} (only `scan --res 4 --ir` writes the IR plane)", dir.display(), ir::IR_FILE);
         }
-        let p = Params::default();
         Ok(Clean {
             irf: IrFile::open(dir, px)?,
             it: IrTables::load(dir, px)?,
-            log: format!(
-                "IR cleaning (ours, docs/design/ir-clean.md): {:?}; frame_NN_clean.tif/png = frame_NN cleaned under the IR mask, frame_NN_mask.png = the mask (white)\n",
-                p
-            ),
-            p,
+            log: "IR cleaning: Kodak's Digital ICE reimplemented (docs/re/ice.md), run on each frame rectangle; \
+                  frame_NN_clean.tif/png = frame_NN cleaned, frame_NN_mask.png = the pixels ICE rebuilt (white)\n"
+                .to_string(),
+            p: Params,
         })
     }
 
@@ -117,7 +118,7 @@ impl Clean {
     /// in the same orientation and display as `name.tif`.
     #[allow(clippy::too_many_arguments)]
     pub fn frame(&mut self, strip: &StripFile, t: &Tables, render: &Render, f: &fr::Frame, name: &str, out: &Path, lut8: &[u8]) -> Result<()> {
-        let c = ir::clean(strip, &self.irf, t, &self.it, f.first_line, f.last_line, &self.p)?;
+        let c = ir::clean(strip, &self.irf, t, &self.it, f.first_line, f.last_line, f.first_px, f.last_px, &self.p)?;
         let (w, h, px) = (f.last_line - f.first_line + 1, f.last_px - f.first_px + 1, strip.px);
         let mut img16 = vec![0u16; w * h * 3];
         let mut mask8 = vec![0u8; w * h * 3];
@@ -143,10 +144,10 @@ impl Clean {
         export::png8(std::fs::File::create(out.join(format!("{name}_clean.png")))?, pw, ph, &rgb).context("writing preview")?;
         export::png8(std::fs::File::create(out.join(format!("{name}_mask.png")))?, w, h, &mask8).context("writing mask")?;
         let line = format!(
-            "{name}: {n} of {} pixels masked ({:.3} %), unfilled {}\n",
+            "{name}: ICE rebuilt {n} of {} pixels ({:.3} %); {:?}\n",
             w * h,
             100.0 * n as f64 / (w * h) as f64,
-            c.unfilled
+            c.defects.report
         );
         print!("{line}");
         self.log.push_str(&line);

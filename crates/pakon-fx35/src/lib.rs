@@ -9,6 +9,7 @@ pub mod eeprom;
 pub mod firmware;
 pub mod frames;
 pub mod ids;
+pub mod ice;
 pub mod ihex;
 pub mod ir;
 #[cfg(feature = "usb")]

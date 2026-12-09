@@ -298,6 +298,19 @@ pub fn load_firmware_file(
     load_firmware(&image, &records, verify, ev)
 }
 
+/// [`load_firmware`] of our own firmware, embedded in the library (`firmware::OWN`, the release
+/// image; docs/design/firmware.md, bring-up HW-1..6 passed 2026-12-09). The default load.
+pub fn load_firmware_own(verify: bool, ev: &mut dyn FnMut(Event)) -> Result<FirmwareLoaded, JobError> {
+    let text = crate::firmware::OWN;
+    let parsing = |e| JobError::File {
+        what: "parsing the embedded firmware".into(),
+        source: Box::new(e),
+    };
+    let image = Image::parse(text).map_err(parsing)?;
+    let records = parse_records(text).map_err(parsing)?;
+    load_firmware(&image, &records, verify, ev)
+}
+
 /// Load firmware into the one scanner waiting for it (0F05:F235), into RAM only, as the original
 /// loader does (docs/design/loader.md): select the image for its board, the load plan, execute,
 /// then watch for 0F05:F135 for at most [`ARRIVAL_TIMEOUT`].

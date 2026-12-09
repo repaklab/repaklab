@@ -177,7 +177,8 @@ pub struct AppState {
     /// disconnects or an automatic attempt fails, on again when the scanner disappears from the
     /// device list (unplugged or switched off).
     pub auto: bool,
-    /// The firmware file an automatic load uses (from the settings).
+    /// A firmware file to load instead of our own embedded firmware (a settings override);
+    /// `None` = our own, the default.
     pub firmware_path: Option<PathBuf>,
     /// Where the running scan job is (`None` when no scan runs).
     pub scan_phase: Option<ScanPhase>,
@@ -314,7 +315,8 @@ impl AppState {
 
     // ---- user actions ----
 
-    pub fn load_firmware(&mut self, path: PathBuf) -> Option<Command> {
+    /// `path`: a firmware file, or `None` for our own embedded firmware.
+    pub fn load_firmware(&mut self, path: Option<PathBuf>) -> Option<Command> {
         if !self.can_load_firmware() {
             return None;
         }
@@ -345,10 +347,7 @@ impl AppState {
         }
         match self.seen {
             Seen::Loaded => self.connect(),
-            Seen::Unloaded => {
-                let p = self.firmware_path.clone()?;
-                self.load_firmware(p)
-            }
+            Seen::Unloaded => self.load_firmware(self.firmware_path.clone()),
             _ => None,
         }
     }
@@ -776,9 +775,10 @@ mod tests {
     /// automatic step is not retried.
     #[test]
     fn loads_and_connects_by_itself() {
-        let mut s = AppState { firmware_path: Some("Pakon7.hex".into()), ..AppState::default() };
+        // No settings at all: our own embedded firmware is loaded.
+        let mut s = AppState::default();
         let c = s.on_event(&Event::Devices(vec![entry(0xF235, "WinUSB")]));
-        assert!(matches!(c, Some(Command::LoadFirmware { .. })));
+        assert!(matches!(c, Some(Command::LoadFirmware { path: None, .. })));
         s.on_event(&Event::JobStarted(JobKind::LoadFirmware));
         assert!(s.on_event(&Event::Devices(vec![entry(0xF135, "WinUSB")])).is_none(), "busy");
         let c = s.on_event(&finished(
@@ -829,16 +829,16 @@ mod tests {
     fn firmware_load_connect_and_disconnect() {
         let mut s = manual();
         assert_eq!(s.state(), State::NoDevice);
-        assert!(s.load_firmware("Pakon7.hex".into()).is_none(), "nothing to load into");
+        assert!(s.load_firmware(None).is_none(), "nothing to load into");
 
         s.on_event(&Event::Devices(vec![entry(0xF235, "WinUSB")]));
         assert_eq!(s.state(), State::Unloaded);
         assert!(!s.can_connect());
-        let Some(Command::LoadFirmware { verify: false, .. }) = s.load_firmware("Pakon7.hex".into()) else {
+        let Some(Command::LoadFirmware { verify: false, .. }) = s.load_firmware(Some("Pakon7.hex".into())) else {
             panic!("load firmware command")
         };
         assert_eq!(s.state(), State::Loading);
-        assert!(s.load_firmware("again".into()).is_none(), "no second load while loading");
+        assert!(s.load_firmware(None).is_none(), "no second load while loading");
         s.on_event(&Event::JobStarted(JobKind::LoadFirmware));
         s.on_event(&Event::Job(job::Event::FirmwareProgress { done: 3, total: 10 }));
         assert_eq!(s.fw_progress, Some((3, 10)));
@@ -890,7 +890,7 @@ mod tests {
         if cfg!(windows) {
             s.on_event(&Event::Devices(vec![entry(0xF235, "usbccgp")]));
             assert_eq!(s.state(), State::NeedsDriver);
-            assert!(s.load_firmware("x".into()).is_none());
+            assert!(s.load_firmware(None).is_none());
         }
     }
 

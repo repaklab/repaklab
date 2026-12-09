@@ -30,19 +30,20 @@ enum Command {
     FwInfo { hex: PathBuf },
     /// Load firmware into a scanner waiting for it (0F05:F235), into RAM only, the way the
     /// original loader does (docs/design/loader.md). The scanner then re-enumerates as 0F05:F135.
+    /// By default our own firmware, embedded in this program (docs/design/firmware.md).
     LoadFirmware {
-        /// The firmware from your own copy of the original driver, e.g. Pakon7.hex from
-        /// program files\Pakon\F-135\F135Driver. Only known images are accepted.
-        #[arg(long, required_unless_present = "own", conflicts_with = "own")]
+        /// Load a firmware file instead of our own, e.g. Pakon7.hex from your own copy of the
+        /// original driver (program files\Pakon\F-135\F135Driver). Only known images are
+        /// accepted.
+        #[arg(long, conflicts_with_all = ["own", "stage"])]
         firmware: Option<PathBuf>,
-        /// Load our own firmware, embedded in this program (docs/design/firmware.md), instead
-        /// of a file.
-        #[arg(long)]
+        /// Our own firmware (the default; kept for scripts).
+        #[arg(long, hide = true)]
         own: bool,
-        /// With --own: a hardware bring-up build instead of the release image (design §16):
-        /// hw1 = USB and the FX2's own node only, hw2 = + pins, IFCLK and GPIF; neither talks
-        /// to the PICs. Bring-up only, not for scanning.
-        #[arg(long, requires = "own", value_parser = ["hw1", "hw2", "full"])]
+        /// A hardware bring-up build of our firmware instead of the release image (design
+        /// §16): hw1 = USB and the FX2's own node only, hw2 = + pins, IFCLK and GPIF; neither
+        /// talks to the PICs. Bring-up only, not for scanning.
+        #[arg(long, value_parser = ["hw1", "hw2", "full"])]
         stage: Option<String>,
         /// Print every control transfer of the load and exit; no USB access at all.
         #[arg(long)]
@@ -385,14 +386,14 @@ fn main() -> Result<()> {
             dry_run,
             verify,
         } => {
-            let source = match (firmware, own) {
-                (Some(path), false) => FirmwareSource::File(path),
-                (None, true) => FirmwareSource::Own(match stage.as_deref() {
+            let _ = own;
+            let source = match firmware {
+                Some(path) => FirmwareSource::File(path),
+                None => FirmwareSource::Own(match stage.as_deref() {
                     Some("hw1") => OwnStage::Hw1,
                     Some("hw2") => OwnStage::Hw2,
                     _ => OwnStage::Full,
                 }),
-                _ => bail!("give either --firmware <hex> or --own"),
             };
             load_firmware(&source, dry_run, verify)
         }

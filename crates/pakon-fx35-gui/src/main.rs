@@ -196,13 +196,7 @@ fn refresh(win: &AppWindow, app: &App) {
     };
     win.set_scan_note(note.into());
     win.set_activity(st.activity.clone().into());
-    let message = if st.message.is_empty() && s == state::State::Unloaded && st.firmware_path.is_none() {
-        "The scanner is on but cannot be started yet: choose the Kodak software folder under Settings > Advanced."
-            .to_string()
-    } else {
-        st.message.clone()
-    };
-    win.set_message(message.into());
+    win.set_message(st.message.clone().into());
     win.set_status_text(st.status_text().into());
     win.set_fw_progress(match st.fw_progress {
         Some((d, t)) if t > 0 => d as f32 / t as f32,
@@ -214,7 +208,6 @@ fn refresh(win: &AppWindow, app: &App) {
 }
 
 fn refresh_settings_checks(win: &AppWindow, s: &Settings) {
-    win.set_kodak_check(s.kodak_check().into());
     win.set_firmware_check(s.firmware_check().into());
 }
 
@@ -504,17 +497,9 @@ fn main() {
         win.on_load_firmware(move || {
             let Some(win) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();
-            match a.settings.firmware_path() {
-                Some(p) => {
-                    if let Some(c) = a.state.load_firmware(p) {
-                        send(&worker, c);
-                    }
-                }
-                None => {
-                    a.state.message =
-                        "The scanner cannot be started yet: choose the Kodak software folder under Settings > Advanced.".into();
-                    win.set_overlay(1);
-                }
+            let p = a.settings.firmware_path();
+            if let Some(c) = a.state.load_firmware(p) {
+                send(&worker, c);
             }
             refresh(&win, &a);
         });

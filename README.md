@@ -6,16 +6,18 @@ The original Pakon software runs only on 32-bit Windows XP-era systems. This pro
 
 ## Status
 
-Reverse engineering in progress. The firmware loader is written (`pakon-fx35 load-firmware --firmware <your Pakon7.hex> --dry-run` shows every USB transfer it would send; design in `docs/design/loader.md`) but not yet tested on hardware. No scanning yet.
+Scanning works on the F-135 Plus: calibration, Base 16 and Base 8 film scans, frame finding, DX film-code reading, and Kodak-style colour-negative rendering, from the command line and a desktop GUI. The scanner's USB controller runs our own firmware (`firmware/`, design in `docs/design/firmware.md`), loaded at every power-on; no Kodak software or firmware is needed. Base 4 with infrared is built but not yet tried on hardware.
 
 ## Layout
 
-- `crates/pakon-fx35` — the library (USB transport, firmware loading, scanner protocol).
+- `crates/pakon-fx35` — the library (USB transport, firmware loading, scanner protocol, colour rendering).
 - `crates/pakon-fx35-cli` — the `pakon-fx35` command-line tool.
+- `crates/pakon-fx35-gui` — the desktop app (Slint).
+- `firmware/` — our own FX2 USB-controller firmware (C, SDCC) and its built images.
 - `docs/` — protocol notes and the reverse-engineering log (`docs/re/`), designs (`docs/design/`).
-- `original/` — *not committed.* Your own copy of the vendor software, used for analysis and as the source of the USB controller firmware the scanner needs at power-on.
+- `original/` — *not committed.* Your own copy of the vendor software, used for analysis.
 - `work/` — *not committed.* Scratch analysis output (Ghidra projects, disassembly, captures).
 
 ## Legal
 
-This project contains no Kodak or Pakon code or firmware. The scanner's USB controller has no built-in firmware and needs it uploaded at every power-on. The tool will read that firmware from the user's own copy of the original driver package.
+This project contains no Kodak or Pakon code or firmware; the USB-controller firmware is our own. Kodak's colour-processing data (parameter files, tables, profiles) ships as data only in `crates/pakon-fx35/data/kodak/`, which is Kodak's and not under this project's licence (see the NOTICE there). A Kodak firmware file can still be loaded explicitly (`load-firmware --firmware <hex>`) from your own copy of the original driver.

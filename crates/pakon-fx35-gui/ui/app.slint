@@ -71,7 +71,6 @@ export component AppWindow inherits Window {
     in-out property <string> kodak-install;
     in-out property <string> firmware-file;
     in-out property <string> output-root;
-    in property <string> kodak-check;
     in property <string> firmware-check;
     in property <string> settings-note;
     // help
@@ -477,21 +476,8 @@ export component AppWindow inherits Window {
         Section {
             title: "Advanced";
             expanded: true;
-            Label {
-                text: "Only needed until the app brings its own scanner program and colour data.";
-                dim: true;
-                small: true;
-            }
             FormField {
-                label: "Kodak software folder (your own copy of the original driver; nothing is copied)";
-                help: root.kodak-check;
-                TextField {
-                    text <=> root.kodak-install;
-                    edited => { root.settings-edited(); }
-                }
-            }
-            FormField {
-                label: "Scanner program file (optional; found in the Kodak folder if empty)";
+                label: "Scanner firmware file (optional; leave empty to use the app's own firmware)";
                 help: root.firmware-check;
                 TextField {
                     text <=> root.firmware-file;

@@ -10,9 +10,10 @@ use pakon_fx35::ihex::Image;
 /// What the user sets. Empty string = not set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Settings {
-    /// The user's own copy of the original driver (where `Pakon7.hex` and the colour data live).
+    /// The user's own copy of the original driver. No longer used (our own firmware and the
+    /// bundled colour data replace it); kept so an existing settings file round-trips.
     pub kodak_install: String,
-    /// A firmware file chosen explicitly; if empty it is looked up under `kodak_install`.
+    /// A firmware file to load instead of our own (optional override).
     pub firmware: String,
     /// Where scan folders go.
     pub output_root: String,
@@ -79,38 +80,16 @@ impl Settings {
         fs::rename(&part, dir.join(FILE))
     }
 
-    /// The firmware file to load: the explicit one, else `Pakon7.hex` found under the Kodak
-    /// install (searched at most [`SEARCH_DEPTH`] levels deep).
+    /// A firmware file to load instead of our own embedded firmware, if one is set.
     pub fn firmware_path(&self) -> Option<PathBuf> {
-        if !self.firmware.trim().is_empty() {
-            return Some(PathBuf::from(self.firmware.trim()));
-        }
-        let root = self.kodak_install.trim();
-        if root.is_empty() {
-            return None;
-        }
-        find_file(Path::new(root), "Pakon7.hex", SEARCH_DEPTH)
+        let f = self.firmware.trim();
+        (!f.is_empty()).then(|| PathBuf::from(f))
     }
 
-    /// One line for the settings dialog: what was found at the Kodak install path.
-    pub fn kodak_check(&self) -> String {
-        let root = self.kodak_install.trim();
-        if root.is_empty() {
-            return "Not set. The scanner program (Pakon7.hex) is looked for in this folder.".into();
-        }
-        if !Path::new(root).is_dir() {
-            return "Not a folder.".into();
-        }
-        match find_file(Path::new(root), "Pakon7.hex", SEARCH_DEPTH) {
-            Some(p) => format!("Found {}", p.display()),
-            None => "Pakon7.hex not found under this folder (searched 4 levels).".into(),
-        }
-    }
-
-    /// One line for the settings dialog: whether the firmware file to be used is a known image.
+    /// One line for the settings dialog: which firmware will be loaded.
     pub fn firmware_check(&self) -> String {
         let Some(p) = self.firmware_path() else {
-            return "No scanner program found: choose the Kodak software folder above, or a file here.".into();
+            return "The app's own firmware is used.".into();
         };
         match fs::read_to_string(&p) {
             Err(e) => format!("{}: {e}", p.display()),
@@ -123,36 +102,6 @@ impl Settings {
             },
         }
     }
-}
-
-pub const SEARCH_DEPTH: usize = 4;
-/// Directory entries looked at in one search (a bound for odd folders such as a drive root).
-const SEARCH_ENTRIES: usize = 20_000;
-
-/// Breadth-first search for a file name under `root`, bounded in depth and in entries.
-pub fn find_file(root: &Path, name: &str, depth: usize) -> Option<PathBuf> {
-    let mut level = vec![root.to_path_buf()];
-    let mut seen = 0usize;
-    for _ in 0..=depth {
-        let mut next = Vec::new();
-        for d in &level {
-            let Ok(rd) = fs::read_dir(d) else { continue };
-            for e in rd.flatten() {
-                seen += 1;
-                if seen > SEARCH_ENTRIES {
-                    return None;
-                }
-                let p = e.path();
-                if p.is_dir() {
-                    next.push(p);
-                } else if e.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
-                    return Some(p);
-                }
-            }
-        }
-        level = next;
-    }
-    None
 }
 
 /// The per-user config folder: `%APPDATA%\pakon-fx35`, `$XDG_CONFIG_HOME/pakon-fx35` (else
@@ -202,17 +151,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Our own firmware unless a file is set; a Kodak install alone no longer selects Pakon7.
     #[test]
-    fn firmware_is_found_under_the_install_path() {
-        let dir = std::env::temp_dir().join(format!("pakon-gui-fw-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("a/b")).unwrap();
-        fs::write(dir.join("a/b/Pakon7.hex"), ":00000001FF\n").unwrap();
-        let s = Settings { kodak_install: dir.to_string_lossy().into_owned(), ..Default::default() };
-        assert_eq!(s.firmware_path().unwrap(), dir.join("a/b/Pakon7.hex"));
-        // An explicit file wins.
-        let s = Settings { firmware: "x.hex".into(), ..s };
+    fn own_firmware_unless_a_file_is_set() {
+        let s = Settings { kodak_install: "C:\\Kodak copy".into(), ..Default::default() };
+        assert_eq!(s.firmware_path(), None);
+        assert!(s.firmware_check().contains("own firmware"));
+        let s = Settings { firmware: " x.hex ".into(), ..s };
         assert_eq!(s.firmware_path().unwrap(), PathBuf::from("x.hex"));
-        let _ = fs::remove_dir_all(&dir);
     }
 }

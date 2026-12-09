@@ -66,8 +66,9 @@ pub enum JobKind {
 pub enum Command {
     /// Read the OS device list now ([`Event::Devices`]).
     Refresh,
-    /// Load a known firmware image (RAM only) into the one scanner waiting for it.
-    LoadFirmware { path: PathBuf, verify: bool },
+    /// Load firmware (RAM only) into the one scanner waiting for it: our own embedded firmware
+    /// (`path: None`, the default), or a known image from a file.
+    LoadFirmware { path: Option<PathBuf>, verify: bool },
     /// Open the one loaded scanner, read its calibration EEPROM (read-only) and confirm the LEDs
     /// off (`lamp-off`, which also learns the model). Not selectable by key: exactly one loaded
     /// scanner is accepted, as the CLI does.
@@ -499,7 +500,11 @@ impl Runner {
                     self.refuse(JobKind::LoadFirmware, "a scanner is connected; disconnect first");
                 } else {
                     let (ok, p) = self.exec(JobKind::LoadFirmware, rx, |_, _, ev| {
-                        job::load_firmware_file(&path, verify, ev).map(JobDone::Firmware)
+                        match &path {
+                            Some(p) => job::load_firmware_file(p, verify, ev),
+                            None => job::load_firmware_own(verify, ev),
+                        }
+                        .map(JobDone::Firmware)
                     });
                     pending = p;
                     if ok && self.gone {

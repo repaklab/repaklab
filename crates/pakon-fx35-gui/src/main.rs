@@ -95,11 +95,12 @@ fn mode_from_window(win: &AppWindow) -> Result<Mode, &'static str> {
         _ if win.get_bw_c41() => FilmType::BwC41,
         _ => FilmType::Bw,
     };
-    // Base 4 (+ IR) is built in the library but untried on hardware: CLI only until it is.
-    if res == Resolution::Base4 {
-        return Err("Base 4 is not available yet.");
-    }
+    // Base 4 always scans with the IR lane, colour negative only (first hardware scan
+    // 2026-12-09, session.md §11.9a).
     let mode = Mode { res, film };
+    if res == Resolution::Base4 && film != FilmType::Negative {
+        return Err("Base 4 + IR is for colour negative film only.");
+    }
     mode.supported()?;
     Ok(mode)
 }
@@ -218,7 +219,7 @@ fn settings_from_window(win: &AppWindow) -> Settings {
         output_root: win.get_output_root().to_string(),
         film: win.get_film_index(),
         bw_c41: win.get_bw_c41(),
-        res: win.get_res_index().min(1),
+        res: win.get_res_index().min(2),
         dx_raw: win.get_dx_raw(),
     }
 }
@@ -568,7 +569,7 @@ fn main() {
             {
                 let mut a = app.borrow_mut();
                 let (film, bw_c41, res, dx_raw) =
-                    (win.get_film_index(), win.get_bw_c41(), win.get_res_index().min(1), win.get_dx_raw());
+                    (win.get_film_index(), win.get_bw_c41(), win.get_res_index().min(2), win.get_dx_raw());
                 if (a.settings.film, a.settings.bw_c41, a.settings.res, a.settings.dx_raw) != (film, bw_c41, res, dx_raw) {
                     a.settings.film = film;
                     a.settings.bw_c41 = bw_c41;

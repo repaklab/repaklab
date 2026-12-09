@@ -20,7 +20,7 @@ pub struct Settings {
     /// The Scan screen's film choice (0 colour, 1 slide, 2 B&W) and the B&W-as-colour flag.
     pub film: i32,
     pub bw_c41: bool,
-    /// The Scan screen's resolution (0 Base 16, 1 Base 8).
+    /// The Scan screen's resolution (0 Base 16, 1 Base 8, 2 Base 4 + IR).
     pub res: i32,
     /// Experimental: record the raw DX sensor readings during a scan (dx-raw.csv). Off by default.
     pub dx_raw: bool,
@@ -41,7 +41,7 @@ impl Settings {
                 "firmware" => s.firmware = v.clone(),
                 "output_root" => s.output_root = v.clone(),
                 "film" => s.film = choice(2).unwrap_or(0),
-                "res" => s.res = choice(1).unwrap_or(0),
+                "res" => s.res = choice(2).unwrap_or(0),
                 "bw_c41" => s.bw_c41 = v == "1",
                 "dx_raw" => s.dx_raw = v == "1",
                 _ => {}

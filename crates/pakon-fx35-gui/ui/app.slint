@@ -226,10 +226,9 @@ export component AppWindow inherits Window {
                     }
                     FormField {
                         label: "Resolution";
-                        help: "Base 16 is 3000 x 2000 pixels per frame, Base 8 is 2250 x 1500. Base 4 is not available yet.";
+                        help: "Base 16 is 3000 x 2000 pixels per frame, Base 8 is 2250 x 1500, Base 4 is 1500 x 1000 with an infrared scan for dust and scratches (colour film only; saved as strip-ir.raw).";
                         Segmented {
-                            items: ["Base 16", "Base 8", "Base 4"];
-                            enabled-count: 2;
+                            items: ["Base 16", "Base 8", "Base 4 + IR"];
                             current: root.res-index;
                             enabled: !root.can-stop;
                             selected(i) => { root.res-index = i; root.scan-settings-changed(); }

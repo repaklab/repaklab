@@ -183,7 +183,7 @@ impl DxLive {
             return v("", String::new(), 0);
         }
         if self.not_read {
-            return v("Not read at this resolution", "The scanner reads the film edge code at Base 16 only.".into(), 0);
+            return v("Not read at this resolution", "The scanner reads the film edge code at Base 16 and Base 4 only.".into(), 0);
         }
         let codes = self.codes();
         let Some(vote) = self.reading.as_ref().and_then(|r| r.vote) else {

@@ -1362,8 +1362,16 @@ traced. Base 4 without IR stays refused. The IR flag travels in `scan::Limits::i
 `Unit::entry_at_ir`, `Unit::speed_at_ir`, `scan::dx_word_ir`, `scan::plan_ir`, `Entry::with_ir`, `Entry::acquire_ir_off`.
 strip-ir.raw then holds P = 1500 / 2000 samples per line, the IR tables 1500 / 2000 entries (job.rs splits at P × 3).
 Test: `scan::tests::base16_ir_scan_on_a_fake_device` (end of corrections, scan and stop with the values above, whole
-8000-sample lines handed on). Not verified [I]: everything above on hardware; whether the IR lane still converges at
-the longer periods (ceilings are the same, so more light per line: expect lower currents).
+8000-sample lines handed on). Not verified [I]: Base 8 + IR on hardware.
+
+**Base 16 + IR on hardware, 2026-12-09** [V hardware, our FX2 firmware, release CLI; work/captures/b16ir-1]: the Fuji
+200 strip. Corrections converged at period 599: offsets 47/45/47, currents 4/15/9, open-gate duties
+0.535/0.385/0.140, scan on-times 447/580/436; IR current 4 (as at Base 4), open-gate duty 0.806, scan on-time 484.
+Data 36.05 s, 11702 transfers, 0 timeouts, markers all ok, `FilmEnd`, 13104 lines; strip-ir.raw 2000 samples per
+line. Film speed matches the line rate: frame starts 136 / 3376 / 6624 / 9840 (pitch ≈ 3235, plain Base 16 scan of the
+same strip ≈ 3200; nominal 3206), frames not stretched. DX: chip 6/6 valid 35-3 with the 0x31 word, our decoder 5/5.
+`frames --ir-clean` at 3000 × 2000: 2.3-3.3 % of each frame masked, all filled; scratches and dust removed while the
+picture's real point lights stay (work/b4ir/b16_crop01.png).
 
 ### 11.10 Optional raw DX sensor capture (`scan --dx-raw`, experimental, 2026-12-08)
 

@@ -222,11 +222,11 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     // Film frame numbers from the DX code (Kodak's labels; names only, the framing is the
     // image's), docs/re/dx-framing.md.
     let spans: Vec<(usize, usize)> = r.frames.iter().map(|f| (f.first_line, f.last_line)).collect();
-    let dx_numbers = pakon_fx35::dxframes::for_dir(dir, fmt, reg_lines, &spans);
-    let film_label = |k: usize| match &dx_numbers {
-        Some(n) => n.label(k),
-        None => pakon_fx35::dxframes::NO_DX.to_string(),
-    };
+    let dx_numbers = pakon_fx35::dxframes::for_dir(dir, fmt, reg_lines, &[]);
+    // File names (frame_<label>, else frame_NN in scan order) and the display order (film
+    // order: reversed for a roll read backward), ours.
+    let naming = pakon_fx35::dxframes::naming(dx_numbers.as_ref().map(|n| n.list.as_slice()), &spans);
+    let film_label = |k: usize| naming.labels[k].clone().unwrap_or_else(|| pakon_fx35::dxframes::NO_DX.to_string());
     let render = Render::fit(path, matrix, &samples);
     drop(samples);
     let lut8 = sc::display_lut8();
@@ -275,17 +275,23 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         )),
         None => txt.push_str("film frame numbers: none (no DX codes read; Kodak names such frames DX_ERROR)\n"),
     }
-    txt.push_str("frame first_line last_line first_px last_px found film\n");
-    for (k, f) in r.frames.iter().enumerate() {
+    if naming.order.first().is_some_and(|&k| k != 0) {
+        txt.push_str("film order: the roll was read backward (DX numbers fall along the strip); rows in film order, `scan` = scan-order index\n");
+    }
+    txt.push_str("frame first_line last_line first_px last_px found film file scan\n");
+    for (d, &k) in naming.order.iter().enumerate() {
+        let f = &r.frames[k];
         txt.push_str(&format!(
-            "{:02} {} {} {} {} {:?} {}\n",
-            k + 1,
+            "{:02} {} {} {} {} {:?} {} {} {:02}\n",
+            d + 1,
             f.first_line,
             f.last_line,
             f.first_px,
             f.last_px,
             f.found,
-            film_label(k)
+            film_label(k),
+            naming.stems[k],
+            k + 1
         ));
     }
     print!("{txt}");
@@ -314,7 +320,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
                 }
             }
         })?;
-        let name = format!("frame_{:02}", k + 1);
+        let name = naming.stems[k].clone();
         if let Some(kd) = &kodak {
             let img = Image12 { w, h, data: k12 };
             stats.push(kd.frame_stats(&img).map_err(|e| anyhow::anyhow!("{name}: {e}"))?);
@@ -374,7 +380,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
             roll.scp
         );
         for (k, f) in r.frames.iter().enumerate().take(last).skip(first - 1) {
-            let name = format!("frame_{:02}", k + 1);
+            let name = naming.stems[k].clone();
             let i = k + 1 - first;
             kt.push_str(&kodak_line(&name, &roll.frames[i]));
             let mut img = frame12(&strip, &t, &render, f)?;

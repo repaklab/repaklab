@@ -100,9 +100,26 @@ Base 8 scans read no DX (session.md §11.10): no numbers.
 
 - Library `dxframes.rs`: `label`, `Geometry` (§3), `index_list` (§2, simplified: one forward repair pass
   from the first code instead of from the most regular pair), `assign` (§4 both passes), `for_dir`.
-- CLI `frames`: frames.txt gains a `film` column (Kodak's label or `DX_ERROR`) and a line saying where the
-  numbers came from. File names stay `frame_NN` (ours: stable names for the GUI's edits and exports;
-  Kodak's default would be the label itself).
+- CLI `frames`: frames.txt gains `film` (Kodak's label or `DX_ERROR`), `file` (the file stem) and `scan`
+  (scan-order index) columns and a line saying where the numbers came from; rows are in film order (§6).
 - GUI roll screen: thumbnails and the frame view show "film 17A"; labels are recomputed from the current
-  boxes, so a moved or added box is named the TLB way. Export keeps `frame_NN` files and logs each
-  frame's film label in export.txt.
+  boxes, so a moved or added box is named the TLB way.
+
+## 6. File names and film order (user decisions 2026-12-09)
+
+- **File names** follow Kodak's rule that a picture's default file name is its frame label [C], with our
+  prefix: `frame_17A.tif` / `.png` / `.jpg` (and `frame_17A_kodak.png`, `frame_17A_clean.tif`, … wherever
+  variants exist). A frame without a label (`DX_ERROR`, or no DX at all) keeps `frame_NN`, NN its place in
+  scan order (Kodak would write `DX_ERROR`, `DX_ERROR1`, …: ours differs here). A stem met again in
+  display order gets `_2`, `_3`, … (Kodak's client counts on from the bare name, `DX_ERROR1`, [I]); existing
+  files in the export folder are never overwritten (the GUI leaves them alone and says so).
+  Implemented once in `dxframes::naming`; used by the CLI `frames`, the GUI export and its tests.
+- **Film order** is ours: no reordering was found in TLB or tlx (TLB only flips the index list's step for
+  a backward read, §2; pictures stay in strip order [C, quick search]). When the index list's values fall
+  along the strip (`dxframes::descending`: a roll read backward, barcode down or fed tail first) the GUI
+  shows the frames (thumbnails, frame view, next/previous) and exports them in reverse strip order, i.e.
+  ascending film numbers; frames.txt lists rows in that order with the scan index kept. Without DX:
+  strip order. Presentation only: strip.raw is untouched, the roll balance still sees the frames in strip
+  order, and every per-frame edit lives in its box (keyed by geometry), so edits.txt may list the boxes in
+  either order and `read_frames_txt` sorts boxes back to strip order. The reel overview stays in strip
+  order (physical).

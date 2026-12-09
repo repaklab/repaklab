@@ -71,6 +71,8 @@ struct Ctx {
     ir_err: Option<String>,
     /// The DX index list (docs/re/dx-framing.md); `None` when the scan read no DX codes.
     dx: Option<Vec<pakon_fx35::dxframes::Entry>>,
+    /// The roll was read backward: shown and exported in film order (reversed).
+    backward: bool,
 }
 
 /// Kodak's film frame label of every box (`DX_ERROR` without DX), from the boxes as they are
@@ -280,7 +282,8 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
     };
     // The DX index list (film frame numbers, Kodak's labels); none without DX codes.
     let dx = pakon_fx35::dxframes::for_dir(dir, &roll.fmt, roll.reg_lines, &[]).map(|n| n.list);
-    let ctx = Arc::new(Ctx { roll, render: a.render, kd, kd_err, ir, ir_err, dx });
+    let backward = dx.as_deref().is_some_and(pakon_fx35::dxframes::descending);
+    let ctx = Arc::new(Ctx { roll, render: a.render, kd, kd_err, ir, ir_err, dx, backward });
     let (cols, rows, bin) = (ov.cols, ov.rows, ov.bin);
     eprintln!("[roll] strip read in {:.1} s", t0.elapsed().as_secs_f32());
     let send = |m: Msg| tx.send(m).map_err(|_| "window closed".to_string());
@@ -1040,9 +1043,33 @@ impl RollUi {
     /// Film order, keeping the selection on the same box.
     fn resort(&mut self) {
         let Some(l) = self.loaded.as_mut() else { return };
+        Self::film_sort(l);
+    }
+
+    /// Entries in film order: along the strip, reversed when the roll was read backward (DX
+    /// numbers falling along the strip). Presentation only: each entry keeps its own box and
+    /// edits; the selection stays on the same box.
+    fn film_sort(l: &mut Loaded) {
         let sel = l.selected.map(|i| l.entries[i].uid);
         l.entries.sort_by_key(|e| (e.bx.first_line, e.bx.first_px));
+        if l.ctx.backward {
+            l.entries.reverse();
+        }
         l.selected = sel.and_then(|u| l.entries.iter().position(|e| e.uid == u));
+    }
+
+    /// File stem of every entry (display order): `frame_<DX label>`, else `frame_NN` by scan
+    /// order, a counter on repeats (pakon_fx35::dxframes::naming).
+    fn stems(l: &Loaded) -> Vec<String> {
+        let mut scan: Vec<usize> = (0..l.entries.len()).collect();
+        scan.sort_by_key(|&i| (l.entries[i].bx.first_line, l.entries[i].bx.first_px));
+        let spans: Vec<(usize, usize)> = scan.iter().map(|&i| (l.entries[i].bx.first_line, l.entries[i].bx.last_line)).collect();
+        let n = pakon_fx35::dxframes::naming(l.ctx.dx.as_deref(), &spans);
+        let mut out = vec![String::new(); l.entries.len()];
+        for (k, &i) in scan.iter().enumerate() {
+            out[i] = n.stems[k].clone();
+        }
+        out
     }
 
     fn select(&mut self, i: Option<usize>) {
@@ -1297,7 +1324,13 @@ impl RollUi {
         if frames.is_empty() {
             return say(if selected_only { "Select a frame first." } else { "No frame is marked Use." }, true);
         }
+        let stems = Self::stems(l);
+        let names: Vec<String> = frames.iter().map(|(i, _, _)| stems[*i].clone()).collect();
+        let mut included: Vec<FrameBox> = l.entries.iter().filter(|e| e.bx.include).map(|e| e.bx).collect();
+        // The roll balance sees the frames in scan order whatever the display order.
+        included.sort_by_key(|b| (b.first_line, b.first_px));
         let job = ExportJob {
+            names,
             dir: PathBuf::from(dest.trim()),
             tiff,
             jpeg,
@@ -1306,7 +1339,7 @@ impl RollUi {
             kodak8: !g.get_export_plain8() && l.ctx.kd.is_some(),
             film: l.film,
             frames,
-            included: l.entries.iter().filter(|e| e.bx.include).map(|e| e.bx).collect(),
+            included,
             ir_clean: Self::want_ir(l),
         };
         let (ctx, tx, epoch) = (l.ctx.clone(), self.tx.clone(), self.epoch);
@@ -1485,6 +1518,7 @@ impl RollUi {
         if let Some(e) = &l.ctx.kd_err {
             eprintln!("[roll] Kodak data: {e}");
         }
+        Self::film_sort(&mut l);
         for i in 0..l.entries.len() {
             Self::queue(&mut l, epoch, i, Level::Thumb);
         }

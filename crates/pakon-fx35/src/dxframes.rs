@@ -284,6 +284,59 @@ pub fn film_start(scan_txt: &str) -> Option<usize> {
     l[i..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
+/// The roll was fed tail first (barcode down, or a strip entered from its last frame): the DX
+/// values fall along the strip (TLB's backward sequence, step -1).
+pub fn descending(list: &[Entry]) -> bool {
+    list.len() >= 2 && list[1].value < list[0].value
+}
+
+/// How the frames of a roll are named and shown (ours, docs/re/dx-framing.md §6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Naming {
+    /// Kodak's label per frame in scan order (`None` = no DX number, Kodak's `DX_ERROR`).
+    pub labels: Vec<Option<String>>,
+    /// File stem per frame in scan order: `frame_<label>`, or `frame_NN` (scan order, from 1)
+    /// without a label; a stem met again in display order gets `_2`, `_3`, ...
+    pub stems: Vec<String>,
+    /// Scan-order indices in display order: ascending film frame numbers, so reversed when the
+    /// roll was read backward; scan order without DX.
+    pub order: Vec<usize>,
+}
+
+/// Naming of frames given in scan order (`(first_line, last_line)`, ascending lines) with the
+/// roll's DX index list, if any.
+pub fn naming(list: Option<&[Entry]>, spans: &[(usize, usize)]) -> Naming {
+    let n = spans.len();
+    let (labels, back): (Vec<Option<String>>, bool) = match list.filter(|l| !l.is_empty()) {
+        Some(l) => (
+            assign(spans, l)
+                .into_iter()
+                .map(|v| v.filter(|v| *v >= MIN_VALUE).map(|v| label(Some(v))))
+                .collect(),
+            descending(l),
+        ),
+        None => (vec![None; n], false),
+    };
+    let order: Vec<usize> = if back { (0..n).rev().collect() } else { (0..n).collect() };
+    let mut stems = vec![String::new(); n];
+    let mut seen: Vec<String> = Vec::new();
+    for &k in &order {
+        let base = match &labels[k] {
+            Some(l) => format!("frame_{l}"),
+            None => format!("frame_{:02}", k + 1),
+        };
+        let mut stem = base.clone();
+        let mut c = 1;
+        while seen.contains(&stem) {
+            c += 1;
+            stem = format!("{base}_{c}");
+        }
+        seen.push(stem.clone());
+        stems[k] = stem;
+    }
+    Naming { labels, stems, order }
+}
+
 /// Index list and per-frame values.
 #[derive(Debug, Clone)]
 pub struct Numbers {
@@ -341,6 +394,47 @@ mod tests {
         let frames = [(120, 3119), (3320, 6319), (6552, 9551), (9728, 12727)];
         let labels: Vec<String> = assign(&frames, &list).iter().map(|v| label(*v)).collect();
         assert_eq!(labels, ["17A", "18A", "19A", "20A"]);
+    }
+
+    /// File stems: DX labels, `frame_NN` (scan order) without, a counter for a repeated label.
+    #[test]
+    fn file_names_with_and_without_dx() {
+        let list: Vec<Entry> = (0..6).map(|i| Entry { value: 35 + i, line: 1800 + 1600 * i as i64, read: true }).collect();
+        // Frames 2 and 3 both nearest the entry at 5000 (value 37); frame 4 far beyond the list's end still
+        // takes its last entry.
+        let spans = [(300, 3299), (3500, 6499), (3600, 6599), (9700, 12699)];
+        let n = naming(Some(&list), &spans);
+        assert_eq!(n.stems, ["frame_17A", "frame_18A", "frame_18A_2", "frame_20"]);
+        assert_eq!(n.order, [0, 1, 2, 3]);
+        let none = naming(None, &spans);
+        assert_eq!(none.stems, ["frame_01", "frame_02", "frame_03", "frame_04"]);
+        assert!(none.labels.iter().all(Option::is_none));
+    }
+
+    /// A backward roll (values falling along the strip) is shown and exported in film order.
+    #[test]
+    fn backward_roll_is_shown_in_film_order() {
+        let list: Vec<Entry> = (0..8).map(|i| Entry { value: 40 - i, line: 1800 + 1600 * i as i64, read: true }).collect();
+        let spans = [(300, 3299), (3500, 6499), (6700, 9699), (9900, 12899)];
+        let n = naming(Some(&list), &spans);
+        assert_eq!(n.order, [3, 2, 1, 0]);
+        let shown: Vec<&str> = n.order.iter().map(|&k| n.labels[k].as_deref().unwrap()).collect();
+        assert_eq!(shown, ["17", "18", "19", "20"]);
+    }
+
+    /// Per-frame edits live in the box, so reordering the boxes for display and saving them in
+    /// that order keeps every edit on its physical frame.
+    #[test]
+    fn edits_stay_with_their_frame_after_reordering() {
+        use crate::roll::edits::{Edits, Orient, parse_frames_txt};
+        let mut boxes = parse_frames_txt("01 300 3299 0 1999 Picture\n02 3500 6499 0 1999 Picture\n");
+        boxes[0].orient = Some(Orient { quarter_turns: 1, mirror: false });
+        boxes[1].include = false;
+        let mut e = Edits { boxes: boxes.iter().rev().copied().collect(), ..Edits::default() };
+        e = Edits::from_text(&e.to_text()).unwrap();
+        let at = |l: usize| e.boxes.iter().find(|b| b.first_line == l).unwrap();
+        assert_eq!(at(300).orient, Some(Orient { quarter_turns: 1, mirror: false }));
+        assert!(at(300).include && !at(3500).include);
     }
 
     #[test]

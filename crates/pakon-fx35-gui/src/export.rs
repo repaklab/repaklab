@@ -263,10 +263,29 @@ pub struct ExportJob {
     pub film: FilmChoice,
     /// Frames to write: roll position (0-based), box, orientation.
     pub frames: Vec<(usize, FrameBox, Orient)>,
-    /// Every box marked Use, in film order (the roll balance is made over these).
+    /// Every box marked Use, in scan order (the roll balance is made over these).
     pub included: Vec<FrameBox>,
     /// Remove dust and scratches with the roll's IR plane (when it has one).
     pub ir_clean: bool,
+    /// File stem per entry of `frames` (`frame_17A`, `frame_03`, `frame_17A_2`); empty = derive
+    /// them from the boxes of `frames` and the roll's DX codes ([`stems_of`]).
+    pub names: Vec<String>,
+}
+
+/// File stems of `frames` from the roll's DX codes (pakon_fx35::dxframes::naming over these
+/// boxes in scan order): `frame_<label>`, else `frame_NN` by scan order, a counter on repeats.
+pub fn stems_of(roll: &Roll, frames: &[(usize, FrameBox, Orient)]) -> Vec<String> {
+    use pakon_fx35::dxframes;
+    let mut scan: Vec<usize> = (0..frames.len()).collect();
+    scan.sort_by_key(|&i| (frames[i].1.first_line, frames[i].1.first_px));
+    let spans: Vec<(usize, usize)> = scan.iter().map(|&i| (frames[i].1.first_line, frames[i].1.last_line)).collect();
+    let dx = dxframes::for_dir(&roll.dir, &roll.fmt, roll.reg_lines, &[]);
+    let n = dxframes::naming(dx.as_ref().map(|d| d.list.as_slice()), &spans);
+    let mut out = vec![String::new(); frames.len()];
+    for (k, &i) in scan.iter().enumerate() {
+        out[i] = n.stems[k].clone();
+    }
+    out
 }
 
 #[derive(Debug, Default, Clone)]
@@ -371,20 +390,14 @@ pub fn run_export(
         ));
     }
     let total = job.frames.len();
-    // Film frame numbers from the DX code (Kodak's labels, docs/re/dx-framing.md), logged per
-    // frame; file names stay frame_NN.
-    let spans: Vec<(usize, usize)> = job.frames.iter().map(|(_, b, _)| (b.first_line, b.last_line)).collect();
-    let film = pakon_fx35::dxframes::for_dir(&roll.dir, &roll.fmt, roll.reg_lines, &spans);
+    // File names from the DX frame numbers (docs/re/dx-framing.md §6): frame_17A, else frame_NN.
+    let names = if job.names.len() == job.frames.len() { job.names.clone() } else { stems_of(roll, &job.frames) };
     for (n, (pos, b, orient)) in job.frames.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             res.cancelled = true;
             break;
         }
-        let name = format!("frame_{:02}", pos + 1);
-        log.push_str(&format!(
-            "{name}: film frame {}\n",
-            film.as_ref().map_or_else(|| pakon_fx35::dxframes::NO_DX.to_string(), |f| f.label(n))
-        ));
+        let name = names[n].clone();
         progress(n, total, format!("Frame {}", pos + 1));
         let step = |what: &str, r: Result<bool, String>, res: &mut ExportResult, log: &mut String| match r {
             Ok(true) => {
@@ -551,17 +564,21 @@ mod tests {
             frames: boxes.iter().enumerate().map(|(i, b)| (i, *b, Orient::default())).collect(),
             included: boxes.clone(),
             ir_clean: true,
+            names: Vec::new(),
         };
         let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
         assert!(r.failed.is_empty() && r.skipped == 0, "{r:?}");
+        // The GUI's names follow the DX rule (this scan has no DX: frame_NN, as the CLI output).
+        let names = stems_of(&roll, &job.frames);
         for k in 1..=boxes.len() {
-            assert_eq!(std::fs::read(out.join(format!("frame_{k:02}.tif"))).unwrap(), std::fs::read(cli.join(format!("frame_{k:02}.tif"))).unwrap(), "tif {k}");
+            let n = &names[k - 1];
+            assert_eq!(std::fs::read(out.join(format!("{n}.tif"))).unwrap(), std::fs::read(cli.join(format!("frame_{k:02}.tif"))).unwrap(), "tif {k}");
             assert_eq!(
-                std::fs::read(out.join(format!("frame_{k:02}_kodak.png"))).unwrap(),
+                std::fs::read(out.join(format!("{n}_kodak.png"))).unwrap(),
                 std::fs::read(cli.join(format!("frame_{k:02}_kodak.png"))).unwrap(),
                 "kodak png {k}"
             );
-            assert!(out.join(format!("frame_{k:02}_kodak.jpg")).metadata().unwrap().len() > 1000);
+            assert!(out.join(format!("{n}_kodak.jpg")).metadata().unwrap().len() > 1000);
         }
         // A second run leaves every file alone.
         let r2 = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
@@ -598,6 +615,7 @@ mod tests {
                 frames: vec![(0, boxes[0], Orient::default())],
                 included: boxes.clone(),
                 ir_clean: false,
+                names: Vec::new(),
             };
             let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
             assert!(r.failed.is_empty(), "{r:?}");
@@ -640,6 +658,7 @@ mod tests {
                 frames: vec![(0, b, Orient::default())],
                 included: vec![b],
                 ir_clean: on,
+                names: vec!["frame_01".into()],
             };
             let r = run_export(&job, &roll, &a.render, None, Some(&ir), &AtomicBool::new(false), |_, _, _| {});
             assert!(r.failed.is_empty() && r.written == 2, "{r:?}");

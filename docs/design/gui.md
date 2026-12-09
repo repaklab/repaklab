@@ -447,7 +447,8 @@ queue in it and coalesces `Status`/`ScanProgress` to the latest.
   strip.raw scan.txt dark_*.u16 bright_*.u32 negmatrix.txt strip.png    as `pakon-fx35 scan` (unchanged)
   frames/frames.txt (+ the CLI's frame files if made by the CLI)        auto framing, never edited by the GUI
   edits.txt                                                              user boxes + orientation (below)
-  export/  frame_NN.tif frame_NN.jpg|png export.txt                      export-2/, -3/ if export/ exists
+  export/  frame_17A.tif frame_17A.jpg|png export.txt                    export-2/, -3/ if export/ exists
+                                                                         (names below)
   cache/                                                                 thumbnails, frame stats; deletable
 ```
 
@@ -472,6 +473,17 @@ there); JPEG/PNG 8-bit = Kodak-style (colour negative with an install path) else
 is written as `.part` and renamed; `export.txt` lists the settings, the rendering per file and the boxes.
 Dependencies: `png` (compressed PNG) and `jpeg-encoder` (pure Rust), in the library under feature `export`.
 Progress and Cancel in the dialog (cancel between frames).
+
+**File names and frame order (2026-12-09, docs/re/dx-framing.md §5-6).** Each frame is named after its DX
+frame number as Kodak labels it: `frame_17A.tif`, `frame_17A_kodak.png`, …; a frame without a number keeps
+`frame_NN` (its place in strip order); a repeated name gets `_2`, `_3`, …; files already in the folder are
+left alone. The names come from `dxframes::naming` over all boxes (`RollView::stems`), recomputed from the
+current boxes. Thumbnails read "N · film 17A" and the frame view "Frame N of M (film 17A)". When the roll was
+read backward (DX numbers falling along the strip) the frame list, the frame view's order and the export run
+in film order (reverse strip order); the reel stays physical (strip order). The order is presentation only:
+entries are sorted by `film_sort`, each entry keeps its own box with its edits, edits.txt stores boxes in the
+displayed order and `read_frames_txt` / the loader sort them back, and the roll balance gets the boxes in
+strip order.
 
 ## 5. Platforms, packaging, licence
 

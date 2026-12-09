@@ -320,7 +320,9 @@ pub fn parse_frames_txt(t: &str) -> Vec<FrameBox> {
 pub fn read_frames_txt(dir: &Path) -> Option<Vec<FrameBox>> {
     for p in [dir.join("frames").join("frames.txt"), dir.join("frames.txt")] {
         if let Ok(t) = fs::read_to_string(&p) {
-            let v = parse_frames_txt(&t);
+            let mut v = parse_frames_txt(&t);
+            // Rows may be in film order (a roll read backward); boxes are kept in scan order.
+            v.sort_by_key(|b| (b.first_line, b.first_px));
             if !v.is_empty() {
                 return Some(v);
             }

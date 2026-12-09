@@ -790,3 +790,166 @@ fn led_cal_base16_replays_run5() {
     assert!(cur.contains(&"02 08 40 05 81 05 00 04 00 07".to_string()));
     assert!(ours[..same].contains(&"02 08 40 05 81 05 00 04 00 07".to_string()));
 }
+
+/// EP 0x86 for the run-6 replay: like [`Data`], but the passes are counted from the first
+/// ResetFifos after `start` (PSI sent no init before its corrections, ours does), each pass
+/// has its own line length (3 or 4 planes), and every transfer holds whole lines up to at
+/// least [`TRANSFER_BYTES`], so the reader's byte budget is met at any line length.
+struct PassData {
+    sh: Sh,
+    passes: Vec<(usize, Vec<u32>)>,
+    base: usize,
+    line: usize,
+    pass: usize,
+}
+
+impl DataChannel for PassData {
+    type Error = ReplayErr;
+    fn start(&mut self, _len: usize, _depth: usize) -> Result<(), ReplayErr> {
+        // `start` follows the data-flow ResetFifos, the extract's pass 0.
+        self.base = self.sh.lock().unwrap().resets.saturating_sub(1);
+        Ok(())
+    }
+    fn next(&mut self, _t: Duration) -> Result<Option<Vec<u8>>, ReplayErr> {
+        let k = self.sh.lock().unwrap().resets.saturating_sub(1) - self.base;
+        if k != self.pass {
+            self.pass = k;
+            self.line = 0;
+        }
+        let (n, sums) = &self.passes[k.min(self.passes.len() - 1)];
+        let n = (*n).max(1);
+        let mut v = Vec::with_capacity(2 * TRANSFER_BYTES);
+        while v.len() < TRANSFER_BYTES {
+            let j = (self.line % n) as u32;
+            for (i, s) in sums.iter().enumerate() {
+                let x = s / n as u32 + u32::from(j < s % n as u32);
+                let x = if i == 0 { x | 1 } else { x };
+                v.extend((x.min(0xFFFF) as u16).to_le_bytes());
+            }
+            self.line += 1;
+        }
+        Ok(Some(v))
+    }
+    fn stop(&mut self) -> Result<(), ReplayErr> {
+        Ok(())
+    }
+}
+
+/// `PKCAL4` (work/agent_base4-cal-replay/run6cal.py): per pass its line count and per-sample
+/// sums, each pass with its own line length.
+fn load_passes4(raw: &[u8]) -> Vec<(usize, Vec<u32>)> {
+    assert_eq!(&raw[..6], b"PKCAL4");
+    let u32_at = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap()) as usize;
+    let mut o = 10;
+    (0..u32_at(6))
+        .map(|_| {
+            let (lines, len) = (u32_at(o), u32_at(o + 4));
+            o += 8;
+            let sums = (0..len).map(|i| u32_at(o + 4 * i) as u32).collect();
+            o += 4 * len;
+            (lines, sums)
+        })
+        .collect()
+}
+
+/// Base 4 + IR: our `led-cal` at the IR entry (Offset 41, this unit's Base-4 value) against
+/// the run-6 PSI corrections (50.99-63.62 s, work/reports/psi-capture.txt). Extract
+/// `work/agent_base4-cal-replay/run6cal.py` (`run6_passes.bin`: 1038-px lines, 3 planes in the
+/// dark-offset search, 4 planes from the fixed pattern on; `run6_seq.txt`); skipped when
+/// absent. Compared: every write from the calibration window (reg 0 = 0x160) to the end of the
+/// IR-lag pass (the original's acquire off 0x162 / our LED-off).
+#[test]
+fn led_cal_base4_ir_replays_run6() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../work/agent_base4-cal-replay");
+    let (Ok(raw), Ok(seq)) = (
+        std::fs::read(dir.join("run6_passes.bin")),
+        std::fs::read_to_string(dir.join("run6_seq.txt")),
+    ) else {
+        eprintln!("skipped: run-6 extract not in work/agent_base4-cal-replay");
+        return;
+    };
+    let window = "02 06 44 03 82 00 60 01";
+    let captured: Vec<String> = seq
+        .lines()
+        .filter_map(|l| l.trim_start().split("  ").nth(1).map(str::to_string))
+        .filter(|h| comparable(h))
+        .skip_while(|h| h != window)
+        .collect();
+    let sh = new_sh();
+    let mut s = Scanner {
+        sh: sh.clone(),
+        next: vec![],
+        sent: vec![],
+    };
+    let mut passes = load_passes4(&raw);
+    assert_eq!(passes.len(), 40);
+    assert_eq!((passes[1].1.len(), passes[8].1.len()), (1038 * 3, 1038 * 4));
+    // The original's own bright pass (extract pass 38, 62.98 s) has B at the ADC ceiling (128-line
+    // average up to 65534; 381 of the 1038 pixels at or above 0xFE00, 361 at 65280 or more,
+    // from pixel 521 on): PSI kept a clipped B table. Our clip check
+    // (`ledcal::CLIP_LEVEL`, ours, not TLB's) refuses that and ends before the IR-lag pass; to
+    // replay the IR-lag pass too, B is held just below the clip level in that pass only (it
+    // changes the B bright table, no write).
+    let (n_b, bright) = &mut passes[38];
+    assert_eq!((*n_b, bright.len()), (128, 1038 * 4));
+    let cap = (ledcal::CLIP_LEVEL - 1) * 128;
+    let clipped = bright[..1038 * 3].iter().skip(2).step_by(3).filter(|s| **s / 128 >= ledcal::CLIP_LEVEL).count();
+    assert_eq!(clipped, 381);
+    bright[..1038 * 3].iter_mut().skip(2).step_by(3).for_each(|s| *s = (*s).min(cap));
+    let mut d = PassData {
+        sh,
+        passes,
+        base: 0,
+        line: 0,
+        pass: 0,
+    };
+    let entry = super::darkcal::Entry::base4(41).unwrap();
+    let out = ledcal::run_at(&mut s, &mut d, entry, |_| {}, |_| {}, |_| {}, || false).unwrap();
+    let ours: Vec<String> = s
+        .sent
+        .iter()
+        .filter(|p| matches!(p[0], 2 | 4))
+        .map(|p| hex(p))
+        .filter(|h| comparable(h))
+        .skip_while(|h| h != window)
+        .collect();
+    let end_c = captured
+        .iter()
+        .rposition(|h| h == "02 06 44 03 82 00 62 01")
+        .unwrap();
+    let end_o = ours
+        .iter()
+        .rposition(|h| h.starts_with("02 0F 40 0C 82 00 00 00 00 00 00 00 00 00 00"))
+        .unwrap_or(ours.len());
+    // Ours ends with the LED-off, the original with acquire off (it goes on into the scan).
+    assert_eq!((end_c, end_o), (156, 156), "{:?}", out.failed);
+    // Equal, or both 0x82 lamp packets whose on-time words differ by at most one count: the
+    // simulated lines are the extract's 32-line averages, not TLB's exact window, so an on-time
+    // at a rounding edge can come out one count apart (run 6 round 1, G at 60.59 s: 109 of the
+    // 2016 32-line window pairs in the capture give TLB's 119, the others 120). The data does
+    // not follow our on-times, so the next pass is again equal.
+    let near = |a: &str, b: &str| {
+        let w = |h: &str| -> Vec<i32> { h.split(' ').map(|x| i32::from_str_radix(x, 16).unwrap()).collect() };
+        let (a, b) = (w(a), w(b));
+        a.len() == 17
+            && b.len() == 17
+            && a[..5] == b[..5]
+            && (5..17).step_by(2).all(|i| ((a[i] | a[i + 1] << 8) - (b[i] | b[i + 1] << 8)).abs() <= 1)
+    };
+    let off: Vec<usize> = (0..end_c).filter(|&i| captured[i] != ours[i]).collect();
+    for &i in &off {
+        assert!(near(&captured[i], &ours[i]), "write {i}: captured {} ours {}", captured[i], ours[i]);
+    }
+    // Exactly equal through the window, the dark-offset search, both fixed-pattern passes, the
+    // whole current search (IR lane included) and the first duty passes; then three one-count
+    // on-time differences (G twice, IR once) in round 1; round 2 (G current 14 -> 15), the
+    // bright pass and the IR-lag pass (80 02, the scan on-times) equal again.
+    assert_eq!(off, [114, 117, 123], "{:?}", off.iter().map(|&i| (&captured[i], &ours[i])).collect::<Vec<_>>());
+    assert_eq!(captured[152..156], ours[152..156]);
+    assert_eq!(captured[152], "02 04 40 01 80 02");
+    assert!(out.failed.is_none() && out.converged, "{:?}", out.failed);
+    assert_eq!(out.dark.search.offsets, [48, 45, 47]);
+    assert_eq!(out.currents, [4, 15, 9]);
+    let ir = out.ir.as_ref().unwrap();
+    assert_eq!((ir.current, ir.lag[0].len()), (4, 1000));
+}

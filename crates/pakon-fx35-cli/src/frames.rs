@@ -45,6 +45,9 @@ pub struct Opts<'a> {
     /// The film's DX product and generation code as Kodak would have read them (default: not
     /// read, as on our scans; Kodak then runs the balance without FOS, docs/re/ansel.md §6).
     pub kodak_dx: Option<(i16, i16)>,
+    /// Base 4 + IR scans: also write frame_NN_clean.tif/png cleaned under the IR defect mask
+    /// and frame_NN_mask.png (`crate::ir`, ours).
+    pub ir_clean: bool,
 }
 
 /// The film's DX code as the scan read it (`dx.txt`): the voted product and generation, if at
@@ -271,6 +274,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     print!("{txt}");
     std::fs::write(out.join("frames.txt"), &txt).context("writing frames.txt")?;
     let mut stats = Vec::new();
+    let mut ir_clean = if o.ir_clean { Some(crate::ir::Clean::open(dir, px)?) } else { None };
     for (k, f) in r.frames.iter().enumerate() {
         let w = f.last_line - f.first_line + 1;
         let h = f.last_px - f.first_px + 1;
@@ -313,6 +317,12 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         let png = std::fs::File::create(out.join(format!("{name}.png")))?;
         export::png8(png, pw, ph, &rgb).context("writing preview")?;
         println!("{name}: lines {}..{} ({:?})", f.first_line, f.last_line, f.found);
+        if let Some(c) = ir_clean.as_mut() {
+            c.frame(&strip, &t, &render, f, &name, &out, &lut8)?;
+        }
+    }
+    if let Some(c) = &ir_clean {
+        std::fs::write(out.join("ir-clean.txt"), &c.log).context("writing ir-clean.txt")?;
     }
     if let (Some(kd), Some(disp)) = (&kodak, &render.display) {
         let base = disp.base.map(|v| v as i64);

@@ -22,8 +22,11 @@ pub enum Resolution {
 
 /// Why Base 4 without IR is refused (run 6 shows Base 4 only with the IR lane).
 pub const BASE4_REFUSED: &str = "Base 4 without Scratch Removal (IR) is not supported: the only Base-4 capture of the original (run 6, PSI) scans with the IR lane; the visible-only binned mode (reg 6 0x753, reg 0 0x62/0x63, period 450, motor 0x6277, 3000-sample lines) was never captured. Use `--res 4 --ir`";
-/// Why the IR lane is refused at Base 8 / 16.
-pub const IR_REFUSED: &str = "Scratch Removal (IR) is supported at Base 4 only (run 6, PSI): at Base 8 / 16 the IR integration (reg 6 0x850 / 0x9C2), the IR motor speeds and the IR 0x91 words were never captured. An XP capture scanning Base 16 with Scratch Removal is needed first (docs/re/capture-scan.md §11.4, capture 3)";
+/// Kept for callers of the Base-4-only era; IR is accepted at every resolution since
+/// 2026-12-09 (user decision), so nothing returns it any more.
+pub const IR_REFUSED: &str = "Scratch Removal (IR) is not available for this mode";
+/// Why IR is refused for films other than colour negative (at any resolution).
+pub const IR_FILM_REFUSED: &str = "Scratch Removal (IR) is supported for colour negative only: positive film's second 0x82 (which IR duty TLB passes there is not traced) and the B&W / B&W C41 IR light configs (IR density .08) have no capture and are not checked on hardware";
 /// Why Base 4 is refused for films other than colour negative.
 pub const BASE4_FILM_REFUSED: &str = "Base 4 + IR is supported for colour negative only (run 6): positive film's second 0x82 at the scan and the B&W / B&W C41 IR light configs (IR density .08) were never captured at Base 4";
 
@@ -68,19 +71,25 @@ impl Resolution {
         Ok(())
     }
 
-    /// The scan uses the IR lane (Scratch Removal): Base 4 only, as run 6 captured it. Base 4
-    /// without IR and IR at Base 8 / 16 are not built ([`BASE4_REFUSED`], [`IR_REFUSED`]).
+    /// The IR lane is required: Base 4 (run 6 scans Base 4 only with IR; Base 4 without IR is
+    /// not built, [`BASE4_REFUSED`]). At Base 8 / 16 IR is optional ([`Resolution::with_ir`]).
     pub fn ir(self) -> bool {
         self == Resolution::Base4
     }
 
-    /// The `--ir` request of the CLI against this resolution: IR must be on at Base 4 and off
-    /// at Base 8 / 16.
+    /// Whether a scan at this resolution uses the IR lane, given the caller's `--ir` request:
+    /// always at Base 4, else as requested (user decision 2026-12-09: IR at every resolution).
+    pub fn with_ir(self, requested: bool) -> bool {
+        self.ir() || requested
+    }
+
+    /// The `--ir` request of the CLI against this resolution: IR must be on at Base 4; at
+    /// Base 8 / 16 either way.
     pub fn check_ir(self, ir: bool) -> Result<(), &'static str> {
-        match (self.ir(), ir) {
-            (true, false) => Err(BASE4_REFUSED),
-            (false, true) => Err(IR_REFUSED),
-            _ => Ok(()),
+        if self.ir() && !ir {
+            Err(BASE4_REFUSED)
+        } else {
+            Ok(())
         }
     }
 
@@ -234,6 +243,17 @@ impl Mode {
         Ok(())
     }
 
+    /// [`Mode::supported`] with the IR request: IR (any resolution) only with colour negative
+    /// ([`IR_FILM_REFUSED`]); Base 4 needs IR ([`BASE4_REFUSED`]).
+    pub fn supported_ir(self, ir: bool) -> Result<(), &'static str> {
+        self.supported()?;
+        self.res.check_ir(ir)?;
+        if ir && self.film != FilmType::Negative {
+            return Err(IR_FILM_REFUSED);
+        }
+        Ok(())
+    }
+
     /// `resolution Base 8` / `film pos` lines as `scan` writes them into scan.txt.
     pub fn to_text(self) -> String {
         format!("resolution {}\nfilm {}\n", self.res.arg(), self.film.arg())
@@ -277,7 +297,10 @@ mod tests {
         assert_eq!(FilmType::BwC41.thresholds(), (61000.0, 54000.0));
         assert_eq!(Resolution::Base8.max_lines(), 112_523);
         assert!(Resolution::Base4.ir() && !Resolution::Base16.ir());
-        assert!(Resolution::Base4.check_ir(false).is_err() && Resolution::Base8.check_ir(true).is_err());
+        assert!(Resolution::Base4.check_ir(false).is_err() && Resolution::Base8.check_ir(true).is_ok());
+        let b16 = |film| Mode { res: Resolution::Base16, film };
+        assert!(b16(FilmType::Negative).supported_ir(true).is_ok());
+        assert!(b16(FilmType::Bw).supported_ir(true).is_err() && b16(FilmType::Bw).supported_ir(false).is_ok());
         let b4 = |film| Mode { res: Resolution::Base4, film }.supported();
         assert!(b4(FilmType::Negative).is_ok() && b4(FilmType::Positive).is_err());
         let m = Mode {

@@ -163,6 +163,13 @@ pub const IR_INTEGRATION: [u16; 2] = [0x04E2, 0x060D];
 pub fn ir_period(model: Model) -> u16 {
     lamp::exact_period(model, IR_INTEGRATION[idx(model)]) as u16
 }
+/// The IR configs' integrations at Base 4 / 8 / 16 per model index (Plus 0x4E2 / 0x850 /
+/// 0x9C2, F-135 0x60D / 0x913 / 0xC1A; capture-scan.md §11.1 [C]) and their 0x82 periods
+/// (Plus 300 / 510 / 599): the periods an IR on-time may come with.
+pub const IR_INTEGRATIONS: [[u16; 3]; 2] = [[0x04E2, 0x0850, 0x09C2], [0x060D, 0x0913, 0x0C1A]];
+pub fn ir_periods(model: Model) -> [u16; 3] {
+    IR_INTEGRATIONS[idx(model)].map(|i| lamp::exact_period(model, i) as u16)
+}
 
 /// PicL 0x80 LED enable `visible | IR << 1` as `bDrvLampOn` writes it: 1 = the stage-3 packet,
 /// 2 (IR only, the IR-lag pass) and 3 (visible + IR) captured in run 6.
@@ -258,7 +265,7 @@ pub fn is_lamp_packet(model: Model, p: &Packet) -> bool {
         (0x82, 12) => {
             let w = |i: usize| u16::from_le_bytes([d[2 * i], d[2 * i + 1]]);
             let max_on = w(5).saturating_sub(2);
-            let ir_period = w(5) == ir_period(model);
+            let ir_period = ir_periods(model).contains(&w(5));
             b[3] == 12
                 && (lamp_periods(model).contains(&w(5)) || ir_period)
                 && w(0) <= max_on

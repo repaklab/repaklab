@@ -13,6 +13,7 @@ use pakon_fx35::usb;
 
 mod dx_decode;
 mod frames;
+mod ir;
 mod kodak_data;
 
 #[derive(Parser)]
@@ -240,8 +241,8 @@ enum Command {
         /// Film colour: neg (colour negative), pos (positive / slide), bw (B&W), bw-c41.
         #[arg(long, default_value = "neg", value_parser = ["neg", "pos", "bw", "bw-c41"])]
         film: String,
-        /// Scratch Removal (IR lane), recorded raw to strip-ir.raw: Base 4 only (--res 4),
-        /// colour negative (run 6); refused at Base 8 / 16 (not captured).
+        /// Scratch Removal (IR lane), recorded raw to strip-ir.raw: required at Base 4, optional
+        /// at Base 8 / 16; colour negative only.
         #[arg(long)]
         ir: bool,
         /// Wall-clock limit of the data flow, 1..=900 s.
@@ -327,6 +328,21 @@ enum Command {
         /// illuminant line, identity SCPLut), which is what its output of DX-less films shows.
         #[arg(long, value_parser = parse_dx)]
         kodak_dx: Option<(i16, i16)>,
+        /// Base 4 + IR scans: also write each frame cleaned of dust and scratches found in the
+        /// IR plane (frame_NN_clean.tif/png) and the defect mask (frame_NN_mask.png); ours,
+        /// docs/design/ir-clean.md. The uncleaned frames are written as always.
+        #[arg(long)]
+        ir_clean: bool,
+    },
+    /// The IR plane of a Base 4 + IR scan (offline, no USB): writes <dir>/ir/ir.png (the IR
+    /// plane corrected with its dark/bright tables), ir-mask.png (the dust and scratch mask)
+    /// and ir.txt. Full resolution, film travel left to right.
+    Ir {
+        /// Scan directory with strip-ir.raw, dark_ir.u16 and bright_ir.u32.
+        dir: PathBuf,
+        /// Output directory (default <dir>/ir).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Decode the DX edge codes in our own software from a scan's raw sensor trace
     /// (dx-raw.csv, written by `scan --dx-raw`) or any trace CSV (ms,ch0..ch3), offline, no
@@ -467,6 +483,7 @@ fn main() -> Result<()> {
             kodak_roll,
             kodak_scplut,
             kodak_dx,
+            ir_clean,
         } => frames::frames(
             &dir,
             &frames::Opts {
@@ -480,8 +497,10 @@ fn main() -> Result<()> {
                 kodak_roll,
                 kodak_scplut,
                 kodak_dx,
+                ir_clean,
             },
         ),
+        Command::Ir { dir, out } => ir::ir(&dir, out.as_deref()),
         Command::DxDecode { path, levels, codes } => dx_decode::run(&path, levels.as_deref(), codes),
         Command::KodakData { install, out } => kodak_data::kodak_data(&install, &out),
         Command::Stage1Hex => {
@@ -2287,13 +2306,13 @@ fn scan(
         res: Resolution::parse(res).context("--res")?,
         film: FilmType::parse(film).context("--film")?,
     };
-    mode.res.check_ir(ir).map_err(anyhow::Error::msg)?;
-    mode.supported().map_err(anyhow::Error::msg)?;
+    // IR at every resolution (2026-12-09), colour negative only; Base 4 only with IR.
+    mode.supported_ir(ir).map_err(anyhow::Error::msg)?;
     // The EEPROM words the motor speed uses: MotorSpeed / MotorAdjust, or with IR
     // MotorSpeed_Ir / MotorAdjust_Ir.
     let speed_words = |unit: &sc::Unit| {
         let k = mode.res.code();
-        if mode.res.ir() {
+        if mode.res.with_ir(ir) {
             (unit.bases[k][2], unit.adjusts_ir[k], "MotorSpeed_Ir", "MotorAdjust_Ir")
         } else {
             (unit.bases[k][1], unit.adjusts[k], "MotorSpeed", "MotorAdjust")
@@ -2316,9 +2335,9 @@ fn scan(
         // run 5's film on-times (colour negative, Base 16). At run time all come from the
         // scanner and the corrections.
         let unit = sc::EXAMPLE_UNIT;
-        let entry = unit.entry_at(mode.res).map_err(anyhow::Error::msg)?;
+        let entry = unit.entry_at_ir(mode.res, ir).map_err(anyhow::Error::msg)?;
         let model = session::Model::Plus;
-        let p16 = unit.entry().map_err(anyhow::Error::msg)?.exact_period(model);
+        let p16 =unit.entry().map_err(anyhow::Error::msg)?.exact_period(model);
         let neg = FilmType::Negative.density();
         let open_gate: [f64; 3] =
             std::array::from_fn(|c| ([971.0, 953.0, 859.0][c] - 0.5) / p16 / 10f64.powf(neg[c]));
@@ -2366,8 +2385,8 @@ fn scan(
             p,
             sw,
             aw,
-            unit.speed_at(mode.res),
-            unit.speed_at(mode.res),
+            unit.speed_at_ir(mode.res, ir),
+            unit.speed_at_ir(mode.res, ir),
             entry.p as usize * entry.planes(),
             if entry.ir {
                 format!(
@@ -2414,7 +2433,7 @@ fn scan(
             session::capture::TRANSFER_BYTES
         );
         println!("\nF-135 Plus only (another model: nothing sent after the init):");
-        let plan = sc::plan(&unit, mode, open_gate).map_err(anyhow::Error::msg)?;
+        let plan = sc::plan_ir(&unit, mode, ir, open_gate).map_err(anyhow::Error::msg)?;
         for (i, p) in plan.iter().enumerate() {
             match p {
                 Planned::Init(m) => println!(
@@ -2520,11 +2539,12 @@ fn scan(
         "EEPROM: {} offset {}, {sn} {sw}, {an} {aw} -> motor speed {}",
         mode.res.name(),
         unit.bases[k][0],
-        unit.speed_at(mode.res)
+        unit.speed_at_ir(mode.res, ir)
     );
     let limits = sc::Limits {
         max_seconds: Duration::from_secs(max_seconds),
         dx_raw,
+        ir,
         ..sc::Limits::for_res(mode.res)
     };
     let mut last = Instant::now();

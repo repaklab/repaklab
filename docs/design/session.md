@@ -1296,18 +1296,34 @@ Data: a scan line is 4000 samples (1000 px R, G, B interleaved, then the IR plan
 the whole line to the sink; `job` writes the first 3000 samples to strip.raw and the IR plane to **strip-ir.raw**, each
 byte for byte, so every existing reader of strip.raw is unchanged. Tables beside them: dark_ir.u16, bright_ir.u32
 (IR plane, same rules as the visible ones; TLB builds them in its `+0x378` branches) and irlag_r/g/b.u16 (the visible
-planes' response to the IR LED alone, minimum shifted to 300). Nothing in the colour path uses IR yet (Digital ICE-like
-cleaning is later work). Registration [V run 6]: G +4, B +8 lines after R; IR 2 lines before R.
+planes' response to the IR LED alone, minimum shifted to 300). The colour path does not use IR; the opt-in cleaning
+(`frames --ir-clean`, `ir`) is docs/design/ir-clean.md. Registration [V run 6]: G +4, B +8 lines after R; IR 2 lines
+before R. **Correction 2026-12-09** [V b4ir-1, ir-clean.md]: in our stored files the IR defects line up with R strip
+line j itself (offset 0, ≈ −0.4 line), i.e. strip-ir.raw line j belongs to registered line j; the "2 lines before"
+does not hold for strip.raw / strip-ir.raw as written.
 
 Deliberate differences from run 6 (`replay::scan_base4_ir_replays_run6_scan1`, all other writes equal in order and
 value): our scan start repeats ResetFifos and the 0x82 (TLB's order in run 5 and run-6 scan 2; PSI's scan 1 skipped
 them right after its corrections); no second `91 C5` near the film end (scan 1 only, not traced); never 0x92; our
 LED-off zeros currents and on-times first; front-panel reg 9 values are ours (run 5's).
 
-Not verified [I]: the whole corrections at Base 4 on hardware (no packet-replay of the run-6 calibration yet: it needs
-a 4-plane pass extract like run5cal.py); the IR bright table formula detail; the film speed vs line rate (run 6
-geometry: 677 lines/s ≈ 2 × IR integration). First hardware try: `scan --res 4 --ir --dry-run`, then the scan with
-the user present.
+**Calibration replay against run 6** [V replay, 2026-12-09; `replay::led_cal_base4_ir_replays_run6`]: our `led-cal`
+at the IR entry (Offset 41) fed, pass by pass, the captured EP6 lines of PSI's corrections (extract
+`work/agent_base4-cal-replay/run6cal.py`: one pass per ResetFifos, 1038-px lines, 3 planes while reg 0 has the IR bit
+clear (the dark-offset search), 4 planes from the 0x163 before the fixed pattern; first 32/128 lines after two
+dropped transfers). All 156 writes from the window (reg 0 0x160) to the end of the IR-lag pass are equal in order and
+value (window, data-flow start, gains, 7 offset passes to R/G/B 0x30/0x2D/0x2F, both fixed-pattern passes, the whole
+current search with the IR lane to `81 09 04 04 00 0E`, duty round 1, G short of light → `81 .. 0F`, round 2, bright
+pass, `80 02` + the scan on-times, IR-lag read), except three 0x82 on-time words one count apart in round 1 (G at
+114/117, IR at 123): an on-time at a rounding edge depends on which 32 lines are averaged (for G at 60.59 s, 109 of the
+2016 32-line window pairs in the capture give TLB's 119, the others our 120; the last-32-lines rule of run5cal.py
+gives the first of them at write 111 instead). Finding: PSI's own bright pass had **B clipped** (128-line average up
+to 65534; 381 of 1038 pixels at or above 0xFE00) and TLB kept that B table; our clip check (`CLIP_LEVEL`, ours) would
+stop there, so the test holds B just below the clip level in that pass to replay the IR-lag pass (deliberate
+difference, kept). Our end differs as everywhere: LED-off, then acquire off (0x60), where PSI goes on into the scan.
+
+Not verified [I]: the IR bright table formula detail; the film speed vs line rate (run 6 geometry: 677 lines/s ≈ 2 ×
+IR integration).
 
 **First hardware scan, 2026-12-09** [V hardware, F-135 Plus, our own FX2 firmware, release CLI; work/captures/b4ir-1]:
 a short Fuji 200 strip. Corrections converged: offsets R/G/B 48/46/48, currents 4/15/8, open-gate duties
@@ -1317,7 +1333,37 @@ frames correct. strip-ir.raw (1000 samples per line, 7534..40206, mean 32944): n
 speck and hair of the strip dark against the base, i.e. the defect map ICE works from (preview without the IR
 dark/bright correction: work/b4ir/ir_preview.py). DX: chip 6/6 valid 35-3; our decoder (§11.10.1) read nothing from
 dx-raw.csv: at Base 4 the film moves ~3.3 × faster, so the 4.8 ms sampling leaves one or two samples per bar (the chip
-samples every ~1 ms). Still not done: the calibration replay against run 6, and any use of the IR plane (cleaning).
+samples every ~1 ms). The calibration replay against run 6 is done (above). IR cleaning: docs/design/ir-clean.md
+(2026-12-09).
+
+### 11.9b The IR lane at Base 8 and Base 16 (`scan --res 16|8 --ir`, 2026-12-09)
+
+User decision 2026-12-09: Scratch Removal at every resolution. Every IR packet *kind* is now proven on hardware by the
+Base-4 scan above; Base 8 / 16 differ only in values, all derived from TLB's per-resolution tables and the rules of
+§11.9a. None of them is captured. Labels: [C] TLB code / config tables (capture-scan.md §11.1, §11.3, §9.4), [E] this
+unit's EEPROM, [R] external reference, [I] inferred.
+
+| value | Base 8 + IR | Base 16 + IR | label |
+|---|---|---|---|
+| IR config integration, FPGA reg 6 (Plus; F-135) | 0x850 (0x913) | 0x9C2 (0xC1A) | [C] `CiConfigScan` IR configs +0x28, `bSetF135` |
+| calibration window (`bDrvPutCcdFpgaSettings` order, each on change) | reg 0 0x160, reg 6 0x850, reg 4 6, reg 5 H + O, PicL 89 01 | reg 0 0x160, reg 6 0x9C2, reg 4 6, reg 5 H + O | [C] run-6 order without the binned bit; 89 01 as run 4 |
+| reg 0: acquire on / IR off in the dark-offset search / acquire off | 0x161 / 0x61 / 0x160 | 0x161 / 0x61 / 0x160 | [C] shadow 0x60 \| IR 0x100 \| acquire 1 (§11.1) |
+| calibration line | 1557 px × 3 (search) / × 4 | 2075 px × 3 / × 4 | [C] as visible, IR plane added |
+| 0x82 period / on-time cap (bDrvLampOn with the IR integration) | 510 / 508 | 599 / 597 | [C] formula; Base 4's 300 [V] |
+| LED ceilings, IR target 39968, IR-lag pass, IR flag < 10000 | as Base 4 | as Base 4 | [C] not resolution-dependent (sub_100203c0 takes only the IR flag) |
+| scan line | 6000 samples (1500 px × 3 + IR plane) | 8000 (2000 × 3 + IR plane) | [C 10032d90] |
+| motor speed MotorSpeed_Ir × MotorAdjust_Ir / 1000 (this unit) | 7405 × 1000 → `A5 ED 1C` | 4739 × 1000 → `A5 83 12` | [C 1002e655 + E] |
+| PicL 0x91 IR word | 0x4D | 0x31 | [C+R]: TLB's 118.5 formula with the IR integration; equals the reference's measured words and gives run 6's captured 0xC5 at Base 4 |
+| line period | 2 × 2128 clocks | 2 × 2498 clocks | [I strong, V at Base 4 via geometry] |
+
+Films: colour negative only, at every resolution (`mode::IR_FILM_REFUSED`). B&W / B&W C41 have IR configs with D_Ir
+.08 [C], but no capture or hardware run; positive film's second 0x82 at the scan (which IR duty it carries) is not
+traced. Base 4 without IR stays refused. The IR flag travels in `scan::Limits::ir` (the GUI builds `Mode` literally);
+`Unit::entry_at_ir`, `Unit::speed_at_ir`, `scan::dx_word_ir`, `scan::plan_ir`, `Entry::with_ir`, `Entry::acquire_ir_off`.
+strip-ir.raw then holds P = 1500 / 2000 samples per line, the IR tables 1500 / 2000 entries (job.rs splits at P × 3).
+Test: `scan::tests::base16_ir_scan_on_a_fake_device` (end of corrections, scan and stop with the values above, whole
+8000-sample lines handed on). Not verified [I]: everything above on hardware; whether the IR lane still converges at
+the longer periods (ceilings are the same, so more light per line: expect lower currents).
 
 ### 11.10 Optional raw DX sensor capture (`scan --dx-raw`, experimental, 2026-12-08)
 

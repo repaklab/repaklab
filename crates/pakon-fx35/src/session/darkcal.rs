@@ -130,11 +130,18 @@ pub const CONTROL_IR: u16 = 0x0160;
 pub const CONTROL_IR_BINNED: u16 = 0x0162;
 pub const CONTROL_IR_ACQUIRE: u16 = 0x0163;
 pub const CONTROL_BINNED_ACQUIRE: u16 = 0x0063;
-const CONTROLS_IR: [u16; 4] = [
+/// Base 8 / 16 with IR (not binned): IR + acquire, and acquire without IR (the stage-4 0x61).
+/// Not captured: the same rule as run 6 without the binned bit 2 (control shadow 0x60 | IR
+/// 0x100 | acquire 1; `bDrvCcdAcquireAndDxStart` 10029710, capture-scan.md §11.1) [C].
+pub const CONTROL_IR_ACQUIRE_UNBINNED: u16 = 0x0161;
+pub const CONTROL_ACQUIRE: u16 = 0x0061;
+const CONTROLS_IR: [u16; 6] = [
     CONTROL_IR,
     CONTROL_IR_BINNED,
     CONTROL_IR_ACQUIRE,
     CONTROL_BINNED_ACQUIRE,
+    CONTROL_IR_ACQUIRE_UNBINNED,
+    CONTROL_ACQUIRE,
 ];
 const SRC_CONTROL_IR: &str = "CiScanner::bDrvPutCcdFpgaSettings 1002c340 / bDrvPutCcdIrMode 10029860 / bDrvCcdAcquireAndDxStart 10029710 (run 6, Base 4 + IR)";
 
@@ -226,13 +233,47 @@ impl Entry {
     }
 
     /// FPGA reg 0 for acquire on / off at this entry: 0x61 / 0x60 (Base 8 / 16, the stage-4
-    /// packets), 0x163 / 0x162 with IR at Base 4 (run 6).
+    /// packets), 0x163 / 0x162 with IR at Base 4 (run 6), 0x161 / 0x160 with IR at Base 8 /
+    /// 16 (the same rule without the binned bit).
     pub fn acquire(&self, model: Model, on: bool) -> Request {
-        match (self.ir, on) {
-            (false, true) => CAPTURE[idx(model)][ACQUIRE_ON],
-            (false, false) => CAPTURE[idx(model)][ACQUIRE_OFF],
-            (true, true) => control_request(model, CONTROL_IR_ACQUIRE),
-            (true, false) => control_request(model, CONTROL_IR_BINNED),
+        match (self.ir, self.binned, on) {
+            (false, _, true) => CAPTURE[idx(model)][ACQUIRE_ON],
+            (false, _, false) => CAPTURE[idx(model)][ACQUIRE_OFF],
+            (true, true, true) => control_request(model, CONTROL_IR_ACQUIRE),
+            (true, true, false) => control_request(model, CONTROL_IR_BINNED),
+            (true, false, true) => control_request(model, CONTROL_IR_ACQUIRE_UNBINNED),
+            (true, false, false) => control_request(model, CONTROL_IR),
+        }
+    }
+
+    /// IR entry: reg 0 during the dark-offset search (IR mode off, acquire on): 0x63 binned,
+    /// else 0x61 (`bCalibrateLEDs`: the search runs before the IR mode is set again).
+    pub fn acquire_ir_off(&self, model: Model) -> Request {
+        if self.binned {
+            control_request(model, CONTROL_BINNED_ACQUIRE)
+        } else {
+            control_request(model, CONTROL_ACQUIRE)
+        }
+    }
+
+    /// This entry with the IR light config (Scratch Removal): the IR config's integration
+    /// (`CiConfigScan` IR configs +0x28; Plus Base 8 0x850, Base 16 0x9C2, Base 4 0x4E2;
+    /// F-135 0x913 / 0xC1A / 0x60D, `bSetF135` 10010760) and lines of P × 4 [C,
+    /// capture-scan.md §11.1]. Base 4 is always the IR entry already.
+    pub fn with_ir(self) -> Entry {
+        if self.ir {
+            return self;
+        }
+        let (name, integration) = match self.res {
+            Resolution::Base4 => ("Base 4 + IR", [0x04E2, 0x060D]),
+            Resolution::Base8 => ("Base 8 + IR", [0x0850, 0x0913]),
+            Resolution::Base16 => ("Base 16 + IR", [0x09C2, 0x0C1A]),
+        };
+        Entry {
+            name,
+            integration,
+            ir: true,
+            ..self
         }
     }
 
@@ -301,7 +342,18 @@ impl Entry {
         }
         let m = model.pic_m();
         let mut v = Vec::new();
-        if self.ir {
+        if self.ir && !self.binned {
+            // Base 8 / 16 with IR [C, the run-6 order without the binned bit]: IR mode (reg 0
+            // 0x160), reg 6 = the IR integration (differs from the set-up's 0xFFD), reg 4 = 6,
+            // reg 5 = H + O, PicL 0x89 = 1 in four-line mode (Base 8; the set-up left 0).
+            v.push(control_request(model, CONTROL_IR));
+            v.push(ack(
+                "PicM FPGA reg 6 integration (IR config)",
+                word(m, 0x82, 6, self.integration(model)),
+                SRC_WINDOW,
+            ));
+        }
+        if self.ir && self.binned {
             // Run 6, 50.996-51.051 s: IR mode, reg 6 (the IR config's integration), the binned
             // bit, reg 4 = 3, reg 5 = H + O (no PicL 0x89: it is 0 already).
             return vec![
@@ -324,7 +376,7 @@ impl Entry {
                 ),
             ];
         }
-        if self.integration(model) != super::lamp::INTEGRATION {
+        if !self.ir && self.integration(model) != super::lamp::INTEGRATION {
             v.push(ack(
                 "PicM FPGA reg 6 integration (calibration entry)",
                 word(m, 0x82, 6, self.integration(model)),
@@ -716,7 +768,7 @@ pub(super) fn body<C: Channel, D: DataChannel>(
     // off (0x63) for the dark-offset search, whose lines have 3 planes.
     let mut setup = vec![out.entry.acquire(model, true)];
     if out.entry.ir {
-        setup.push(control_request(model, CONTROL_BINNED_ACQUIRE));
+        setup.push(out.entry.acquire_ir_off(model));
     }
     setup.extend(cap[GAINS].iter().cloned());
     for r in &setup {
@@ -764,7 +816,7 @@ pub(super) fn body<C: Channel, D: DataChannel>(
     // IR entry: bCalibrateLEDs sets the IR mode again before the fixed pattern (run 6, 52.366 s:
     // reg 0 = 0x163); from here the lines have 4 planes.
     if out.entry.ir {
-        write(ch, model, &control_request(model, CONTROL_IR_ACQUIRE), report)
+        write(ch, model, &out.entry.acquire(model, true), report)
             .map_err(BodyError::Cmd)?;
         out.ir_mode = true;
     }

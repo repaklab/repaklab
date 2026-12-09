@@ -10,6 +10,7 @@ pub mod firmware;
 pub mod frames;
 pub mod ids;
 pub mod ihex;
+pub mod ir;
 #[cfg(feature = "usb")]
 pub mod job;
 pub mod loader;

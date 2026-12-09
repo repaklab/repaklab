@@ -780,7 +780,11 @@ where
         png: png_file,
     } = files;
     let (unit, mode, entry) = match &from {
-        ScanFrom::Run { unit, mode } => (*unit, *mode, unit.entry_at(mode.res).ok()),
+        ScanFrom::Run { unit, mode } => (
+            *unit,
+            *mode,
+            unit.entry_at_ir(mode.res, mode.res.with_ir(limits.ir)).ok(),
+        ),
         #[cfg(test)]
         ScanFrom::With { unit, cal } => (
             *unit,

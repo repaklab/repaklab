@@ -1362,7 +1362,11 @@ traced. Base 4 without IR stays refused. The IR flag travels in `scan::Limits::i
 `Unit::entry_at_ir`, `Unit::speed_at_ir`, `scan::dx_word_ir`, `scan::plan_ir`, `Entry::with_ir`, `Entry::acquire_ir_off`.
 strip-ir.raw then holds P = 1500 / 2000 samples per line, the IR tables 1500 / 2000 entries (job.rs splits at P × 3).
 Test: `scan::tests::base16_ir_scan_on_a_fake_device` (end of corrections, scan and stop with the values above, whole
-8000-sample lines handed on). Not verified [I]: Base 8 + IR on hardware.
+8000-sample lines handed on). **Base 8 + IR on hardware, 2026-12-09** [V hardware, from the GUI, our FX2 firmware;
+user's scan folder 2026-12-09_2252, Fuji 200 strip]: corrections converged (offsets 48/45/47, currents 4/19/10,
+open-gate duties 0.628/0.382/0.145; IR current 4, open-gate duty 0.961); data 20.74 s, 5924 transfers, 0 timeouts,
+markers all ok, `FilmEnd`, 9841 lines; strip-ir.raw 1500 samples per line; DX chip 6/6 valid 35-3 with the 0x4D word
+(so Base 8 does read DX with IR), our decoder 6/6; IR dust removal in the Roll screen judged good by the user.
 
 **Base 16 + IR on hardware, 2026-12-09** [V hardware, our FX2 firmware, release CLI; work/captures/b16ir-1]: the Fuji
 200 strip. Corrections converged at period 599: offsets 47/45/47, currents 4/15/9, open-gate duties

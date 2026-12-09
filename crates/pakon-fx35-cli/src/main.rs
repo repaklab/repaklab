@@ -70,6 +70,14 @@ enum Command {
         /// For our bring-up firmware without I2C (HW-1/HW-2, docs/design/firmware.md §16).
         #[arg(long)]
         fx2_only: bool,
+        /// With --fx2-only: also read our firmware's diagnostic block (op 0xC2: I2C/GPIF/EP
+        /// counters, PA2's boot level), before and after the watch. Our firmware only.
+        #[arg(long, requires = "fx2_only")]
+        diag: bool,
+        /// With --fx2-only: then poll FX2 STATUS once a second for this many seconds, printing
+        /// every change (HW-2's stability check).
+        #[arg(long, value_name = "SECONDS", requires = "fx2_only")]
+        watch: Option<u64>,
         /// Print the packets and exit; no USB access at all.
         #[arg(long)]
         dry_run: bool,
@@ -389,7 +397,12 @@ fn main() -> Result<()> {
             load_firmware(&source, dry_run, verify)
         }
         Command::EepromBackup { out, dry_run } => eeprom_backup(&out, dry_run),
-        Command::Probe { fx2_only, dry_run } => probe(fx2_only, dry_run),
+        Command::Probe {
+            fx2_only,
+            diag,
+            watch,
+            dry_run,
+        } => probe(fx2_only, diag, watch, dry_run),
         Command::Init { dry_run } => init(dry_run),
         Command::LampTest { seconds, dry_run } => lamp_test(seconds, dry_run),
         Command::LampOff { dry_run } => lamp_off_cmd(dry_run),
@@ -674,7 +687,7 @@ fn eeprom_backup(out: &Path, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-fn probe(fx2_only: bool, dry_run: bool) -> Result<()> {
+fn probe(fx2_only: bool, diag: bool, watch: Option<u64>, dry_run: bool) -> Result<()> {
     if dry_run {
         println!(
             "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each.",
@@ -686,6 +699,17 @@ fn probe(fx2_only: bool, dry_run: bool) -> Result<()> {
             println!("\nFX2 node only (0x10), nothing to the PICs:");
             for (i, r) in session::FX2_ONLY_PLAN.iter().enumerate() {
                 println!("  {i:2}  {:<16} {}", r.packet.to_string(), r.name);
+            }
+            if diag {
+                println!("  then {:<16} {}", session::FX2_DIAG.packet.to_string(), session::FX2_DIAG.name);
+            }
+            if let Some(s) = watch {
+                println!(
+                    "  then {:<16} {} once a second for {s} s{}",
+                    session::FX2_STATUS.packet.to_string(),
+                    session::FX2_STATUS.name,
+                    if diag { ", then the diagnostics again" } else { "" }
+                );
             }
             return Ok(());
         }
@@ -713,7 +737,18 @@ fn probe(fx2_only: bool, dry_run: bool) -> Result<()> {
         println!("{:<34}    {}", "", s.answer);
     };
     if fx2_only {
-        let result = session::run_fx2_only(&mut ch, show);
+        let result = session::run_fx2_only(&mut ch, show).map_err(anyhow::Error::from).and_then(|()| {
+            if diag {
+                fx2_diag(&mut ch)?;
+            }
+            if let Some(secs) = watch {
+                fx2_watch(&mut ch, secs)?;
+                if diag {
+                    fx2_diag(&mut ch)?;
+                }
+            }
+            Ok(())
+        });
         drop(ch);
         drop(link);
         result?;
@@ -725,6 +760,60 @@ fn probe(fx2_only: bool, dry_run: bool) -> Result<()> {
     drop(link);
     let model = result?;
     println!("probe complete: {model}");
+    Ok(())
+}
+
+/// Our firmware's 0xC2 block, labelled (docs/design/firmware.md I1).
+fn fx2_diag<C: session::Channel>(ch: &mut C) -> Result<()>
+where
+    C::Error: std::error::Error + Send + Sync + 'static,
+{
+    let d = session::fx2_diag(ch, |_| {})?;
+    let b = |i: usize| d.get(i).copied().unwrap_or(0);
+    println!(
+        "diagnostics (0xC2) [{}]: I2C NAK {}, I2C timeout {}, I2C checksum {}, GPIF re-triggers {}, EP6 full {}, EP1 framing {}, PA2 boot level {}",
+        session::hex(&d),
+        b(0),
+        b(1),
+        b(2),
+        b(3),
+        b(4),
+        b(5),
+        b(6)
+    );
+    Ok(())
+}
+
+/// FX2 STATUS once a second for `secs` seconds: every change printed, a summary at the end.
+fn fx2_watch<C: session::Channel>(ch: &mut C, secs: u64) -> Result<()>
+where
+    C::Error: std::error::Error + Send + Sync + 'static,
+{
+    let t0 = std::time::Instant::now();
+    let mut last: Option<u8> = None;
+    let (mut polls, mut changes) = (0u64, 0u64);
+    println!("watching FX2 STATUS for {secs} s (Ctrl-C ends it; nothing but STATUS reads is sent)");
+    for i in 0..=secs {
+        let deadline = t0 + Duration::from_secs(i);
+        if let Some(d) = deadline.checked_duration_since(std::time::Instant::now()) {
+            std::thread::sleep(d);
+        }
+        let s = session::fx2_status(ch, |_| {})
+            .with_context(|| format!("STATUS poll {polls} at {:.1} s", t0.elapsed().as_secs_f64()))?;
+        polls += 1;
+        if last != Some(s) {
+            if last.is_some() {
+                changes += 1;
+            }
+            println!("{:7.1} s  STATUS {s:#04x}", t0.elapsed().as_secs_f64());
+            last = Some(s);
+        }
+    }
+    println!(
+        "{polls} STATUS polls over {:.0} s, all answered; {changes} change(s); last {:#04x}",
+        t0.elapsed().as_secs_f64(),
+        last.unwrap_or(0)
+    );
     Ok(())
 }
 

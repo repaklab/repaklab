@@ -784,6 +784,13 @@ services them without I2C in HW-1), as designed ("bit 7 follows PA0"); bit 3 aft
 listed as rev `01F1` afterwards. Recovery: power cycle (back to `F235`, then the app loads Pakon7). Not yet done: the
 ASMedia-hub port (§18 q8). Next: HW-2.
 
+**HW-2, 2026-12-09** [V hardware, same unit and root-hub port, CLI from a5c86f8 + `probe --diag/--watch`]:
+power-cycled `F235` rev `AA07` → `load-firmware --own --stage hw2` (229 `A0` transfers) → `0F05:F135` rev `01F2`
+after 6.3 s → `probe --fx2-only --diag --watch 600`: STATUS/version/STATUS as HW-1 (`03 02 10 80`, `01 04 10 88 0F 03`,
+`03 02 10 88`); `0xC2` = `00 00 00 00 00 00 01` before and after: no I2C, GPIF, EP6 or EP1 events, **PA2's boot
+level 1** (§18 q1); 601 STATUS polls over 600 s, all answered, status `0x88` throughout (bit 7: PA0 low, nobody
+services the PICs without I2C, as designed). LEDs and front panel unchanged by eye (user). **HW-2 passed.** Next: HW-3.
+
 ---
 
 ## 17. Milestones

@@ -224,6 +224,17 @@ pub static FX2_VERSION: Request = Request {
     decode: Decode::Fx2Version,
 };
 
+/// Our own FX2 firmware's diagnostic block (docs/design/firmware.md I1, §16.1): 7 bytes, I2C NAK /
+/// timeout / checksum counts, GPIF re-triggers, EP6-full events, EP1 framing errors, PA2's boot
+/// level (HW-2 and later). A read of FX2 RAM; for our firmware only (`probe --fx2-only --diag`),
+/// never sent to Pakon7.
+pub static FX2_DIAG: Request = Request {
+    name: "FX2 diagnostics (our firmware)",
+    packet: Packet::read(FX2, 7, 0xC2),
+    source: "ours: docs/design/firmware.md I1 (op 0xC2)",
+    decode: Decode::Raw,
+};
+
 pub(super) const fn ping(m: u8) -> Request {
     Request {
         name: "PicM presence (command 0x00)",
@@ -290,7 +301,7 @@ pub static PIC_READS: [[Request; 7]; 2] = [pic_reads(0x40, 0x44), pic_reads(0x20
 
 /// Every packet the probe can send.
 pub fn allowed() -> impl Iterator<Item = &'static Request> {
-    [&FX2_STATUS, &FX2_VERSION]
+    [&FX2_STATUS, &FX2_VERSION, &FX2_DIAG]
         .into_iter()
         .chain(PING_PICM.iter())
         .chain(PIC_READS.iter().flatten())
@@ -683,6 +694,28 @@ pub fn run_fx2_only<C: Channel>(
         step(ch, req, &mut report)?;
     }
     Ok(())
+}
+
+/// One FX2 STATUS read (node 0x10); `Ok` holds the status byte.
+pub fn fx2_status<C: Channel>(
+    ch: &mut C,
+    mut report: impl FnMut(&Step),
+) -> Result<u8, ProbeError<C::Error>> {
+    match step(ch, &FX2_STATUS, &mut report)? {
+        Reply::Data { status, .. } => Ok(status),
+        Reply::Host(code) => Ok(code),
+    }
+}
+
+/// [`FX2_DIAG`]: our firmware's 7 diagnostic bytes.
+pub fn fx2_diag<C: Channel>(
+    ch: &mut C,
+    mut report: impl FnMut(&Step),
+) -> Result<Vec<u8>, ProbeError<C::Error>> {
+    match step(ch, &FX2_DIAG, &mut report)? {
+        Reply::Data { data, .. } => Ok(data),
+        Reply::Host(code) => Ok(vec![code]),
+    }
 }
 
 /// PicM at 0x44 (F-135 Plus), else at 0x24 (F-135), as `bDrvFindPicControllers` 1000afd0.

@@ -456,6 +456,7 @@ queue in it and coalesces `Status`/`ScanProgress` to the latest.
 ```
 pakon-fx35 edits 1
 roll_orient 0 0                       quarter turns (0-3), mirror (0/1)
+ir_clean 0                            only when IR dust removal was turned off (§7.7)
 box 01 auto 1 3021 0 1999 include 1 orient default
 box 02 user 3315 6314 0 1999 include 1 orient 2 0
 ```
@@ -604,8 +605,8 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
 - **Context**, chosen from the app state, not a docking system: `context = scan` while a scan or calibration runs
   (Stop reachable), else the user's choice in the top bar (`screen` 0 = scan, 1 or 2 = roll).
 - **Scan context**: left = Scanner (name, manual Start scanner / Connect / Disconnect, shown only when possible),
-  Scan settings (film: Colour / Slide / B&W with a "C-41" tick; resolution: Base 16 / Base 8, Base 4 shown but
-  not selectable); main = live view (the newest 2.5 frame pitches of the strip, empty state with the phase text
+  Scan settings (film: Colour / Slide / B&W with a "C-41" tick; resolution: Base 16 / Base 8 / Base 4, and
+  "Infrared dust and scratch removal", §7.7); main = live view (the newest 2.5 frame pitches of the strip, empty state with the phase text
   before the film); right = Scan (Start scan, large red Stop, not collapsible, the five steps Warming up /
   Calibrating / Waiting for film / Scanning / Finishing, a progress line), Scanner status (lamp state and
   temperatures in plain words; during a job from the job's own poll ticks). See §7.5 for milestone 9 as built.
@@ -684,6 +685,27 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
 - Saved per roll as one `film` line in `edits.txt` (`film unknown` or `film P G`; no line = from scan), read by
   `roll::Edits::film` (`FilmChoice`). Changing it saves and makes the roll balance again in the background;
   export uses the same choice (and says so in export.txt).
+
+### 7.7 Infrared dust and scratch removal (2026-12-09)
+
+- Scan settings: resolution "Base 16 / Base 8 / Base 4", then a check box "Infrared dust and scratch removal"
+  (saved as `ir_clean` in settings.txt, off by default). Base 4 always scans the IR lane: the box shows ticked and
+  fixed there. At Base 8 / 16 it sets `scan::Limits::ir`; for Slide / B&W it shows unticked and disabled (the
+  saved choice is kept for colour). `main.rs` `scan_choice` refuses Base 4 or IR with other films than colour
+  negative before anything is sent (the reason shows under Start scan; the library checks `Mode::supported_ir`
+  again). The DX panel knows that Base 8 reads the film code only with IR (`DxLive::start_ir`, `dx_word_ir`).
+- Roll screen, Colour section: when the roll has `strip-ir.raw` (and its `dark_ir`/`bright_ir` tables), a check
+  box "Remove dust and scratches (IR)", per roll, on by default, saved in `edits.txt` as `ir_clean 0` only when
+  turned off. Hidden for rolls without IR; a note says so when the IR files are there but unreadable.
+- Cleaning is the library's (`ir::Cleaner`, `ir::Patch`, docs/design/ir-clean.md): per frame box the IR mask and
+  fill run once, on the render pool thread that first needs the frame, and only the filled pixels are kept (a few
+  percent of the frame) in the cleaner's cache by box geometry; a second thread asking for the same box waits for
+  the first. Every frame image is made through `Roll::box_x14`, which applies the patch, so thumbnails, the view,
+  Kodak's rendering and export (TIFF, PNG, JPEG) all get the same cleaned pixels; export.txt says it was on and
+  how many pixels each frame had filled. The Kodak roll balance is measured on the frames as scanned (unchanged
+  by the switch). strip.raw and strip-ir.raw are only read. Release build: about 0.65 s per Base 16 frame
+  (2000 x 3000 px, CLI `frames --ir-clean` on b16ir-1), so a roll's thumbnails fill in over a few seconds.
+- Script action `ir:0|1` (development, `--roll-do`).
 
 ### 7.4 Rules
 

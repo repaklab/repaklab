@@ -54,6 +54,10 @@ export global RollState {
     in property <bool> kodak-available;
     in property <bool> kodak-on;
     in property <string> kodak-note;
+    // Dust and scratch removal with the roll's infrared scan (rolls scanned with IR only).
+    in property <bool> ir-available;
+    in-out property <bool> ir-on;
+    in property <string> ir-note;
     // Film choice: the button text, the listed rows (Read from scan, Unknown, then the films that
     // match the filter), the chosen row, and the filter text (kept by the popup's field).
     in property <string> film-text;
@@ -80,6 +84,7 @@ export global RollState {
     in property <bool> export-failed;
 
     callback set-kodak(bool);
+    callback set-ir(bool);
     callback film-filter(string);
     callback film-pick(int);
     callback export-browse();
@@ -422,6 +427,17 @@ export component RenderingSection inherits Section {
         secondary: true;
         small: true;
         visible: RollState.kodak-available;
+    }
+    if RollState.ir-available: Check {
+        text: "Remove dust and scratches (IR)";
+        checked <=> RollState.ir-on;
+        enabled: RollState.has-roll;
+        toggled(on) => { RollState.set-ir(on); }
+    }
+    if RollState.ir-note != "": Label {
+        text: RollState.ir-note;
+        secondary: true;
+        small: true;
     }
 }
 

@@ -385,7 +385,7 @@ impl AppState {
         self.scan_mode = Some(opts.mode);
         self.scan_dir = Some(dir.clone());
         self.scan_status = None;
-        self.dx = DxLive::start(opts.mode);
+        self.dx = DxLive::start_ir(opts.mode, opts.limits.ir);
         self.message.clear();
         Some(Command::Scan { dir, opts })
     }

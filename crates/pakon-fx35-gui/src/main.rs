@@ -82,32 +82,50 @@ fn draw_dx(win: &AppWindow, a: &mut App) {
     }
 }
 
-/// The scan mode the window's settings stand for; `Err` = refused before anything is sent.
-fn mode_from_window(win: &AppWindow) -> Result<Mode, &'static str> {
-    let res = match win.get_res_index() {
+/// The scan mode and IR flag the window's settings stand for; `Err` = refused before anything
+/// is sent. The IR check box shows ticked at Base 4 (always IR) and unticked for films other
+/// than colour negative, so what is asked for is what it shows.
+fn mode_from_window(win: &AppWindow) -> Result<(Mode, bool), &'static str> {
+    let (res, film) = (win.get_res_index(), win.get_film_index());
+    scan_choice(res, film, win.get_bw_c41(), res == 2 || (film == 0 && win.get_ir_clean()))
+}
+
+/// Refused with Base 4 and other films than colour negative (Base 4 always scans IR).
+const BASE4_FILM: &str = "Base 4 always scans in infrared, which works with colour negative film only. Choose Colour, or Base 8 or Base 16.";
+/// Refused: IR asked for with other films than colour negative.
+const IR_FILM: &str = "Infrared dust and scratch removal works with colour negative film only.";
+
+/// The scan mode and IR flag for the Scan screen's choices (resolution 0 Base 16, 1 Base 8,
+/// 2 Base 4; film 0 colour, 1 slide, 2 B&W), or why it is refused. IR is colour negative only
+/// at every resolution (`mode::IR_FILM_REFUSED`), Base 4 always scans with it (session.md
+/// §11.9a/b); the library checks the same again before sending anything.
+fn scan_choice(res: i32, film: i32, bw_c41: bool, ir: bool) -> Result<(Mode, bool), &'static str> {
+    let res = match res {
         0 => Resolution::Base16,
         1 => Resolution::Base8,
         _ => Resolution::Base4,
     };
-    let film = match win.get_film_index() {
+    let film = match film {
         0 => FilmType::Negative,
         1 => FilmType::Positive,
-        _ if win.get_bw_c41() => FilmType::BwC41,
+        _ if bw_c41 => FilmType::BwC41,
         _ => FilmType::Bw,
     };
-    // Base 4 always scans with the IR lane, colour negative only (first hardware scan
-    // 2026-12-09, session.md §11.9a).
     let mode = Mode { res, film };
-    if res == Resolution::Base4 && film != FilmType::Negative {
-        return Err("Base 4 + IR is for colour negative film only.");
+    let ir = res.with_ir(ir);
+    if film != FilmType::Negative && res == Resolution::Base4 {
+        return Err(BASE4_FILM);
     }
-    mode.supported()?;
-    Ok(mode)
+    if film != FilmType::Negative && ir {
+        return Err(IR_FILM);
+    }
+    mode.supported_ir(ir)?;
+    Ok((mode, ir))
 }
 
 /// Start scan: a new folder under "Save scans in", the live feed, the worker command.
 fn start_scan(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
-    let mode = match mode_from_window(win) {
+    let (mode, ir) = match mode_from_window(win) {
         Ok(m) => m,
         Err(e) => {
             a.state.message = e.into();
@@ -127,7 +145,11 @@ fn start_scan(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
     };
     let opts = job::ScanOpts {
         mode,
-        limits: scan::Limits { dx_raw: win.get_dx_raw(), ..scan::Limits::for_res(mode.res) },
+        limits: scan::Limits {
+            dx_raw: win.get_dx_raw(),
+            ir,
+            ..scan::Limits::for_res(mode.res)
+        },
     };
     if let Some(c) = a.state.scan(dir, opts) {
         if let Some(old) = a.live.take() {
@@ -175,7 +197,8 @@ fn refresh(win: &AppWindow, app: &App) {
     win.set_can_lamp_off(st.can_lamp_off());
     win.set_can_stop(st.can_stop());
     win.set_can_advance(st.can_advance());
-    let mode_ok = mode_from_window(win).is_ok();
+    let mode_err = mode_from_window(win).err();
+    let mode_ok = mode_err.is_none();
     // The library scans the F-135 Plus only (it would refuse the F-135 before sending anything).
     win.set_can_scan(st.can_scan() && mode_ok && st.model != Some(pakon_fx35::session::Model::F135));
     win.set_scan_phase(st.scan_phase.map_or(-1, |p| p.index()));
@@ -189,6 +212,9 @@ fn refresh(win: &AppWindow, app: &App) {
     win.set_dx_soft(dx.soft.into());
     let note = if st.can_scan() && st.model == Some(pakon_fx35::session::Model::F135) {
         "Scanning needs the F-135 Plus; this scanner is an F-135.".to_string()
+    } else if let (true, Some(e)) = (st.can_scan(), mode_err) {
+        // Why Scan is not available with these settings.
+        e.to_string()
     } else if st.can_scan() {
         let root = app.out_root.clone().unwrap_or_else(|| PathBuf::from(app.settings.output_root.trim()));
         format!("Each scan is saved in a new folder in {}.", root.display())
@@ -221,6 +247,7 @@ fn settings_from_window(win: &AppWindow) -> Settings {
         bw_c41: win.get_bw_c41(),
         res: win.get_res_index().min(2),
         dx_raw: win.get_dx_raw(),
+        ir_clean: win.get_ir_clean(),
     }
 }
 
@@ -414,6 +441,7 @@ fn main() {
     win.set_bw_c41(loaded.bw_c41);
     win.set_res_index(loaded.res);
     win.set_dx_raw(loaded.dx_raw);
+    win.set_ir_clean(loaded.ir_clean);
     win.set_driver_help(help::driver_help().into());
     win.set_licence_text(help::LICENCE.into());
     refresh_settings_checks(&win, &loaded);
@@ -568,13 +596,15 @@ fn main() {
             // unsaved edits are not saved by this).
             {
                 let mut a = app.borrow_mut();
-                let (film, bw_c41, res, dx_raw) =
-                    (win.get_film_index(), win.get_bw_c41(), win.get_res_index().min(2), win.get_dx_raw());
-                if (a.settings.film, a.settings.bw_c41, a.settings.res, a.settings.dx_raw) != (film, bw_c41, res, dx_raw) {
+                let (film, bw_c41, res, dx_raw, ir_clean) =
+                    (win.get_film_index(), win.get_bw_c41(), win.get_res_index().min(2), win.get_dx_raw(), win.get_ir_clean());
+                let s = &a.settings;
+                if (s.film, s.bw_c41, s.res, s.dx_raw, s.ir_clean) != (film, bw_c41, res, dx_raw, ir_clean) {
                     a.settings.film = film;
                     a.settings.bw_c41 = bw_c41;
                     a.settings.res = res;
                     a.settings.dx_raw = dx_raw;
+                    a.settings.ir_clean = ir_clean;
                     if let Some(d) = a.cfg_dir.clone()
                         && let Err(e) = a.settings.save(&d)
                     {
@@ -756,5 +786,27 @@ fn main() {
         && !w.shutdown(Duration::from_secs(CLOSE_WAIT_SECS))
     {
         eprintln!("The worker did not finish within {CLOSE_WAIT_SECS} s: the stop path is not confirmed. Check the LEDs and power-cycle the scanner.");
+    }
+}
+
+#[cfg(test)]
+mod scan_choice_tests {
+    use super::*;
+
+    /// IR at every resolution with colour negative; Base 4 always IR; IR or Base 4 with other
+    /// films refused before anything is sent.
+    #[test]
+    fn ir_choice_and_refusals() {
+        let neg = |res: Resolution, ir: bool| Ok((Mode { res, film: FilmType::Negative }, ir));
+        assert_eq!(scan_choice(0, 0, false, false), neg(Resolution::Base16, false));
+        assert_eq!(scan_choice(0, 0, false, true), neg(Resolution::Base16, true));
+        assert_eq!(scan_choice(1, 0, false, true), neg(Resolution::Base8, true));
+        // Base 4 scans with IR even if the request says no.
+        assert_eq!(scan_choice(2, 0, false, false), neg(Resolution::Base4, true));
+        assert_eq!(scan_choice(2, 1, false, true), Err(BASE4_FILM));
+        assert_eq!(scan_choice(0, 1, false, true), Err(IR_FILM));
+        assert_eq!(scan_choice(1, 2, true, true), Err(IR_FILM));
+        // Without IR other films scan as before.
+        assert_eq!(scan_choice(1, 2, true, false), Ok((Mode { res: Resolution::Base8, film: FilmType::BwC41 }, false)));
     }
 }

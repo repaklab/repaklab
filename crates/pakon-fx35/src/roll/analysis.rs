@@ -9,6 +9,7 @@ use super::edits::{FrameBox, Orient};
 use super::{RollError, SAMPLE_LINE_STEP, StripFile, load_matrix, load_tables, read_mode, x14};
 use crate::colour::{NegMatrix, Path as ColourPath, Render};
 use crate::frames::{self as fr, Format, Framing, Statistic};
+use crate::ir::Patch;
 use crate::session::mode::Mode;
 use crate::session::scan::{Tables, correct, display_lut8};
 
@@ -206,17 +207,15 @@ impl Roll {
     /// The frame inside `b` as 8-bit display RGB, at 1/`scale` size (point-sampled along the
     /// film, averaged over `scale` pixels across it), turned by `orient`. Film travel runs along
     /// the width before turning.
-    pub fn frame_rgb8(&self, b: &FrameBox, render: &Render, scale: usize, orient: Orient) -> Result<Rgb8, RollError> {
+    /// With `patch` (IR cleaning, [`crate::ir::Patch`]) its pixels replace the scanned ones.
+    pub fn frame_rgb8(&self, b: &FrameBox, render: &Render, scale: usize, orient: Orient, patch: Option<&Patch>) -> Result<Rgb8, RollError> {
         let scale = scale.max(1);
         let (fw, fh) = (b.lines(), b.pixels());
-        if b.last_line >= self.reg_lines || b.last_px >= self.fmt.pixels {
-            return Err(RollError::Bad("frame box outside the strip".into()));
-        }
         let (w, h) = ((fw / scale).max(1), (fh / scale).max(1));
         let lut = display_lut8();
         let mut data = vec![0u8; w * h * 3];
-        let t = &self.tables;
-        let mut put = |x: usize, raw: &[u16]| {
+        self.box_x14(b, scale, patch, |x, line| {
+            let x = x / scale;
             if x >= w {
                 return;
             }
@@ -224,7 +223,7 @@ impl Roll {
                 let mut acc = [0f32; 3];
                 let n = scale.min(fh - y * scale).max(1);
                 for k in 0..n {
-                    let v = render.x(x14(t, raw, b.first_px + y * scale + k));
+                    let v = render.x(line[y * scale + k]);
                     for c in 0..3 {
                         acc[c] += v[c];
                     }
@@ -233,11 +232,30 @@ impl Roll {
                     data[(y * w + x) * 3 + c] = lut[((acc[c] / n as f32) * 4095.0).round().clamp(0.0, 4095.0) as usize];
                 }
             }
-        };
-        self.strip
-            .registered_step(b.first_line, b.last_line, scale, |j, raw| put((j - b.first_line) / scale, raw))?;
+        })?;
         let (w, h, rgb) = orient.apply(&data, w, h);
         Ok(Rgb8 { w, h, rgb })
+    }
+
+    /// Calls `f(x, line)` for registered lines `first_line + x` of box `b`, every `step`-th
+    /// line, with `line` the 14-bit corrected values ([`x14`]) of the box's pixels (`first_px`
+    /// first); `patch`'s cleaned pixels replace the scanned ones. Every frame image (plain,
+    /// 16-bit, Kodak's input) is made from this.
+    pub fn box_x14(&self, b: &FrameBox, step: usize, patch: Option<&Patch>, mut f: impl FnMut(usize, &[[u16; 3]])) -> Result<(), RollError> {
+        if b.last_line >= self.reg_lines || b.last_px >= self.fmt.pixels || b.last_line < b.first_line || b.last_px < b.first_px {
+            return Err(RollError::Bad("frame box outside the strip".into()));
+        }
+        let t = &self.tables;
+        let mut line = vec![[0u16; 3]; b.pixels()];
+        self.strip.registered_step(b.first_line, b.last_line, step.max(1), |j, raw| {
+            for (k, v) in line.iter_mut().enumerate() {
+                *v = x14(t, raw, b.first_px + k);
+            }
+            if let Some(p) = patch {
+                p.apply(j, b.first_px, &mut line);
+            }
+            f(j - b.first_line, &line);
+        })
     }
 }
 
@@ -268,7 +286,7 @@ mod tests {
         assert_eq!(got, want);
         assert_eq!(a.overview.cols, roll.reg_lines / 8);
         let b = crate::roll::edits::Edits::from_framing(&a.framing).boxes[2];
-        let img = roll.frame_rgb8(&b, &a.render, 8, Orient { quarter_turns: 1, mirror: false }).unwrap();
+        let img = roll.frame_rgb8(&b, &a.render, 8, Orient { quarter_turns: 1, mirror: false }, None).unwrap();
         assert_eq!((img.w, img.h), (250, 375));
         assert_eq!(img.rgb.len(), 250 * 375 * 3);
     }

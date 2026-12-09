@@ -1,6 +1,7 @@
 //! Infrared dust and scratch cleaning (ours, in the spirit of Digital ICE; not Kodak's code
-//! and not derived from it). Offline: reads a Base 4 + IR scan directory, never changes
-//! `strip.raw` or `strip-ir.raw`; cleaning produces new images only.
+//! and not derived from it). Offline: reads a scan directory made with the IR lane (Base 4
+//! always, Base 8 / 16 when asked), never changes `strip.raw` or `strip-ir.raw`; cleaning
+//! produces new images only. [`Cleaner`] / [`Patch`] serve viewers that clean frame by frame.
 //!
 //! Colour dyes are almost transparent to infrared, dust, hair and scratches are not, so the IR
 //! plane of a scan is a map of the defects (docs/design/ir-clean.md has the measurements):
@@ -17,11 +18,12 @@
 //!    weights: short, colour-consistent spans win), then an onion-peel fill for what is left.
 //!    Deterministic: sources are only pixels outside the mask.
 
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::roll::{RollError, StripFile, x14};
+use crate::roll::{FrameBox, RollError, StripFile, read_exact_at, x14};
 use crate::session::scan::{Tables, correct};
 
 /// The IR plane of every stored line, 1000 u16 LE per line (as received).
@@ -69,7 +71,7 @@ pub struct IrFile {
 impl IrFile {
     pub fn open(dir: &Path, px: usize) -> Result<IrFile, RollError> {
         let p = dir.join(IR_FILE);
-        let f = File::open(&p).map_err(|e| io(format!("opening {} (a Base 4 + IR scan writes it)", p.display()), e))?;
+        let f = File::open(&p).map_err(|e| io(format!("opening {} (a scan with the IR lane writes it)", p.display()), e))?;
         let len = f.metadata().map_err(|e| io(format!("reading {}", p.display()), e))?.len();
         Ok(IrFile {
             f,
@@ -79,12 +81,10 @@ impl IrFile {
     }
 
     /// IR strip lines `[first, first + count)` corrected with `t` (16 bits, open gate 64000).
+    /// Positional reads (no shared cursor), so several threads may use one `IrFile`.
     pub fn corrected(&self, t: &IrTables, first: usize, count: usize) -> Result<Vec<u16>, RollError> {
         let mut b = vec![0u8; count * self.px * 2];
-        let mut f = &self.f;
-        f.seek(SeekFrom::Start((first * self.px * 2) as u64))
-            .and_then(|_| f.read_exact(&mut b))
-            .map_err(|e| io(format!("reading {IR_FILE}"), e))?;
+        read_exact_at(&self.f, &mut b, (first * self.px * 2) as u64).map_err(|e| io(format!("reading {IR_FILE}"), e))?;
         Ok(b.chunks_exact(2)
             .enumerate()
             .map(|(i, x)| {
@@ -383,6 +383,116 @@ pub fn clean(strip: &StripFile, irf: &IrFile, t: &Tables, it: &IrTables, first: 
     })
 }
 
+/// The cleaned pixels of one frame box, and only those: each pixel under the IR mask with its
+/// filled 14-bit value. Everything else in the box is the scan's own value, so a viewer reads
+/// the strip as usual and replaces these few pixels ([`Patch::apply`]); a patch is a few
+/// percent of a frame at most, cheap to keep per frame.
+#[derive(Debug, Clone)]
+pub struct Patch {
+    first_line: usize,
+    /// Per box line, where its entries start in `px` / `x14` (`lines + 1` entries).
+    starts: Vec<u32>,
+    /// Strip pixel of each entry.
+    px: Vec<u16>,
+    x14: Vec<[u16; 3]>,
+    /// Masked pixels inside the box.
+    pub masked: usize,
+    /// Masked pixels no fill reached ([`Cleaned::unfilled`], whole cleaned span).
+    pub unfilled: usize,
+}
+
+impl Patch {
+    /// Cleans box `b` ([`clean`]) and keeps the masked pixels inside it.
+    pub fn of_box(strip: &StripFile, irf: &IrFile, t: &Tables, it: &IrTables, b: &FrameBox, p: &Params) -> Result<Patch, RollError> {
+        if b.last_px >= strip.px {
+            return Err(RollError::Bad("frame box outside the strip".into()));
+        }
+        let c = clean(strip, irf, t, it, b.first_line, b.last_line, p)?;
+        let w = strip.px;
+        let mut patch = Patch {
+            first_line: b.first_line,
+            starts: Vec::with_capacity(b.lines() + 1),
+            px: Vec::new(),
+            x14: Vec::new(),
+            masked: 0,
+            unfilled: c.unfilled,
+        };
+        for k in 0..b.lines() {
+            patch.starts.push(patch.px.len() as u32);
+            for q in b.first_px..=b.last_px {
+                let i = k * w + q;
+                if c.defects.mask[i] {
+                    patch.px.push(q as u16);
+                    patch.x14.push([c.x14[i * 3], c.x14[i * 3 + 1], c.x14[i * 3 + 2]]);
+                }
+            }
+        }
+        patch.starts.push(patch.px.len() as u32);
+        patch.masked = patch.px.len();
+        Ok(patch)
+    }
+
+    /// Replaces the cleaned pixels of registered line `j` in `line`, the 14-bit values of strip
+    /// pixels `first_px..first_px + line.len()`. Lines outside the patch are left alone.
+    pub fn apply(&self, j: usize, first_px: usize, line: &mut [[u16; 3]]) {
+        let Some(k) = j.checked_sub(self.first_line).filter(|&k| k + 1 < self.starts.len()) else { return };
+        let (a, b) = (self.starts[k] as usize, self.starts[k + 1] as usize);
+        for (q, v) in self.px[a..b].iter().zip(&self.x14[a..b]) {
+            if let Some(o) = (*q as usize).checked_sub(first_px).and_then(|o| line.get_mut(o)) {
+                *o = *v;
+            }
+        }
+    }
+}
+
+/// Cache key of a patch: first line, last line, first pixel, last pixel.
+type BoxKey = [usize; 4];
+type Slot = Arc<OnceLock<Result<Arc<Patch>, String>>>;
+
+/// Patches kept before the cache starts over (boxes edited many times leave old geometries).
+const CACHE_MAX: usize = 256;
+
+/// The IR plane of one scan opened for cleaning frames, with a cache of [`Patch`]es by box
+/// geometry. `&self` throughout: several render threads share one cleaner; a box asked for by
+/// two threads at once is cleaned once (the second waits for the first).
+pub struct Cleaner {
+    irf: IrFile,
+    it: IrTables,
+    pub params: Params,
+    cache: Mutex<HashMap<BoxKey, Slot>>,
+}
+
+impl Cleaner {
+    /// `None` when the scan has no IR plane ([`IR_FILE`]); an error when it has one but it or
+    /// its tables cannot be read.
+    pub fn open(dir: &Path, px: usize) -> Result<Option<Cleaner>, RollError> {
+        if !dir.join(IR_FILE).exists() {
+            return Ok(None);
+        }
+        Ok(Some(Cleaner {
+            irf: IrFile::open(dir, px)?,
+            it: IrTables::load(dir, px)?,
+            params: Params::default(),
+            cache: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// The patch of box `b` (cleaned once, then from the cache). Only the box geometry counts.
+    pub fn patch(&self, strip: &StripFile, t: &Tables, b: &FrameBox) -> Result<Arc<Patch>, RollError> {
+        let key = [b.first_line, b.last_line, b.first_px, b.last_px];
+        let slot: Slot = {
+            let mut c = self.cache.lock().map_err(|_| RollError::Bad("IR patch cache poisoned".into()))?;
+            if c.len() >= CACHE_MAX && !c.contains_key(&key) {
+                c.clear();
+            }
+            c.entry(key).or_default().clone()
+        };
+        slot.get_or_init(|| Patch::of_box(strip, &self.irf, t, &self.it, b, &self.params).map(Arc::new).map_err(|e| e.to_string()))
+            .clone()
+            .map_err(RollError::Bad)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +587,57 @@ mod tests {
             })
             .unwrap();
         assert!(after > before, "masked G sum before {before} after {after}");
+    }
+
+    /// What a viewer does (the GUI's Roll screen): a frame of the real Base 4 + IR capture
+    /// (skipped when absent) through [`Cleaner`]: the cleaned image differs from the plain one,
+    /// only under the mask, the cache hands back the same patch, and the scan files are
+    /// unchanged.
+    #[test]
+    fn cleaner_patch_changes_the_frame_only_under_the_mask() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/captures/b4ir-1");
+        if !dir.join(IR_FILE).exists() {
+            eprintln!("skipped: {} absent", dir.display());
+            return;
+        }
+        let len = |n: &str| std::fs::metadata(dir.join(n)).unwrap().len();
+        let lens = (len("strip.raw"), len(IR_FILE));
+        let roll = crate::roll::Roll::open(&dir, &Default::default()).unwrap();
+        let cl = Cleaner::open(&dir, roll.fmt.pixels).unwrap().expect("IR plane");
+        let b = FrameBox {
+            first_line: 2000,
+            last_line: 2299,
+            first_px: 100,
+            last_px: 899,
+            origin: crate::roll::Origin::User,
+            orient: None,
+            include: true,
+        };
+        let t0 = std::time::Instant::now();
+        let p = cl.patch(&roll.strip, &roll.tables, &b).unwrap();
+        eprintln!("patch: {} px masked in {:.0} ms", p.masked, t0.elapsed().as_secs_f32() * 1000.0);
+        assert!(p.masked > 0);
+        assert!(Arc::ptr_eq(&p, &cl.patch(&roll.strip, &roll.tables, &b).unwrap()));
+        let mut samples = Vec::new();
+        roll.box_x14(&b, 8, None, |_, line| samples.extend(line.iter().step_by(4))).unwrap();
+        let render = crate::colour::Render::fit(crate::colour::Path::Negative, roll.matrix, &samples);
+        let o = crate::roll::Orient::default();
+        let plain = roll.frame_rgb8(&b, &render, 1, o, None).unwrap();
+        let clean = roll.frame_rgb8(&b, &render, 1, o, Some(&p)).unwrap();
+        assert_ne!(plain.rgb, clean.rgb);
+        // Pixels outside the patch are the scan's own.
+        let mut patched = vec![false; b.lines() * b.pixels()];
+        roll.box_x14(&b, 1, None, |x, line| {
+            let mut l2 = line.to_vec();
+            p.apply(b.first_line + x, b.first_px, &mut l2);
+            for (y, (a, c)) in line.iter().zip(&l2).enumerate() {
+                patched[y * b.lines() + x] = a != c;
+            }
+        })
+        .unwrap();
+        for (i, (a, c)) in plain.rgb.chunks_exact(3).zip(clean.rgb.chunks_exact(3)).enumerate() {
+            assert!(a == c || patched[i], "pixel {i} changed outside the patch");
+        }
+        assert_eq!((len("strip.raw"), len(IR_FILE)), lens);
     }
 }

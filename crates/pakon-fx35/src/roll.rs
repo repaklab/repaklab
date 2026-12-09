@@ -160,7 +160,7 @@ pub fn x14(t: &Tables, raw: &[u16], p: usize) -> [u16; 3] {
 }
 
 /// Fills `buf` from `f` at byte offset `at`, without touching a shared cursor.
-fn read_exact_at(f: &File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
+pub(crate) fn read_exact_at(f: &File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
     let mut done = 0usize;
     while done < buf.len() {
         #[cfg(unix)]

@@ -42,12 +42,14 @@ export component AppWindow inherits Window {
     in property <float> fw-progress: -1;
     in property <string> modal-text;
     // scan: settings (film 0 colour, 1 slide, 2 B&W; resolution 0 Base 16, 1 Base 8, 2 Base 4
-    // shown but not available), the running scan's step (-1 none; state.rs ScanPhase), the live
+    // with infrared), the running scan's step (-1 none; state.rs ScanPhase), the live
     // picture of the newest part of the strip
     in-out property <int> film-index: 0;
     in-out property <bool> bw-c41: false;
     // Experimental: record the raw DX sensor readings during a scan (dx-raw.csv).
     in-out property <bool> dx-raw: false;
+    // Infrared dust and scratch removal at Base 8 / 16 (Base 4 always scans infrared).
+    in-out property <bool> ir-clean: false;
     in-out property <int> res-index: 0;
     in property <bool> can-scan;
     in property <string> scan-note;
@@ -226,13 +228,37 @@ export component AppWindow inherits Window {
                     }
                     FormField {
                         label: "Resolution";
-                        help: "Base 16 is 3000 x 2000 pixels per frame, Base 8 is 2250 x 1500, Base 4 is 1500 x 1000 with an infrared scan for dust and scratches (colour film only; saved as strip-ir.raw).";
+                        help: "Base 16 is 3000 x 2000 pixels per frame, Base 8 is 2250 x 1500, Base 4 is 1500 x 1000.";
                         Segmented {
-                            items: ["Base 16", "Base 8", "Base 4 + IR"];
+                            items: ["Base 16", "Base 8", "Base 4"];
                             current: root.res-index;
                             enabled: !root.can-stop;
                             selected(i) => { root.res-index = i; root.scan-settings-changed(); }
                         }
+                    }
+                    // Infrared dust and scratch removal: Base 4 always scans infrared (shown
+                    // ticked, fixed); at Base 8 / 16 the user's choice, colour negative only.
+                    if root.res-index == 2: Check {
+                        text: "Infrared dust and scratch removal";
+                        checked: true;
+                        enabled: false;
+                    }
+                    if root.res-index != 2 && root.film-index == 0: Check {
+                        text: "Infrared dust and scratch removal";
+                        checked <=> root.ir-clean;
+                        enabled: !root.can-stop;
+                        toggled => { root.scan-settings-changed(); }
+                    }
+                    if root.res-index != 2 && root.film-index != 0: Check {
+                        text: "Infrared dust and scratch removal";
+                        checked: false;
+                        enabled: false;
+                    }
+                    Label {
+                        text: (root.res-index == 2 ? "Base 4 always scans in infrared too. " : "")
+                            + "Finds dust and scratches in an infrared scan and fills them in when you review the roll. Scans a little slower. Colour negative film only.";
+                        secondary: true;
+                        small: true;
                     }
                     Check {
                         text: "Record raw DX sensor data";

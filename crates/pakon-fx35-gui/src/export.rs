@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use pakon_fx35::colour::{Path as ColourPath, Render};
 use pakon_fx35::render::{FrameStats, Image12, Kodak, RollBalance, ScpLut};
-use pakon_fx35::roll::{FilmChoice, FrameBox, Orient, Rgb8, Roll, export as wr, x14};
+use pakon_fx35::ir::{Cleaner, Patch};
+use pakon_fx35::roll::{FilmChoice, FrameBox, Orient, Rgb8, Roll, export as wr};
 use pakon_fx35::dxsoft;
 use pakon_fx35::session::dx::{self, ProdTable};
 
@@ -28,61 +29,60 @@ pub fn geom(b: &FrameBox) -> Geom {
 
 /// The frame `b` as TLB's 12-bit output at 1/`scale` size (point-sampled along the film,
 /// averaged over `scale` pixels across it), film travel along the width, pixel 0 at the top.
-/// At scale 1 this is exactly what `frames --kodak` renders from.
-pub fn frame12(roll: &Roll, render: &Render, b: &FrameBox, scale: usize) -> Result<Image12, String> {
+/// At scale 1 this is exactly what `frames --kodak` renders from. With `patch` the IR-cleaned
+/// pixels replace the scanned ones.
+pub fn frame12(roll: &Roll, render: &Render, b: &FrameBox, scale: usize, patch: Option<&Patch>) -> Result<Image12, String> {
     let scale = scale.max(1);
     let (fw, fh) = (b.lines(), b.pixels());
-    if b.last_line >= roll.reg_lines || b.last_px >= roll.fmt.pixels {
-        return Err("frame box outside the strip".into());
-    }
     let (w, h) = ((fw / scale).max(1), (fh / scale).max(1));
     let mut data = vec![0u16; w * h * 3];
-    let t = &roll.tables;
-    roll.strip
-        .registered_step(b.first_line, b.last_line, scale, |j, raw| {
-            let x = (j - b.first_line) / scale;
-            if x >= w {
-                return;
-            }
-            for y in 0..h {
-                let n = scale.min(fh - y * scale).max(1);
-                let mut acc = [0u32; 3];
-                for k in 0..n {
-                    let o = render.kodak.pixel(x14(t, raw, b.first_px + y * scale + k));
-                    for c in 0..3 {
-                        acc[c] += o[c] as u32;
-                    }
-                }
+    roll.box_x14(b, scale, patch, |x, line| {
+        let x = x / scale;
+        if x >= w {
+            return;
+        }
+        for y in 0..h {
+            let n = scale.min(fh - y * scale).max(1);
+            let mut acc = [0u32; 3];
+            for k in 0..n {
+                let o = render.kodak.pixel(line[y * scale + k]);
                 for c in 0..3 {
-                    data[(y * w + x) * 3 + c] = (acc[c] / n as u32) as u16;
+                    acc[c] += o[c] as u32;
                 }
             }
-        })
-        .map_err(|e| e.to_string())?;
+            for c in 0..3 {
+                data[(y * w + x) * 3 + c] = (acc[c] / n as u32) as u16;
+            }
+        }
+    })
+    .map_err(|e| e.to_string())?;
     Ok(Image12 { w, h, data })
 }
 
-/// The display values of the frame as 16 bits (what the `frames` TIFFs hold), full size.
-pub fn plain16(roll: &Roll, render: &Render, b: &FrameBox) -> Result<(usize, usize, Vec<u16>), String> {
+/// The display values of the frame as 16 bits (what the `frames` TIFFs hold), full size; with
+/// `patch` IR-cleaned.
+pub fn plain16(roll: &Roll, render: &Render, b: &FrameBox, patch: Option<&Patch>) -> Result<(usize, usize, Vec<u16>), String> {
     let (w, h) = (b.lines(), b.pixels());
-    if b.last_line >= roll.reg_lines || b.last_px >= roll.fmt.pixels {
-        return Err("frame box outside the strip".into());
-    }
     let mut data = vec![0u16; w * h * 3];
-    let t = &roll.tables;
-    roll.strip
-        .registered(b.first_line, b.last_line, |j, raw| {
-            let x = j - b.first_line;
-            for y in 0..h {
-                let v = render.x(x14(t, raw, b.first_px + y));
-                let i = (y * w + x) * 3;
-                for c in 0..3 {
-                    data[i + c] = (v[c] * 65535.0).round() as u16;
-                }
+    roll.box_x14(b, 1, patch, |x, line| {
+        for (y, p) in line.iter().enumerate() {
+            let v = render.x(*p);
+            let i = (y * w + x) * 3;
+            for c in 0..3 {
+                data[i + c] = (v[c] * 65535.0).round() as u16;
             }
-        })
-        .map_err(|e| e.to_string())?;
+        }
+    })
+    .map_err(|e| e.to_string())?;
     Ok((w, h, data))
+}
+
+/// The IR patch of box `b` when cleaning is asked for and the roll has an IR plane.
+pub fn ir_patch(roll: &Roll, ir: Option<&Cleaner>, b: &FrameBox) -> Result<Option<Arc<Patch>>, String> {
+    match ir {
+        Some(c) => c.patch(&roll.strip, &roll.tables, b).map(Some).map_err(|e| format!("dust removal: {e}")),
+        None => Ok(None),
+    }
 }
 
 /// The roll balance and the geometries (film order) it was made over.
@@ -147,7 +147,9 @@ impl Kd {
     }
 
     fn stats_of(&self, roll: &Roll, render: &Render, b: &FrameBox) -> Result<FrameStats, String> {
-        let img = frame12(roll, render, b, 1)?;
+        // The roll balance is measured on the frames as scanned (IR cleaning changes a few
+        // percent of the pixels and is a per-roll switch; the balance stays the same either way).
+        let img = frame12(roll, render, b, 1, None)?;
         self.kodak.frame_stats(&img)
     }
 
@@ -201,9 +203,11 @@ impl Kd {
 
     /// The frame in Kodak's rendering at 1/`scale` size, 8-bit sRGB, turned by `orient`. The
     /// balance is the roll's (made at full size); a reduced frame only sets the pixel count.
-    pub fn render(&self, roll: &Roll, render: &Render, bal: &Bal, b: &FrameBox, scale: usize, orient: Orient) -> Result<Rgb8, String> {
+    /// With `patch` the IR-cleaned pixels go in.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(&self, roll: &Roll, render: &Render, bal: &Bal, b: &FrameBox, scale: usize, orient: Orient, patch: Option<&Patch>) -> Result<Rgb8, String> {
         let i = bal.index_of(b).ok_or("the frame is not part of the roll balance")?;
-        let mut img = frame12(roll, render, b, scale)?;
+        let mut img = frame12(roll, render, b, scale, patch)?;
         let (rgb, _op) = self.kodak.render(&mut img, &bal.rb, i, false)?;
         let (w, h, rgb) = orient.apply(&rgb, img.w, img.h);
         Ok(Rgb8 { w, h, rgb })
@@ -261,6 +265,8 @@ pub struct ExportJob {
     pub frames: Vec<(usize, FrameBox, Orient)>,
     /// Every box marked Use, in film order (the roll balance is made over these).
     pub included: Vec<FrameBox>,
+    /// Remove dust and scratches with the roll's IR plane (when it has one).
+    pub ir_clean: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -318,15 +324,19 @@ fn log_path(dir: &Path) -> PathBuf {
 }
 
 /// Runs the export on the calling thread. `progress(done, total, text)` is called per frame;
-/// `cancel` is checked between frames.
+/// `cancel` is checked between frames. `ir` is the roll's IR plane, if it has one; it is used
+/// when `job.ir_clean` is set.
+#[allow(clippy::too_many_arguments)]
 pub fn run_export(
     job: &ExportJob,
     roll: &Roll,
     render: &Render,
     kd: Option<&Kd>,
+    ir: Option<&Cleaner>,
     cancel: &AtomicBool,
     mut progress: impl FnMut(usize, usize, String),
 ) -> ExportResult {
+    let ir = ir.filter(|_| job.ir_clean);
     let mut res = ExportResult::default();
     if let Err(e) = std::fs::create_dir_all(&job.dir) {
         res.failed.push(format!("cannot create the folder: {e}"));
@@ -354,6 +364,13 @@ pub fn run_export(
     if let Some(kd) = kd {
         log.push_str(&format!("{}\n", kd.resolve(job.film).1));
     }
+    if let Some(c) = ir {
+        log.push_str(&format!(
+            "dust and scratch removal (IR, ours, docs/design/ir-clean.md): on, {:?}; strip.raw and {} unchanged\n",
+            c.params,
+            pakon_fx35::ir::IR_FILE
+        ));
+    }
     let total = job.frames.len();
     for (n, (pos, b, orient)) in job.frames.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -376,13 +393,16 @@ pub fn run_export(
                 log.push_str(&format!("{what}: FAILED {e}\n"));
             }
         };
+        // The frame's IR patch, made once when a file of this frame is written.
+        let pc: std::cell::OnceCell<Result<Option<Arc<Patch>>, String>> = std::cell::OnceCell::new();
+        let patch = || pc.get_or_init(|| ir_patch(roll, ir, b)).clone();
         if job.tiff {
             let file = format!("{name}.tif");
             let path = job.dir.join(&file);
             let r = if path.exists() {
                 Ok(false)
             } else {
-                plain16(roll, render, b).and_then(|(w, h, d)| {
+                patch().and_then(|p| plain16(roll, render, b, p.as_deref())).and_then(|(w, h, d)| {
                     let (w, h, d) = orient.apply(&d, w, h);
                     publish(&path, |part| wr::tiff16(part, w, h, &d, roll.fmt.pixels).map_err(|e| e.to_string()))
                 })
@@ -403,14 +423,16 @@ pub fn run_export(
             let stem = if kodak_here { format!("{name}_kodak") } else { name.clone() };
             let (png_path, jpg_path) = (job.dir.join(format!("{stem}.png")), job.dir.join(format!("{stem}.jpg")));
             if !(job.png && png_path.exists() || !job.png) || !(job.jpeg && jpg_path.exists() || !job.jpeg) {
-                let img = if kodak_here {
-                    match (&bal, kd) {
-                        (Some(Ok(bl)), Some(kd)) => kd.render(roll, render, bl, b, 1, *orient),
-                        _ => Err("no balance".into()),
+                let img = patch().and_then(|p| {
+                    if kodak_here {
+                        match (&bal, kd) {
+                            (Some(Ok(bl)), Some(kd)) => kd.render(roll, render, bl, b, 1, *orient, p.as_deref()),
+                            _ => Err("no balance".into()),
+                        }
+                    } else {
+                        roll.frame_rgb8(b, render, 1, *orient, p.as_deref()).map_err(|e| e.to_string())
                     }
-                } else {
-                    roll.frame_rgb8(b, render, 1, *orient).map_err(|e| e.to_string())
-                };
+                });
                 match img {
                     Ok(img) => {
                         if job.png {
@@ -443,6 +465,9 @@ pub fn run_export(
                 }
             }
         }
+        if let Some(Ok(Some(p))) = pc.get() {
+            log.push_str(&format!("{name}: dust removal filled {} pixels ({} unfilled)\n", p.masked, p.unfilled));
+        }
         progress(n + 1, total, format!("Frame {}", pos + 1));
     }
     for n in &res.notes {
@@ -465,7 +490,7 @@ fn orient_name(o: Orient) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pakon_fx35::roll::OpenOpts;
+    use pakon_fx35::roll::{Edits, OpenOpts};
 
     fn root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -511,8 +536,9 @@ mod tests {
             film: FilmChoice::FromScan,
             frames: boxes.iter().enumerate().map(|(i, b)| (i, *b, Orient::default())).collect(),
             included: boxes.clone(),
+            ir_clean: true,
         };
-        let r = run_export(&job, &roll, &a.render, Some(&kd), &AtomicBool::new(false), |_, _, _| {});
+        let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
         assert!(r.failed.is_empty() && r.skipped == 0, "{r:?}");
         for k in 1..=boxes.len() {
             assert_eq!(std::fs::read(out.join(format!("frame_{k:02}.tif"))).unwrap(), std::fs::read(cli.join(format!("frame_{k:02}.tif"))).unwrap(), "tif {k}");
@@ -524,7 +550,7 @@ mod tests {
             assert!(out.join(format!("frame_{k:02}_kodak.jpg")).metadata().unwrap().len() > 1000);
         }
         // A second run leaves every file alone.
-        let r2 = run_export(&job, &roll, &a.render, Some(&kd), &AtomicBool::new(false), |_, _, _| {});
+        let r2 = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
         assert_eq!(r2.written, 0);
         assert!(r2.skipped >= boxes.len() * 3, "{r2:?}");
     }
@@ -557,8 +583,9 @@ mod tests {
                 film,
                 frames: vec![(0, boxes[0], Orient::default())],
                 included: boxes.clone(),
+                ir_clean: false,
             };
-            let r = run_export(&job, &roll, &a.render, Some(&kd), &AtomicBool::new(false), |_, _, _| {});
+            let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
             assert!(r.failed.is_empty(), "{r:?}");
             (std::fs::read(out.join("frame_01_kodak.png")).unwrap(), std::fs::read_to_string(out.join("export.txt")).unwrap())
         };
@@ -567,5 +594,51 @@ mod tests {
         assert!(log.contains("KODAK GOLD 400 GEN 9"), "{log}");
         let (unknown, _) = run(FilmChoice::Unknown, "test-film-unknown");
         assert_ne!(chosen, unknown);
+    }
+
+    /// A roll with an IR plane (the Base 4 + IR capture; skipped when absent): the export with
+    /// dust removal on differs from the one with it off, says so in export.txt, and the scan's
+    /// files keep their sizes.
+    #[test]
+    fn ir_cleaning_reaches_the_export() {
+        let scan = root().join("work/captures/b4ir-1");
+        if !scan.join(pakon_fx35::ir::IR_FILE).exists() {
+            eprintln!("skipping: no IR scan");
+            return;
+        }
+        let len = |n: &str| std::fs::metadata(scan.join(n)).unwrap().len();
+        let lens = (len("strip.raw"), len(pakon_fx35::ir::IR_FILE));
+        let roll = Roll::open(&scan, &OpenOpts::default()).unwrap();
+        let a = roll.analyse(None).unwrap();
+        let b = Edits::from_framing(&a.framing).boxes[0];
+        let ir = Cleaner::open(&scan, roll.fmt.pixels).unwrap().expect("IR plane");
+        let run = |on: bool| {
+            let out = root().join(format!("target/test-gui-ir-{on}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&out);
+            let job = ExportJob {
+                dir: out.clone(),
+                tiff: true,
+                jpeg: false,
+                png: true,
+                quality: 90,
+                kodak8: false,
+                film: FilmChoice::FromScan,
+                frames: vec![(0, b, Orient::default())],
+                included: vec![b],
+                ir_clean: on,
+            };
+            let r = run_export(&job, &roll, &a.render, None, Some(&ir), &AtomicBool::new(false), |_, _, _| {});
+            assert!(r.failed.is_empty() && r.written == 2, "{r:?}");
+            let got = (std::fs::read(out.join("frame_01.tif")).unwrap(), std::fs::read(out.join("frame_01.png")).unwrap());
+            let log = std::fs::read_to_string(out.join("export.txt")).unwrap();
+            let _ = std::fs::remove_dir_all(&out);
+            (got, log)
+        };
+        let ((tif_on, png_on), log_on) = run(true);
+        let ((tif_off, png_off), log_off) = run(false);
+        assert_ne!(tif_on, tif_off);
+        assert_ne!(png_on, png_off);
+        assert!(log_on.contains("dust removal filled") && !log_off.contains("dust"), "{log_on}");
+        assert_eq!((len("strip.raw"), len(pakon_fx35::ir::IR_FILE)), lens);
     }
 }

@@ -135,12 +135,26 @@ pub enum FilmChoice {
 }
 
 /// The user's boxes and the roll's orientation.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edits {
     pub roll_orient: Orient,
     pub boxes: Vec<FrameBox>,
     /// The film choice; the `film` line of `edits.txt` is written only when it is not `FromScan`.
     pub film: FilmChoice,
+    /// Dust and scratch removal with the scan's IR plane (`crate::ir`), for rolls that have one:
+    /// on by default; `edits.txt` says `ir_clean 0` only when the user turned it off.
+    pub ir_clean: bool,
+}
+
+impl Default for Edits {
+    fn default() -> Edits {
+        Edits {
+            roll_orient: Orient::default(),
+            boxes: Vec::new(),
+            film: FilmChoice::default(),
+            ir_clean: true,
+        }
+    }
 }
 
 impl Edits {
@@ -150,7 +164,7 @@ impl Edits {
         Edits {
             roll_orient: Orient::STANDARD,
             boxes: f.frames.iter().map(|fr| auto_box(fr.first_line, fr.last_line, fr.first_px, fr.last_px)).collect(),
-            film: FilmChoice::default(),
+            ..Edits::default()
         }
     }
 
@@ -171,6 +185,9 @@ impl Edits {
             FilmChoice::Unknown => t.push_str("film unknown\n"),
             FilmChoice::Other => t.push_str("film other\n"),
             FilmChoice::Code(p, g) => t.push_str(&format!("film {p} {g}\n")),
+        }
+        if !self.ir_clean {
+            t.push_str("ir_clean 0\n");
         }
         for (k, b) in self.boxes.iter().enumerate() {
             let o = match b.orient {
@@ -214,6 +231,7 @@ impl Edits {
                 ["film", "scan"] => e.film = FilmChoice::FromScan,
                 ["film", "unknown"] => e.film = FilmChoice::Unknown,
                 ["film", "other"] => e.film = FilmChoice::Other,
+                ["ir_clean", v] => e.ir_clean = num(v)? != 0,
                 ["film", p, g] => {
                     let (p, g) = (num(p)?, num(g)?);
                     if p > 127 || g > 15 {
@@ -351,6 +369,12 @@ mod tests {
         assert_eq!(Edits::from_text(&e.to_text()).unwrap(), e);
         e.film = FilmChoice::FromScan;
         assert!(!e.to_text().contains("film"));
+        // IR cleaning: on unless the file says `ir_clean 0` (old files have no such line).
+        assert!(e.ir_clean && !e.to_text().contains("ir_clean"));
+        e.ir_clean = false;
+        assert!(e.to_text().contains("ir_clean 0"));
+        assert_eq!(Edits::from_text(&e.to_text()).unwrap(), e);
+        assert!(Edits::from_text(&format!("{HEADER}\nir_clean 1\n")).unwrap().ir_clean);
         std::fs::remove_dir_all(&dir).ok();
 
         // 2 x 1 image, pixels a b: quarter turn clockwise puts a above b; mirror swaps them.

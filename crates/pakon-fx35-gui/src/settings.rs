@@ -20,10 +20,12 @@ pub struct Settings {
     /// The Scan screen's film choice (0 colour, 1 slide, 2 B&W) and the B&W-as-colour flag.
     pub film: i32,
     pub bw_c41: bool,
-    /// The Scan screen's resolution (0 Base 16, 1 Base 8, 2 Base 4 + IR).
+    /// The Scan screen's resolution (0 Base 16, 1 Base 8, 2 Base 4; Base 4 always scans IR).
     pub res: i32,
     /// Experimental: record the raw DX sensor readings during a scan (dx-raw.csv). Off by default.
     pub dx_raw: bool,
+    /// Infrared dust and scratch removal at Base 8 / 16 (colour negative only). Off by default.
+    pub ir_clean: bool,
 }
 
 const FILE: &str = "settings.txt";
@@ -44,6 +46,7 @@ impl Settings {
                 "res" => s.res = choice(2).unwrap_or(0),
                 "bw_c41" => s.bw_c41 = v == "1",
                 "dx_raw" => s.dx_raw = v == "1",
+                "ir_clean" => s.ir_clean = v == "1",
                 _ => {}
             }
         }
@@ -52,14 +55,15 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         format!(
-            "kodak_install = {}\nfirmware = {}\noutput_root = {}\nfilm = {}\nbw_c41 = {}\nres = {}\ndx_raw = {}\n",
+            "kodak_install = {}\nfirmware = {}\noutput_root = {}\nfilm = {}\nbw_c41 = {}\nres = {}\ndx_raw = {}\nir_clean = {}\n",
             self.kodak_install,
             self.firmware,
             self.output_root,
             self.film,
             u8::from(self.bw_c41),
             self.res,
-            u8::from(self.dx_raw)
+            u8::from(self.dx_raw),
+            u8::from(self.ir_clean)
         )
     }
 
@@ -139,12 +143,13 @@ mod tests {
             bw_c41: true,
             res: 1,
             dx_raw: true,
+            ir_clean: true,
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);
-        // Garbage scan choices fall back to the defaults (colour, Base 16, no raw DX).
-        let g = Settings::parse("film = 9\nres = x\nbw_c41 = maybe\ndx_raw = yes");
-        assert_eq!((g.film, g.res, g.bw_c41, g.dx_raw), (0, 0, false, false));
+        // Garbage scan choices fall back to the defaults (colour, Base 16, no raw DX, no IR).
+        let g = Settings::parse("film = 9\nres = x\nbw_c41 = maybe\ndx_raw = yes\nir_clean = on");
+        assert_eq!((g.film, g.res, g.bw_c41, g.dx_raw, g.ir_clean), (0, 0, false, false, false));
         assert!(!dir.join("settings.txt.part").exists());
         // Unknown keys and junk lines are ignored.
         assert_eq!(Settings::parse("x = 1\njunk\nfirmware=a.hex").firmware, "a.hex");

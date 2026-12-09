@@ -78,12 +78,19 @@ pub struct DxView {
 }
 
 impl DxLive {
-    /// A scan starts in `mode`.
+    /// A scan starts in `mode` (with the IR lane only where the resolution needs it).
+    #[cfg(test)]
     pub fn start(mode: Mode) -> DxLive {
+        DxLive::start_ir(mode, false)
+    }
+
+    /// A scan starts in `mode`, with the IR lane if `ir` (Base 4 always): the DX reader runs
+    /// where the scan sends a DX start word (Base 8 has one only with IR).
+    pub fn start_ir(mode: Mode, ir: bool) -> DxLive {
         DxLive {
             active: true,
             running: true,
-            not_read: scan::dx_word(mode.res).is_none(),
+            not_read: scan::dx_word_ir(mode.res, mode.res.with_ir(ir)).is_none(),
             ..DxLive::default()
         }
     }
@@ -183,7 +190,7 @@ impl DxLive {
             return v("", String::new(), 0);
         }
         if self.not_read {
-            return v("Not read at this resolution", "The scanner reads the film edge code at Base 16 and Base 4 only.".into(), 0);
+            return v("Not read at this resolution", "The scanner reads the film edge code at Base 16 and Base 4, and at Base 8 only with infrared dust and scratch removal.".into(), 0);
         }
         let codes = self.codes();
         let Some(vote) = self.reading.as_ref().and_then(|r| r.vote) else {
@@ -368,6 +375,8 @@ reply 38 5A 01 30 01 A1 C6 08 05 01 38 3D CC 05 01 2B B8 CC 03 01 9D C6 08 05 01
         one.finish();
         assert!(one.view().title.starts_with("Read once: "));
         assert_eq!(DxLive::start(Mode { res: Resolution::Base8, ..base16() }).view().title, "Not read at this resolution");
+        // Base 8 with IR has a DX start word (0x4D), so the reader runs.
+        assert!(!DxLive::start_ir(Mode { res: Resolution::Base8, ..base16() }, true).not_read);
     }
 
     /// Seen on hardware (2026-12-08_2218): film lay over the bottom sensor at the start, the

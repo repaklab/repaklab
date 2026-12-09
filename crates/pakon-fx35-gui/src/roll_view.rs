@@ -17,6 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use pakon_fx35::colour::Render;
+use pakon_fx35::ir::Cleaner;
 use pakon_fx35::roll::{self, Edits, FilmChoice, FrameBox, OpenOpts, Orient, Origin, Roll};
 use pakon_fx35::session::scan::display_lut8;
 use slint::{ComponentHandle, Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel};
@@ -64,6 +65,10 @@ struct Ctx {
     kd: Option<Arc<Kd>>,
     /// Why Kodak's data could not be loaded, if that was the reason.
     kd_err: Option<String>,
+    /// The roll's IR plane for dust and scratch removal (scans made with the IR lane), with its
+    /// per-frame cache of cleaned pixels; why it could not be opened, if it is there but broken.
+    ir: Option<Cleaner>,
+    ir_err: Option<String>,
 }
 
 struct Opened {
@@ -84,6 +89,8 @@ enum Msg {
     /// `gen` 0: plain rendering; else Kodak's rendering with the roll balance of that generation.
     Frame { epoch: u64, uid: u64, bepoch: u64, level: Level, bgen: u64, buf: SharedPixelBuffer<Rgb8Pixel> },
     FrameFailed { epoch: u64, err: String },
+    /// Dust removal failed for a frame (it is shown as scanned).
+    IrFailed { epoch: u64, err: String },
     Balance { epoch: u64, bgen: u64, result: Result<Arc<Bal>, String> },
     ExportProgress { epoch: u64, done: usize, total: usize, text: String },
     ExportDone { epoch: u64, result: Box<ExportResult> },
@@ -103,6 +110,8 @@ struct Job {
     ctx: Arc<Ctx>,
     /// Kodak's rendering with this roll balance (generation, balance), else plain.
     kodak: Option<(u64, Arc<Bal>)>,
+    /// Remove dust and scratches with the IR plane (`ctx.ir`).
+    ir: bool,
 }
 
 struct Queue {
@@ -162,12 +171,29 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
         };
         let ctx = &job.ctx;
         let t0 = Instant::now();
-        let (bgen, res) =match (&job.kodak, &ctx.kd) {
-            (Some((g, bal)), Some(kd)) => (*g,kd.render(&ctx.roll, &ctx.render, bal, &job.bx, job.level.scale(), job.orient)),
-            _ => (0, ctx.roll.frame_rgb8(&job.bx, &ctx.render, job.level.scale(), job.orient).map_err(|e| e.to_string())),
+        // The frame's cleaned pixels (made once per box geometry, then from the cleaner's cache).
+        let patch = match export::ir_patch(&ctx.roll, ctx.ir.as_ref().filter(|_| job.ir), &job.bx) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("[render] {err}");
+                if tx.send(Msg::IrFailed { epoch: job.epoch, err }).is_err() {
+                    return;
+                }
+                None
+            }
+        };
+        let (bgen, res) = match (&job.kodak, &ctx.kd) {
+            (Some((g, bal)), Some(kd)) => (*g, kd.render(&ctx.roll, &ctx.render, bal, &job.bx, job.level.scale(), job.orient, patch.as_deref())),
+            _ => (0, ctx.roll.frame_rgb8(&job.bx, &ctx.render, job.level.scale(), job.orient, patch.as_deref()).map_err(|e| e.to_string())),
         };
         if job.level != Level::Thumb {
-            eprintln!("[render] {:?} view, {}: {:.0} ms", job.level, if bgen != 0 { "Kodak" } else { "plain" }, t0.elapsed().as_secs_f32() * 1000.0);
+            eprintln!(
+                "[render] {:?} view, {}{}: {:.0} ms",
+                job.level,
+                if bgen != 0 { "Kodak" } else { "plain" },
+                if patch.is_some() { ", IR-cleaned" } else { "" },
+                t0.elapsed().as_secs_f32() * 1000.0
+            );
         }
         let msg = match res {
             Ok(img) => Msg::Frame {
@@ -214,7 +240,7 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
             Edits {
                 roll_orient: Orient::STANDARD,
                 boxes: auto.clone(),
-                film: FilmChoice::default(),
+                ..Edits::default()
             },
             "Frame boxes: found automatically".to_string(),
         ),
@@ -231,7 +257,15 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
         Some(Err(e)) => (None, Some(e)),
         None => (None, None),
     };
-    let ctx = Arc::new(Ctx { roll, render: a.render, kd, kd_err });
+    // The IR plane (strip-ir.raw and its tables), only read; cleaning makes new images only.
+    let (ir, ir_err) = match Cleaner::open(dir, roll.fmt.pixels) {
+        Ok(c) => (c, None),
+        Err(e) => {
+            eprintln!("[roll] IR plane: {e}");
+            (None, Some(e.to_string()))
+        }
+    };
+    let ctx = Arc::new(Ctx { roll, render: a.render, kd, kd_err, ir, ir_err });
     let (cols, rows, bin) = (ov.cols, ov.rows, ov.bin);
     eprintln!("[roll] strip read in {:.1} s", t0.elapsed().as_secs_f32());
     let send = |m: Msg| tx.send(m).map_err(|_| "window closed".to_string());
@@ -335,6 +369,9 @@ struct Loaded {
     /// The film choice of this roll (saved in edits.txt) and the picker's filter text.
     film: FilmChoice,
     film_query: String,
+    /// Dust and scratch removal (IR) chosen for this roll (saved in edits.txt; used only when
+    /// the roll has an IR plane).
+    ir_on: bool,
 }
 
 pub struct RollUi {
@@ -464,7 +501,7 @@ impl RollUi {
     /// Hidden, for development and screenshots: actions run once the roll has opened, separated by
     /// `;` (`select:N` 0-based, `drag:LINE:LINE` press and release at strip lines in the middle of
     /// the overview, `nudge:dx:dy[:resize]`, `rotate:cw|ccw`, `mirror`, `thisonly`, `remove`,
-    /// `add:LINE`, `include:N:0|1`, `reset`, `export:DEST:tiff,jpeg,png,plain,selected`). They go through the same code as the pointer and the
+    /// `add:LINE`, `include:N:0|1`, `reset`, `ir:0|1`, `export:DEST:tiff,jpeg,png,plain,selected`). They go through the same code as the pointer and the
     /// buttons.
     pub fn set_script(&mut self, s: &str) {
         self.script = s.split(';').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).rev().collect();
@@ -498,6 +535,7 @@ impl RollUi {
                 }
                 "include" => self.set_include(num(1) as usize, num(2) != 0.0),
                 "reset" => self.reset_auto(),
+                "ir" => self.set_ir(num(1) != 0.0),
                 // film:scan | film:unknown | film:P-G | film:filter=TEXT (types in the picker's filter)
                 "film" => match p.get(1).copied().unwrap_or("") {
                     "scan" => self.set_film(FilmChoice::FromScan),
@@ -546,6 +584,22 @@ impl RollUi {
         g.set_kodak_available(l.is_some_and(|l| l.ctx.kd.is_some()));
         g.set_kodak_on(l.is_some_and(Self::want_kodak));
         g.set_kodak_note(l.map_or_else(String::new, Self::kodak_note).into());
+        g.set_ir_available(l.is_some_and(|l| l.ctx.ir.is_some()));
+        g.set_ir_on(l.is_some_and(|l| l.ir_on));
+        g.set_ir_note(
+            match l {
+                Some(l) if l.ctx.ir.is_some() => {
+                    if l.ir_on {
+                        "Dust and scratches seen in the infrared scan are filled in, on screen and in exported files. The scan files are not changed."
+                    } else {
+                        "Off: frames are shown and exported as scanned."
+                    }
+                }
+                Some(l) if l.ctx.ir_err.is_some() => "This roll has an infrared scan, but it cannot be read, so dust removal is not available.",
+                _ => "",
+            }
+            .into(),
+        );
         let (text, items, cur, note) = l.map_or_else(Default::default, Self::film_view);
         g.set_film_text(text.into());
         g.set_film_items(ModelRc::new(VecModel::from(items.into_iter().map(SharedString::from).collect::<Vec<_>>())));
@@ -690,7 +744,28 @@ impl RollUi {
             bx: e.bx,
             orient: Self::orient_of(l, i),
             ctx: l.ctx.clone(),
+            ir: Self::want_ir(l),
         });
+    }
+
+    /// Dust removal is chosen and possible for this roll.
+    fn want_ir(l: &Loaded) -> bool {
+        l.ir_on && l.ctx.ir.is_some()
+    }
+
+    /// Dust removal turned on or off: saved with the roll, every frame made again (the cleaned
+    /// pixels stay cached per frame, so turning it back on is quick).
+    pub fn set_ir(&mut self, on: bool) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        if l.ir_on == on {
+            return;
+        }
+        l.ir_on = on;
+        l.view = None;
+        let all: Vec<usize> = (0..l.entries.len()).collect();
+        self.save();
+        self.touched(&all);
+        self.refresh_all();
     }
 
     fn queue_view(&mut self) {
@@ -735,12 +810,13 @@ impl RollUi {
             "plain colour"
         };
         let note = format!(
-            "Frame {} of {}  \u{b7}  {} x {} pixels  \u{b7}  {}  \u{b7}  {how}",
+            "Frame {} of {}  \u{b7}  {} x {} pixels  \u{b7}  {}  \u{b7}  {how}{}",
             i + 1,
             l.entries.len(),
             size.width * k,
             size.height * k,
-            orient_text(Self::orient_of(l, i))
+            orient_text(Self::orient_of(l, i)),
+            if Self::want_ir(l) { ", dust removed (IR)" } else { "" }
         );
         l.view = Some((uid, level, img.clone()));
         if let Some(win) = self.win.upgrade() {
@@ -926,6 +1002,7 @@ impl RollUi {
             roll_orient: l.roll_orient,
             boxes: l.entries.iter().map(|e| e.bx).collect(),
             film: l.film,
+            ir_clean: l.ir_on,
         };
         self.status = match roll::write_edits(&l.dir, &e) {
             Ok(()) => "Changes saved.".into(),
@@ -1203,6 +1280,7 @@ impl RollUi {
             film: l.film,
             frames,
             included: l.entries.iter().filter(|e| e.bx.include).map(|e| e.bx).collect(),
+            ir_clean: Self::want_ir(l),
         };
         let (ctx, tx, epoch) = (l.ctx.clone(), self.tx.clone(), self.epoch);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1214,7 +1292,7 @@ impl RollUi {
         g.set_export_text("Exporting...".into());
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let result = export::run_export(&job, &ctx.roll, &ctx.render, ctx.kd.as_deref(), &cancel, |done, total, text| {
+            let result = export::run_export(&job, &ctx.roll, &ctx.render, ctx.kd.as_deref(), ctx.ir.as_ref(), &cancel, |done, total, text| {
                 let _ = tx.send(Msg::ExportProgress { epoch, done, total, text });
             });
             eprintln!("[export] {} in {:.1} s", result.text(), t0.elapsed().as_secs_f32());
@@ -1319,6 +1397,10 @@ impl RollUi {
                 self.status = format!("Could not show the frame: {err}");
                 self.publish_flags();
             }
+            Msg::IrFailed { epoch, err } if epoch == self.epoch => {
+                self.status = format!("A frame is shown as scanned ({err}).");
+                self.publish_flags();
+            }
             _ => {}
         }
     }
@@ -1368,7 +1450,11 @@ impl RollUi {
             cache: Vec::new(),
             film: o.edits.film,
             film_query: String::new(),
+            ir_on: o.edits.ir_clean,
         };
+        if let Some(e) = &l.ctx.ir_err {
+            l.note.push_str(&format!("\nDust removal not available: {e}"));
+        }
         if let Some(e) = &l.ctx.kd_err {
             eprintln!("[roll] Kodak data: {e}");
         }
@@ -1445,6 +1531,7 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
     hook!(on_hover, |r, x, y| r.hover(x, y));
     hook!(on_nudge, |r, dx, dy, resize| r.nudge(dx, dy, resize));
     hook!(on_set_kodak, |r, on| r.set_kodak(on));
+    hook!(on_set_ir, |r, on| r.set_ir(on));
     hook!(on_film_filter, |r, q| r.film_filter(&q));
     hook!(on_film_pick, |r, i| r.film_pick(i.max(0) as usize));
     hook!(on_export_start, |r| r.start_export());

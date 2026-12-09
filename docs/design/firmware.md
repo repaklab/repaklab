@@ -789,7 +789,18 @@ power-cycled `F235` rev `AA07` → `load-firmware --own --stage hw2` (229 `A0` t
 after 6.3 s → `probe --fx2-only --diag --watch 600`: STATUS/version/STATUS as HW-1 (`03 02 10 80`, `01 04 10 88 0F 03`,
 `03 02 10 88`); `0xC2` = `00 00 00 00 00 00 01` before and after: no I2C, GPIF, EP6 or EP1 events, **PA2's boot
 level 1** (§18 q1); 601 STATUS polls over 600 s, all answered, status `0x88` throughout (bit 7: PA0 low, nobody
-services the PICs without I2C, as designed). LEDs and front panel unchanged by eye (user). **HW-2 passed.** Next: HW-3.
+services the PICs without I2C, as designed). LEDs and front panel unchanged by eye (user). **HW-2 passed.**
+
+**HW-3 passed, 2026-12-09** [V hardware, same set-up, CLI from 40051d7]: power-cycled `F235` rev `AA07` →
+`load-firmware --own` (full image, 324 `A0` transfers) → `0F05:F135` rev `0101` after 6.3 s → `probe` (read-only;
+the I2C relay's first use) answered every request, three runs over ~1 min plus one after the light board warmed.
+Every reply equals Pakon7's (session.md §5) in shape and value: ping `07 02 44 00`, PicM status `03 02 44 00`, PicL
+status `03 02 40 88`, PicM reg 2 `01 03 44 08 00`, PicL reg 2 `01 03 40 88 22`, setpoint `01 04 40 88 80 02`,
+temperatures `01 06 40 88 82 02 ..` (light board 40.12 °C as with Pakon7). State, not firmware, explains the two
+early differences: PicL status bit 3 was clear on the first read after power-up (set from the second on), and the
+temperature-loop bit 1 (reg 2 `0x20` → `0x22`, `0x83` `0x10` → `0x12`) came on once the light board reached its
+40 °C setpoint (38.2 °C at the first probe). `0xC2` afterwards: `00 00 00 00 00 00 01` (no I2C NAK, timeout or
+checksum error). Next: HW-4.
 
 ---
 

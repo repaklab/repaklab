@@ -481,7 +481,15 @@ frame number as Kodak labels it: `frame_17A.tif`, `frame_17A_kodak.png`, …; a 
 left alone. The names come from `dxframes::naming` over all boxes (`RollView::stems`), recomputed from the
 current boxes. Thumbnails read "N · film 17A" and the frame view "Frame N of M (film 17A)". When the roll was
 read backward (DX numbers falling along the strip) the frame list, the frame view's order and the export run
-in film order (reverse strip order); the reel stays physical (strip order). The order is presentation only:
+in film order (reverse strip order), and so does the strip overview above the frame view: it is drawn
+mirrored left-right (strip end at the left; `boxes::Axis`, 2026-12-09). Every pointer and key action on
+the overview goes through the same mapping, so a click selects the box drawn there, a drag or an arrow key
+moves the box the way the pointer or the key goes on screen, the edge drawn on the right is the box's first
+line, and Add box centres the new box on the line drawn under the click; the geometry stays in strip
+lines. Mirroring only (no vertical flip): on a roll fed barcode down and tail first this shows the frames
+upright and reading correctly, the same as the frame view once the roll is turned 180 degrees [I: derived
+from `Orient::STANDARD`, no such capture yet]. Forward rolls are drawn as before. The overview scrolls to
+keep the selected box in view (both directions). The order is presentation only:
 entries are sorted by `film_sort`, each entry keeps its own box with its edits, edits.txt stores boxes in the
 displayed order and `read_frames_txt` / the loader sort them back, and the roll balance gets the boxes in
 strip order.

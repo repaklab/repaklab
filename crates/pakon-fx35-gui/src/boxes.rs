@@ -116,6 +116,51 @@ pub fn drag(orig: &FrameBox, g: Grab, dl: i64, dp: i64, lim: Limits) -> FrameBox
     b
 }
 
+impl Grab {
+    /// The same grab with left and right swapped (what it looks like on a mirrored overview).
+    pub fn swapped(self) -> Grab {
+        Grab { left: self.right, right: self.left, ..self }
+    }
+}
+
+/// The overview's horizontal axis: where strip lines are drawn. Positions are in strip-line
+/// units from the overview's left edge; `len` is the overview's length in lines (columns x bin).
+/// A roll read backward is drawn mirrored (`mirror`), so the film runs in film order left to
+/// right; boxes, edits and storage stay in strip lines (docs/design/gui.md §4.7).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Axis {
+    pub len: usize,
+    pub mirror: bool,
+}
+
+impl Axis {
+    /// Strip line (a boundary, continuous) under the display position `u`, and back: the
+    /// mapping is its own inverse.
+    pub fn flip(self, u: f64) -> f64 {
+        if self.mirror { self.len as f64 - u } else { u }
+    }
+
+    /// Where box `b` is drawn: start and length along the overview, in lines.
+    pub fn span(self, b: &FrameBox) -> (f64, f64) {
+        let (a, e) = (b.first_line as f64, b.last_line as f64 + 1.0);
+        let start = if self.mirror { self.flip(e) } else { a };
+        (start, e - a)
+    }
+
+    /// A grab in strip terms as the user sees it on screen (for the pointer shape).
+    pub fn shown(self, g: Grab) -> Grab {
+        if self.mirror { g.swapped() } else { g }
+    }
+
+    /// An arrow-key nudge: `dx` / `dy` in screen directions (right / down positive); `resize`
+    /// moves the right and bottom edges as seen on screen.
+    pub fn nudge(self, orig: &FrameBox, dx: i64, dy: i64, resize: bool, lim: Limits) -> FrameBox {
+        let grab = if resize { Grab { right: true, bottom: true, ..Grab::default() } } else { Grab::default() };
+        let (grab, dl) = if self.mirror { (grab.swapped(), -dx) } else { (grab, dx) };
+        drag(orig, grab, dl, dy, lim)
+    }
+}
+
 /// A new box of the nominal length centred on `centre_line`, over the full pixel width.
 pub fn new_box(centre_line: usize, nominal: usize, lim: Limits) -> FrameBox {
     let len = nominal.min(lim.lines).max(MIN_LINES);
@@ -168,6 +213,54 @@ mod tests {
         // Added box: nominal length, inside the strip.
         let n = new_box(11_990, 3000, lim);
         assert_eq!((n.first_line, n.last_line, n.origin), (9000, 11_999, Origin::User));
+    }
+
+    /// A backward roll's overview is drawn mirrored: display positions map back to the same
+    /// strip lines, and a press, drag, nudge or add made on screen changes the right box in the
+    /// screen's direction while the geometry stays in strip lines. Forward rolls are unchanged.
+    #[test]
+    fn mirrored_overview_maps_back_to_the_strip() {
+        let lim = Limits { lines: 12_703, px: 2000 };
+        let fwd = Axis { len: 12_696, mirror: false };
+        let rev = Axis { mirror: true, ..fwd };
+        for u in [0.0, 1.0, 3031.5, 12_696.0] {
+            assert_eq!(rev.flip(rev.flip(u)), u);
+            assert_eq!(fwd.flip(u), u);
+        }
+        // Boxes in strip order; film order on a backward roll is 1, 0.
+        let boxes = [bx(32, 3031), bx(3232, 6231)];
+        assert_eq!(fwd.span(&boxes[0]), (32.0, 3000.0));
+        // Mirrored: box 1 is drawn first (left), box 0 at the right end.
+        assert_eq!(rev.span(&boxes[1]), (12_696.0 - 6232.0, 3000.0));
+        assert_eq!(rev.span(&boxes[0]), (12_696.0 - 3032.0, 3000.0));
+        assert!(rev.span(&boxes[1]).0 < rev.span(&boxes[0]).0);
+        // A click inside the drawn box 0 hits box 0; at its drawn left edge it grabs the box's
+        // last line (shown as a left edge on screen).
+        let (s0, w0) = rev.span(&boxes[0]);
+        assert_eq!(hit(&boxes, rev.flip(s0 + w0 / 2.0), 1000.0, 20.0, 20.0), Some((0, Grab::default())));
+        let g = hit(&boxes, rev.flip(s0 + 2.0), 1000.0, 20.0, 20.0).unwrap();
+        assert_eq!(g, (0, Grab { right: true, ..Grab::default() }));
+        assert_eq!(rev.shown(g.1), Grab { left: true, ..Grab::default() });
+        // Dragging that edge 100 lines to the right on screen shortens the box at its end.
+        let (from, to) = (rev.flip(s0 + 2.0), rev.flip(s0 + 102.0));
+        let d = drag(&boxes[0], g.1, (to - from).round() as i64, 0, lim);
+        assert_eq!((d.first_line, d.last_line), (32, 2931));
+        let (ds, dw) = rev.span(&d);
+        assert_eq!((ds, ds + dw), (s0 + 100.0, s0 + w0));
+        // Moving the whole box right on screen moves it toward the strip's start.
+        let m = drag(&boxes[1], Grab::default(), (rev.flip(500.0) - rev.flip(400.0)).round() as i64, 0, lim);
+        assert_eq!((m.first_line, m.last_line), (3132, 6131));
+        // Arrow keys: right moves right on screen; Ctrl+right widens the screen-right edge, which
+        // is the box's first line.
+        let n = rev.nudge(&boxes[1], 1, 0, false, lim);
+        assert_eq!((n.first_line, n.last_line), (3231, 6230));
+        let r = rev.nudge(&boxes[1], 1, 1, true, lim);
+        assert_eq!((r.first_line, r.last_line, r.last_px), (3231, 6231, 1999));
+        let rf = fwd.nudge(&boxes[1], 1, 0, true, lim);
+        assert_eq!((rf.first_line, rf.last_line), (3232, 6232));
+        // Add box at a display position: centred on the strip line drawn there.
+        let a = new_box(rev.flip(1500.0) as usize, 3000, lim);
+        assert_eq!((a.first_line, a.last_line), (12_696 - 1500 - 1500, 12_696 - 1500 + 1499));
     }
 
     /// The cursor follows the same hit-test a press uses: edges resize, corners resize both

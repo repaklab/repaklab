@@ -121,5 +121,6 @@ Base 8 scans read no DX (session.md §11.10): no numbers.
   ascending film numbers; frames.txt lists rows in that order with the scan index kept. Without DX:
   strip order. Presentation only: strip.raw is untouched, the roll balance still sees the frames in strip
   order, and every per-frame edit lives in its box (keyed by geometry), so edits.txt may list the boxes in
-  either order and `read_frames_txt` sorts boxes back to strip order. The reel overview stays in strip
-  order (physical).
+  either order and `read_frames_txt` sorts boxes back to strip order. The GUI's strip overview is drawn
+  mirrored on such a roll (film order left to right; corrected 2026-12-09, it was in strip order), with
+  its box edits mapped back to strip lines (docs/design/gui.md §4.7).

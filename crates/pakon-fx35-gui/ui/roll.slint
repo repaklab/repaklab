@@ -145,7 +145,18 @@ export global RollState {
 // to resize, arrow keys nudge (Ctrl: resize), Delete removes.
 component StripBand inherits Canvas {
     height: RollState.ov-height + 14px;
-    ScrollView {
+    // Scroll so the selected box (at x, width w) is in view, as the film reel does for its tile.
+    function reveal(x: length, w: length) {
+        if (sv.visible-width <= 0px) {
+            return;
+        }
+        if (x < -sv.content-x) {
+            sv.content-x = -x;
+        } else if (x + w > -sv.content-x + sv.visible-width) {
+            sv.content-x = min(0px, sv.visible-width - (x + w));
+        }
+    }
+    sv := ScrollView {
         content-width: RollState.ov-width;
         content-height: RollState.ov-height;
         for t in RollState.tiles: Image {
@@ -157,6 +168,9 @@ component StripBand inherits Canvas {
             image-rendering: smooth;
         }
         for b in RollState.boxes: Rectangle {
+            property <bool> sel: b.selected;
+            init => { if (self.sel) { root.reveal(b.x, b.w); } }
+            changed sel => { if (self.sel) { root.reveal(b.x, b.w); } }
             x: b.x;
             y: b.y;
             width: b.w;

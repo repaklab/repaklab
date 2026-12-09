@@ -113,6 +113,8 @@ struct Opened {
 enum Msg {
     Opened(Box<Opened>),
     OpenFailed { epoch: u64, err: String },
+    /// Overview tile: `col0` is its first column as drawn (mirrored rolls count from the strip's
+    /// end), the image already in display order.
     Tile { epoch: u64, col0: usize, cols: usize, buf: SharedPixelBuffer<Rgb8Pixel> },
     /// `gen` 0: plain rendering; else Kodak's rendering with the roll balance of that generation.
     /// `aepoch`: the frame's adjustment generation the image was made with; `adj` the settings.
@@ -353,15 +355,19 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
         bin,
         note,
     })))?;
-    // Overview tiles from the binned columns with the roll's display fit.
+    // Overview tiles from the binned columns with the roll's display fit, in display order: a
+    // roll read backward is drawn mirrored (film order left to right, boxes::Axis), each tile
+    // made from the columns counted from the strip's end.
     let lut = display_lut8();
+    let mirror = ctx.backward;
     for col0 in (0..cols).step_by(TILE_COLS) {
         let n = TILE_COLS.min(cols - col0);
         let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(n as u32, rows as u32);
         let px = buf.make_mut_slice();
         for c in 0..n {
+            let src = if mirror { cols - 1 - (col0 + c) } else { col0 + c };
             for r in 0..rows {
-                let i = ((col0 + c) * rows + r) * 3;
+                let i = (src * rows + r) * 3;
                 let v = ctx.render.x([ov.x14[i], ov.x14[i + 1], ov.x14[i + 2]]);
                 let o = &mut px[r * n + c];
                 let q = |x: f32| lut[(x * 4095.0).round().clamp(0.0, 4095.0) as usize];
@@ -586,7 +592,7 @@ impl RollUi {
 
     /// Hidden, for development and screenshots: actions run once the roll has opened, separated by
     /// `;` (`select:N` 0-based, `drag:LINE:LINE` press and release at strip lines in the middle of
-    /// the overview, `nudge:dx:dy[:resize]`, `rotate:cw|ccw`, `mirror`, `thisonly`, `remove`,
+    /// the overview, `sdrag:U:U` / `sadd:U` the same at positions as drawn, `nudge:dx:dy[:resize]`, `rotate:cw|ccw`, `mirror`, `thisonly`, `remove`,
     /// `add:LINE`, `include:N:0|1`, `reset`, `ir:0|1`, `export:DEST:tiff,jpeg,png,plain,selected`). They go through the same code as the pointer and the
     /// buttons.
     pub fn set_script(&mut self, s: &str) {
@@ -597,8 +603,9 @@ impl RollUi {
         while let Some(cmd) = self.script.pop() {
             let p: Vec<&str> = cmd.split(':').collect();
             let num = |i: usize| p.get(i).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
-            let Some(bin) = self.loaded.as_ref().map(|l| l.bin as f32) else { return };
-            let x = |line: f32| line / bin * OV_SCALE;
+            let Some((bin, ax)) = self.loaded.as_ref().map(|l| (l.bin as f32, Self::axis(l))) else { return };
+            // Strip line -> overview screen x (where that line is drawn; mirrored rolls too).
+            let x = |line: f32| ax.flip(line as f64) as f32 / bin * OV_SCALE;
             match p[0] {
                 // waitbal: the rest of the script runs once Kodak's roll balance is in hand.
                 "waitbal" => {
@@ -626,6 +633,17 @@ impl RollUi {
                     self.press(x(num(1)), 40.0);
                     self.drag_to(x(num(2)), 40.0);
                     self.release();
+                }
+                // sdrag:U0:U1 / sadd:U: as drag / add, at overview positions as drawn (strip-line
+                // units from the overview's left edge; differs from drag/add on mirrored rolls).
+                "sdrag" => {
+                    self.press(num(1) / bin * OV_SCALE, 40.0);
+                    self.drag_to(num(2) / bin * OV_SCALE, 40.0);
+                    self.release();
+                }
+                "sadd" => {
+                    self.toggle_add();
+                    self.press(num(1) / bin * OV_SCALE, 40.0);
                 }
                 "nudge" => self.nudge(num(1) as i32, num(2) as i32, p.get(3) == Some(&"resize")),
                 "rotate" => self.orient_change(|o| o.rotated(p.get(1) == Some(&"cw"))),
@@ -764,10 +782,11 @@ impl RollUi {
     fn box_item(l: &Loaded, i: usize) -> BoxItem {
         let e = &l.entries[i];
         let s = OV_SCALE / l.bin as f32;
+        let (x, w) = Self::axis(l).span(&e.bx);
         BoxItem {
-            x: e.bx.first_line as f32 * s,
+            x: x as f32 * s,
             y: e.bx.first_px as f32 * s,
-            w: e.bx.lines() as f32 * s,
+            w: w as f32 * s,
             h: e.bx.pixels() as f32 * s,
             selected: l.selected == Some(i),
             include: e.bx.include,
@@ -1239,9 +1258,19 @@ impl RollUi {
         }
     }
 
+    /// The overview's horizontal axis: mirrored when the roll was read backward, so the strip
+    /// runs in film order like the frame list (docs/design/gui.md §4.7).
+    fn axis(l: &Loaded) -> boxes::Axis {
+        boxes::Axis {
+            len: l.cols * l.bin,
+            mirror: l.ctx.backward,
+        }
+    }
+
+    /// Overview screen position -> strip line and pixel.
     fn to_strip(l: &Loaded, x: f32, y: f32) -> (f64, f64) {
         let k = l.bin as f64 / OV_SCALE as f64;
-        (x as f64 * k, y as f64 * k)
+        (Self::axis(l).flip(x as f64 * k), y as f64 * k)
     }
 
     fn press(&mut self, x: f32, y: f32) {
@@ -1281,13 +1310,15 @@ impl RollUi {
     /// same hit-test as `press`). During a drag the grabbed edge's cursor stays.
     fn hover(&mut self, x: f32, y: f32) {
         let Some(l) = self.loaded.as_ref() else { return };
+        // Grabs are in strip terms; the cursor shows them as drawn (left/right swap when mirrored).
+        let ax = Self::axis(l);
         let c = match &l.drag {
-            Some(d) => boxes::cursor_for(Some(d.grab), false),
+            Some(d) => boxes::cursor_for(Some(ax.shown(d.grab)), false),
             None => {
                 let (line, px) = Self::to_strip(l, x, y);
                 let tol = GRAB_PX * l.bin as f64 / OV_SCALE as f64;
                 let bxs: Vec<FrameBox> = l.entries.iter().map(|e| e.bx).collect();
-                boxes::cursor_for(boxes::hit(&bxs, line, px, tol, tol).map(|h| h.1), l.add_mode)
+                boxes::cursor_for(boxes::hit(&bxs, line, px, tol, tol).map(|h| ax.shown(h.1)), l.add_mode)
             }
         };
         if let Some(w) = self.win.upgrade() {
@@ -1323,8 +1354,8 @@ impl RollUi {
         let Some(l) = self.loaded.as_mut() else { return };
         let Some(i) = l.selected else { return };
         let lim = Self::limits(l);
-        let grab = if resize { Grab { right: true, bottom: true, ..Grab::default() } } else { Grab::default() };
-        let nb = boxes::drag(&l.entries[i].bx, grab, dx as i64, dy as i64, lim);
+        // Arrow keys act in screen directions (mirrored overview: right is toward the strip's start).
+        let nb = Self::axis(l).nudge(&l.entries[i].bx, dx as i64, dy as i64, resize, lim);
         if !nb.same_geometry(&l.entries[i].bx) {
             l.entries[i].bx = nb;
             self.finish_edit_idx(vec![i]);
@@ -1508,6 +1539,7 @@ impl RollUi {
             }
             Msg::Opened(o) if o.epoch == self.epoch => self.on_opened(*o),
             Msg::Tile { epoch, col0, cols, buf } if epoch == self.epoch => {
+                // col0 counts display columns (open_roll mirrors backward rolls).
                 self.tiles.push(TileItem {
                     image: Image::from_rgb8(buf),
                     x: col0 as f32 * OV_SCALE,
@@ -1626,6 +1658,8 @@ impl RollUi {
             })
             .collect();
         let dir = o.ctx.roll.dir.clone();
+        // Index in display (film) order, applied after film_sort below: a backward roll opens
+        // on its first film frame, not on the strip's first box.
         let sel = self.pending_select.take().filter(|&i| i < entries.len()).or(if entries.is_empty() { None } else { Some(0) });
         self.status = "Roll opened.".into();
         eprintln!("[roll] opened {} in {took:.1} s: {} lines, {} boxes", dir.display(), o.ctx.roll.reg_lines, entries.len());
@@ -1671,6 +1705,7 @@ impl RollUi {
             eprintln!("[roll] Kodak data: {e}");
         }
         Self::film_sort(&mut l);
+        l.selected = sel;
         for i in 0..l.entries.len() {
             Self::queue(&mut l, epoch, i, Level::Thumb);
         }

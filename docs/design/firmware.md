@@ -813,6 +813,15 @@ check (session.md §7.9): `lamp-check-on --current 2,2,1` → status 0x00, light
 time (`--current 2,0,0` / `0,2,0` / `0,0,2`, 5 s each, then `lamp-off`): the user saw red, then green, then blue,
 then dark, each as expected. Next: HW-5.
 
+**HW-5 passed, 2026-12-09** [V hardware, same load; outputs in work/captures/hw5/]: the first image data through our
+GPIF → EP6 path. `dark-read`: 409 600 bytes, 34 markers, every gap 6000 samples, no other value than Pakon7's run
+(`dark1`: identical structure, only the start phase differs, first marker at sample 3521 vs 2475). `dark-cal`: 262
+transfers, 0 short, 0 timeouts; offsets R/G/B 48/45/47 in 6 passes (Pakon7 runs on this unit: 47/44/46, 47/44/47,
+48/45/47); dark tables mean 324/310/296. `led-cal` (empty gate): 723 transfers, 0 short, 0 timeouts; converged on
+currents 3/12/7, open-gate duties 0.646/0.388/0.158 (Pakon7 Base 8 earlier: 3/12/8, 0.646/0.389/0.144); bright tables
+mean gain 1.06/1.12/1.11; lamp off confirmed (`0x83` 0x10) and dark afterwards (user). The calibration values are
+within the spread of earlier Pakon7 runs (no same-day Pakon7 run). Next: HW-6.
+
 ---
 
 ## 17. Milestones

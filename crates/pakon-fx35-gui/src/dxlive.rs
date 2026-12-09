@@ -190,7 +190,7 @@ impl DxLive {
             return v("", String::new(), 0);
         }
         if self.not_read {
-            return v("Not read at this resolution", "The scanner reads the film edge code at Base 16 and Base 4, and at Base 8 only with infrared dust and scratch removal.".into(), 0);
+            return v("Not read at this resolution", "The film edge code is not read at this resolution.".into(), 0);
         }
         let codes = self.codes();
         let Some(vote) = self.reading.as_ref().and_then(|r| r.vote) else {
@@ -374,8 +374,8 @@ reply 38 5A 01 30 01 A1 C6 08 05 01 38 3D CC 05 01 2B B8 CC 03 01 9D C6 08 05 01
         assert!(v.title.starts_with("Reading: ") && v.tone == 1, "{v:?}");
         one.finish();
         assert!(one.view().title.starts_with("Read once: "));
-        assert_eq!(DxLive::start(Mode { res: Resolution::Base8, ..base16() }).view().title, "Not read at this resolution");
-        // Base 8 with IR has a DX start word (0x4D), so the reader runs.
+        // DX at every resolution (2026-12-09): Base 8 with (0x4D) and without IR (0x75).
+        assert!(!DxLive::start(Mode { res: Resolution::Base8, ..base16() }).not_read);
         assert!(!DxLive::start_ir(Mode { res: Resolution::Base8, ..base16() }, true).not_read);
     }
 

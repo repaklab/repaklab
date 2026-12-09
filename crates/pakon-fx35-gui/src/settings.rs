@@ -8,7 +8,7 @@ use pakon_fx35::firmware;
 use pakon_fx35::ihex::Image;
 
 /// What the user sets. Empty string = not set.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// The user's own copy of the original driver. No longer used (our own firmware and the
     /// bundled colour data replace it); kept so an existing settings file round-trips.
@@ -22,10 +22,27 @@ pub struct Settings {
     pub bw_c41: bool,
     /// The Scan screen's resolution (0 Base 16, 1 Base 8, 2 Base 4; Base 4 always scans IR).
     pub res: i32,
-    /// Experimental: record the raw DX sensor readings during a scan (dx-raw.csv). Off by default.
+    /// Record the raw DX sensor readings during a scan (dx-raw.csv, for our own decoder). On by
+    /// default.
     pub dx_raw: bool,
-    /// Infrared dust and scratch removal at Base 8 / 16 (colour negative only). Off by default.
+    /// Infrared dust and scratch removal at Base 8 / 16 (colour negative only). On by default.
     pub ir_clean: bool,
+}
+
+/// Defaults: IR and raw DX on (user decision 2026-12-09: read IR and DX by default).
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            kodak_install: String::new(),
+            firmware: String::new(),
+            output_root: String::new(),
+            film: 0,
+            bw_c41: false,
+            res: 0,
+            dx_raw: true,
+            ir_clean: true,
+        }
+    }
 }
 
 const FILE: &str = "settings.txt";
@@ -45,8 +62,9 @@ impl Settings {
                 "film" => s.film = choice(2).unwrap_or(0),
                 "res" => s.res = choice(2).unwrap_or(0),
                 "bw_c41" => s.bw_c41 = v == "1",
-                "dx_raw" => s.dx_raw = v == "1",
-                "ir_clean" => s.ir_clean = v == "1",
+                // "1" / "0"; anything else keeps the default (on).
+                "dx_raw" => s.dx_raw = v != "0",
+                "ir_clean" => s.ir_clean = v != "0",
                 _ => {}
             }
         }
@@ -147,9 +165,12 @@ mod tests {
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);
-        // Garbage scan choices fall back to the defaults (colour, Base 16, no raw DX, no IR).
+        // Garbage scan choices fall back to the defaults (colour, Base 16, raw DX and IR on);
+        // missing keys too; only an explicit 0 turns raw DX / IR off.
         let g = Settings::parse("film = 9\nres = x\nbw_c41 = maybe\ndx_raw = yes\nir_clean = on");
-        assert_eq!((g.film, g.res, g.bw_c41, g.dx_raw, g.ir_clean), (0, 0, false, false, false));
+        assert_eq!((g.film, g.res, g.bw_c41, g.dx_raw, g.ir_clean), (0, 0, false, true, true));
+        let o = Settings::parse("dx_raw = 0\nir_clean = 0");
+        assert!(!o.dx_raw && !o.ir_clean && Settings::parse("").ir_clean);
         assert!(!dir.join("settings.txt.part").exists());
         // Unknown keys and junk lines are ignored.
         assert_eq!(Settings::parse("x = 1\njunk\nfirmware=a.hex").firmware, "a.hex");

@@ -88,17 +88,19 @@ pub const LED_STOPPED: u16 = 0x0217;
 pub const LED_ERROR: u16 = 0x011B;
 const LEDS: [u16; 5] = [LED_READY, LED_SCAN, LED_SCANNING, LED_STOPPED, LED_ERROR];
 
-/// PicL DX session start words per resolution: ONLY words seen on the wire. Base 16 0x003C (run 5,
-/// all three starts); Base 4 with IR 0x00C5 (run 6, PSI: before the corrections at 29.357 s and
-/// after acquire on at 66.912 s; `bCalibrateBefore` / `bBeforeScan` take the IR word +0xB0
-/// when the IR flag is set). The visible Base-4 word 0x0107 (run 4) is not used: Base 4 scans
-/// with IR only. Base 8 has no capture: no 0x91 is sent at Base 8 and DX is not read
-/// (work/reports/dx-read.txt §5.2).
-const DX_WORDS: [(Resolution, u16); 2] = [(Resolution::Base16, 0x003C), (Resolution::Base4, 0x00C5)];
+/// PicL DX session start words per resolution without IR. Base 16 0x003C (run 5, all three
+/// starts); Base 4 with IR 0x00C5 (run 6, PSI: before the corrections at 29.357 s and after
+/// acquire on at 66.912 s; `bCalibrateBefore` / `bBeforeScan` take the IR word +0xB0 when the
+/// IR flag is set). The visible Base-4 word 0x0107 (run 4) is not used: Base 4 scans with IR
+/// only. Base 8 0x0075: not captured, from TLB's formula (capture-scan.md §9.4) [C+R]; the same
+/// formula's IR words 0x4D / 0x31 read DX on hardware 2026-12-09, so DX is read at every
+/// resolution by default (user decision 2026-12-09).
+const DX_WORDS: [(Resolution, u16); 3] =
+    [(Resolution::Base16, 0x003C), (Resolution::Base8, 0x0075), (Resolution::Base4, 0x00C5)];
 /// The IR words at Base 8 / 16 (`DPI entry +0xB0`, 2026-12-09): not captured, but TLB's formula
 /// (capture-scan.md §9.4: 118.5 with the IR integration) gives 0x4D / 0x31, exactly the
 /// external reference's measured IR words, and the same formula gives run 6's captured 0xC5
-/// [C+R]. The visible Base-8 word 0x75 stays unused (no capture, no request to change it).
+/// [C+R]. Both read DX on hardware 2026-12-09 (session.md §11.9b).
 const DX_WORDS_IR: [(Resolution, u16); 3] = [
     (Resolution::Base4, 0x00C5),
     (Resolution::Base8, 0x004D),
@@ -1632,9 +1634,10 @@ mod tests {
             hex(dx_start_request(Model::Plus, 0x00C5).packet.bytes()),
             "02 06 40 03 91 C5 00 01"
         );
-        assert_eq!(dx_word(Resolution::Base8), None);
+        // DX at every resolution (2026-12-09): Base 8's word from TLB's formula.
+        assert_eq!(dx_word(Resolution::Base8), Some(0x0075));
         assert_eq!(dx_word(Resolution::Base16), Some(0x003C));
-        assert!(std::panic::catch_unwind(|| dx_start_request(Model::Plus, 0x0075)).is_err());
+        assert!(std::panic::catch_unwind(|| dx_start_request(Model::Plus, 0x0076)).is_err());
         assert!(!safe(&Packet::command(0x40, 0x92)));
         let og = ledcal::caps().map(|c| c * 0.9);
         let count = |res| {
@@ -1644,7 +1647,7 @@ mod tests {
                 .filter(|h| h.starts_with("02 06 40 03 91"))
                 .count()
         };
-        assert_eq!((count(Resolution::Base16), count(Resolution::Base8)), (2, 0));
+        assert_eq!((count(Resolution::Base16), count(Resolution::Base8)), (2, 2));
     }
 
     #[test]

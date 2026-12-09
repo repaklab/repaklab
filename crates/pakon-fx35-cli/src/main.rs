@@ -241,17 +241,25 @@ enum Command {
         /// Film colour: neg (colour negative), pos (positive / slide), bw (B&W), bw-c41.
         #[arg(long, default_value = "neg", value_parser = ["neg", "pos", "bw", "bw-c41"])]
         film: String,
-        /// Scratch Removal (IR lane), recorded raw to strip-ir.raw: required at Base 4, optional
-        /// at Base 8 / 16; colour negative only.
-        #[arg(long)]
+        /// Scratch Removal (IR lane, recorded raw to strip-ir.raw) is ON by default for colour
+        /// negative at every resolution (other films scan without it); --no-ir turns it off
+        /// (not at Base 4, which always scans with IR).
+        #[arg(long, conflicts_with = "ir")]
+        no_ir: bool,
+        /// Ask for IR explicitly (the default for colour negative; refused for other films).
+        #[arg(long, hide = true)]
         ir: bool,
         /// Wall-clock limit of the data flow, 1..=900 s.
         #[arg(long, default_value_t = session::scan::DEFAULT_SECONDS)]
         max_seconds: u64,
-        /// EXPERIMENTAL: also record the four DX/guide sensors raw during the scan (PicL 0x93
-        /// reads only, about every 5 ms on a second thread, between the scan's own commands) to
-        /// dx-raw.csv (ms,line,stored,ch0,ch1,ch2,ch3), for decoding the DX codes offline.
-        #[arg(long)]
+        /// The four DX/guide sensors are recorded raw during the scan by default (PicL 0x93 reads
+        /// only, about every 5 ms on a second thread, between the scan's own commands) to
+        /// dx-raw.csv (ms,line,stored,ch0,ch1,ch2,ch3), for our own DX decoder; --no-dx-raw
+        /// turns it off.
+        #[arg(long, conflicts_with = "dx_raw")]
+        no_dx_raw: bool,
+        /// Record the raw DX sensors (the default; kept for scripts).
+        #[arg(long, hide = true)]
         dx_raw: bool,
         /// The framing after the scan also writes the Kodak-style rendering (as `frames
         /// --kodak`), with Kodak's bundled data.
@@ -436,8 +444,10 @@ fn main() -> Result<()> {
             out,
             res,
             film,
+            no_ir,
             ir,
             max_seconds,
+            no_dx_raw,
             dx_raw,
             kodak,
             kodak_install,
@@ -451,6 +461,10 @@ fn main() -> Result<()> {
             let simulated = simulate.map(|d| (d, simulate_eeprom));
             #[cfg(not(feature = "sim"))]
             let simulated: Option<(PathBuf, PathBuf)> = None;
+            // IR and raw DX by default (user decision 2026-12-09): IR for colour negative
+            // unless --no-ir (an explicit --ir with another film is refused by the mode check).
+            let ir = !no_ir && (ir || film == "neg");
+            let dx_raw = dx_raw || !no_dx_raw;
             scan(&out, &res, &film, ir, max_seconds, dx_raw, kodak, kodak_install.as_deref(), dry_run, simulated)
         }
         Command::DxDiag {

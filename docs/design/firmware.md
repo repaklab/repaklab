@@ -802,6 +802,15 @@ temperature-loop bit 1 (reg 2 `0x20` → `0x22`, `0x83` `0x10` → `0x12`) came 
 40 °C setpoint (38.2 °C at the first probe). `0xC2` afterwards: `00 00 00 00 00 00 01` (no I2C NAK, timeout or
 checksum error). Next: HW-4.
 
+**HW-4 passed, 2026-12-09** [V hardware, same load of the full image, no power cycle after HW-3]: `init`: every
+write acked `07 02 addr 00`; DevInfo PicL fw 0x0A hw 0x05, PicM fw 0x06 hw 0x05; after the reg-6 acknowledge the PicL
+released its line and FX2 STATUS bit 7 cleared (0x80 → 0x00): bit 7 follows the PICs' line, as designed. `lamp-off`:
+acked, `0x83` = 0x10 (bit 4). `lamp-test --seconds 10`: 50 ticks over 10.3 s, lamp status 0x12, light board 40.12 °C,
+no warning or fault, lamp-off confirmed (no light expected: zero currents, as with Pakon7, session.md §7.7). Lit-lamp
+check (session.md §7.9): `lamp-check-on --current 2,2,1` → status 0x00, light seen in the gate (blue/green; 2026-12-05
+under Pakon7 it looked dim red with the same currents, not investigated); `lamp-off` → `0x83` = 0x10 on the first read
+and the light went out (user). Next: HW-5.
+
 ---
 
 ## 17. Milestones

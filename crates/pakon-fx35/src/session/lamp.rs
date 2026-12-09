@@ -388,11 +388,12 @@ pub const CHECK_MAX_CURRENT: u32 = 2;
 /// TLB's first current-search packets (session.md §7.9 step 2): `80 01`, `81` with `currents`
 /// (R/G/B; TLB starts at 1/1/1), the 0x82 on-times at the open-gate caps with the calibration
 /// period: Plus `82 83 00 00 00 E5 01 00 00 0D 01 A3 02` (B 131, R 485, G 269, period 675:
-/// byte for byte the original's first calibration lamp-on, capture run 4). Panics if a current
-/// is outside 1..=[`CHECK_MAX_CURRENT`]; callers check first.
+/// byte for byte the original's first calibration lamp-on, capture run 4). A current of 0
+/// leaves that colour dark (one colour at a time). Panics if a current is above
+/// [`CHECK_MAX_CURRENT`] or all are 0; callers check first.
 pub fn check_on_requests(model: Model, currents: [u32; 3]) -> [Request; 3] {
     assert!(
-        currents.iter().all(|c| (1..=CHECK_MAX_CURRENT).contains(c)),
+        currents.iter().all(|c| *c <= CHECK_MAX_CURRENT) && currents.iter().any(|c| *c > 0),
         "check currents {currents:?}"
     );
     let l = model.pic_l();

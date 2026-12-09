@@ -129,8 +129,8 @@ enum Command {
     /// on-times), one lamp status read, and EXIT WITHOUT SWITCHING OFF. THE LIGHT STAYS ON
     /// until you run `lamp-off` or power-cycle the scanner.
     LampCheckOn {
-        /// LED currents R,G,B, each 1 or 2 (TLB starts at 1,1,1; 2,2,1 is what TLB's current
-        /// search reached on hardware and gave visible light).
+        /// LED currents R,G,B, each 0..=2, not all 0 (TLB starts at 1,1,1; 2,2,1 is what TLB's
+        /// current search reached on hardware and gave visible light; 0 = that colour dark).
         #[arg(long, value_delimiter = ',', default_values_t = [1u32, 1, 1])]
         current: Vec<u32>,
         /// Print the planned sequence and exit; no USB access at all.
@@ -1007,8 +1007,10 @@ fn lamp_off_cmd(dry_run: bool) -> Result<()> {
 fn lamp_check_on_cmd(current: &[u32], dry_run: bool) -> Result<()> {
     let max = session::lamp::CHECK_MAX_CURRENT;
     let currents: [u32; 3] = match current {
-        [r, g, b] if [r, g, b].iter().all(|c| (1..=max).contains(*c)) => [*r, *g, *b],
-        _ => bail!("--current takes three values R,G,B, each 1..={max}"),
+        [r, g, b] if [r, g, b].iter().all(|c| **c <= max) && [r, g, b].iter().any(|c| **c > 0) => {
+            [*r, *g, *b]
+        }
+        _ => bail!("--current takes three values R,G,B, each 0..={max}, not all 0"),
     };
     if dry_run {
         lamp_cmd_dry_run(Some(currents));

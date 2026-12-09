@@ -1,0 +1,384 @@
+//! Film frame numbers from the DX edge code, after Kodak's TLB (docs/re/dx-framing.md).
+//!
+//! TLB never places or counts frames from the DX code: the frames come from the image
+//! (`frames.rs`), and the DX code only names them. After the scan TLB turns the codes read into
+//! an index list (one entry per half frame: a half-frame value and a strip line), repairs it
+//! (TMR1 wrap, duplicates, missing codes filled at half-pitch steps, values forced onto the
+//! sequence that most codes agree with) and gives each frame the value of the entry nearest its
+//! centre, in two passes (the second one moves the centre a quarter frame towards the side
+//! where most codes fell). The label is Kodak's: `17`, `17A`, `0`, `00`, `X`, `XX`, or
+//! `DX_ERROR` when nothing was read. Pure functions; nothing here talks to the scanner.
+
+use std::path::Path;
+
+use crate::frames::Format;
+use crate::session::dx::{self, Code};
+
+/// Kodak's name of a frame without a DX number.
+pub const NO_DX: &str = "DX_ERROR";
+
+/// Valid half-frame values (TLB keeps -6 = `XX` .. 90 = `45` on 135 film).
+const MIN_VALUE: i32 = -6;
+const MAX_VALUE: i32 = 90;
+/// TLB's index list holds at most 100 entries.
+const MAX_ENTRIES: usize = 100;
+
+/// TLB's distances in its own units (CiDxAndApsHole): the top sensor pair's lead over the bottom
+/// pair (0x695F), and the code-to-strip offsets of a forward (10617 + 2000 + 3425) and a
+/// backward read (10617 + 2000 - 6000) [C]. One unit is `pixels / 47 400` strip lines [I: scale
+/// fitted to our captures' guide-sensor stagger, docs/re/dx-framing.md §3].
+const STAGGER: i64 = 0x695F;
+const FORWARD: i64 = 10_617 + 2_000 + 3_425;
+const BACKWARD: i64 = 10_617 + 2_000 - 6_000;
+const UNITS_PER_PIXEL: i64 = 47_400;
+
+/// Kodak's label of a half-frame value (TLB CiPicture 10026430): `v / 2` as a number, `0`,
+/// `00`, `X`, `XX` for 0, -2, -4, -6, with `A` after odd values; `DX_ERROR` without a value.
+pub fn label(value: Option<i32>) -> String {
+    let Some(v) = value.filter(|v| *v >= MIN_VALUE) else {
+        return NO_DX.into();
+    };
+    let base = match v.div_euclid(2) * 2 {
+        0 => "0".to_string(),
+        -2 => "00".to_string(),
+        -4 => "X".to_string(),
+        -6 => "XX".to_string(),
+        _ => (v / 2).to_string(),
+    };
+    if v.rem_euclid(2) == 1 { format!("{base}A") } else { base }
+}
+
+/// Where the codes sit on the strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Geometry {
+    /// Pixels per line of the resolution (sets the line length on film).
+    pub pixels: usize,
+    /// Nominal frame pitch, strip lines.
+    pub pitch: usize,
+    /// PIC TMR1 counts per stored line: 1, or 2 when every line was read twice (IR scans) [V].
+    pub counts_per_line: u32,
+    /// Read line at which the strip's line 0 was stored (scan.txt `start:`).
+    pub film_start: usize,
+}
+
+impl Geometry {
+    pub fn new(fmt: &Format, ir: bool, film_start: usize) -> Geometry {
+        Geometry {
+            pixels: fmt.pixels,
+            pitch: fmt.pitch,
+            counts_per_line: if ir { 2 } else { 1 },
+            film_start,
+        }
+    }
+
+    fn lines(&self, units: i64) -> i64 {
+        units * self.pixels as i64 / UNITS_PER_PIXEL
+    }
+
+    /// Half the frame pitch in TMR1 counts (one code per half frame).
+    fn half_counts(&self) -> i64 {
+        (self.pitch / 2) as i64 * self.counts_per_line as i64
+    }
+
+    /// Strip line of a code position (TMR1, wrap-extended) read on `side` (1 = top pair).
+    pub fn line(&self, pos: i64, side: u8, backward: bool) -> i64 {
+        let mut l = pos / self.counts_per_line as i64;
+        if side == 1 {
+            l += self.lines(STAGGER);
+        }
+        l - self.film_start as i64 - self.lines(if backward { BACKWARD } else { FORWARD })
+    }
+}
+
+/// One entry of the index list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry {
+    /// Half-frame value (2 x frame number + 1 for `A`).
+    pub value: i32,
+    /// Strip line.
+    pub line: i64,
+    /// A code was read here with this value (else inserted or corrected).
+    pub read: bool,
+}
+
+/// TLB's index list from the codes read (`dx::Code` with positions, in read order); empty if no
+/// value sequence is supported by enough codes. `lines` = stored lines of the strip.
+pub fn index_list(codes: &[Code], g: &Geometry, lines: usize) -> Vec<Entry> {
+    let h = g.half_counts();
+    if h <= 0 {
+        return Vec::new();
+    }
+    let backward = codes.iter().any(|c| c.backward);
+    // (value if valid, position in counts, side); invalid codes keep their place.
+    let mut raw: Vec<(Option<i32>, i64, u8)> = Vec::new();
+    for c in codes.iter().filter(|c| c.kind == 3) {
+        let Some(p) = c.pos else { continue };
+        let v = c.field.map(i32::from).filter(|_| c.valid);
+        raw.push((v, p as i64, c.side));
+    }
+    // TMR1 wrap repair and out-of-order drop (TLB sub_10014a10, first pass).
+    let mut seq: Vec<(Option<i32>, i64, u8)> = Vec::new();
+    for (v, mut p, s) in raw {
+        if let Some(&(_, q, _)) = seq.last() {
+            let gap = p - q;
+            if gap >= 7 * h && (gap - 0x10000 - h).abs() <= h / 8 {
+                p -= 0x10000;
+            } else if gap <= 0 || gap >= 7 * h {
+                continue;
+            }
+        }
+        seq.push((v, p, s));
+    }
+    // Duplicates (closer than 7/8 h) dropped, missing codes inserted at h steps.
+    let mut list: Vec<(Option<i32>, i64, u8, bool)> = Vec::new();
+    for (v, p, s) in seq {
+        if let Some(&(_, q, qs, _)) = list.last() {
+            let gap = p - q;
+            if gap < h - h / 8 {
+                continue;
+            }
+            if gap > h + h / 8 {
+                let missing = (gap + h / 2) / h - 1;
+                for i in 1..=missing {
+                    list.push((None, q + i * h, qs, false));
+                }
+            }
+        }
+        list.push((v, p, s, true));
+    }
+    let step = if backward { -1 } else { 1 };
+    let Some(anchor) = anchor(&list.iter().map(|e| e.0).collect::<Vec<_>>(), step) else {
+        return Vec::new();
+    };
+    let a_val = list[anchor].0.unwrap_or(0);
+    let mut out: Vec<Entry> = list
+        .iter()
+        .enumerate()
+        .map(|(i, &(v, p, s, _))| {
+            let value = a_val + step * (i as i32 - anchor as i32);
+            Entry {
+                value,
+                line: g.line(p, s, backward),
+                read: v == Some(value),
+            }
+        })
+        .collect();
+    // Extended to the strip's ends at half-pitch steps (TLB fills its 100-entry list).
+    let hl = (g.pitch / 2) as i64;
+    while let Some(f) = out.first().copied() {
+        if f.line - hl < 0 || out.len() >= MAX_ENTRIES {
+            break;
+        }
+        out.insert(0, Entry { value: f.value - step, line: f.line - hl, read: false });
+    }
+    while let Some(l) = out.last().copied() {
+        if l.line > lines as i64 + hl || out.len() >= MAX_ENTRIES {
+            break;
+        }
+        out.push(Entry { value: l.value + step, line: l.line + hl, read: false });
+    }
+    out.retain(|e| (MIN_VALUE..=MAX_VALUE).contains(&e.value) && e.line > 0);
+    out
+}
+
+/// TLB sub_100144b0: the entry whose value most other entries agree with (value + step per
+/// entry), ties to the entry nearest the middle (searched downwards from the middle first);
+/// `None` if the best count is below 1 (2 from 24 entries on).
+fn anchor(values: &[Option<i32>], step: i32) -> Option<usize> {
+    let valid: Vec<usize> = (0..values.len()).filter(|&i| values[i].is_some()).collect();
+    let (&first, &last) = (valid.first()?, valid.last()?);
+    let count = |i: usize| -> usize {
+        let vi = values[i].unwrap();
+        valid
+            .iter()
+            .filter(|&&j| j != i && values[j] == Some(vi + step * (j as i32 - i as i32)))
+            .count()
+    };
+    if first == last {
+        return Some(first);
+    }
+    let mid = (last - first) / 2 + first;
+    let mut best = (0usize, None);
+    for i in (first..=mid).rev().filter(|i| values[*i].is_some()) {
+        let n = count(i);
+        if n > best.0 {
+            best = (n, Some(i));
+        }
+    }
+    for i in (mid + 1..last).filter(|i| values[*i].is_some()) {
+        let n = count(i);
+        if n > best.0 {
+            best = (n, Some(i));
+        }
+    }
+    let need = if values.len() / 8 < 3 { 1 } else { 2 };
+    if best.0 < need { None } else { best.1 }
+}
+
+/// The value of each frame (`(first_line, last_line)`, strip lines): TLB CiPicture 10027650,
+/// pass 0 = the entry nearest the frame centre, pass 1 = again with the centre moved a quarter
+/// frame towards the side where most nearest entries lay, if on average they lay between 1/8
+/// and 3/8 of a frame from the centre on both sides.
+pub fn assign(frames: &[(usize, usize)], list: &[Entry]) -> Vec<Option<i32>> {
+    let nearest = |c: i64| -> Option<&Entry> {
+        let mut best: Option<&Entry> = None;
+        for e in list {
+            if best.is_none_or(|b| (e.line - c).abs() < (b.line - c).abs()) {
+                best = Some(e);
+            }
+        }
+        best
+    };
+    let mut out = Vec::new();
+    let (mut sb, mut nb, mut sa, mut na) = (0i64, 0i64, 0i64, 0i64);
+    for &(f, l) in frames {
+        let c = (f + l) as i64 / 2;
+        let e = nearest(c);
+        if let Some(e) = e {
+            if e.line <= c {
+                sb += c - e.line;
+                nb += 1;
+            } else {
+                sa += e.line - c;
+                na += 1;
+            }
+        }
+        out.push(e.map(|e| e.value));
+    }
+    if sb == 0 || sa == 0 {
+        return out;
+    }
+    let (ab, aa) = (sb / nb, sa / na);
+    for (k, &(f, l)) in frames.iter().enumerate() {
+        let len = (l - f + 1) as i64;
+        let q = len / 8;
+        let mut c = (f + l) as i64 / 2;
+        if q < ab && ab < 3 * q && q < aa && aa < 3 * q {
+            c += if na < nb { -(len / 4) } else { len / 4 };
+        }
+        out[k] = nearest(c).map(|e| e.value);
+    }
+    out
+}
+
+/// Frame numbers of a scan directory: reads `scan.txt` (film start, IR) and `dx.txt`. `None`
+/// when the scan has no DX reading or no film start (e.g. Base 8 scans, which read no DX).
+pub fn for_dir(dir: &Path, fmt: &Format, lines: usize, frames: &[(usize, usize)]) -> Option<Numbers> {
+    let scan = std::fs::read_to_string(dir.join("scan.txt")).ok()?;
+    let start = film_start(&scan)?;
+    let ir = scan.lines().any(|l| l.starts_with("ir:"));
+    let reading = dx::read_dir(dir).ok()??;
+    let g = Geometry::new(fmt, ir, start);
+    let list = index_list(&reading.codes, &g, lines);
+    if list.is_empty() {
+        return None;
+    }
+    let values = assign(frames, &list);
+    Some(Numbers { list, values })
+}
+
+/// The read line of the film start in scan.txt's `end:` line (`start: N`).
+pub fn film_start(scan_txt: &str) -> Option<usize> {
+    let l = scan_txt.lines().find(|l| l.starts_with("end:"))?;
+    let i = l.find("start: ")? + 7;
+    l[i..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// Index list and per-frame values.
+#[derive(Debug, Clone)]
+pub struct Numbers {
+    pub list: Vec<Entry>,
+    pub values: Vec<Option<i32>>,
+}
+
+impl Numbers {
+    /// Kodak's label of frame `k` (0-based).
+    pub fn label(&self, k: usize) -> String {
+        label(self.values.get(k).copied().flatten())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frames::BASE16;
+
+    fn code(field: i16, pos: u32) -> Code {
+        Code {
+            side: 1,
+            kind: 3,
+            product: 35,
+            generation: 3,
+            field: Some(field),
+            valid: true,
+            pos: Some(pos),
+            bits: 0,
+            backward: false,
+        }
+    }
+
+    #[test]
+    fn kodak_labels() {
+        let l: Vec<String> = [Some(35), Some(36), Some(0), Some(1), Some(-1), Some(-4), Some(-6), Some(-7), None]
+            .iter()
+            .map(|v| label(*v))
+            .collect();
+        assert_eq!(l, ["17A", "18", "0", "0A", "00A", "X", "XX", "DX_ERROR", "DX_ERROR"]);
+    }
+
+    /// A strip like hw6-b16 with field 37 unread and 38 misread as 12: the list still runs
+    /// 35..40 in order and the frames get 17A..20A.
+    #[test]
+    fn missing_and_wrong_codes_are_filled() {
+        let g = Geometry::new(&BASE16, false, 2459);
+        let mut codes = vec![code(35, 3814), code(36, 5350), code(12, 8553), code(39, 10208), code(40, 11764)];
+        codes[2].valid = true;
+        let list = index_list(&codes, &g, 12972);
+        let v: Vec<i32> = list.iter().map(|e| e.value).collect();
+        assert!(v.windows(2).all(|w| w[1] == w[0] + 1), "{v:?}");
+        let e37 = list.iter().find(|e| e.value == 37).unwrap();
+        assert!(!e37.read);
+        let frames = [(120, 3119), (3320, 6319), (6552, 9551), (9728, 12727)];
+        let labels: Vec<String> = assign(&frames, &list).iter().map(|v| label(*v)).collect();
+        assert_eq!(labels, ["17A", "18A", "19A", "20A"]);
+    }
+
+    #[test]
+    fn no_codes_no_numbers() {
+        let g = Geometry::new(&BASE16, false, 2000);
+        assert!(index_list(&[], &g, 10_000).is_empty());
+        assert_eq!(label(assign(&[(0, 2999)], &[])[0]), NO_DX);
+    }
+
+    /// On the real captures (skipped where absent) the frames get the codes nearest their
+    /// centres, with every chosen code within an eighth of a pitch of the frame centre.
+    #[test]
+    fn captures_map_codes_onto_frames() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/captures");
+        for (name, fmt, want) in [
+            ("hw6-b16", BASE16, ["17A", "18A", "19A", "20A"]),
+            ("b16ir-1", BASE16, ["17A", "18A", "19A", "20A"]),
+            ("b4ir-1", crate::frames::BASE4, ["17A", "18A", "19A", "20A"]),
+        ] {
+            let dir = root.join(name);
+            let Some(frames) = crate::roll::edits::read_frames_txt(&dir) else { continue };
+            let f: Vec<(usize, usize)> = frames.iter().map(|b| (b.first_line, b.last_line)).collect();
+            let n = for_dir(&dir, &fmt, 13_000, &f).expect(name);            let labels: Vec<String> = (0..f.len()).map(|k| n.label(k)).collect();
+            assert_eq!(labels, want, "{name}");
+            for (k, &(a, b)) in f.iter().enumerate() {
+                let c = (a + b) as i64 / 2;
+                let e = n.list.iter().find(|e| Some(e.value) == n.values[k]).unwrap();
+                assert!((e.line - c).abs() < (fmt.pitch / 8) as i64, "{name} frame {k}: {} vs {c}", e.line);
+            }
+        }
+        // A whole roll read backward (barcode down) with a TMR1 wrap slip and a misread code:
+        // one value per half pitch, descending without a gap.
+        let dir = root.join("dx-raw/2026-12-08_2234");
+        if let Ok(Some(r)) = dx::read_dir(&dir) {
+            let g = Geometry::new(&BASE16, false, 382);
+            let list = index_list(&r.codes, &g, 127_643);
+            assert!(list.windows(2).all(|w| w[1].value == w[0].value - 1 && w[1].line > w[0].line));
+            assert!(list.iter().filter(|e| e.read).count() >= 70);
+        }
+    }
+}

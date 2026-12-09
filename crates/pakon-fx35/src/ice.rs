@@ -238,14 +238,95 @@ const DISC: [(isize, isize); 21] = [
     (1, -2), (1, -1), (1, 0), (1, 1), (1, 2),
     (2, -1), (2, 0), (2, 1),
 ];
-/// Inner 3 × 3 in the original's summation order for c and red (§6.1).
-const INNER: [usize; 9] = [6, 5, 4, 16, 15, 14, 11, 10, 9];
-/// Outer ring in the original's order for c and red.
-const OUTER: [usize; 12] = [8, 7, 3, 2, 1, 0, 20, 19, 18, 17, 13, 12];
-/// Inner order for green and blue (the pixel itself, 10, added last).
-const INNER_GB: [usize; 8] = [14, 4, 16, 15, 11, 9, 6, 5];
-const OUTER_G: [usize; 12] = [13, 17, 7, 19, 3, 20, 0, 18, 2, 12, 8, 1];
-const OUTER_B: [usize; 12] = [13, 17, 7, 19, 3, 20, 0, 18, 12, 8, 2, 1];
+/// Summation orders of the 21-disc section (raster indices of `DISC`; §6.1). The original has
+/// four copies of this code (narrow/wide × top/bottom thread) that differ only in these orders.
+struct DiscOrder {
+    /// Inner 3 × 3 and outer ring for the corrected IR values c.
+    c9: [usize; 9],
+    c12: [usize; 12],
+    /// The same for red.
+    r9: [usize; 9],
+    r12: [usize; 12],
+    /// Inner 3 × 3 for green and blue (the pixel itself, 10, always last).
+    gb9: [usize; 9],
+    g12: [usize; 12],
+    b12: [usize; 12],
+}
+
+const TOP_C9: [usize; 9] = [6, 5, 4, 16, 15, 14, 11, 10, 9];
+const TOP_C12: [usize; 12] = [8, 7, 3, 2, 1, 0, 20, 19, 18, 17, 13, 12];
+const BOT_C12: [usize; 12] = [13, 12, 20, 19, 18, 17, 8, 7, 3, 2, 1, 0];
+const NARROW_TOP: DiscOrder = DiscOrder {
+    c9: TOP_C9,
+    c12: TOP_C12,
+    r9: TOP_C9,
+    r12: TOP_C12,
+    gb9: [14, 4, 16, 15, 11, 9, 6, 5, 10],
+    g12: [13, 17, 7, 19, 3, 20, 0, 18, 2, 12, 8, 1],
+    b12: [13, 17, 7, 19, 3, 20, 0, 18, 12, 8, 2, 1],
+};
+const WIDE_TOP: DiscOrder = DiscOrder {
+    g12: [13, 17, 7, 19, 20, 3, 0, 18, 2, 12, 8, 1],
+    b12: [13, 17, 7, 19, 20, 3, 0, 18, 12, 8, 2, 1],
+    ..NARROW_TOP
+};
+const NARROW_BOTTOM: DiscOrder = DiscOrder {
+    c9: [11, 10, 9, 16, 15, 14, 6, 5, 4],
+    c12: BOT_C12,
+    r9: [14, 11, 10, 9, 16, 15, 6, 5, 4],
+    r12: BOT_C12,
+    gb9: [4, 14, 16, 15, 6, 11, 9, 5, 10],
+    g12: [20, 3, 0, 18, 13, 7, 17, 19, 2, 8, 12, 1],
+    b12: [20, 3, 0, 18, 13, 7, 17, 19, 2, 8, 12, 1],
+};
+const WIDE_BOTTOM: DiscOrder = DiscOrder {
+    gb9: [4, 16, 14, 15, 6, 11, 9, 5, 10],
+    g12: [3, 0, 18, 13, 7, 17, 19, 20, 2, 8, 12, 1],
+    b12: [3, 0, 18, 13, 7, 17, 19, 20, 2, 8, 12, 1],
+    ..NARROW_BOTTOM
+};
+
+/// Green and blue summation orders of the clipped 3 × 3 sections (§6.2), as 3 × 3 indices
+/// `(dy + 1) · 3 + (dx + 1)` (4 = the pixel). Red, c and the alphas always sum in descending
+/// index order. The order depends on the thread (top / bottom half), the position class and,
+/// for three bottom-half sections, the variant.
+fn edge_gb(top: bool, wide: bool, x: usize, y: usize, w: usize, h: usize) -> (&'static [u8], &'static [u8]) {
+    const Y0: &[u8] = &[8, 7, 2, 5, 4, 1];
+    const T9G: &[u8] = &[6, 8, 7, 0, 2, 5, 3, 4, 1];
+    const T9B: &[u8] = &[6, 8, 7, 0, 2, 5, 3, 1, 4];
+    const B9N: &[u8] = &[0, 6, 8, 7, 2, 5, 3, 4, 1];
+    const B9W: &[u8] = &[0, 8, 6, 7, 2, 5, 3, 4, 1];
+    let b9 = if wide { B9W } else { B9N };
+    let (first, last) = (x == 0, x + 1 == w);
+    let same = |o: &'static [u8]| (o, o);
+    if top {
+        match y {
+            0 if first => same(&[8, 7, 5, 4]),
+            0 if last => same(&[6, 3, 4, 7]),
+            0 => same(&[6, 8, 7, 5, 3, 4]),
+            1 if last => same(&[0, 1, 6, 3, 4, 7]),
+            _ if first => same(Y0),
+            _ if last => same(&[6, 7, 0, 1, 3, 4]),
+            _ => (T9G, T9B),
+        }
+    } else if y + 1 == h {
+        if first {
+            same(&[2, 5, 4, 1])
+        } else if last {
+            same(&[0, 1, 3, 4])
+        } else {
+            same(&[0, 2, 5, 3, 4, 1])
+        }
+    } else if first {
+        same(Y0)
+    } else if last && y + 2 == h {
+        (&[0, 1, 6, 3, 4, 7], &[0, 1, 6, 3, 7, 4])
+    } else if last {
+        same(&[0, 1, 6, 7, 3, 4])
+    } else {
+        same(b9)
+    }
+}
 
 /// Sum of `alpha_i · v_i` over `idx` in that order, starting a chain in double.
 fn chain(idx: &[usize], al: &[f32], v: impl Fn(usize) -> f64) -> f64 {
@@ -289,7 +370,7 @@ pub fn clean(img: &mut [u16], w: usize, h: usize) -> (Report, Vec<bool>) {
     let top = h.div_ceil(2);
     for y in (top..h).chain(0..top) {
         for x in 0..w {
-            if pixel(img, w, h, x, y, &run) {
+            if pixel(img, w, h, x, y, y < top, &run) {
                 rep.defects += 1;
                 mask[y * w + x] = true;
             }
@@ -299,7 +380,7 @@ pub fn clean(img: &mut [u16], w: usize, h: usize) -> (Report, Vec<bool>) {
 }
 
 /// One pixel: test, and rebuild when defective. Returns whether it was a defect.
-fn pixel(img: &mut [u16], w: usize, h: usize, x: usize, y: usize, run: &Run) -> bool {
+fn pixel(img: &mut [u16], w: usize, h: usize, x: usize, y: usize, top: bool, run: &Run) -> bool {
     let plane = w * h;
     let me = y * w + x;
     let c_self = run.c(img[me], img[3 * plane + me]);
@@ -307,7 +388,8 @@ fn pixel(img: &mut [u16], w: usize, h: usize, x: usize, y: usize, run: &Run) -> 
         return false;
     }
     let interior = y >= 2 && y + 2 < h && x >= 2 && x + 2 < w;
-    let new = if interior { disc(img, w, x, y, run, plane) } else { clipped(img, w, h, x, y, run, plane) };
+    let args = if interior { disc(img, w, x, y, top, run, plane) } else { clipped(img, w, h, x, y, top, run, plane) };
+    let new = args.map(antilog);
     for (p, v) in new.iter().enumerate() {
         img[p * plane + me] = *v;
     }
@@ -315,43 +397,57 @@ fn pixel(img: &mut [u16], w: usize, h: usize, x: usize, y: usize, run: &Run) -> 
     true
 }
 
-/// Edge pixel: clipped 3 × 3, single weighted mean (§5.4). Sums run in descending raster
-/// index; the first five c stay double, later ones are stored single (as transcribed for the
-/// row-1 section and the corner; other edge sections are assumed alike, §9).
-fn clipped(img: &[u16], w: usize, h: usize, x: usize, y: usize, run: &Run, plane: usize) -> [u16; 3] {
-    let mut pos = [0usize; 9];
-    let mut n = 0;
-    for yy in y.saturating_sub(1)..=(y + 1).min(h - 1) {
-        for xx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
-            pos[n] = yy * w + xx;
-            n += 1;
-        }
-    }
+/// Edge pixel: clipped 3 × 3, single weighted mean (§5.4, §6.2). Returns the three AntiLog
+/// arguments. The alphas, c and red sum in descending 3 × 3 index; the first five present
+/// neighbours (raster order) keep c in double, later ones are stored single; green and blue
+/// sum in the per-section orders of `edge_gb`.
+#[allow(clippy::too_many_arguments)]
+fn clipped(img: &[u16], w: usize, h: usize, x: usize, y: usize, top: bool, run: &Run, plane: usize) -> [f32; 3] {
+    // 3 × 3 index k = (dy + 1) · 3 + (dx + 1); `None` outside the image.
+    let mut pos = [None; 9];
     let mut c = [0f64; 9];
     let mut al = [0f32; 9];
-    for i in 0..n {
-        let v = run.c(img[pos[i]], img[3 * plane + pos[i]]);
-        c[i] = if i < 5 { v } else { v as f32 as f64 };
-        al[i] = run.alpha(c[i]);
+    let mut n = 0;
+    for k in 0..9 {
+        let (yy, xx) = ((y + k / 3) as isize - 1, (x + k % 3) as isize - 1);
+        if yy < 0 || xx < 0 || yy >= h as isize || xx >= w as isize {
+            continue;
+        }
+        let p = yy as usize * w + xx as usize;
+        pos[k] = Some(p);
+        let v = run.c(img[p], img[3 * plane + p]);
+        c[k] = if n < 5 { v } else { v as f32 as f64 };
+        al[k] = run.alpha(c[k]);
+        n += 1;
     }
-    let desc: Vec<usize> = (0..n).rev().collect();
-    let mut wsum = al[desc[0]] as f64;
-    for &i in &desc[1..] {
-        wsum += al[i] as f64;
-    }
-    let wsum = wsum as f32 as f64;
-    let d = run.m as f64 - chain(&desc, &al, |i| c[i]) / wsum;
+    let desc: Vec<usize> = (0..9).rev().filter(|&k| pos[k].is_some()).collect();
+    let wsum = chain(&desc, &al, |_| 1.0) as f32 as f64;
+    let d = run.m as f64 - chain(&desc, &al, |k| c[k]) / wsum;
     let g = run.gain(d) as f64;
-    let mut out = [0u16; 3];
+    let (go, bo) = edge_gb(top, w >= WIDE, x, y, w, h);
+    let mut out = [0f32; 3];
     for (p, o) in out.iter_mut().enumerate() {
-        let s = chain(&desc, &al, |i| lut(img[p * plane + pos[i]]) as f64);
-        *o = antilog((s / wsum + g) as f32);
+        let order: Vec<usize> = match p {
+            0 => desc.clone(),
+            1 => go.iter().map(|&k| k as usize).collect(),
+            _ => bo.iter().map(|&k| k as usize).collect(),
+        };
+        debug_assert!(order.iter().all(|&k| pos[k].is_some()) && order.len() == desc.len());
+        let s = chain(&order, &al, |k| lut(img[p * plane + pos[k].unwrap()]) as f64);
+        *o = (s / wsum + g) as f32;
     }
     out
 }
 
-/// Interior pixel: 21-pixel disc, narrow or wide combination (§5.5, §5.6, §6.1).
-fn disc(img: &[u16], w: usize, x: usize, y: usize, run: &Run, plane: usize) -> [u16; 3] {
+/// Interior pixel: 21-pixel disc, narrow or wide combination (§5.5, §5.6, §6.1). Returns the
+/// three AntiLog arguments.
+fn disc(img: &[u16], w: usize, x: usize, y: usize, top: bool, run: &Run, plane: usize) -> [f32; 3] {
+    let o = match (w >= WIDE, top) {
+        (false, true) => &NARROW_TOP,
+        (true, true) => &WIDE_TOP,
+        (false, false) => &NARROW_BOTTOM,
+        (true, false) => &WIDE_BOTTOM,
+    };
     let mut pos = [0usize; 21];
     for (i, (dy, dx)) in DISC.iter().enumerate() {
         pos[i] = (y as isize + dy) as usize * w + (x as isize + dx) as usize;
@@ -362,16 +458,10 @@ fn disc(img: &[u16], w: usize, x: usize, y: usize, run: &Run, plane: usize) -> [
         c[i] = run.c(img[pos[i]], img[3 * plane + pos[i]]) as f32;
         al[i] = run.alpha(c[i] as f64);
     }
-    let sum = |idx: &[usize]| {
-        let mut s = al[idx[0]] as f64;
-        for &i in &idx[1..] {
-            s += al[i] as f64;
-        }
-        s
-    };
-    let w9 = sum(&[16, 15, 14, 11, 10, 9, 6, 5, 4]) as f32;
+    // The alpha sums run in the same order in all four copies.
+    let w9 = chain(&[16, 15, 14, 11, 10, 9, 6, 5, 4], &al, |_| 1.0) as f32;
     let w21 = {
-        let mut s = sum(&[20, 19, 18, 17, 13, 12, 8, 7]);
+        let mut s = chain(&[20, 19, 18, 17, 13, 12, 8, 7], &al, |_| 1.0);
         s += w9 as f64;
         for i in [3, 2, 1, 0] {
             s += al[i] as f64;
@@ -380,24 +470,25 @@ fn disc(img: &[u16], w: usize, x: usize, y: usize, run: &Run, plane: usize) -> [
     };
     let (w9d, w21d) = (w9 as f64, w21 as f64);
     let lv = |p: usize, i: usize| lut(img[p * plane + pos[i]]) as f64;
-    let sc9 = chain(&INNER, &al, |i| c[i] as f64) as f32;
-    let sr9 = chain(&INNER, &al, |i| lv(0, i)) as f32;
-    let c21 = (chain(&OUTER, &al, |i| c[i] as f64) + sc9 as f64) / w21d;
-    let r21 = (chain(&OUTER, &al, |i| lv(0, i)) + sr9 as f64) / w21d;
+    let sc9 = chain(&o.c9, &al, |i| c[i] as f64) as f32;
+    let sr9 = chain(&o.r9, &al, |i| lv(0, i)) as f32;
+    let c21 = (chain(&o.c12, &al, |i| c[i] as f64) + sc9 as f64) / w21d;
+    let r21 = (chain(&o.r12, &al, |i| lv(0, i)) + sr9 as f64) / w21d;
     let c9 = sc9 as f64 / w9d;
     let r9 = sr9 as f64 / w9d;
     let (c1, r1, a1) = (c[10] as f64, lv(0, 10), al[10] as f64);
-    // Green and blue: inner sum with the pixel's own term (kept single) added last.
-    let gb = |p: usize, outer: &[usize; 12]| -> (f64, f64, f64, f32) {
-        let own = (al[10] as f64 * lv(p, 10)) as f32;
-        let s9 = (chain(&INNER_GB, &al, |i| lv(p, i)) + own as f64) as f32;
+    // Green and blue: the inner chain ends with the pixel's own term a1 · P in double; the
+    // narrow variant's own value P1 is that product stored single, divided by a1 (§6.1).
+    let gb = |p: usize, outer: &[usize; 12]| -> (f64, f64, f64) {
+        let s9 = chain(&o.gb9, &al, |i| lv(p, i)) as f32;
         let s21 = (chain(outer, &al, |i| lv(p, i)) + s9 as f64) / w21d;
-        (s21, s9 as f64 / w9d, own as f64 / a1, own)
+        let own = (a1 * lv(p, 10)) as f32;
+        (s21, s9 as f64 / w9d, own as f64 / a1)
     };
-    let mut out = [0u16; 3];
+    let mut out = [0f32; 3];
     if w21 <= 0.0 || w9 <= 0.0 {
         // Not reachable (alphas are at least 0.02); the original falls back to M here.
-        return [img[pos[10]], img[plane + pos[10]], img[2 * plane + pos[10]]];
+        return [lut(img[pos[10]]), lut(img[plane + pos[10]]), lut(img[2 * plane + pos[10]])];
     }
     if w < WIDE {
         let r21f = r21 as f32 as f64;
@@ -409,12 +500,12 @@ fn disc(img: &[u16], w: usize, x: usize, y: usize, run: &Run, plane: usize) -> [
         let mix = |p9: f64, p21: f64, p1: f64| {
             let t1 = ((p9 - p21) - dc9) * b9;
             let t2 = ((p1 - p9) - dc1) * a1;
-            antilog((((t1 + t2) + p21) + g) as f32)
+            (((t1 + t2) + p21) + g) as f32
         };
         out[0] = mix(r9f, r21f, r1);
-        let (g21, g9, g1, _) = gb(1, &OUTER_G);
+        let (g21, g9, g1) = gb(1, &o.g12);
         out[1] = mix(g9, g21, g1);
-        let (b21, b9v, b1, _) = gb(2, &OUTER_B);
+        let (b21, b9v, b1) = gb(2, &o.b12);
         out[2] = mix(b9v, b21, b1);
     } else {
         let c21f = c21 as f32 as f64;
@@ -436,13 +527,13 @@ fn disc(img: &[u16], w: usize, x: usize, y: usize, run: &Run, plane: usize) -> [
         let mix = |p9f: f64, p21: f64, p1: f64| {
             let e9 = core(p9f - p21, l9, u9);
             let e1 = core(p1 - p9f, l1, u1);
-            antilog((((e1 + e9) + p21) + g) as f32)
+            (((e1 + e9) + p21) + g) as f32
         };
         out[0] = mix(r9 as f32 as f64, r21, r1);
-        // [I] Wide green / blue sums assumed in the narrow order (§9, F2).
-        let (g21, g9, _, _) = gb(1, &OUTER_G);
+        // The wide variant's own value is the plain log value (no alpha division).
+        let (g21, g9, _) = gb(1, &o.g12);
         out[1] = mix(g9 as f32 as f64, g21, lv(1, 10));
-        let (b21, b9v, _, _) = gb(2, &OUTER_B);
+        let (b21, b9v, _) = gb(2, &o.b12);
         out[2] = mix(b9v as f32 as f64, b21, lv(2, 10));
     }
     out
@@ -550,5 +641,31 @@ mod tests {
             assert!((img[p * w * h + me] as i32 - *v as i32).abs() < *v as i32 / 50, "plane {p} restored");
         }
         assert_eq!(img[3 * w * h + me], antilog(m as f32));
+    }
+
+    /// A dust pixel on the left edge (clipped 3 × 3, six neighbours, §5.4), by hand: the
+    /// five clean neighbours have alpha 1, the pixel 0.02, so every plane becomes
+    /// AntiLog(f32((5·P + 0.02·P_dust) / f32(5.02) + G)) with G = f32(D · 2.3).
+    #[test]
+    fn dust_pixel_on_the_edge() {
+        let (w, h) = (40, 40);
+        let mut img = flat(w, h, [3000, 6000, 9000], 12000);
+        let (x, y) = (0, 30);
+        let me = y * w + x;
+        for p in 0..4 {
+            img[p * w * h + me] /= 4;
+        }
+        let (r, mask) = clean(&mut img, w, h);
+        assert_eq!((r.defects, mask[me], r.k), (1, true, 0.0));
+        let a1 = 0.02f32 as f64;
+        let wsum = (5.0 + a1) as f32 as f64;
+        let c = |v: u16| lut(v) as f64;
+        let d = r.m as f64 - (5.0 * c(12000) + a1 * c(3000)) / wsum;
+        let g = (d * 2.3f32 as f64) as f32 as f64;
+        assert!(d > 0.0 && d < 36.0, "D {d}");
+        for (p, v) in [3000u16, 6000, 9000].iter().enumerate() {
+            let want = antilog(((5.0 * c(*v) + a1 * c(*v / 4)) / wsum + g) as f32);
+            assert_eq!(img[p * w * h + me], want, "plane {p}");
+        }
     }
 }

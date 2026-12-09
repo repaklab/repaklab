@@ -510,6 +510,13 @@ and frames shorter than 16 × d lines are stretched to that [C, not used by us].
   percentile of each pixel, no dark subtraction); the thresholds are histogram-relative, so framing does not depend
   on the absolute scale.
 
+### 10.7 Frame numbers from the DX code
+
+The framing above is the only thing that places and counts frames; on 135 film TLB uses the DX codes only to
+**name** the frames it found (nearest half-frame code to each frame centre, labels `17`, `17A`, `0`, `00`, `X`,
+`XX`, or `DX_ERROR`). Details, the index list repair and our calibrated position-to-line mapping:
+[dx-framing.md](dx-framing.md).
+
 ## 11. Scan modes: resolution, film colour, IR (modes task) [C unless tagged]
 
 `ScanPictures` takes iResolution (0 Base 4, 1 Base 8, 2 Base 16), iFilmColor (1 negative, 2 positive, 4 B&W, 8 B&W

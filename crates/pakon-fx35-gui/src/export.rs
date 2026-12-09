@@ -371,12 +371,20 @@ pub fn run_export(
         ));
     }
     let total = job.frames.len();
+    // Film frame numbers from the DX code (Kodak's labels, docs/re/dx-framing.md), logged per
+    // frame; file names stay frame_NN.
+    let spans: Vec<(usize, usize)> = job.frames.iter().map(|(_, b, _)| (b.first_line, b.last_line)).collect();
+    let film = pakon_fx35::dxframes::for_dir(&roll.dir, &roll.fmt, roll.reg_lines, &spans);
     for (n, (pos, b, orient)) in job.frames.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             res.cancelled = true;
             break;
         }
         let name = format!("frame_{:02}", pos + 1);
+        log.push_str(&format!(
+            "{name}: film frame {}\n",
+            film.as_ref().map_or_else(|| pakon_fx35::dxframes::NO_DX.to_string(), |f| f.label(n))
+        ));
         progress(n, total, format!("Frame {}", pos + 1));
         let step = |what: &str, r: Result<bool, String>, res: &mut ExportResult, log: &mut String| match r {
             Ok(true) => {

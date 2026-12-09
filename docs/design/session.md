@@ -1382,6 +1382,18 @@ within ~1 % in the dense areas; G stays ~50 counts high (+7-9 % at its low perce
 dark) under-measures the scan's G leak (~125). Open: why G (its +8-line stagger relative to the IR pulse is a guess),
 and the B gain difference.
 
+**Correction 2026-12-09 (ice-exact): TLB's rule is "IR-lag table = visible dark table", not max(dark, IR-lag)** [C]:
+the fixed-pattern object (`CiConfigFixedPatternCorrection`, tables Dark_R/G/B/Ir at +0x20..+0x2C, gains +0x30..+0x3C,
+as its FixedPatternData.txt log names them) is the one both passes write. In IR mode (`CiScanner+0x378`)
+`bCalibrateFixedPatternDark` 1001e4a0 writes only Dark_Ir (plane 3) and leaves Dark_R/G/B alone, and
+`bCalibrateFixedPatternIrLag` 1001fb80, run only in IR mode after the bright pass, writes Dark_R/G/B = the IR-lag
+reading minus its minimum plus 300 (exactly our irlag_*.u16). The bright pass does not read Dark_R/G/B (it subtracts
+its own averaged dark lines), so the scan-time 14-bit correction of an IR scan subtracts the IR-lag tables, and that is
+also what ICE receives. `roll::load_tables` now uses the IR-lag tables as the dark tables (was max per pixel). On
+work/captures/b16ir-1 the change is small: R identical (IR-lag >= dark everywhere: dark 256..282, IR-lag 300..432),
+G lower by up to 15 counts on 201 of 2000 pixels (mean 0.53; G dark 307..330 sits above the shifted IR-lag minimum
+300), B on 13 pixels by up to 4. The G under-correction above is therefore Kodak's own behaviour, kept.
+
 ### 11.10 Optional raw DX sensor capture (`scan --dx-raw`, experimental, 2026-12-08)
 
 Purpose: record the four DX/guide sensor channels raw during a scan, so DX barcodes can be decoded in our own

@@ -69,6 +69,19 @@ struct Ctx {
     /// per-frame cache of cleaned pixels; why it could not be opened, if it is there but broken.
     ir: Option<Cleaner>,
     ir_err: Option<String>,
+    /// The DX index list (docs/re/dx-framing.md); `None` when the scan read no DX codes.
+    dx: Option<Vec<pakon_fx35::dxframes::Entry>>,
+}
+
+/// Kodak's film frame label of every box (`DX_ERROR` without DX), from the boxes as they are
+/// now: TLB names frames after they are placed, so a moved or added box is named the same way.
+fn film_labels(ctx: &Ctx, boxes: &[FrameBox]) -> Vec<String> {
+    use pakon_fx35::dxframes;
+    let spans: Vec<(usize, usize)> = boxes.iter().map(|b| (b.first_line, b.last_line)).collect();
+    match &ctx.dx {
+        Some(list) => dxframes::assign(&spans, list).into_iter().map(dxframes::label).collect(),
+        None => vec![dxframes::NO_DX.to_string(); boxes.len()],
+    }
 }
 
 struct Opened {
@@ -265,7 +278,9 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
             (None, Some(e.to_string()))
         }
     };
-    let ctx = Arc::new(Ctx { roll, render: a.render, kd, kd_err, ir, ir_err });
+    // The DX index list (film frame numbers, Kodak's labels); none without DX codes.
+    let dx = pakon_fx35::dxframes::for_dir(dir, &roll.fmt, roll.reg_lines, &[]).map(|n| n.list);
+    let ctx = Arc::new(Ctx { roll, render: a.render, kd, kd_err, ir, ir_err, dx });
     let (cols, rows, bin) = (ov.cols, ov.rows, ov.bin);
     eprintln!("[roll] strip read in {:.1} s", t0.elapsed().as_secs_f32());
     let send = |m: Msg| tx.send(m).map_err(|_| "window closed".to_string());
@@ -650,16 +665,27 @@ impl RollUi {
         }
     }
 
+    /// Kodak's film frame label of box `i`, if the scan read DX codes.
+    fn film_of(l: &Loaded, i: usize) -> Option<String> {
+        l.ctx.dx.as_ref()?;
+        let boxes: Vec<FrameBox> = l.entries.iter().map(|e| e.bx).collect();
+        film_labels(&l.ctx, &boxes).into_iter().nth(i)
+    }
+
     fn frame_item(l: &Loaded, i: usize) -> FrameItem {
         let e = &l.entries[i];
         let thumb = match (Self::want_kodak(l), &e.thumb_k) {
             (true, Some((_, k))) => Some(k.clone()),
             _ => e.thumb_p.clone(),
         };
+        let label = match Self::film_of(l, i) {
+            Some(f) => format!("{}  \u{b7}  film {f}", i + 1),
+            None => format!("{}", i + 1),
+        };
         FrameItem {
             has_thumb: thumb.is_some(),
             thumb: thumb.unwrap_or_default(),
-            label: format!("{}", i + 1).into(),
+            label: label.into(),
             info: "".into(),
             selected: l.selected == Some(i),
             include: e.bx.include,
@@ -810,9 +836,10 @@ impl RollUi {
             "plain colour"
         };
         let note = format!(
-            "Frame {} of {}  \u{b7}  {} x {} pixels  \u{b7}  {}  \u{b7}  {how}{}",
+            "Frame {} of {}{}  \u{b7}  {} x {} pixels  \u{b7}  {}  \u{b7}  {how}{}",
             i + 1,
             l.entries.len(),
+            Self::film_of(l, i).map(|f| format!(" (film {f})")).unwrap_or_default(),
             size.width * k,
             size.height * k,
             orient_text(Self::orient_of(l, i)),

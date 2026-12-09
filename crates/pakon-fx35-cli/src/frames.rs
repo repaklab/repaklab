@@ -219,6 +219,14 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     })?;
     let stat = stat.finish();
     let r = fr::find(&stat, reg_lines, fmt);
+    // Film frame numbers from the DX code (Kodak's labels; names only, the framing is the
+    // image's), docs/re/dx-framing.md.
+    let spans: Vec<(usize, usize)> = r.frames.iter().map(|f| (f.first_line, f.last_line)).collect();
+    let dx_numbers = pakon_fx35::dxframes::for_dir(dir, fmt, reg_lines, &spans);
+    let film_label = |k: usize| match &dx_numbers {
+        Some(n) => n.label(k),
+        None => pakon_fx35::dxframes::NO_DX.to_string(),
+    };
     let render = Render::fit(path, matrix, &samples);
     drop(samples);
     let lut8 = sc::display_lut8();
@@ -259,16 +267,25 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         r.runs.len(),
         r.frames.len()
     ));
-    txt.push_str("frame first_line last_line first_px last_px found\n");
+    match &dx_numbers {
+        Some(n) => txt.push_str(&format!(
+            "film frame numbers: from dx.txt, {} index entries ({} read), Kodak's labels (DX_ERROR = no number)\n",
+            n.list.len(),
+            n.list.iter().filter(|e| e.read).count()
+        )),
+        None => txt.push_str("film frame numbers: none (no DX codes read; Kodak names such frames DX_ERROR)\n"),
+    }
+    txt.push_str("frame first_line last_line first_px last_px found film\n");
     for (k, f) in r.frames.iter().enumerate() {
         txt.push_str(&format!(
-            "{:02} {} {} {} {} {:?}\n",
+            "{:02} {} {} {} {} {:?} {}\n",
             k + 1,
             f.first_line,
             f.last_line,
             f.first_px,
             f.last_px,
-            f.found
+            f.found,
+            film_label(k)
         ));
     }
     print!("{txt}");

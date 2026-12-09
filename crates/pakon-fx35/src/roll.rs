@@ -113,11 +113,13 @@ pub fn load_tables(dir: &Path, tables: Option<&Path>, pixels: usize) -> Result<O
 
 /// In an IR scan the IR LED is lit while the visible channels integrate, and some of its light
 /// reaches R, G and B: an additive offset per pixel. The calibration's IR-lag pass measures it
-/// (visible LEDs off, IR on, the scan's on-times: `irlag_{r,g,b}.u16` = dark level + IR leak),
-/// so for an IR scan each pixel's dark level is the larger of its dark and IR-lag entries.
-/// Measured on hardware 2026-12-09 (work/b4ir/leak_compare.py, Base 16 with and without IR, same
-/// strip): the dense parts read up to 20-24 % high without this; with it R and B agree within
-/// ~1 %, G still reads ~50 counts high (its IR-lag table under-measures the leak; not explained).
+/// (visible LEDs off, IR on, the scan's on-times; `irlag_{r,g,b}.u16` = that reading shifted so
+/// its minimum is 300). TLB uses these tables *as* the visible dark tables of an IR scan: its
+/// IR-lag pass (`bCalibrateFixedPatternIrLag` 1001fb80) writes them over the fixed-pattern
+/// object's dark R/G/B tables, and in IR mode its dark pass writes only the IR dark table
+/// (`bCalibrateFixedPatternDark` 1001e4a0); docs/design/session.md §11.9b. We do the same
+/// (until 2026-12-09 we used max(dark, irlag); on work/captures/b16ir-1 the two differ only in
+/// G, by at most 15 counts on 10 % of the pixels, and in 13 B pixels by at most 4).
 /// Returns whether the IR-lag tables were found and applied.
 fn ir_lag_as_dark(d: &Path, t: &mut Tables) -> Result<bool, RollError> {
     let names = ["r", "g", "b"];
@@ -134,9 +136,7 @@ fn ir_lag_as_dark(d: &Path, t: &mut Tables) -> Result<bool, RollError> {
         if lag.len() != t.dark[c].len() {
             return Err(RollError::Bad(format!("{}: {f} has {} entries, dark {}", d.display(), lag.len(), t.dark[c].len())));
         }
-        for (dk, l) in t.dark[c].iter_mut().zip(lag) {
-            *dk = (*dk).max(l);
-        }
+        t.dark[c] = lag;
     }
     Ok(true)
 }

@@ -9,8 +9,9 @@
 //! ([`crate::roll::x14`], the tables as [`crate::roll::load_tables`] gives them) and the IR
 //! plane with its own dark / bright tables through the same correction
 //! ([`IrFile::corrected14`]), registered as IR strip line j + [`IR_LINE_OFFSET`]. Rows are the
-//! registered lines, columns the strip pixels [I: which side TLB passes as the image width is
-//! still open, docs/re/ice.md §5.1]. ICE runs on exactly the frame rectangle: its statistics
+//! registered lines, columns the strip pixels, as TLB builds the image (docs/re/ice.md §2.1:
+//! ICE's width is the frame rectangle's extent across the strip, 2000 for a full Base 16 frame,
+//! so Base 16 frames get the wide variant). ICE runs on exactly the frame rectangle: its statistics
 //! (crosstalk, mean IR level) are per image, so a different rectangle gives a slightly
 //! different result, as in the original.
 

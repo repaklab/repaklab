@@ -75,8 +75,26 @@ never reaches; they are not documented here.
    rotation.
 
 So ICE sees the 14-bit, linear, corrected frame, before the NegMatrix and before any colour
-rendering **[C]**. Whether the IR plane has had TLB's IR-lag correction applied at that point
-is upstream of this call (scan-time corrections, `capture-scan.md`) **[open]**.
+rendering **[C]**. IR-lag (settled 2026-12-09, ice-exact) **[C]**: there is no separate IR-lag
+step. In an IR calibration TLB's IR-lag pass writes its tables (visible LEDs off, IR on, minimum
+shifted to 300) over the visible **dark** tables of the fixed-pattern object, and the dark pass
+then only writes the IR plane's dark table (`docs/design/session.md` §11.9b). So the R, G, B
+planes ICE gets are corrected with the IR-lag tables as their dark level; the IR plane with its
+own dark and bright tables; all through the same 14-bit correction.
+
+### 2.1 How TLB builds the image (`bLoadImageFromBuffer`, strip buffer method vt+0x84 → `TLB @ 100013b0`) [C]
+
+- The frame rectangle holds (line0, pixel0, line1, pixel1) in strip coordinates
+  (`capture-scan.md` §10.1: lines 0..L-1, pixels 0..pixels-1). The pixel pair is mirrored
+  against the buffer's pixels per line (p' = pixels - 1 - p) before use.
+- `CiImage::bInit(width = pixel extent, height = line extent)`; the dynamic info passes
+  exactly these as w and h. **ICE's width is the frame's extent across the strip**: 2000 for a
+  full Base 16 frame (wide variant, since the switch is w >= 2000), 1500 / 1000 at Base 8 / 4.
+- Each image row is one strip line, columns in the buffer's pixel order. Rows run in strip line
+  order, or bottom-up when the save call's orientation argument has bit 2 set (TLB passes
+  `(arg ^ 2) & 4` to the copy) [C mechanics; which value PSI passes: not traced].
+- Planes: image plane 0..2 from the buffer's visible planes in order, plane 3 from the buffer's
+  last plane (IR). Our port feeds R, G, B, IR in this order (`ir.rs`).
 
 Buffer: **four planes of w × h unsigned 16-bit samples, one after the other**: plane 0, 1, 2,
 then the IR plane at offset 3·w·h samples. Rows are w samples, no padding **[C]** (the DLL
@@ -182,9 +200,8 @@ Then per Process:
 
 `CDice::Process @ 100012d0`: w < 2000 → narrow cleaner (`100021e0`), w >= 2000 → wide
 cleaner (`10016890`). Base 4 and Base 8 frames are below 2000 pixels on both sides, so they
-get the narrow cleaner whichever side TLB passes as width; a Base 16 frame (about 3000 × 2000)
-gets the wide one as long as TLB's frame rectangle is at least 2000 wide [I: which side TLB
-passes as w, and the exact rectangle size, still to be read from `bLoadImageFromBuffer`].
+get the narrow cleaner whichever side TLB passes as width; a Base 16 frame gets the wide one:
+TLB passes the extent across the strip as w, 2000 for the full frame rectangle (2.1) [C].
 
 Each cleaner splits the image: the calling thread does rows 0 .. ceil(h/2)-1, a second
 thread (`10007620` / `1001beb0`, same computation) does rows ceil(h/2) .. h-1. Both run left
@@ -193,6 +210,9 @@ already been cleaned when it is processed. The two halves only touch each other 
 2 rows on each side of the split. In practice the bottom thread finishes its first rows long
 before the top thread reaches the split, so the result equals running **the bottom half
 first, then the top half**, each in raster order [I, strong; strictly a race, see 8.4].
+**The two threads' code copies are not identical in floating-point order** (correction
+2026-12-09, ice-exact): same formulas and the same single/double storage, but different
+summation orders (6.1, 6.2). A port must use the bottom copy's orders for rows ceil(h/2) .. h-1.
 
 ### 5.2 Defect test [C]
 
@@ -299,9 +319,11 @@ Narrow interior (top half `100021e0` @ 10005270, bottom half the same):
   (sum over 8, 7, 3, 2, 1, 0, 20, 19, 18, 17, 13, 12) + inner sum.
 - C21 = outer-plus-inner / W21 kept double; R21 = f32(same for red); C9 = inner / W9 double;
   R9 = f32(inner red / W9); R1 = LUT value, c1 = f32 c_10.
-- Green and blue inner sums: start with f32(a1·LUT[P_10]) (kept), sum 14, 4, 16, 15, 11, 9, 6, 5,
-  then add that self term; stored f32. Outer: green 13, 17, 7, 19, 3, 20, 0, 18, 2, 12, 8, 1;
-  blue 13, 17, 7, 19, 3, 20, 0, 18, 12, 8, 2, 1; then + inner f32, / W21, kept double (P21).
+- Green and blue inner sums: 14, 4, 16, 15, 11, 9, 6, 5, then the pixel's own term a1·LUT[P_10]
+  **in double** (the code stores f32(a1·LUT[P_10]) for P1 but adds the unrounded register value;
+  correction 2026-12-09, ice-exact: earlier text said the rounded term was added); the sum is
+  stored f32. Outer: green 13, 17, 7, 19, 3, 20, 0, 18, 2, 12, 8, 1; blue 13, 17, 7, 19, 3, 20,
+  0, 18, 12, 8, 2, 1; then + inner f32, / W21, kept double (P21).
   P9 = inner f32 / W9 double; P1 = f32(a1·LUT[P_10]) / a1 double.
 - Final sum for each colour: t1 = ((P9 - P21) - dC9)·b9, t2 = ((P1 - P9) - dc1)·a1;
   ((t1 + t2) + P21) + G, rounded to single for AntiLog.
@@ -309,6 +331,23 @@ Narrow interior (top half `100021e0` @ 10005270, bottom half the same):
 Wide interior (`10016890` @ 10019920): W9, W21, inner and outer c/red sum orders as narrow.
 C21 = f32, R21 kept double, C9 double, R9 = f32, R1 and c1 as narrow; P1 for green and blue is
 the plain LUT value (no alpha division); P9 = f32, P21 double; final ((e1 + e9) + P21) + G.
+Green/blue inner order as narrow (own term last, double); **outer orders differ** (F2,
+verified 2026-12-09): green 13, 17, 7, 19, 20, 3, 0, 18, 2, 12, 8, 1; blue 13, 17, 7, 19, 20, 3,
+0, 18, 12, 8, 2, 1 (3 and 20 swapped against narrow). Coring and the D >= 0 clamp re-read from
+10019920..1001a972: as 5.6 (U1 = f32(dc1 + dc1); W21, W9, a1 > 0 guards fall back to M, unreachable).
+
+Bottom-half copies (`10007620` narrow @ 100083c0, `1001beb0` wide @ 1001cc49): every formula and
+every f32 store as in the top copy (checked mechanically: the two expression trees are equal
+once each sum's terms are sorted); W9 and W21 orders as top; the other orders differ:
+
+| sum | narrow bottom | wide bottom |
+|---|---|---|
+| c inner | 11, 10, 9, 16, 15, 14, 6, 5, 4 | same |
+| c outer (then + inner) | 13, 12, 20, 19, 18, 17, 8, 7, 3, 2, 1, 0 | same |
+| red inner | 14, 11, 10, 9, 16, 15, 6, 5, 4 | same |
+| red outer | 13, 12, 20, 19, 18, 17, 8, 7, 3, 2, 1, 0 | same |
+| green and blue inner (10 last, double) | 4, 14, 16, 15, 6, 11, 9, 5, 10 | 4, 16, 14, 15, 6, 11, 9, 5, 10 |
+| green and blue outer | 20, 3, 0, 18, 13, 7, 17, 19, 2, 8, 12, 1 | 3, 0, 18, 13, 7, 17, 19, 20, 2, 8, 12, 1 |
 
 Row-1 interior (narrow `100021e0` @ 10003667; 3 × 3 indices 0..8, 4 = the pixel):
 - c_0 .. c_4 kept double, c_5 .. c_8 f32 (x87 register pressure).
@@ -320,9 +359,47 @@ Corner (0, 0) (`100021e0` start; indices: 0 = pixel, 1 = right, 2 = below, 3 = b
 all four c kept double; W = f32(a3 + a2 + a1 + a0); sums in the order 3, 2, 1, 0 for c, red,
 green and blue.
 
-The remaining edge sections (narrow: 10002772, 10002cdd, 10003eb7-end of row 1, 10004478,
-10006803 and the bottom-half equivalents; wide: the same set) are still to be transcribed in
-this form (section 9).
+### 6.2 All clipped 3 × 3 (edge) sections [C, transcribed 2026-12-09, ice-exact]
+
+Method: a symbolic data-flow pass over the disassembly (work/agent_ice_exact/x87trace.py,
+recipe.py; static, nothing executed) rebuilt the expression for each of the four AntiLog
+arguments of all 40 edge sections (10 per code copy) and checked each against the shape of 5.4;
+it reproduces the hand transcription of the row-1 section and the corner above.
+
+Rules common to every edge section, both variants, both threads:
+- Shape exactly 5.4: colour = f32(sum(alpha·P) / f32(W) + f32(D · gain[trunc D])),
+  D = M - sum(alpha·c) / f32(W); IR = f32(k · LUT[new R] + M / inv).
+- W, the c sum and the red sum: descending 3 × 3 index (index k = (dy + 1)·3 + (dx + 1), 4 = the
+  pixel; absent neighbours skipped).
+- c of the first five present neighbours in raster order stays double, from the sixth on it is
+  stored single (alpha computed from the same value). 4-pixel corners: all double.
+- Alpha cap: 1.0 narrow, 0.99 wide.
+- The wide top copy's edge sections equal the narrow top copy's; the wide bottom copy differs
+  from the narrow bottom copy only in the 9-neighbour orders marked below.
+
+Green and blue orders (3 × 3 indices; one list = both colours):
+
+| thread | section | green | blue |
+|---|---|---|---|
+| top | (0, 0) | 8, 7, 5, 4 | same |
+| top | row 0, 0 < x < w-1 | 6, 8, 7, 5, 3, 4 | same |
+| top | (0, w-1) | 6, 3, 4, 7 | same |
+| top | (1, 0) and (y, 0) | 8, 7, 2, 5, 4, 1 | same |
+| top | row 1, 0 < x < w-1; (y, 1); (y, w-2) | 6, 8, 7, 0, 2, 5, 3, 4, 1 | 6, 8, 7, 0, 2, 5, 3, 1, 4 |
+| top | (1, w-1) | 0, 1, 6, 3, 4, 7 | same |
+| top | (y, w-1) | 6, 7, 0, 1, 3, 4 | same |
+| bottom | (y, 0) and (h-2, 0) | 8, 7, 2, 5, 4, 1 | same |
+| bottom | (y, 1); (y, w-2); row h-2, 0 < x < w-1 | narrow 0, 6, 8, 7, 2, 5, 3, 4, 1; wide 0, 8, 6, 7, 2, 5, 3, 4, 1 | same as green |
+| bottom | (y, w-1) | 0, 1, 6, 7, 3, 4 | same |
+| bottom | (h-2, w-1) | 0, 1, 6, 3, 4, 7 | 0, 1, 6, 3, 7, 4 |
+| bottom | (h-1, 0) | 2, 5, 4, 1 | same |
+| bottom | row h-1, 0 < x < w-1 | 0, 2, 5, 3, 4, 1 | same |
+| bottom | (h-1, w-1) | 0, 1, 3, 4 | same |
+
+"y" is a general row of that thread (top: 2 .. ceil(h/2)-1, bottom: ceil(h/2) .. h-3). Section
+entry points (top narrow / bottom narrow): 10002394, 10002772, 10002cdd, 10003099, 10003667,
+10003ebd, 10004478, 10004a01, 10006809, 1000703b / 1000769a, 10007bc1, 10009851, 10009ffc,
+1000a57d, 1000aacf, 1000b2a8, 1000b7d3, 1000bba3, 1000c0ec.
 
 ## 7. What ICE does not do
 
@@ -341,7 +418,14 @@ megapixel.
    part of the 65 536-entry table, i.e. the LUT's unwritten tail or the other gain table's
    tail. The object comes from a ~780 KB `operator new`, which on Windows is fresh zeroed
    memory, so those reads give 0.0 and G = 0 [I, strong]. Replicate as "gain = 0 outside
-   0..FS-1".
+   0..FS-1". Layout (from the cleaners' set-up, 100021e0..1000226e): LUT at object +0x28C4,
+   low-crosstalk gain table at +0x428C4, high-crosstalk at +0x828C4, 65 536 floats each, object
+   end +0xC38C8. A negative index on either gain table lands in the unwritten tail of the table
+   before it (LUT entries >= 16384, or the low table's entries >= FS), an index >= FS in its
+   own unwritten tail, for every |D| <= FS. The object (800 968 bytes) is above the Windows
+   heap's direct-allocation threshold (about 508 KB), so the heap takes it straight from
+   VirtualAlloc, whose pages are zero; nothing in Begin writes those tails. Still [I]: the
+   heap mechanism is the OS's, not read from this binary.
 4. Pixel order across the thread split (5.1) [I, strong].
 5. AntiLog of an argument <= -1.5 gives a negative n and the code 0xFFFF; possible only for
    extreme negative corrections [C for the mechanics, reachability not studied].
@@ -356,8 +440,9 @@ megapixel.
 | Tables (LUT, HI/LO, gain, ramp, threshold) | complete, robustness checked |
 | Statistics k, M | complete; per-operation rounding listed in 4 except the quadrant-sum chains (reverse raster, first red quadrant mean kept double) |
 | Defect test, alphas, neighbourhood rules | complete |
-| Narrow interior formula | complete incl. sum orders for R, G, B and the c, alpha sums (`work/reports/ice-decomp.txt` §orders) |
-| Wide interior formula | complete; sum orders assumed equal to narrow (checked for the inner red and c sums) |
-| Edge sections (8 per cleaner) | formula complete; per-section sum orders and single/double storage only transcribed for the row-1 section |
-| Bottom-half threads | same floating-point instruction sequence as the top-half code (compared mechanically, register names aside) |
+| Narrow interior formula | complete incl. all sum orders, both threads (6.1) |
+| Wide interior formula | complete incl. all sum orders, both threads (6.1; outer G/B differ from narrow) |
+| Edge sections (10 per code copy, 40) | complete: orders and storage (6.2) |
+| Bottom-half threads | same formulas and storage as the top copy, different summation orders (6.1, 6.2; correction 2026-12-09: earlier text said identical) |
+| Remaining inexactness | thread race (5.1, [I]); gain reads outside the filled tables read zero (8.3, [I]); 53-bit precision control ([I]) |
 | ROI variants, DefectCount | not needed by TLB |

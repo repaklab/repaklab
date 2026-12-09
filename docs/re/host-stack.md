@@ -30,7 +30,7 @@ Scratch material (Ghidra projects, decompiled C, ILSpy output, string dumps) is 
 | `FirmwareLoaderCom.dll` (`LLCLib`, `IFWLoaderMain`) | Service tool for PIC flashing and USB-EEPROM "personality" writes. Opens `\\.\Pakon135` / `\\.\Pakonx35` and uses the same two IOCTLs as TLB **[C]**. **Forbidden** (section 7). |
 | `Config\Firmware\FirmwareLoader.exe` | GUI front end for the above. |
 | `PakonIMAu.dll` | Kodak "IMA" image-processing library: resampling, red-eye, gain/offset ops, JPEG/ICC. Host-side image processing only. |
-| `DMLDICELib.dll` | Digital ICE (dust and scratch removal from the IR channel). |
+| `DMLDICELib.dll` | Digital ICE (dust and scratch removal from the IR channel). Interface and algorithm: `ice.md`. |
 | `AIDToolkit.dll` | APS/IX magnetic and optical data ("MOF"/AID). Not relevant to the F-135. |
 | `anselinstalldir\` (37 MB) | Kodak "Ansel" image-science data (ICC, LUTs, minilab settings) for the premium colour path. Not needed for scanning. |
 | `PTS\*.exe/dll` (.NET) | Pakon Trouble Shooter. Drives `TLXLib` (ICalibrationWizard) and `LLCLib` (firmware/personality). |

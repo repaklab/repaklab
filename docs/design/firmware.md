@@ -822,6 +822,16 @@ currents 3/12/7, open-gate duties 0.646/0.388/0.158 (Pakon7 Base 8 earlier: 3/12
 mean gain 1.06/1.12/1.11; lamp off confirmed (`0x83` 0x10) and dark afterwards (user). The calibration values are
 within the spread of earlier Pakon7 runs (no same-day Pakon7 run). Next: HW-6.
 
+**HW-6 passed, 2026-12-09** [V hardware, same load; work/captures/hw6-b16, hw6-stop2]: `scan --res 16 --film neg
+--dx-raw` of a short Fuji 200 strip: corrections offsets 47/44/47, currents 2/6/5, open-gate duties
+0.665/0.395/0.151 (last night's Pakon7 scan: 47/44/47, 2/6/5, 0.669/0.395/0.151); 9043 transfers, 0 timeouts,
+markers all ok; `FilmEnd` with the motor stopping as the trailing edge cleared the light path (user); 4 frames found;
+DX 35-3 from the chip (6/6) and our decoder (5/5). Enter mid-film (second scan): `UserStop` at 15.9 s, motor and lamp
+stopped (user), 2 frames written. Ctrl-C is not tested: by user decision a Ctrl-C'd CLI may leave the scanner in any
+state (`lamp-off` / power cycle recover it). Not compared: the image against a Pakon7 scan of the same strip (no
+same-strip Pakon7 scan); the raw DX capture's longest sample gap was 106 ms (45 ms last night), not yet looked at.
+Bring-up HW-1..HW-6 complete on the root-hub port; the ASMedia-hub port (§18 q8) is still open.
+
 ---
 
 ## 17. Milestones

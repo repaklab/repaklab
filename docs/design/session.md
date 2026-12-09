@@ -1309,6 +1309,16 @@ a 4-plane pass extract like run5cal.py); the IR bright table formula detail; the
 geometry: 677 lines/s ≈ 2 × IR integration). First hardware try: `scan --res 4 --ir --dry-run`, then the scan with
 the user present.
 
+**First hardware scan, 2026-12-09** [V hardware, F-135 Plus, our own FX2 firmware, release CLI; work/captures/b4ir-1]:
+a short Fuji 200 strip. Corrections converged: offsets R/G/B 48/46/48, currents 4/15/8, open-gate duties
+0.533/0.383/0.154, scan on-times 223/289/240 at period 300; IR current 4, open-gate duty 0.811, scan on-time 244. Data
+9.36 s, 3026 transfers, 0 timeouts, markers all ok, `FilmEnd` (6442 lines stored, ~690 lines/s); colour strip and 4
+frames correct. strip-ir.raw (1000 samples per line, 7534..40206, mean 32944): no picture content, every scratch, dust
+speck and hair of the strip dark against the base, i.e. the defect map ICE works from (preview without the IR
+dark/bright correction: work/b4ir/ir_preview.py). DX: chip 6/6 valid 35-3; our decoder (§11.10.1) read nothing from
+dx-raw.csv: at Base 4 the film moves ~3.3 × faster, so the 4.8 ms sampling leaves one or two samples per bar (the chip
+samples every ~1 ms). Still not done: the calibration replay against run 6, and any use of the IR plane (cleaning).
+
 ### 11.10 Optional raw DX sensor capture (`scan --dx-raw`, experimental, 2026-12-08)
 
 Purpose: record the four DX/guide sensor channels raw during a scan, so DX barcodes can be decoded in our own

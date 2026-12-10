@@ -93,16 +93,17 @@ fn draw_dx(win: &AppWindow, a: &mut App) {
 /// than colour negative, so what is asked for is what it shows.
 fn mode_from_window(win: &AppWindow) -> Result<(Mode, bool), &'static str> {
     let (res, film) = (win.get_res_index(), win.get_film_index());
-    scan_choice(res, film, win.get_bw_c41(), res == 2 || (film == 0 && win.get_ir_clean()))
+    scan_choice(res, film, win.get_bw_c41(), res == 2 || ((film == 0 || film == 3) && win.get_ir_clean()))
 }
 
 /// Refused with Base 4 and other films than colour negative (Base 4 always scans IR).
-const BASE4_FILM: &str = "Base 4 always scans in infrared, which works with colour negative film only. Choose Colour, or Base 8 or Base 16.";
+const BASE4_FILM: &str = "Base 4 always scans in infrared, which works with colour negative film only. Choose C-41 or ECN-2, or Base 8 or Base 16.";
 /// Refused: IR asked for with other films than colour negative.
 const IR_FILM: &str = "Infrared dust and scratch removal works with colour negative film only.";
 
 /// The scan mode and IR flag for the Scan screen's choices (resolution 0 Base 16, 1 Base 8,
-/// 2 Base 4; film 0 colour, 1 slide, 2 B&W), or why it is refused. IR is colour negative only
+/// 2 Base 4; film 0 colour C-41, 1 slide, 2 B&W, 3 colour ECN-2: the stored numbers; the
+/// screen shows them in the order C-41, ECN-2, Slide, B&W), or why it is refused. IR is colour negative only
 /// at every resolution (`mode::IR_FILM_REFUSED`), Base 4 always scans with it (session.md
 /// §11.9a/b); the library checks the same again before sending anything.
 fn scan_choice(res: i32, film: i32, bw_c41: bool, ir: bool) -> Result<(Mode, bool), &'static str> {
@@ -114,15 +115,16 @@ fn scan_choice(res: i32, film: i32, bw_c41: bool, ir: bool) -> Result<(Mode, boo
     let film = match film {
         0 => FilmType::Negative,
         1 => FilmType::Positive,
+        3 => FilmType::Ecn2,
         _ if bw_c41 => FilmType::BwC41,
         _ => FilmType::Bw,
     };
     let mode = Mode { res, film };
     let ir = res.with_ir(ir);
-    if film != FilmType::Negative && res == Resolution::Base4 {
+    if !film.colour_negative() && res == Resolution::Base4 {
         return Err(BASE4_FILM);
     }
-    if film != FilmType::Negative && ir {
+    if !film.colour_negative() && ir {
         return Err(IR_FILM);
     }
     mode.supported_ir(ir)?;
@@ -918,5 +920,9 @@ mod scan_choice_tests {
         assert_eq!(scan_choice(1, 2, true, true), Err(IR_FILM));
         // Without IR other films scan as before.
         assert_eq!(scan_choice(1, 2, true, false), Ok((Mode { res: Resolution::Base8, film: FilmType::BwC41 }, false)));
+        // ECN-2 scans as colour negative: IR and Base 4 allowed.
+        let ecn2 = |res: Resolution, ir: bool| Ok((Mode { res, film: FilmType::Ecn2 }, ir));
+        assert_eq!(scan_choice(0, 3, false, true), ecn2(Resolution::Base16, true));
+        assert_eq!(scan_choice(2, 3, false, false), ecn2(Resolution::Base4, true));
     }
 }

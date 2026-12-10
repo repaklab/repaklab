@@ -136,6 +136,9 @@ pub struct Kd {
     /// The bundled film table (for the picker) and its list.
     pub table: ProdTable,
     pub films: Vec<Film>,
+    /// An ECN-2 roll (`FilmType::Ecn2`): the picker lists the ECN-2 stocks, and without a film
+    /// code the film step runs as for other colour negative film (docs/design/ecn2.md §4).
+    pub ecn2: bool,
     stats: Mutex<HashMap<Geom, Arc<FrameStats>>>,
 }
 
@@ -143,15 +146,16 @@ impl Kd {
     /// `None` for anything but colour negative (the only implemented Kodak path); the error text
     /// when the bundle cannot be loaded.
     pub fn new(roll: &Roll, render: &Render) -> Option<Result<Kd, String>> {
-        if ColourPath::of(roll.mode.film) != ColourPath::Negative {
+        if !ColourPath::of(roll.mode.film).colour_negative() {
             return None;
         }
         let base = render.display.as_ref()?.base.map(|v| v as i64);
+        let ecn2 = ColourPath::of(roll.mode.film) == ColourPath::Ecn2;
         Some(Kodak::bundled().and_then(|kodak| {
             let (scan_dx, scan_note) = film_code(&roll.dir);
             let table = ProdTable::bundled()?;
             let films = films::list();
-            Ok(Kd { kodak, base, scan_dx, scan_note, table, films, stats: Mutex::new(HashMap::new()) })
+            Ok(Kd { kodak, base, scan_dx, scan_note, table, films, ecn2, stats: Mutex::new(HashMap::new()) })
         }))
     }
 
@@ -168,7 +172,12 @@ impl Kd {
     /// The code Kodak's roll correction gets for the user's choice, and a line saying why.
     pub fn resolve(&self, c: FilmChoice) -> (Option<(i16, i16)>, String) {
         match c {
+            // ECN-2 film carries no DX edge code: the film step runs as for other film.
+            FilmChoice::FromScan if self.ecn2 && self.scan_dx.is_none() => {
+                (Some((0, 0)), format!("{}; ECN-2 film: Kodak's film step runs as for other colour negative film", self.scan_note))
+            }
             FilmChoice::FromScan => (self.scan_dx, self.scan_note.clone()),
+            FilmChoice::Ecn2(s) => (Some((0, 0)), format!("film chosen by the user: {}", s.title())),
             FilmChoice::Unknown => (None, "film chosen: unknown (no film code)".into()),
             // Kodak's correction checks only that a code is present (render::analyse_roll).
             FilmChoice::Other => (Some((0, 0)), "film chosen: other colour negative film".into()),

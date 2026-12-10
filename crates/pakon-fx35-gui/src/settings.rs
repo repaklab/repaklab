@@ -17,7 +17,8 @@ pub struct Settings {
     pub firmware: String,
     /// Where scan folders go.
     pub output_root: String,
-    /// The Scan screen's film choice (0 colour, 1 slide, 2 B&W) and the B&W-as-colour flag.
+    /// The Scan screen's film choice (0 colour C-41, 1 slide, 2 B&W, 3 colour ECN-2) and the
+    /// B&W-as-colour flag.
     pub film: i32,
     pub bw_c41: bool,
     /// The Scan screen's resolution (0 Base 16, 1 Base 8, 2 Base 4; Base 4 always scans IR).
@@ -72,7 +73,7 @@ impl Settings {
                 "kodak_install" => s.kodak_install = v.clone(),
                 "firmware" => s.firmware = v.clone(),
                 "output_root" => s.output_root = v.clone(),
-                "film" => s.film = choice(2).unwrap_or(0),
+                "film" => s.film = choice(3).unwrap_or(0),
                 "res" => s.res = choice(2).unwrap_or(0),
                 "bw_c41" => s.bw_c41 = v == "1",
                 // "1" / "0"; anything else keeps the default (on).
@@ -194,6 +195,7 @@ mod tests {
         // missing keys too; only an explicit 0 turns raw DX / IR off.
         let g = Settings::parse("film = 9\nres = x\nbw_c41 = maybe\ndx_raw = yes\nir_clean = on");
         assert_eq!((g.film, g.res, g.bw_c41, g.dx_raw, g.ir_clean), (0, 0, false, true, true));
+        assert_eq!(Settings::parse("film = 3").film, 3); // ECN-2
         let o = Settings::parse("dx_raw = 0\nir_clean = 0");
         assert!(!o.dx_raw && !o.ir_clean && Settings::parse("").ir_clean);
         assert!(!dir.join("settings.txt.part").exists());

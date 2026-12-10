@@ -172,7 +172,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         bail!("--kodak-tone, --kodak-roll, --kodak-scplut and --kodak-dx need --kodak (or --kodak-install)");
     }
     let kodak = match o.kodak_install {
-        _ if want_kodak && path != ColourPath::Negative => {
+        _ if want_kodak && !path.colour_negative() => {
             bail!("--kodak: only the colour-negative rendering (Ansel CN-Enhanced) is implemented")
         }
         Some(p) => Some(render::Kodak::load(p).map_err(anyhow::Error::msg)?),
@@ -286,6 +286,9 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
             sc::GAMMA
         )),
     }
+    if let (Some(disp), ColourPath::Ecn2) = (&render.display, path) {
+        txt.push_str(&format!("ECN-2 roll balance (ours): channel spans {:?}, gains {:?}\n", disp.spans, disp.gain));
+    }
     txt.push_str(&format!(
         "threshold {:?}, edge skip {} framing lines, {} picture runs; {} frames\n",
         r.threshold,
@@ -390,8 +393,12 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
             bail!("--kodak-roll {first}-{last}: the scan has frames 1-{}", stats.len());
         }
         let scp_lut = if o.kodak_scplut { render::ScpLut::Built } else { render::ScpLut::Identity };
-        // --kodak-dx wins; else the film code the scan read (dx.txt), if enough codes agree.
-        let dx_code = o.kodak_dx.or_else(|| dx_from_scan(dir));
+        // --kodak-dx wins; else the film code the scan read (dx.txt), if enough codes agree; an
+        // ECN-2 roll without one runs the film step as other colour negative film (ecn2.md §4).
+        let dx_code = o
+            .kodak_dx
+            .or_else(|| dx_from_scan(dir))
+            .or((path == ColourPath::Ecn2).then_some((0, 0)));
         let roll = kd.analyse_roll(&stats[first - 1..last], base, scp_lut, dx_code);
         let fos = |p: &render::sba::Pass| match (&p.fos, &p.fos_error) {
             (Some(r), _) => format!("{r:?}"),

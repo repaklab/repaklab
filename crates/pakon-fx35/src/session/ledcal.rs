@@ -624,7 +624,7 @@ impl Ir {
 /// positive) 0, B&W and B&W C41 .08 (only colour negative is scanned with IR, run 6).
 pub fn ir_density(film: FilmType) -> f64 {
     match film {
-        FilmType::Negative | FilmType::Positive => 0.0,
+        FilmType::Negative | FilmType::Positive | FilmType::Ecn2 => 0.0,
         FilmType::Bw | FilmType::BwC41 => 0.08,
     }
 }

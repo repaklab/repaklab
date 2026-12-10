@@ -172,6 +172,9 @@ pub enum FilmChoice {
     Other,
     /// A product / generation code from the film list, chosen by the user.
     Code(u8, u8),
+    /// An ECN-2 stock from the film list of an ECN-2 roll (`crate::ecn2`, ours). It has no DX
+    /// code; Kodak's roll correction runs its film step as for [`FilmChoice::Other`].
+    Ecn2(crate::ecn2::Stock),
 }
 
 /// The order the frames of a roll are shown, exported and (where names are positional) named in
@@ -308,6 +311,7 @@ impl Edits {
             FilmChoice::Unknown => t.push_str("film unknown\n"),
             FilmChoice::Other => t.push_str("film other\n"),
             FilmChoice::Code(p, g) => t.push_str(&format!("film {p} {g}\n")),
+            FilmChoice::Ecn2(s) => t.push_str(&format!("film ecn2 {}\n", s.arg())),
         }
         if !self.ir_clean {
             t.push_str("ir_clean 0\n");
@@ -363,6 +367,7 @@ impl Edits {
                 ["film", "scan"] => e.film = FilmChoice::FromScan,
                 ["film", "unknown"] => e.film = FilmChoice::Unknown,
                 ["film", "other"] => e.film = FilmChoice::Other,
+                ["film", "ecn2", s] => e.film = FilmChoice::Ecn2(crate::ecn2::Stock::parse(s).ok_or_else(bad)?),
                 ["ir_clean", v] => e.ir_clean = num(v)? != 0,
                 ["order", "film"] => e.order = Order::Film,
                 ["order", "reversed"] => e.order = Order::Reversed,
@@ -518,6 +523,11 @@ mod tests {
         assert_eq!(Edits::from_text(&e.to_text()).unwrap(), e);
         e.film = FilmChoice::Other;
         assert_eq!(Edits::from_text(&e.to_text()).unwrap(), e);
+        // An ECN-2 stock round-trips by its word.
+        e.film = FilmChoice::Ecn2(crate::ecn2::Stock::V500T);
+        assert!(e.to_text().contains("film ecn2 500t\n"));
+        assert_eq!(Edits::from_text(&e.to_text()).unwrap(), e);
+        assert!(Edits::from_text(&format!("{HEADER}\nfilm ecn2 400x\n")).is_err());
         e.film = FilmChoice::FromScan;
         assert!(!e.to_text().contains("film"));
         // IR cleaning: on unless the file says `ir_clean 0` (old files have no such line).

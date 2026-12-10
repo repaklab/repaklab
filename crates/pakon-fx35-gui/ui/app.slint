@@ -246,12 +246,16 @@ export component AppWindow inherits Window {
                     FormField {
                         label: "Film";
                         help: root.film-index == 1 ? "Slides are shown with plain colour; Kodak's slide colour is not available yet."
-                            : root.film-index == 2 ? "Tick C-41 for chromogenic black-and-white film (developed like colour film)." : "";
+                            : root.film-index == 2 ? "Tick C-41 for chromogenic black-and-white film (developed like colour film)."
+                            : root.film-index == 3 ? "Motion-picture colour negative (Kodak Vision3, ECN-2 process). Scans like C-41; the black remjet backing must have been removed. Pick the stock on the Roll screen."
+                            : "";
+                        // Shown C-41, ECN-2, Slide, B&W; film-index keeps its stored numbers
+                        // (0 C-41, 1 slide, 2 B&W, 3 ECN-2).
                         Segmented {
-                            items: ["Colour", "Slide", "B&W"];
-                            current: root.film-index;
+                            items: ["C-41", "ECN-2", "Slide", "B&W"];
+                            current: root.film-index == 3 ? 1 : root.film-index == 0 ? 0 : root.film-index + 1;
                             enabled: !root.can-stop;
-                            selected(i) => { root.film-index = i; root.scan-settings-changed(); }
+                            selected(i) => { root.film-index = i == 1 ? 3 : i == 0 ? 0 : i - 1; root.scan-settings-changed(); }
                         }
                     }
                     if root.film-index == 2: Check {
@@ -322,13 +326,13 @@ export component AppWindow inherits Window {
                         checked: true;
                         enabled: false;
                     }
-                    if root.res-index != 2 && root.film-index == 0: Check {
+                    if root.res-index != 2 && (root.film-index == 0 || root.film-index == 3): Check {
                         text: "Infrared dust and scratch removal";
                         checked <=> root.ir-clean;
                         enabled: !root.can-stop;
                         toggled => { root.scan-settings-changed(); }
                     }
-                    if root.res-index != 2 && root.film-index != 0: Check {
+                    if root.res-index != 2 && root.film-index != 0 && root.film-index != 3: Check {
                         text: "Infrared dust and scratch removal";
                         checked: false;
                         enabled: false;

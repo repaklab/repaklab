@@ -171,6 +171,11 @@ pub struct Display {
     pub base: [u16; 3],
     /// 99.5th percentile of out − base over all samples and channels together.
     pub span: f32,
+    /// The same percentile per channel (measured for every film; used by [`Path::Ecn2`]).
+    pub spans: [f32; 3],
+    /// Per-channel factor on the display value: 1 except for [`Path::Ecn2`]'s roll balance
+    /// ([`crate::ecn2::balance_gains`]). Ours.
+    pub gain: [f32; 3],
 }
 
 /// Percentile rank used for the film base and the span.
@@ -201,23 +206,30 @@ impl Display {
         let base_x14: [u16; 3] = std::array::from_fn(|c| percentile(&h[c], PERCENTILE) as u16);
         let base = k.pixel(base_x14);
         let mut dh = vec![0u64; OUT_MAX as usize + 1];
+        let mut ch = vec![vec![0u64; OUT_MAX as usize + 1]; 3];
         for s in samples {
             let o = k.pixel(*s);
             for c in 0..3 {
-                dh[o[c].saturating_sub(base[c]) as usize] += 1;
+                let d = o[c].saturating_sub(base[c]) as usize;
+                dh[d] += 1;
+                ch[c][d] += 1;
             }
         }
         let span = (percentile(&dh, PERCENTILE) as f32).max(1.0);
+        let spans = std::array::from_fn(|c| (percentile(&ch[c], PERCENTILE) as f32).max(1.0));
         Display {
             base_x14,
             base,
             span,
+            spans,
+            gain: [1.0; 3],
         }
     }
 
-    /// Display value 0..=1 of a 12-bit output pixel (linear in density).
+    /// Display value 0..=1 of a 12-bit output pixel (linear in density). With the gains at 1
+    /// (every film but ECN-2) the result is exactly the common-span value.
     pub fn x(&self, out: [u16; 3]) -> [f32; 3] {
-        std::array::from_fn(|c| ((out[c] as f32 - self.base[c] as f32) / self.span).clamp(0.0, 1.0))
+        std::array::from_fn(|c| ((out[c] as f32 - self.base[c] as f32) / self.span * self.gain[c]).clamp(0.0, 1.0))
     }
 }
 
@@ -238,6 +250,10 @@ pub enum Path {
     /// inversion. TLB's own positive path (its +0x44 LUT, the PosMatrix, then the PakonIma
     /// `ColRev` kernel, a proprietary Kodak DLL) is **not decoded and not reproduced**.
     Slide,
+    /// ECN-2 colour negative (ours, docs/design/ecn2.md §3): as [`Path::Negative`], then each
+    /// channel scaled to its own span ([`Display::gain`]), which balances the roll whatever light
+    /// the stock was shot in. Kodak's rendering treats it as [`Path::Negative`].
+    Ecn2,
 }
 
 impl Path {
@@ -247,12 +263,19 @@ impl Path {
             F::Negative => Path::Negative,
             F::Positive => Path::Slide,
             F::Bw | F::BwC41 => Path::Grey,
+            F::Ecn2 => Path::Ecn2,
         }
+    }
+
+    /// Colour negative of either process: Kodak's colour-negative rendering applies.
+    pub fn colour_negative(self) -> bool {
+        matches!(self, Path::Negative | Path::Ecn2)
     }
 
     /// One line for scan.txt / frames.txt.
     pub fn describe(self) -> &'static str {
         match self {
+            Path::Ecn2 => "TLB colour-negative path (14-bit correction, density LUT, NegMatrix, 12 bits), then our display step with each channel fitted to its own span (ECN-2 roll balance, ours)",
             Path::Negative => "TLB colour-negative path (14-bit correction, density LUT, NegMatrix, 12 bits), then our display step",
             Path::Grey => "TLB path as colour negative (TLB uses the NegMatrix for B&W too), then our display step and one grey value (mean of R, G, B); TLB's B&W effect stage is not decoded",
             Path::Slide => "positive film: ours, linear transmission (14-bit corrected / 16000, no inversion); TLB's positive path (PosMatrix, then Kodak's ColRev kernel) is not decoded and not reproduced",
@@ -272,7 +295,13 @@ impl Render {
     /// Fits the display step (if the path has one) on sampled 14-bit pixels.
     pub fn fit(path: Path, matrix: NegMatrix, samples: &[[u16; 3]]) -> Render {
         let kodak = Kodak::new(matrix);
-        let display = (path != Path::Slide).then(|| Display::fit(&kodak, samples));
+        let display = (path != Path::Slide).then(|| {
+            let mut d = Display::fit(&kodak, samples);
+            if path == Path::Ecn2 {
+                d.gain = crate::ecn2::balance_gains(d.span, d.spans);
+            }
+            d
+        });
         Render {
             path,
             kodak,
@@ -358,6 +387,35 @@ mod tests {
         let x = disp.x(k.pixel([1450; 3]));
         assert!(x.iter().all(|&v| v > 0.9), "{x:?}");
         assert_eq!(disp.x(k.pixel([14500; 3])), [0.0; 3]);
+    }
+
+    /// ECN-2 on a synthetic strip: film base and the gains' neutral case, then a roll with a
+    /// blue cast (a tungsten stock in daylight: the blue channel denser) that the C-41 path
+    /// shows and the ECN-2 path balances; the C-41 display is untouched by the gains.
+    #[test]
+    fn ecn2_roll_balance() {
+        let m = ours();
+        let base = [14500u16, 14500, 14500];
+        let mut grey = vec![base; 400];
+        grey.extend(vec![[1450u16, 1450, 1450]; 9600]);
+        // Neutral roll: base displays black; the patch displays alike in all channels.
+        let r = Render::fit(Path::Ecn2, m, &grey);
+        assert_eq!(r.x(base), [0.0; 3]);
+        let n = Render::fit(Path::Negative, m, &grey);
+        let xe = r.x([1450; 3]);
+        assert!((0..3).all(|c| (xe[c] - xe[0]).abs() < 0.02), "{xe:?}");
+        assert_eq!(n.display.unwrap().gain, [1.0; 3]);
+        // Blue cast in the pictures (the base unchanged): blue densities above the base 1.4 times
+        // red's and green's, a mid-grey patch (0.5 D) and a dense one (1.0 D).
+        let t = |d: f64| (14500.0 / 10f64.powf(d)) as u16;
+        let mid = [t(0.5), t(0.5), t(0.7)];
+        let mut cast = vec![base; 400];
+        cast.extend(vec![mid; 9000]);
+        cast.extend(vec![[t(1.0), t(1.0), t(1.4)]; 600]);
+        let (e, c) = (Render::fit(Path::Ecn2, m, &cast), Render::fit(Path::Negative, m, &cast));
+        let (pe, pc) = (e.x(mid), c.x(mid));
+        let spread = |p: [f32; 3]| p.iter().cloned().fold(f32::MIN, f32::max) - p.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(spread(pe) < 0.03 && spread(pc) > 0.1, "ecn2 {pe:?} c41 {pc:?}");
     }
 
     /// Section A as stored: the matrix at +0x26 parses from the bytes.

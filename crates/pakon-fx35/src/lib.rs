@@ -7,6 +7,7 @@ pub mod adjust;
 pub mod colour;
 pub mod dxframes;
 pub mod dxsoft;
+pub mod ecn2;
 pub mod eeprom;
 pub mod firmware;
 pub mod flat;

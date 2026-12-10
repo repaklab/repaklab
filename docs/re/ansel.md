@@ -24,6 +24,13 @@ The path's export order fixes the steps; each capability is on or off by the pat
 
 Off on this path: Fugc, Area, Asea, pedestal filter, adaptive sharpening, defect removal.
 
+**No motion-picture film** [D][C] (ecn2 task, 2026-12-11): the product-code table lists consumer still
+films only, the install's film-dependent data are per source type (colour negative 35 mm / APS / 110 /
+120, colour positive, archive, digital camera) and per consumer film (PNR profiles), and TLB / TLA / tlx /
+PakonIMAu name only the film colours colour negative, positive, B&W and B&W C41. Nothing for ECN-2 /
+Vision stocks; the only per-film hook on this path is the film LUT of step 2 (identity in the install).
+Our ECN-2 handling is ours: docs/design/ecn2.md.
+
 ## 2. Scene balance (SBA) over a roll [C]
 
 Inputs per frame: the 12-bit planes; per scene: source type 35 mm negative, metric PD12, the film

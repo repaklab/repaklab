@@ -238,8 +238,9 @@ enum Command {
         /// colour negative, as the original's run-6 capture shows it).
         #[arg(long, default_value = "16", value_parser = ["4", "8", "16"])]
         res: String,
-        /// Film colour: neg (colour negative), pos (positive / slide), bw (B&W), bw-c41.
-        #[arg(long, default_value = "neg", value_parser = ["neg", "pos", "bw", "bw-c41"])]
+        /// Film colour: neg (colour negative), pos (positive / slide), bw (B&W), bw-c41, ecn2
+        /// (motion-picture colour negative: scanned as neg, rendered with the ECN-2 roll balance).
+        #[arg(long, default_value = "neg", value_parser = ["neg", "pos", "bw", "bw-c41", "ecn2"])]
         film: String,
         /// Scratch Removal (IR lane, recorded raw to strip-ir.raw) is ON by default for colour
         /// negative at every resolution (other films scan without it); --no-ir turns it off

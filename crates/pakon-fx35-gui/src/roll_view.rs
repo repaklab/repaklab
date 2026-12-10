@@ -839,6 +839,11 @@ impl RollUi {
                     }
                     s => match s.strip_prefix("filter=") {
                         Some(q) => self.film_filter(q),
+                        // film:ecn2=500t
+                        None if s.starts_with("ecn2=") => match pakon_fx35::ecn2::Stock::parse(&s[5..]) {
+                            Some(k) => self.set_film(FilmChoice::Ecn2(k)),
+                            None => eprintln!("[roll] bad film action {s:?}"),
+                        },
                         None => match s.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
                             Some((a, b)) => self.set_film(FilmChoice::Code(a, b)),
                             None => eprintln!("[roll] bad film action {s:?}"),
@@ -1097,6 +1102,13 @@ impl RollUi {
 
     /// One line for the Rendering section.
     fn kodak_note(l: &Loaded) -> String {
+        // A nearly opaque colour negative (ECN-2 with its remjet backing on) comes first.
+        if let Some(d) = l.ctx.render.display.as_ref()
+            && l.ctx.render.path.colour_negative()
+            && pakon_fx35::ecn2::remjet_suspect(d.base_x14)
+        {
+            return pakon_fx35::ecn2::REMJET_NOTE.into();
+        }
         if l.ctx.kd.is_none() {
             return match &l.ctx.kd_err {
                 Some(e) => format!("Kodak colour is not available: {e}"),
@@ -1340,9 +1352,15 @@ impl RollUi {
         };
         let unknown = "Unknown (no film code)".to_string();
         let other = "Other colour negative film".to_string();
-        let shown = crate::films::filter(&kd.films, &l.film_query);
         let mut items = vec![scan.clone(), unknown.clone(), other.clone()];
+        // An ECN-2 roll lists the ECN-2 stocks instead of the C-41 films.
+        let (shown, stocks) = if kd.ecn2 {
+            (Vec::new(), crate::films::ecn2_filter(&l.film_query))
+        } else {
+            (crate::films::filter(&kd.films, &l.film_query), Vec::new())
+        };
         items.extend(shown.iter().map(|&i| kd.films[i].title.clone()));
+        items.extend(stocks.iter().map(|s| s.title()));
         let (text, cur) = match l.film {
             FilmChoice::FromScan => (scan, 0),
             FilmChoice::Unknown => (unknown, 1),
@@ -1351,15 +1369,19 @@ impl RollUi {
                 let row = shown.iter().position(|&i| (kd.films[i].product, kd.films[i].generation) == (p, g));
                 (name(p, g), row.map_or(-1, |r| r as i32 + 3))
             }
+            FilmChoice::Ecn2(s) => (s.title(), stocks.iter().position(|&k| k == s).map_or(-1, |r| r as i32 + 3)),
         };
         let has_code = match l.film {
-            FilmChoice::FromScan => kd.scan_code().is_some(),
+            FilmChoice::FromScan => kd.scan_code().is_some() || kd.ecn2,
             FilmChoice::Unknown => false,
-            FilmChoice::Other | FilmChoice::Code(..) => true,
+            FilmChoice::Other | FilmChoice::Code(..) | FilmChoice::Ecn2(_) => true,
         };
         let note = if has_code {
             match l.film {
-                FilmChoice::Code(..) | FilmChoice::Other => "Kodak's roll correction runs its film step for the film you chose.",
+                FilmChoice::Code(..) | FilmChoice::Other | FilmChoice::Ecn2(_) => "Kodak's roll correction runs its film step for the film you chose.",
+                FilmChoice::FromScan if kd.ecn2 && kd.scan_code().is_none() => {
+                    "ECN-2 film has no film code; Kodak's roll correction runs its film step as for other colour negative film. Choose the stock to name it."
+                }
                 _ => "Kodak's roll correction uses the film code the scan read.",
             }
         } else {
@@ -1387,6 +1409,10 @@ impl RollUi {
             0 => FilmChoice::FromScan,
             1 => FilmChoice::Unknown,
             2 => FilmChoice::Other,
+            n if kd.ecn2 => match crate::films::ecn2_filter(&l.film_query).get(n - 3) {
+                Some(&s) => FilmChoice::Ecn2(s),
+                None => return,
+            },
             n => {
                 let shown = crate::films::filter(&kd.films, &l.film_query);
                 match shown.get(n - 3) {

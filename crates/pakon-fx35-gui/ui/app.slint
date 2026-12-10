@@ -4,7 +4,7 @@
 //   film reel
 //   status line
 // All scanner traffic goes through Rust callbacks to the worker. Built only from components.slint.
-import { AboutSlint, Palette } from "std-widgets.slint";
+import { AboutSlint, Palette, TextEdit } from "std-widgets.slint";
 import { Button, ButtonKind, Canvas, Check,Dialog, DialogFooter, EmptyState, FormField, Label, MessageLine, PanelHandle, ProgressBar, Section, Segmented, SidePanel, SliderRow, StatusChip, TextField, Theme, Tone, Toolbar } from "components.slint";
 import { AdjustSection, BoxItem, ExportSection, FilmReel, FrameItem, FrameSection, MainFrameView, RenderingSection, RollSection, RollState, TileItem } from "roll.slint";
 export { RollState, TileItem, BoxItem, FrameItem }
@@ -52,6 +52,24 @@ export component AppWindow inherits Window {
     in-out property <bool> ir-clean: false;
     // Cut strips: strips fed one after another, joined into one roll; Done finishes it.
     in-out property <bool> cut-strips: false;
+    // Lab features: hot start, batch folders, automatic export, the activity log.
+    in-out property <bool> hot-start: true;
+    in-out property <bool> batch: false;
+    in-out property <bool> auto-export: false;
+    in property <string> warm-text;
+    in property <string> batch-text;
+    in property <string> activity-log;
+    in property <int> exports-running;
+    callback new-batch();
+    callback copy-log();
+    // Puts `text` on the clipboard (through a hidden text field's own copy).
+    callback copy-text(string);
+    copy-text(t) => {
+        clip.text = t;
+        clip.select-all();
+        clip.copy();
+        clip.text = "";
+    }
     in property <bool> can-done;
     in-out property <int> res-index: 0;
     in property <bool> can-scan;
@@ -114,6 +132,13 @@ export component AppWindow inherits Window {
     // The one device action the state calls for (automatic start and connect make it rare).
     property <string> action-text: can-stop ? "Stop" : can-load ? "Start scanner" : can-connect ? "Connect"
         : can-disconnect ? "Disconnect" : "";
+
+    // Clipboard helper of `copy-text` (never shown).
+    clip := TextInput {
+        visible: false;
+        width: 0px;
+        height: 0px;
+    }
 
     VerticalLayout {
         // ---- top bar ----
@@ -249,12 +274,44 @@ export component AppWindow inherits Window {
                         items: ["Uncut roll", "Cut strips"];
                         current: root.cut-strips ? 1 : 0;
                         enabled: !root.can-stop;
-                        selected(i) => { root.cut-strips = i == 1; }
+                        selected(i) => { root.cut-strips = i == 1; root.scan-settings-changed(); }
                     }
                     Label {
                         text: root.cut-strips
                             ? "Feed the strips one after another; they are joined into one roll. Press Done when the last strip is through."
                             : "The scan ends when the film has passed through.";
+                        secondary: true;
+                        small: true;
+                    }
+                    Check {
+                        text: "Keep warm between rolls";
+                        checked <=> root.hot-start;
+                        enabled: !root.can-stop;
+                        toggled => { root.scan-settings-changed(); }
+                    }
+                    Label {
+                        text: "After a roll the lamp stays on for up to 5 minutes, so the next roll with the same settings starts without calibrating (about 20 s sooner). Then the lamp goes off by itself.";
+                        secondary: true;
+                        small: true;
+                    }
+                    Check {
+                        text: "Batch: rolls into one folder";
+                        checked <=> root.batch;
+                        enabled: !root.can-stop;
+                        toggled => { root.scan-settings-changed(); }
+                    }
+                    Label {
+                        text: "Roll after roll goes into one batch folder, numbered roll_01, roll_02, ... The Scan screen stays open for the next roll.";
+                        secondary: true;
+                        small: true;
+                    }
+                    Check {
+                        text: "Export each roll automatically";
+                        checked <=> root.auto-export;
+                        toggled => { root.scan-settings-changed(); }
+                    }
+                    Label {
+                        text: "When a roll is done its frames are saved as JPEG files in its export folder, in Kodak colour, with infrared dust removal when the roll has it. Runs in the background; the next roll can start.";
                         secondary: true;
                         small: true;
                     }
@@ -370,11 +427,29 @@ export component AppWindow inherits Window {
                     title: "Scan";
                     collapsible: false;
                     Button {
-                        text: "Start scan";
+                        text: root.warm-text != "" ? (root.batch ? "Scan next roll (warm)" : "Start scan (warm)")
+                            : root.batch && root.batch-text != "" ? "Scan next roll" : "Start scan";
                         kind: ButtonKind.primary;
                         large: true;
                         enabled: root.can-scan;
                         clicked => { root.start-scan(); }
+                    }
+                    if root.warm-text != "": MessageLine {
+                        text: root.warm-text;
+                        tone: Tone.success;
+                    }
+                    if root.batch && root.batch-text != "": Label {
+                        text: root.batch-text;
+                        small: true;
+                    }
+                    if root.batch && root.batch-text != "": Button {
+                        text: "New batch";
+                        enabled: !root.can-stop;
+                        clicked => { root.new-batch(); }
+                    }
+                    if root.exports-running > 0: MessageLine {
+                        text: root.exports-running == 1 ? "Exporting a roll in the background" : "Exporting " + root.exports-running + " rolls in the background";
+                        tone: Tone.busy;
                     }
                     Button {
                         text: "Stop";
@@ -445,6 +520,26 @@ export component AppWindow inherits Window {
                     title: "Scanner status";
                     Label {
                         text: root.status-text != "" ? root.status-text : "Readings appear when the scanner is connected.";
+                        secondary: true;
+                        small: true;
+                    }
+                }
+                Section {
+                    title: "Activity";
+                    TextEdit {
+                        text: root.activity-log != "" ? root.activity-log : "What the scanner does appears here, step by step.";
+                        read-only: true;
+                        wrap: word-wrap;
+                        font-size: 11px;
+                        height: 220px;
+                    }
+                    Button {
+                        text: "Copy all";
+                        enabled: root.activity-log != "";
+                        clicked => { root.copy-log(); }
+                    }
+                    Label {
+                        text: "Each roll's folder also gets this log as activity.txt.";
                         secondary: true;
                         small: true;
                     }

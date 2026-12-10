@@ -1132,7 +1132,7 @@ the interrupt acknowledges and the original's error LED after its sync loss.
   = mean of lines 0-2 − 100, film = white − 7000. Film start = first line below film; film end = after the start, the
   first line at or above white. Lines from film start (inclusive) to film end (exclusive) are kept.
 - Bounds: film end; 150 000 lines (strip capacity; TLB's value not decoded, ≈ 1.76 m of film at ≈ 85 lines/mm); no
-  film within 10 s (TLB's `NoFilmTimeOut` default not found); `--max-seconds` (default 360, at most 900); Enter; 5
+  film within 10 s (TLB's `NoFilmTimeOut` default not found; **[corrected 2026-12-10]** it is 60 s, §11.12); `--max-seconds` (default 360, at most 900); Enter; 5
   data timeouts of 1 s; a transfer bound derived from the line bound.
 
 ### 11.5 Stop path
@@ -1504,6 +1504,60 @@ CLI `--dx-raw`; GUI check box "Record raw DX sensor data (experimental)"). Code:
   framing lines so the overview columns join; each strip framed on its own (as TLB frames each strip buffer), frames
   moved to roll lines; one display fit over all strips; a frame box spanning two strips is refused; DX lists per
   strip moved and joined (`Roll::dx_list`). IR cleaning of a cut-strips roll is not joined yet (no patch offered).
+
+### 11.12 Hot start between rolls, batches, activity log (2026-12-10)
+
+**Kodak (static reading of TLB, no capture of the interval expiring).**
+
+- `DarkPointCorrectIntervalMinutes` defaults to **60** [C]: the `CiConfigScan` constructor 10011fd0 sets its +0x38
+  to 0x3C; that object sits at `g_pConfig`+0x458 (loaded from the `\Scan` registry key, which does not contain this
+  value), so +0x38 is `g_pConfig`+0x490, the field `GetScannerInfo000` 10041200 returns and `PutScannerInfo000`
+  10041400 sets (1..525 600 min accepted). Only a client's `PutScannerInfo000` changes it.
+- **[corrected: §11.4 and §11.11 said "not found"]** `NoFilmTimeOut` defaults to **60 s** [C]: the same
+  constructor's +0x60 = 0x3C (`g_pConfig`+0x4b8, `PutScannerInfo000` accepts 10..300), read by `uiGetScanLines_5`.
+  `ScanPacketReadyTimeOut` is 3000, `ColorPortraitMode` 0.
+- The staleness test in `bBeforeScan` 1002dbd0 [C]: per light config (resolution and film colour): no correction
+  data, or `interval × 60 < now − time of its last corrections` (now + 900 s if scan-control bit 0x10000 is set),
+  or more than 72 000 s (20 h) since its +0x30 time, means corrections first; otherwise none. The light config
+  and its correction times are kept in the registry (SDK release notes), so they survive a restart.
+- Between scans the LEDs are off and the motor stopped (`bAfterScan`, §11.11) [C]; run 5's second scan relit
+  them (80 01) and waited 4.95 s (`bDrvLampOn` settle from dark) without corrections [V]. TLB has no lamp saver
+  (`iLampSaverSec` is TLC's; the TLB wrapper returns 0) [C]. After its corrections TLB holds the LEDs lit with the
+  motor stopped until the scan starts (run 5: 12.5 s) [V], and up to 300 s in `bLampTemperatureStable` [C].
+
+**Measured (scan.txt, total run − data):** Base 16 18.5-21.3 s, Base 8 + IR 24.4-26.8 s per roll go to the
+EEPROM read, the init, the guide step, the lamp-ready wait and the corrections (Kodak's own corrections took
+21.7 s in run 5). Relighting from dark costs `bDrvLampOn`'s settle (≈ 4.3-4.8 s on this unit).
+
+**Ours** (`scan::Limits::keep_warm`, `job::Warm`, user decision 2026-12-10: at most 5 minutes idle).
+
+- After a clean end of a roll (`End::keeps_warm`: film end, Done, the no-film bound) the stop path runs as always
+  except the LED-off step: acquire off, ResetFifos, motor stop, front LED stopped then ready. The LEDs stay lit
+  at the roll's scan on-times: exactly TLB's state between its corrections and the motor start. Any failure
+  there, or a fault in the final tick, switches them off (confirmed) instead. A user stop, a fault, a marker
+  loss or any other bound ends cold, as before.
+- While warm (`job::poll_warm`, the worker's idle poll every 200 ms): the same poll tick as every session, with
+  the scan's fault test (`scan::tick_fault`: TLB's fault mask, PicL flag 0x01). A fault, the idle bound
+  (`Connected::warm_idle`, `job::WARM_IDLE` = 5 min), corrections older than 60 min (Kodak's interval), a failed
+  tick, Disconnect, Shutdown (closing the app), LampOff, Calibrate, a scan of another mode, a panic (emergency
+  stop) or dropping the connection end it: `lamp::switch_off` (0x81 zeros, 0x82 zeros, 0x80 = 0, 0x83 until
+  bit 4). The motor is already stopped.
+- Hot start (`job::scan_to_dir_strips`): with a warm state of the same resolution, film colour and IR lane, the
+  scan runs `scan::scan_with_strips` with the kept corrections: no EEPROM read, no init, no guide step, no
+  lamp-ready wait, no corrections. Sent: acquire off, ResetFifos, scan window reg 4, 0x82 with the same on-times
+  (no 0x80, no 0x81, no settle: nothing changed), front LED ready, then the scan bracket of §11.3 (forced pass,
+  ResetFifos, 0x82, motor speed + run, LED, EP6, acquire on, DX start). Nothing TLB does not send; the only
+  difference from TLB is the LEDs held lit (≤ 5 min) instead of the relight + settle.
+- Batch (GUI): rolls go to `<Save scans in>/<YYYY-MM-DD_HHMM>_batch/roll_01`, `roll_02`, … (`job::next_roll_dir`:
+  one above the highest `roll_NN`, so a roll that stored no film and was removed leaves no gap). Each roll folder
+  is a complete scan folder (uncut or cut strips) and opens on the Roll screen as before. The next roll starts
+  with one click ("Scan next roll (warm)"); it is not started by itself when film is fed: the only film detection
+  is the image rule while the motor runs, and running the transport (and holding the lamp) open-ended waiting for
+  someone to feed is not something to do unattended (Kodak bounds that wait at 60 s).
+- Activity log (`job::activity`): every job event that matters in plain words with the local time; the GUI's
+  Activity panel (Scan screen) and `activity.txt` in each roll folder (written by the job, so the CLI writes it too).
+- Auto-export (GUI, `autoexport.rs`): a finished roll is exported on a background thread with the Roll screen's
+  export code: JPEG 95 into `<roll>/export`, Kodak colour when available, IR dust removal when the roll has IR.
 
 ## 12. Rendering colour negatives: TLB, Kodak's Ansel, ours
 

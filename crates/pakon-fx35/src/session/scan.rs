@@ -385,6 +385,14 @@ pub struct Limits {
     /// roll goes on with the next strip fed by hand, until Done, the wait bound or the strip
     /// bound. `None` (the default) = one uncut roll, today's scan unchanged packet for packet.
     pub strips: Option<Strips>,
+    /// Hot start (ours, docs/design/session.md §11.12): after a clean end of the roll
+    /// ([`End::keeps_warm`]) the stop path leaves the LEDs lit at the scan on-times (acquire off,
+    /// ResetFifos, motor stop and front LED as always), i.e. the state TLB holds between its
+    /// corrections and the motor start; [`Outcome::warm`] says so and `Outcome::cal` keeps the
+    /// corrections for the next roll ([`scan_with_strips`]). The caller must bound that state
+    /// (poll ticks with [`tick_fault`], idle limit, then [`super::lamp::switch_off`]). Off (the
+    /// default): today's stop path, LEDs off confirmed, packet for packet.
+    pub keep_warm: bool,
 }
 
 /// Cut-strips bounds. Each strip is bracketed as TLB brackets one `ScanPictures` call (the
@@ -425,6 +433,7 @@ impl Default for Limits {
             dx_raw: false,
             ir: false,
             strips: None,
+            keep_warm: false,
         }
     }
 }
@@ -585,6 +594,21 @@ pub enum End {
     Done,
 }
 
+impl End {
+    /// A clean end after which [`Limits::keep_warm`] may leave the LEDs lit: the film end, Done,
+    /// or the no-film bound (gate empty, nothing wrong). A user stop, a fault, a marker loss or
+    /// any other bound ends warm-less (LEDs off confirmed).
+    pub fn keeps_warm(&self) -> bool {
+        matches!(self, End::FilmEnd | End::Done | End::NoFilm)
+    }
+}
+
+/// A poll tick that must end a warm hold (or a read): TLB's fault mask or PicL's lamp
+/// temperature fault flag, as the scan's read loop checks every tick.
+pub fn tick_fault(model: Model, t: &Tick) -> Option<String> {
+    fault(model, t)
+}
+
 /// Running state, reported at every poll tick.
 #[derive(Debug, Clone)]
 pub struct Status {
@@ -667,6 +691,9 @@ pub struct Outcome {
     /// fields above then describe the roll: `end` why the roll ended, `status` the last read
     /// (the wait that ended it), `dx_replies` / `dx_raw` empty.
     pub strips: Vec<StripOutcome>,
+    /// [`Limits::keep_warm`] applied: the LEDs were left lit (`cal.lamp` as they are) with the
+    /// motor stopped; `cal` holds the corrections for a hot start.
+    pub warm: bool,
 }
 
 impl Outcome {
@@ -1159,6 +1186,18 @@ where
         data: &mut D,
         marker_lost: bool,
     ) -> Vec<String> {
+        self.stop_path_lamp(ch, data, marker_lost, true)
+    }
+
+    /// [`Run::stop_path`]; with `lamp_off` false (hot start, [`Limits::keep_warm`]) the LED-off
+    /// step is left out and every other step is sent as always.
+    fn stop_path_lamp<C: Channel, D: DataChannel>(
+        &mut self,
+        ch: &mut C,
+        data: &mut D,
+        marker_lost: bool,
+        lamp_off: bool,
+    ) -> Vec<String> {
         let mut errs = Vec::new();
         if self.started {
             if let Err(e) = data.stop() {
@@ -1169,7 +1208,7 @@ where
         let front = self.scanning.then_some(marker_lost);
         // The entry's acquire off: 0x60, or 0x162 with IR (run 6, 91.090 s).
         let off = self.entry.acquire(self.model, false);
-        errs.extend(stop_commands(ch, self.model, &off, front, self.report));
+        errs.extend(stop_commands_lamp(ch, self.model, &off, front, lamp_off, self.report));
         errs
     }
 }
@@ -1185,11 +1224,23 @@ fn stop_commands<C: Channel>(
     front: Option<bool>,
     report: &mut impl FnMut(&Step),
 ) -> Vec<String> {
+    stop_commands_lamp(ch, model, acquire_off, front, true, report)
+}
+
+/// [`stop_commands`]; `lamp_off` false leaves out only the LED-off step (hot start).
+fn stop_commands_lamp<C: Channel>(
+    ch: &mut C,
+    model: Model,
+    acquire_off: &Request,
+    front: Option<bool>,
+    lamp_off: bool,
+    report: &mut impl FnMut(&Step),
+) -> Vec<String> {
     let mut errs = Vec::new();
     if let Err(e) = write(ch, model, acquire_off, report) {
         errs.push(format!("acquire off: {e}"));
     }
-    if let Err(e) = switch_off(ch, model, report) {
+    if lamp_off && let Err(e) = switch_off(ch, model, report) {
         errs.push(format!("LEDS NOT CONFIRMED OFF: {e}"));
     }
     for r in reset_fifos(model) {
@@ -1492,8 +1543,20 @@ fn finish<C: Channel + Send, D: DataChannel>(
     if main.is_ok() && !matches!(end, End::Fault(_)) {
         run.drain_dx(ch);
     }
-    let errs = run.stop_path(ch, data, marker_lost);
-    cal.lamp.off();
+    // Hot start: after a clean end the LEDs stay lit (TLB's state between its corrections and
+    // the motor start); everything else of the stop path runs as always.
+    let keep = limits.keep_warm && main.is_ok() && on_times.is_some() && end.keeps_warm();
+    let mut errs = run.stop_path_lamp(ch, data, marker_lost, !keep);
+    let mut warm = keep && errs.is_empty();
+    if keep && !errs.is_empty() {
+        // A step failed: no warm hold, the LEDs go off as on every other path.
+        if let Err(e) = switch_off(ch, model, run.report) {
+            errs.push(format!("LEDS NOT CONFIRMED OFF: {e}"));
+        }
+    }
+    if !warm {
+        cal.lamp.off();
+    }
     if pending {
         let s = run.strip_outcome(end.clone(), &st, &det);
         (run.progress)(Progress::StripEnd {
@@ -1518,9 +1581,33 @@ fn finish<C: Channel + Send, D: DataChannel>(
         Err(BodyError::Data(e)) => return Err(ScanError::Data(e)),
         Ok(()) => {}
     }
-    let t = tick(ch, model, 0, run.report).map_err(ScanError::Probe)?;
+    let t = match tick(ch, model, 0, run.report) {
+        Ok(t) => t,
+        Err(e) => {
+            if warm {
+                let _ = switch_off(ch, model, run.report);
+            }
+            return Err(ScanError::Probe(e));
+        }
+    };
     (run.on_tick)(&t);
-    run_with(ch, run.report).map_err(ScanError::Probe)?;
+    if warm && let Some(why) = fault(model, &t) {
+        // No warm hold on a fault: LEDs off, confirmed.
+        warm = false;
+        cal.lamp.off();
+        if let Err(e) = switch_off(ch, model, run.report) {
+            return Err(ScanError::Stop {
+                main: format!(" (after: {why})"),
+                err: format!("LEDS NOT CONFIRMED OFF: {e}"),
+            });
+        }
+    }
+    if let Err(e) = run_with(ch, run.report) {
+        if warm {
+            let _ = switch_off(ch, model, run.report);
+        }
+        return Err(ScanError::Probe(e));
+    }
     Ok(Outcome {
         model,
         unit,
@@ -1537,6 +1624,7 @@ fn finish<C: Channel + Send, D: DataChannel>(
         thresholds: (det.white, det.film),
         tables,
         strips,
+        warm,
     })
 }
 

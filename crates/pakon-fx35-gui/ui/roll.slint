@@ -3,7 +3,7 @@
 // and the selected frame. Driven from Rust through the RollState global; built only from
 // components.slint.
 import { ScrollView } from "std-widgets.slint";
-import { Button, ButtonKind, Canvas, Check, EmptyState, FormField, Label, MessageLine, Picker, ProgressBar, Section, Segmented, SliderRow, TextField, Theme, Tile, Toolbar, Tone } from "components.slint";
+import { Button, ButtonKind, Canvas, Check, CurveEditor, CurvePoint, EmptyState, FormField, Label, MessageLine, Picker, ProgressBar, Section, Segmented, SliderRow, TextField, Theme, Tile, Toolbar, Tone } from "components.slint";
 
 export struct TileItem {
     image: image,
@@ -28,9 +28,39 @@ export struct FrameItem {
     info: string,
     selected: bool,
     include: bool,
+    // Contact sheet: marked (Ctrl/Shift selection), the label (film frame number, else "#N" =
+    // place in the shown order), and whether the frame has its own orientation or adjustments.
+    marked: bool,
+    film: string,
+    own: bool,
 }
 
 export global RollState {
+    // The centre view: 0 the selected frame, 1 the contact sheet; the sheet's thumbnail size (0-2).
+    in-out property <int> view-mode: 0;
+    in-out property <int> sheet-size: 1;
+    in property <int> marked-count;
+    in property <int> selected-index: -1;
+    // Frame order: 0 film order, 1 reversed, 2 the user's own; in words.
+    in property <int> order-mode;
+    in property <string> order-note;
+    // Picture format choice (0 auto, 1 full, 2 half, 3 XPan) and the even-light step.
+    in property <int> format-current;
+    in property <bool> even-light: true;
+    in property <string> even-light-note;
+    // Sheet: a click on frame i (Ctrl, Shift), Ctrl+A, open in the frame view, the frames on screen
+    // (first, last; -1 when the sheet is hidden), Use for the marked frames, move the marked frames
+    // in front of position i, order actions.
+    callback sheet-click(int, bool, bool);
+    callback sheet-all();
+    callback sheet-open(int);
+    callback sheet-visible(int, int);
+    callback sheet-use(bool);
+    callback sheet-move(int);
+    callback reverse-order();
+    callback reset-order();
+    callback set-format(int);
+    callback set-even-light(bool);
     in-out property <string> path;
     in property <string> info;
     in property <string> status;
@@ -111,6 +141,34 @@ export global RollState {
     callback set-picking(bool);
     // A click on the shown frame while picking: fractions of the image's width and height.
     callback pick-neutral-at(float, float);
+    // Tone curve (docs/design/gui.md §7.9): channel 0 RGB, 1-3 R/G/B (labels mark edited ones),
+    // the graph's paths, points and output table (from Rust), and the pointer on the graph.
+    in-out property <int> curve-channel;
+    in property <[string]> curve-channels: ["RGB", "R", "G", "B"];
+    in property <string> curve-path: "M 0 1000 L 1000 0";
+    in property <string> curve-hist: "M 0 1000 L 1000 1000 Z";
+    in property <color> curve-color: #e3e3e3;
+    in property <color> curve-hist-color: #ffffff28;
+    in property <[CurvePoint]> curve-points;
+    in property <[int]> curve-lut;
+    in property <string> curve-drag-text;
+    in property <bool> curve-edited;
+    callback curve-select(int);
+    callback curve-press(float, float);
+    callback curve-drag(float, float);
+    callback curve-release();
+    callback curve-double(float, float);
+    callback curve-reset();
+    // Colour grading: the zone shown (0 shadows, 1 midtones, 2 highlights, 3 global; labels mark
+    // tinted ones), its hue and saturation, its tint colour, balance and blending.
+    in-out property <int> grade-zone;
+    in property <[string]> grade-zones: ["Shadows", "Mids", "Highs", "All"];
+    in-out property <float> grade-hue;
+    in-out property <float> grade-sat;
+    in property <color> grade-color: #808080;
+    in-out property <float> grade-balance;
+    in-out property <float> grade-blend;
+    callback grade-select(int);
 
     callback set-kodak(bool);
     callback set-ir(bool);
@@ -227,13 +285,211 @@ component StripBand inherits Canvas {
     }
 }
 
-// The centre of the window while reviewing a roll: a slim header (frame name, strip toggle,
-// zoom), the strip band, then the selected frame as large as it fits.
+// The contact sheet (docs/design/gui.md §4.8): every frame of the roll as a grid of thumbnails in
+// the order shown. Click selects (Ctrl adds or removes, Shift a range), double-click or Enter opens
+// the frame view, arrow keys move, Space toggles Use, Ctrl+A marks all, Ctrl+C / Ctrl+V copy and
+// paste adjustments; dragging marked frames moves them (the order becomes the user's own).
+component ContactSheet inherits Canvas {
+    in property <int> selected-index;
+    property <length> gap: Theme.space-2;
+    property <length> cell-w: RollState.sheet-size == 0 ? 136px : RollState.sheet-size == 2 ? 300px : 204px;
+    property <length> label-h: 20px;
+    property <length> pic-h: root.cell-w * 2 / 3;
+    property <length> cell-h: root.pic-h + root.label-h + 3 * Theme.space-1;
+    property <length> step-x: root.cell-w + root.gap;
+    property <length> step-y: root.cell-h + root.gap;
+    property <int> n: RollState.frames.length;
+    property <int> cols: max(1, floor((sv.visible-width - root.gap) / root.step-x));
+    property <int> rows: ceil(root.n / root.cols);
+    // Frames on screen (whole rows), reported so their thumbnails are made first.
+    property <int> first-vis: max(0, floor(-sv.content-y / root.step-y)) * root.cols;
+    property <int> last-vis: min(root.n - 1, ceil((-sv.content-y + sv.visible-height) / root.step-y) * root.cols - 1);
+    property <int> vis-key: root.first-vis * 4096 + root.last-vis;
+    changed vis-key => { RollState.sheet-visible(root.first-vis, root.last-vis); }
+    // Drag to reorder: the frame pressed, whether it moved far enough, a plain press on a frame
+    // that is one of several marked (it alone is selected on release unless dragged), the pointer
+    // in content coordinates and the gap it points at.
+    property <int> press-i: -1;
+    property <bool> dragging;
+    property <bool> collapse;
+    property <length> px;
+    property <length> py;
+    property <int> drop-row: max(0, min(root.rows - 1, floor((root.py - root.gap) / root.step-y)));
+    property <int> drop-col: max(0, min(root.cols, round((root.px - root.gap) / root.step-x)));
+    property <int> drop-at: min(root.n, root.drop-row * root.cols + root.drop-col);
+
+    function reveal(i: int) {
+        let top = root.gap + floor(i / root.cols) * root.step-y;
+        if (sv.visible-height <= 0px) {
+            return;
+        }
+        if (top < -sv.content-y) {
+            sv.content-y = min(0px, -(top - root.gap));
+        } else if (top + root.cell-h > -sv.content-y + sv.visible-height) {
+            sv.content-y = min(0px, sv.visible-height - (top + root.cell-h + root.gap));
+        }
+    }
+    function go(i: int, shift: bool) {
+        if (root.n > 0) {
+            RollState.sheet-click(max(0, min(root.n - 1, i)), false, shift);
+        }
+    }
+
+    if root.n == 0: EmptyState {
+        title: "";
+        note: "The frames of the open roll appear here.";
+    }
+    fs := FocusScope {
+        key-pressed(e) => {
+            let cur = root.selected-index;
+            if (e.text == Key.LeftArrow) { root.go(cur - 1, e.modifiers.shift); return accept; }
+            if (e.text == Key.RightArrow) { root.go(cur + 1, e.modifiers.shift); return accept; }
+            if (e.text == Key.UpArrow) { root.go(cur - root.cols, e.modifiers.shift); return accept; }
+            if (e.text == Key.DownArrow) { root.go(cur + root.cols, e.modifiers.shift); return accept; }
+            if (e.text == Key.Home) { root.go(0, e.modifiers.shift); return accept; }
+            if (e.text == Key.End) { root.go(root.n - 1, e.modifiers.shift); return accept; }
+            if (e.text == Key.Return && cur >= 0) { RollState.sheet-open(cur); return accept; }
+            if (e.text == " " && cur >= 0) { RollState.set-include(cur, !RollState.frames[cur].include); return accept; }
+            if (e.modifiers.control && (e.text == "a" || e.text == "A")) { RollState.sheet-all(); return accept; }
+            if (e.modifiers.control && (e.text == "c" || e.text == "C")) { RollState.adjust-copy(); return accept; }
+            if (e.modifiers.control && (e.text == "v" || e.text == "V")) { RollState.adjust-paste(); return accept; }
+            reject
+        }
+        sv := ScrollView {
+            content-width: sv.visible-width;
+            content-height: root.rows * root.step-y + root.gap;
+            for f[i] in RollState.frames: cell := Rectangle {
+                property <bool> sel: f.selected;
+                init => { if (self.sel) { root.reveal(i); } }
+                changed sel => { if (self.sel) { root.reveal(i); } }
+                x: root.gap + (i - floor(i / root.cols) * root.cols) * root.step-x;
+                y: root.gap + floor(i / root.cols) * root.step-y;
+                width: root.cell-w;
+                height: root.cell-h;
+                border-radius: Theme.radius;
+                background: f.selected ? Theme.raised-hover : f.marked ? Theme.accent-subtle : ta.has-hover ? Theme.raised : Theme.panel;
+                border-width: f.selected || f.marked ? Theme.focus-width : Theme.border-width;
+                border-color: f.selected ? Theme.accent : f.marked ? Theme.accent-hover : Theme.border;
+                opacity: root.dragging && f.marked ? 0.5 : 1;
+                accessible-role: list-item;
+                accessible-label: "Frame " + f.film;
+                accessible-item-selected: f.marked;
+                Rectangle {
+                    x: Theme.space-1;
+                    y: Theme.space-1;
+                    width: parent.width - 2 * Theme.space-1;
+                    height: root.pic-h;
+                    background: Theme.canvas;
+                    Image {
+                        width: parent.width;
+                        height: parent.height;
+                        source: f.thumb;
+                        image-fit: contain;
+                        opacity: f.include ? 1 : 0.35;
+                    }
+                    if !f.has-thumb: Text {
+                        text: "...";
+                        color: Theme.text-disabled;
+                        font-size: Theme.font-small;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                ta := TouchArea {
+                    pointer-event(e) => {
+                        if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                            fs.focus();
+                            root.press-i = i;
+                            root.dragging = false;
+                            root.collapse = false;
+                            if (e.modifiers.control || e.modifiers.shift) {
+                                RollState.sheet-click(i, e.modifiers.control, e.modifiers.shift);
+                            } else if (!f.marked || RollState.marked-count <= 1) {
+                                RollState.sheet-click(i, false, false);
+                            } else {
+                                root.collapse = true;
+                            }
+                        } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up && root.press-i == i) {
+                            if (root.dragging) {
+                                RollState.sheet-move(root.drop-at);
+                            } else if (root.collapse) {
+                                RollState.sheet-click(i, false, false);
+                            }
+                            root.dragging = false;
+                            root.press-i = -1;
+                        }
+                    }
+                    moved => {
+                        root.px = cell.x + self.mouse-x;
+                        root.py = cell.y + self.mouse-y;
+                        if (!root.dragging && (abs(self.mouse-x - self.pressed-x) > 8px || abs(self.mouse-y - self.pressed-y) > 8px)) {
+                            root.dragging = true;
+                        }
+                    }
+                    double-clicked => { RollState.sheet-open(i); }
+                }
+                HorizontalLayout {
+                    x: Theme.space-1;
+                    y: Theme.space-1 * 2 + root.pic-h;
+                    width: parent.width - 2 * Theme.space-1;
+                    height: root.label-h;
+                    spacing: Theme.space-1;
+                    Text {
+                        text: f.film;
+                        color: f.selected ? Theme.text : Theme.text-secondary;
+                        font-size: Theme.font-body;
+                        font-weight: Theme.weight-strong;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    if f.own: Text {
+                        text: "edited";
+                        color: Theme.text-disabled;
+                        font-size: Theme.font-small;
+                        vertical-alignment: center;
+                    }
+                    Check {
+                        text: "Use";
+                        height: root.label-h;
+                        checked: f.include;
+                        toggled(on) => { RollState.set-include(i, on); }
+                    }
+                }
+            }
+            // Where dragged frames will go: a bar in the gap in front of frame drop-at.
+            if root.dragging: Rectangle {
+                x: root.gap + root.drop-col * root.step-x - root.gap / 2 - 1.5px;
+                y: root.gap + root.drop-row * root.step-y;
+                width: 3px;
+                height: root.cell-h;
+                background: Theme.accent;
+            }
+        }
+    }
+}
+
+// The centre of the window while reviewing a roll: a slim header (Frame | Sheet, then the frame
+// name, strip toggle and zoom, or the sheet's controls), the strip band, then the selected frame as
+// large as it fits or the contact sheet.
 export component MainFrameView inherits VerticalLayout {
+    property <int> mode: RollState.view-mode;
+    // The sheet hidden: thumbnails go back to plain film order.
+    changed mode => {
+        if (self.mode == 0) {
+            RollState.sheet-visible(-1, -1);
+        }
+    }
     Toolbar {
         bar: 32px;
         surface: Theme.background;
-        Label {
+        Segmented {
+            items: ["Frame", "Sheet"];
+            current: RollState.view-mode;
+            enabled: RollState.has-roll;
+            selected(i) => { RollState.view-mode = i; }
+        }
+        if RollState.view-mode == 0: Label {
             text: RollState.view-ready ? RollState.view-note : "";
             secondary: true;
             small: true;
@@ -241,11 +497,45 @@ export component MainFrameView inherits VerticalLayout {
             overflow: TextOverflow.elide;
             horizontal-stretch: 1;
         }
+        if RollState.view-mode == 1: Label {
+            text: RollState.order-note + (RollState.marked-count > 1 ? "  \u{b7}  " + RollState.marked-count + " frames marked" : "");
+            secondary: true;
+            small: true;
+            wrap: TextWrap.no-wrap;
+            overflow: TextOverflow.elide;
+            horizontal-stretch: 1;
+        }
+        if RollState.view-mode == 1: Button {
+            text: "Use";
+            enabled: RollState.marked-count > 0;
+            clicked => { RollState.sheet-use(true); }
+        }
+        if RollState.view-mode == 1: Button {
+            text: "Don't use";
+            enabled: RollState.marked-count > 0;
+            clicked => { RollState.sheet-use(false); }
+        }
+        if RollState.view-mode == 1: Button {
+            text: "Reverse order";
+            enabled: RollState.has-roll;
+            clicked => { RollState.reverse-order(); }
+        }
+        if RollState.view-mode == 1: Button {
+            text: "Film order";
+            kind: ButtonKind.quiet;
+            enabled: RollState.order-mode != 0;
+            clicked => { RollState.reset-order(); }
+        }
+        if RollState.view-mode == 1: Segmented {
+            items: ["S", "M", "L"];
+            current: RollState.sheet-size;
+            selected(i) => { RollState.sheet-size = i; }
+        }
         Check {
             text: "Show strip";
             checked <=> RollState.show-strip;
         }
-        Segmented {
+        if RollState.view-mode == 0: Segmented {
             items: ["Fit", "100 %"];
             current: RollState.zoom-full ? 1 : 0;
             enabled: RollState.has-selection;
@@ -255,7 +545,11 @@ export component MainFrameView inherits VerticalLayout {
         }
     }
     if RollState.show-strip && RollState.has-roll: StripBand { }
-    Canvas {
+    if RollState.view-mode == 1 && RollState.has-roll && RollState.progress < 0: ContactSheet {
+        vertical-stretch: 1;
+        selected-index: RollState.selected-index;
+    }
+    if RollState.view-mode == 0 || !RollState.has-roll || RollState.progress >= 0: Canvas {
         vertical-stretch: 1;
         min-height: 120px;
         if RollState.progress >= 0: EmptyState {
@@ -369,6 +663,27 @@ export component RollSection inherits Section {
     if RollState.info != "": Label {
         text: RollState.info;
         secondary: true;
+        small: true;
+    }
+    FormField {
+        label: "Frame format";
+        help: "Another format finds the frames again (your boxes are replaced; each keeps Use, orientation and adjustments).";
+        Segmented {
+            items: ["Auto", "Full", "Half", "XPan"];
+            current: RollState.format-current;
+            enabled: RollState.has-roll && RollState.progress < 0;
+            selected(i) => { RollState.set-format(i); }
+        }
+    }
+    Check {
+        text: "Even light (plain colour)";
+        checked: RollState.even-light;
+        enabled: RollState.has-roll && RollState.progress < 0;
+        toggled(on) => { RollState.set-even-light(on); }
+    }
+    if RollState.has-roll: Label {
+        text: RollState.even-light-note;
+        dim: true;
         small: true;
     }
     Button {
@@ -517,6 +832,43 @@ export component AdjustSection inherits Section {
         changed(v) => { RollState.adjust(3, v); }
         released(v) => { RollState.adjust-done(3, v); }
     }
+    HorizontalLayout {
+        spacing: Theme.space-2;
+        AdjGroup {
+            text: "Tone curve";
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+        Button {
+            text: "Reset";
+            kind: ButtonKind.quiet;
+            enabled: root.on && RollState.curve-edited;
+            clicked => { RollState.curve-reset(); }
+        }
+    }
+    Segmented {
+        items: RollState.curve-channels;
+        current: RollState.curve-channel;
+        enabled: root.on;
+        selected(i) => {
+            RollState.curve-channel = i;
+            RollState.curve-select(i);
+        }
+    }
+    CurveEditor {
+        enabled: root.on;
+        curve-path: RollState.curve-path;
+        hist-path: RollState.curve-hist;
+        curve-color: RollState.curve-color;
+        hist-color: RollState.curve-hist-color;
+        points: RollState.curve-points;
+        lut: RollState.curve-lut;
+        drag-text: RollState.curve-drag-text;
+        press(x, y) => { RollState.curve-press(x, y); }
+        drag(x, y) => { RollState.curve-drag(x, y); }
+        release => { RollState.curve-release(); }
+        double(x, y) => { RollState.curve-double(x, y); }
+    }
     AdjGroup { text: "Colour"; }
     SliderRow {
         label: "Cyan  \u{2013}  Red";
@@ -557,6 +909,59 @@ export component AdjustSection inherits Section {
         value <=> RollState.adj-saturation;
         changed(v) => { RollState.adjust(7, v); }
         released(v) => { RollState.adjust-done(7, v); }
+    }
+    AdjGroup { text: "Colour grading"; }
+    Segmented {
+        items: RollState.grade-zones;
+        current: RollState.grade-zone;
+        enabled: root.on;
+        selected(i) => {
+            RollState.grade-zone = i;
+            RollState.grade-select(i);
+        }
+    }
+    SliderRow {
+        label: "Hue";
+        minimum: 0;
+        maximum: 359;
+        signed: false;
+        suffix: "\u{b0}";
+        fill: false;
+        track-height: 6px;
+        track: @linear-gradient(90deg, #c85a5a 0%, #c8c05a 16.7%, #5ac85a 33.3%, #5ac8c8 50%, #5a5ac8 66.7%, #c85ac8 83.3%, #c85a5a 100%);
+        enabled: root.on;
+        value <=> RollState.grade-hue;
+        changed(v) => { RollState.adjust(9 + 2 * RollState.grade-zone, v); }
+        released(v) => { RollState.adjust-done(9 + 2 * RollState.grade-zone, v); }
+    }
+    SliderRow {
+        label: "Saturation";
+        minimum: 0;
+        maximum: 100;
+        signed: false;
+        fill: false;
+        track-height: 6px;
+        track: @linear-gradient(90deg, #808080 0%, RollState.grade-color 100%);
+        enabled: root.on;
+        value <=> RollState.grade-sat;
+        changed(v) => { RollState.adjust(10 + 2 * RollState.grade-zone, v); }
+        released(v) => { RollState.adjust-done(10 + 2 * RollState.grade-zone, v); }
+    }
+    SliderRow {
+        label: "Balance";
+        enabled: root.on;
+        value <=> RollState.grade-balance;
+        changed(v) => { RollState.adjust(17, v); }
+        released(v) => { RollState.adjust-done(17, v); }
+    }
+    SliderRow {
+        label: "Blending";
+        minimum: -50;
+        maximum: 50;
+        enabled: root.on;
+        value <=> RollState.grade-blend;
+        changed(v) => { RollState.adjust(18, v); }
+        released(v) => { RollState.adjust-done(18, v); }
     }
     AdjGroup { text: "Detail"; }
     SliderRow {

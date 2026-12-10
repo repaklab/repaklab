@@ -29,6 +29,8 @@ use crate::session::mode::{FilmType, Mode, Resolution};
 use crate::session::{Channel, Model, Step, advance, darkcal, dxdiag, ledcal, scan};
 use crate::usb;
 
+pub mod activity;
+
 type Source = Box<dyn std::error::Error + Send + Sync>;
 
 /// A stop request shared between the thread running a job and whoever may ask it to stop (the
@@ -165,6 +167,8 @@ pub enum Event {
         stored: usize,
         end: scan::End,
     },
+    /// Hot start: the warm state was kept, used or ended.
+    Warm(WarmChange),
 }
 
 /// Lines per [`Event::Lines`] block (design §2.6).
@@ -219,6 +223,86 @@ pub struct Connected {
     pub unit: Option<scan::Unit>,
     /// The model PicM answered as, once a job ran the init or the lamp-off.
     pub model: Option<Model>,
+    /// Hot start: the warm state a roll left (LEDs lit, corrections kept), see [`Warm`].
+    warm: Option<Warm>,
+    /// Longest idle time of the warm state ([`WARM_IDLE`]; tests set it shorter).
+    pub warm_idle: Duration,
+}
+
+/// The user's bound on the warm state (decision 2026-12-10): at most 5 minutes idle, then the
+/// LEDs go off (confirmed by 0x83 bit 4) and the next scan recalibrates.
+pub const WARM_IDLE: Duration = Duration::from_secs(5 * 60);
+
+/// TLB's `DarkPointCorrectIntervalMinutes` default (CiConfigScan constructor 10011fd0, +0x38 =
+/// 60; not read from the registry): corrections older than this are re-run before a scan. A hot
+/// start is refused once the corrections are this old, however often rolls follow each other.
+pub const CORRECTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// The warm state between rolls (docs/design/session.md §11.12): LEDs lit at the last roll's
+/// scan on-times, motor stopped, acquire off, and that roll's corrections kept for the next roll
+/// of the same mode. Held only by a [`Connected`]; ended by [`end_warm`] (LEDs off confirmed).
+#[derive(Debug, Clone)]
+pub struct Warm {
+    pub mode: Mode,
+    /// The IR lane was on ([`scan::Limits::ir`] as the roll ran it).
+    pub ir: bool,
+    cal: Box<ledcal::Outcome>,
+    /// When the corrections were made (bounded by [`CORRECTION_INTERVAL`]).
+    pub corrected: Instant,
+    /// When the warm hold began (bounded by [`Connected::warm_idle`]).
+    pub since: Instant,
+}
+
+/// What a status display shows of the warm state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WarmInfo {
+    pub mode: Mode,
+    pub ir: bool,
+    /// Time left before the LEDs go off.
+    pub left: Duration,
+    /// Age of the corrections.
+    pub age: Duration,
+}
+
+/// Warm-state changes, reported as [`Event::Warm`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum WarmChange {
+    /// The roll ended cleanly; the LEDs stay lit with the corrections kept for at most `idle`.
+    Kept { idle: Duration },
+    /// This scan starts hot: no init, no corrections (they are `age` old).
+    HotStart { age: Duration },
+    /// The warm state ended: `why`; LEDs off confirmed by 0x83 bit 4 (`confirmed`), or the
+    /// lamp-off failed (the error is in `why`).
+    Ended { why: String, confirmed: bool },
+    /// The roll ended with the full stop path (LEDs off confirmed, motor stopped): no warm
+    /// state (not asked for, or not a clean end).
+    Cold,
+}
+
+impl Connected {
+    /// The warm state, for a display (`None` when cold).
+    pub fn warm_info(&self) -> Option<WarmInfo> {
+        self.warm.as_ref().map(|w| WarmInfo {
+            mode: w.mode,
+            ir: w.ir,
+            left: self.warm_idle.saturating_sub(w.since.elapsed()),
+            age: w.corrected.elapsed(),
+        })
+    }
+    /// True while the LEDs are held lit between rolls.
+    pub fn is_warm(&self) -> bool {
+        self.warm.is_some()
+    }
+}
+
+impl Drop for Connected {
+    /// The backstop of the warm state: a connection never goes away with the LEDs held lit
+    /// (callers end it themselves first, to report it; this runs when they could not).
+    fn drop(&mut self) {
+        if self.warm.is_some() {
+            let _ = end_warm(self, "connection closed", &mut |_| {});
+        }
+    }
 }
 
 /// What a [`Connected`] talks to: the claimed scanner, or (feature `sim`, constructed only by
@@ -241,6 +325,8 @@ pub fn open_loaded() -> Result<Connected, JobError> {
         backend: Backend::Usb { ch, link },
         unit: None,
         model: None,
+        warm: None,
+        warm_idle: WARM_IDLE,
     })
 }
 
@@ -252,6 +338,8 @@ pub fn open_sim(sim: crate::session::sim::Sim) -> Connected {
         backend: Backend::Sim(sim),
         unit: None,
         model: None,
+        warm: None,
+        warm_idle: WARM_IDLE,
     }
 }
 
@@ -413,6 +501,12 @@ pub fn lamp_off(c: &mut Connected, ev: &mut dyn FnMut(Event)) -> Result<LampOff,
         Backend::Sim(s) => lamp_off_core(&mut s.channel(), ev)?,
     };
     c.model = Some(r.model);
+    if c.warm.take().is_some() {
+        ev(Event::Warm(WarmChange::Ended {
+            why: "lamp off requested".into(),
+            confirmed: true,
+        }));
+    }
     Ok(r)
 }
 
@@ -470,6 +564,8 @@ pub fn emergency_stop(
     scanning: bool,
     ev: &mut dyn FnMut(Event),
 ) -> Result<(), JobError> {
+    // The emergency stop switches the LEDs off: no warm state survives it.
+    c.warm = None;
     let Some(model) = c.model else {
         return Err(JobError::Refused("the model is not known (nothing was initialised)".into()));
     };
@@ -493,6 +589,8 @@ pub struct DeviceStatus {
     pub conditions: Vec<Condition>,
     /// `session::lamp::pic_fault_latched()` (this thread's latch).
     pub fault_latched: Option<String>,
+    /// Hot start: the warm state (LEDs held lit between rolls), from [`poll_warm`].
+    pub warm: Option<WarmInfo>,
 }
 
 /// One poll tick (`session::lamp::poll_tick`: the same reads and acknowledges as every
@@ -520,7 +618,94 @@ fn status_of(t: &Tick) -> DeviceStatus {
         leds_off_confirmed: t.reading.status & lamp::LAMP_STATUS_CURRENTS_ZERO != 0,
         conditions: t.conditions.clone(),
         fault_latched: lamp::pic_fault_latched(),
+        warm: None,
     }
+}
+
+/// End the warm state, if any: the lamp-off routine (0x81 currents 0, 0x82 on-times 0, 0x80 =
+/// 0, then 0x83 until bit 4), reported as [`WarmChange::Ended`]. A no-op when cold. The motor
+/// is already stopped (the roll's stop path). Err = the LEDs were not confirmed off.
+pub fn end_warm(c: &mut Connected, why: &str, ev: &mut dyn FnMut(Event)) -> Result<(), JobError> {
+    if c.warm.take().is_none() {
+        return Ok(());
+    }
+    let Some(model) = c.model else {
+        return Err(JobError::StopFailed("warm state without a known model".into()));
+    };
+    let mut report = |s: &Step| ev(Event::Step(s.clone()));
+    let r = match &mut c.backend {
+        Backend::Usb { ch, .. } => lamp::switch_off(ch, model, &mut report).map_err(|e| e.to_string()),
+        #[cfg(feature = "sim")]
+        Backend::Sim(s) => lamp::switch_off(&mut s.channel(), model, &mut report).map_err(|e| e.to_string()),
+    };
+    match r {
+        Ok(_) => {
+            ev(Event::Warm(WarmChange::Ended {
+                why: why.into(),
+                confirmed: true,
+            }));
+            Ok(())
+        }
+        Err(e) => {
+            ev(Event::Warm(WarmChange::Ended {
+                why: format!("{why}; LEDS NOT CONFIRMED OFF: {e}"),
+                confirmed: false,
+            }));
+            Err(JobError::StopFailed(
+                format!("ending the warm state: LEDS NOT CONFIRMED OFF: {e}; power-cycle the scanner").into(),
+            ))
+        }
+    }
+}
+
+/// [`poll`] that also keeps the warm state bounded: with the LEDs held lit, a tick with a fault
+/// (TLB's fault mask, PicL's lamp temperature flag: [`scan::tick_fault`]), the idle limit
+/// ([`Connected::warm_idle`]) or the corrections' age ([`CORRECTION_INTERVAL`]) ends it
+/// ([`end_warm`]); a failed tick ends it too, before the error is returned. The status carries
+/// what is left of it.
+pub fn poll_warm(c: &mut Connected, n: u64, ev: &mut dyn FnMut(Event)) -> Result<DeviceStatus, JobError> {
+    let t = match &mut c.backend {
+        Backend::Usb { ch, .. } => c.model.map(|m| {
+            lamp::poll_tick(ch, m, n, |_| {})
+                .map(|t| (m, t))
+                .map_err(|e| e.to_string())
+        }),
+        #[cfg(feature = "sim")]
+        Backend::Sim(s) => c.model.map(|m| {
+            lamp::poll_tick(&mut s.channel(), m, n, |_| {})
+                .map(|t| (m, t))
+                .map_err(|e| e.to_string())
+        }),
+    };
+    let (model, t) = match t {
+        None => {
+            return Err(JobError::Refused(
+                "the model is not known yet (no init or lamp-off has run)".into(),
+            ));
+        }
+        Some(Err(e)) => {
+            let _ = end_warm(c, "poll tick failed", ev);
+            return Err(JobError::Failed(e.into()));
+        }
+        Some(Ok(x)) => x,
+    };
+    if let Some(w) = &c.warm {
+        let why = if let Some(f) = scan::tick_fault(model, &t) {
+            Some(f)
+        } else if w.since.elapsed() >= c.warm_idle {
+            Some(format!("idle for {} s", c.warm_idle.as_secs()))
+        } else if w.corrected.elapsed() >= CORRECTION_INTERVAL {
+            Some("corrections older than 60 min (Kodak's interval)".into())
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            end_warm(c, &why, ev)?;
+        }
+    }
+    let mut st = status_of(&t);
+    st.warm = c.warm_info();
+    Ok(st)
 }
 
 /// The LED calibration (`led-cal`) at the entry of `res` with the unit's EEPROM values
@@ -533,6 +718,7 @@ pub fn calibrate(
     stop: &StopToken,
     ev: &mut dyn FnMut(Event),
 ) -> Result<ledcal::Outcome, JobError> {
+    end_warm(c, "LED calibration requested", ev)?;
     let unit = unit_of(c, ev)?;
     let entry = unit
         .entry_at(res)
@@ -656,6 +842,7 @@ pub fn discard_if_no_film(dir: &Path) -> std::io::Result<bool> {
                 | crate::session::dx::FILE
                 | crate::session::dxraw::FILE
                 | roll::ROLL_FILE
+                | activity::FILE
         )
             || ((n.starts_with("dark_") || n.starts_with("bright_") || n.starts_with("irlag_"))
                 && (n.ends_with(".u16") || n.ends_with(".u32")))
@@ -744,28 +931,134 @@ pub fn scan_to_dir_strips(
     done: &StopToken,
     ev: &mut dyn FnMut(Event),
 ) -> Result<ScanDone, JobError> {
-    let unit = unit_of(c, ev)?;
-    let from = ScanFrom::Run {
-        unit,
-        mode: opts.mode,
-    };
-    let done = match &mut c.backend {
-        Backend::Usb { ch, link } => {
-            let mut data = link.data()?;
-            scan_core_live(ch, &mut data, from, opts.limits, files, live, stop, done, ev)?
+    // The roll's activity log (activity.txt): every event in plain words, as the GUI shows it.
+    let log = RefCell::new(activity::Log::create(files.dir()).ok());
+    let mut ev = |e: Event| {
+        if let Some(l) = log.borrow_mut().as_mut() {
+            l.event(&e);
         }
-        #[cfg(feature = "sim")]
-        Backend::Sim(s) => scan_core_live(&mut s.channel(), &mut s.data(), from, opts.limits, files, live, stop, done, ev)?,
+        ev(e)
     };
+    let ev: &mut dyn FnMut(Event) = &mut ev;
+    let r = scan_to_dir_hot(c, files, opts, live, stop, done, ev);
+    if let Err(e) = &r {
+        ev(Event::Warning(format!("scan failed: {e}")));
+    }
+    if let Some(l) = log.borrow_mut().as_mut() {
+        l.flush();
+    }
+    r
+}
+
+/// [`scan_to_dir_strips`] without the log: hot start from the warm state when it matches the
+/// mode (same resolution, film colour and IR lane, corrections younger than
+/// [`CORRECTION_INTERVAL`]), else the warm state (if any) is ended first and the full run
+/// follows; afterwards the warm state the roll left ([`scan::Limits::keep_warm`]) is kept.
+fn scan_to_dir_hot(
+    c: &mut Connected,
+    files: ScanFiles,
+    opts: &ScanOpts,
+    live: bool,
+    stop: &StopToken,
+    done: &StopToken,
+    ev: &mut dyn FnMut(Event),
+) -> Result<ScanDone, JobError> {
+    let unit = unit_of(c, ev)?;
+    let ir = opts.mode.res.with_ir(opts.limits.ir);
+    let fits = c.warm.as_ref().is_some_and(|w| {
+        w.mode == opts.mode && w.ir == ir && w.corrected.elapsed() < CORRECTION_INTERVAL
+    });
+    let (from, corrected) = if fits {
+        let w = c.warm.take().expect("checked");
+        ev(Event::Warm(WarmChange::HotStart {
+            age: w.corrected.elapsed(),
+        }));
+        (ScanFrom::Warm { unit, cal: w.cal }, w.corrected)
+    } else {
+        if c.warm.is_some() {
+            end_warm(c, "the next scan needs new corrections (other mode, or 60 min old)", ev)?;
+        }
+        (
+            ScanFrom::Run {
+                unit,
+                mode: opts.mode,
+            },
+            Instant::now(),
+        )
+    };
+    let mut kept = None;
+    let r = match &mut c.backend {
+        Backend::Usb { ch, link } => match link.data() {
+            Ok(mut data) => scan_core_live(ch, &mut data, from, opts.limits, files, live, stop, done, &mut kept, ev),
+            Err(e) => Err(e.into()),
+        },
+        #[cfg(feature = "sim")]
+        Backend::Sim(s) => scan_core_live(
+            &mut s.channel(),
+            &mut s.data(),
+            from,
+            opts.limits,
+            files,
+            live,
+            stop,
+            done,
+            &mut kept,
+            ev,
+        ),
+    };
+    if let Some(cal) = kept {
+        // The roll left the LEDs lit: from here the warm state is bounded by `poll_warm`.
+        c.model = Some(cal.model());
+        c.warm = Some(Warm {
+            mode: opts.mode,
+            ir,
+            cal,
+            corrected,
+            since: Instant::now(),
+        });
+        ev(Event::Warm(WarmChange::Kept { idle: c.warm_idle }));
+        if let Err(e) = &r {
+            // Files failed after a clean roll: do not hold the lamp for a failed job.
+            let _ = end_warm(c, &format!("the scan's files failed: {e}"), ev);
+        }
+    }
+    let done = r?;
+    if c.warm.is_none() {
+        ev(Event::Warm(WarmChange::Cold));
+    }
     c.model = Some(done.model);
     Ok(done)
 }
+
+/// Batch scanning: the next roll folder in `batch` (created if missing): `roll_NN` with NN one
+/// above the highest `roll_NN` there (from 01, two digits up to 99, then three), so rolls keep
+/// their feed order and a roll that stored no film (its folder removed) leaves no gap.
+pub fn next_roll_dir(batch: &Path) -> Result<PathBuf, JobError> {
+    std::fs::create_dir_all(batch).map_err(file_err(format!("creating {}", batch.display())))?;
+    let mut max = 0usize;
+    for e in std::fs::read_dir(batch).map_err(file_err(format!("reading {}", batch.display())))? {
+        let Ok(e) = e else { continue };
+        let n = e.file_name().to_string_lossy().into_owned();
+        if let Some(k) = n.strip_prefix(BATCH_ROLL_PREFIX).and_then(|d| d.parse::<usize>().ok()) {
+            max = max.max(k);
+        }
+    }
+    Ok(batch.join(format!("{BATCH_ROLL_PREFIX}{:02}", max + 1)))
+}
+
+/// Prefix of the roll folders of a batch ([`next_roll_dir`]).
+pub const BATCH_ROLL_PREFIX: &str = "roll_";
 
 /// Where the scan starts: the full run, or (tests) calibration results already in place.
 enum ScanFrom {
     Run {
         unit: scan::Unit,
         mode: Mode,
+    },
+    /// Hot start: the warm state's corrections, LEDs lit (no init, no corrections).
+    Warm {
+        unit: scan::Unit,
+        cal: Box<ledcal::Outcome>,
     },
     #[cfg(test)]
     With {
@@ -801,7 +1094,7 @@ where
     C::Error: Send + Sync,
     D::Error: Send + Sync,
 {
-    scan_core_live(ch, data, from, limits, files, false, stop, &StopToken::new(), ev)
+    scan_core_live(ch, data, from, limits, files, false, stop, &StopToken::new(), &mut None, ev)
 }
 
 /// The raw files being written: the uncut roll's strip.raw, or the current cut strip's.
@@ -859,6 +1152,7 @@ fn scan_core_live<C: Channel + Send, D: DataChannel>(
     live: bool,
     stop: &StopToken,
     done: &StopToken,
+    kept: &mut Option<Box<ledcal::Outcome>>,
     ev: &mut dyn FnMut(Event),
 ) -> Result<ScanDone, JobError>
 where
@@ -882,6 +1176,14 @@ where
             *unit,
             *mode,
             unit.entry_at_ir(mode.res, mode.res.with_ir(limits.ir)).ok(),
+        ),
+        ScanFrom::Warm { unit, cal } => (
+            *unit,
+            Mode {
+                res: cal.dark.entry.res,
+                film: cal.film_type,
+            },
+            Some(cal.dark.entry),
         ),
         #[cfg(test)]
         ScanFrom::With { unit, cal } => (
@@ -1003,12 +1305,22 @@ where
         ScanFrom::Run { unit, mode } => scan::run_strips(
             ch, data, unit, mode, limits, report, on_tick, progress, stop_fn, done_fn, sink,
         ),
+        ScanFrom::Warm { unit, cal } => scan::scan_with_strips(
+            ch, data, unit, limits, *cal, report, on_tick, progress, stop_fn, done_fn, sink,
+        ),
         #[cfg(test)]
         ScanFrom::With { unit, cal } => scan::scan_with_strips(
             ch, data, unit, limits, *cal, report, on_tick, progress, stop_fn, done_fn, sink,
         ),
     };
     flush_block();
+    // The LEDs were left lit: hand the corrections back before anything else can fail, so the
+    // caller always bounds (or ends) the warm state.
+    if let Ok(o) = &result
+        && o.warm
+    {
+        *kept = Some(Box::new(o.cal.clone()));
+    }
     writers.into_inner().close()?;
     let o = result.map_err(scan_err)?;
     let emit_ref: &dyn Fn(Event) = &emit;

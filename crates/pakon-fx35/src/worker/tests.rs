@@ -471,4 +471,76 @@ mod with_sim {
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(out);
     }
+
+    /// Hot start: one roll with `keep_warm`, run to its end; returns the worker with the
+    /// scanner warm (LEDs lit, motor stopped) and the idle status showing it.
+    fn warm_roll(name: &str, warm_idle: Duration) -> Option<(Sim, PathBuf, PathBuf, Worker, EventRx)> {
+        let (sim, dir) = sim(name, 200)?;
+        let out = scratch(&format!("{name}-out"));
+        let (w, rx) = Worker::spawn(WorkerOpts { warm_idle, ..quick() });
+        connect(&w, &rx, &sim);
+        w.send(Command::Scan {
+            dir: out.clone(),
+            opts: ScanOpts {
+                mode: sim.mode(),
+                limits: scan::Limits {
+                    keep_warm: true,
+                    ..Default::default()
+                },
+            },
+        });
+        let ev = until(&rx, 30, |e| finished(e, JobKind::Scan));
+        assert!(matches!(ev.last(), Some(Event::JobFinished(JobResult { outcome: Ok(JobDone::Scanned(_)), .. }))), "{:?}", ev.last());
+        assert!(ev.iter().any(|e| matches!(e, Event::Job(job::Event::Warm(job::WarmChange::Kept { .. })))));
+        assert_eq!(sim.lamp_and_motor(), (true, false), "warm: LEDs lit, motor stopped");
+        assert_ne!(sim.currents(), [0; 3]);
+        Some((sim, dir, out, w, rx))
+    }
+
+    fn cooled(e: &Event) -> bool {
+        matches!(e, Event::Job(job::Event::Warm(job::WarmChange::Ended { confirmed: true, .. })))
+    }
+
+    /// The warm state's idle bound (scaled down to 400 ms): the idle poll shows the time left,
+    /// then ends it with the LEDs off confirmed (0x83 bit 4), the motor still stopped.
+    #[test]
+    fn warm_state_ends_after_the_idle_limit() {
+        let Some((sim, dir, out, w, rx)) = warm_roll("warm-idle", Duration::from_millis(400)) else { return };
+        let ev = until(&rx, 10, cooled);
+        assert!(ev.iter().any(|e| matches!(e, Event::Status(s) if s.warm.is_some_and(|x| x.left <= Duration::from_millis(400)))));
+        assert_eq!(sim.currents(), [0; 3]);
+        assert_eq!(sim.lamp_and_motor(), (false, false));
+        // The next idle ticks read the LEDs off (0x83 bit 4) and no warm state.
+        let ev = until(&rx, 5, |e| matches!(e, Event::Status(s) if s.leds_off_confirmed));
+        assert!(matches!(ev.last(), Some(Event::Status(s)) if s.warm.is_none()));
+        assert!(std::fs::read_to_string(out.join(job::activity::FILE)).unwrap().contains("stays warm"));
+        assert!(w.shutdown(Duration::from_secs(10)));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(out);
+    }
+
+    /// Disconnect while warm: the LEDs go off (confirmed) before the link is released.
+    #[test]
+    fn disconnect_while_warm_turns_the_leds_off() {
+        let Some((sim, dir, out, w, rx)) = warm_roll("warm-disc", job::WARM_IDLE) else { return };
+        w.send(Command::Disconnect);
+        let ev = until(&rx, 10, |e| matches!(e, Event::Disconnected { .. }));
+        assert!(ev.iter().any(cooled), "{ev:?}");
+        assert_eq!(sim.currents(), [0; 3]);
+        assert_eq!(sim.lamp_and_motor(), (false, false));
+        assert!(w.shutdown(Duration::from_secs(10)));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(out);
+    }
+
+    /// Closing the app while warm (Shutdown): the LEDs go off before the thread ends.
+    #[test]
+    fn shutdown_while_warm_turns_the_leds_off() {
+        let Some((sim, dir, out, w, _rx)) = warm_roll("warm-shut", job::WARM_IDLE) else { return };
+        assert!(w.shutdown(Duration::from_secs(10)));
+        assert_eq!(sim.currents(), [0; 3]);
+        assert_eq!(sim.lamp_and_motor(), (false, false));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(out);
+    }
 }

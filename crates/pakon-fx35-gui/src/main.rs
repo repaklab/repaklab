@@ -8,6 +8,7 @@
 // builds keep the console for the log lines.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autoexport;
 mod boxes;
 mod dxlive;
 mod export;
@@ -57,6 +58,11 @@ struct App {
     dx_drawn: Option<usize>,
     /// Hidden, development: scans go here instead of the settings' folder.
     out_root: Option<PathBuf>,
+    /// Automatic export threads report here (activity lines, results).
+    export_tx: std::sync::mpsc::Sender<autoexport::Msg>,
+    export_rx: std::sync::mpsc::Receiver<autoexport::Msg>,
+    /// Automatic exports running.
+    exports: usize,
 }
 
 /// The DX drawing (display only, never stored): the latest code as a barcode, made again only
@@ -139,7 +145,15 @@ fn start_scan(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
         return;
     }
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H%M").to_string();
-    let Some(dir) = state::new_scan_dir(&root, &stamp) else {
+    // Batch: roll after roll into one batch folder, roll_01, roll_02, ...; else one folder per
+    // roll named by date and time.
+    let dir = if win.get_batch() {
+        a.state.next_batch_roll(&root, &stamp)
+    } else {
+        a.state.new_batch();
+        state::new_scan_dir(&root, &stamp)
+    };
+    let Some(dir) = dir else {
         a.state.message = format!("No free folder name for {stamp} in {}.", root.display());
         return;
     };
@@ -149,9 +163,11 @@ fn start_scan(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
             dx_raw: win.get_dx_raw(),
             ir,
             strips: win.get_cut_strips().then(scan::Strips::default),
+            keep_warm: win.get_hot_start(),
             ..scan::Limits::for_res(mode.res)
         },
     };
+    a.state.log_line(&format!("roll folder: {}", dir.display()));
     if let Some(c) = a.state.scan(dir, opts) {
         if let Some(old) = a.live.take() {
             old.close();
@@ -225,6 +241,18 @@ fn refresh(win: &AppWindow, app: &App) {
     };
     win.set_scan_note(note.into());
     win.set_activity(st.activity.clone().into());
+    win.set_activity_log(st.log_text().into());
+    win.set_warm_text(st.warm_text().into());
+    win.set_batch_text(match &st.batch_dir {
+        Some(b) => format!(
+            "Batch folder: {} \u{b7} next: {}",
+            b.display(),
+            job::next_roll_dir(b).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default()
+        )
+        .into(),
+        None => "".into(),
+    });
+    win.set_exports_running(app.exports as i32);
     win.set_message(st.message.clone().into());
     win.set_status_text(st.status_text().into());
     win.set_fw_progress(match st.fw_progress {
@@ -250,6 +278,10 @@ fn settings_from_window(win: &AppWindow) -> Settings {
         res: win.get_res_index().min(2),
         dx_raw: win.get_dx_raw(),
         ir_clean: win.get_ir_clean(),
+        cut_strips: win.get_cut_strips(),
+        hot_start: win.get_hot_start(),
+        batch: win.get_batch(),
+        auto_export: win.get_auto_export(),
     }
 }
 
@@ -444,6 +476,10 @@ fn main() {
     win.set_res_index(loaded.res);
     win.set_dx_raw(loaded.dx_raw);
     win.set_ir_clean(loaded.ir_clean);
+    win.set_cut_strips(loaded.cut_strips);
+    win.set_hot_start(loaded.hot_start);
+    win.set_batch(loaded.batch);
+    win.set_auto_export(loaded.auto_export);
     win.set_driver_help(help::driver_help().into());
     win.set_licence_text(help::LICENCE.into());
     refresh_settings_checks(&win, &loaded);
@@ -484,6 +520,7 @@ fn main() {
         t
     });
 
+    let (export_tx, export_rx) = std::sync::mpsc::channel();
     let app: Shared = Rc::new(RefCell::new(App {
         state: {
             let mut s = AppState::default();
@@ -505,6 +542,9 @@ fn main() {
         live: None,
         dx_drawn: None,
         out_root: args.out_root.clone(),
+        export_tx,
+        export_rx,
+        exports: 0,
     }));
 
     // The worker. While simulating, the OS device list is not read at all (no USB enumeration).
@@ -614,13 +654,20 @@ fn main() {
                 let mut a = app.borrow_mut();
                 let (film, bw_c41, res, dx_raw, ir_clean) =
                     (win.get_film_index(), win.get_bw_c41(), win.get_res_index().min(2), win.get_dx_raw(), win.get_ir_clean());
+                let lab = (win.get_cut_strips(), win.get_hot_start(), win.get_batch(), win.get_auto_export());
                 let s = &a.settings;
-                if (s.film, s.bw_c41, s.res, s.dx_raw, s.ir_clean) != (film, bw_c41, res, dx_raw, ir_clean) {
+                if (s.film, s.bw_c41, s.res, s.dx_raw, s.ir_clean) != (film, bw_c41, res, dx_raw, ir_clean)
+                    || (s.cut_strips, s.hot_start, s.batch, s.auto_export) != lab
+                {
                     a.settings.film = film;
                     a.settings.bw_c41 = bw_c41;
                     a.settings.res = res;
                     a.settings.dx_raw = dx_raw;
                     a.settings.ir_clean = ir_clean;
+                    (a.settings.cut_strips, a.settings.hot_start, a.settings.batch, a.settings.auto_export) = lab;
+                    if !lab.2 {
+                        a.state.new_batch();
+                    }
                     if let Some(d) = a.cfg_dir.clone()
                         && let Err(e) = a.settings.save(&d)
                     {
@@ -629,6 +676,24 @@ fn main() {
                 }
             }
             refresh(&win, &app.borrow());
+        });
+    }
+    {
+        let (app, weak) = (app.clone(), win.as_weak());
+        win.on_new_batch(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            a.state.new_batch();
+            refresh(&win, &a);
+        });
+    }
+    {
+        let (app, weak) = (app.clone(), win.as_weak());
+        win.on_copy_log(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let a = app.borrow();
+            // The panel's text is selectable; this puts all of it on the clipboard.
+            win.invoke_copy_text(a.state.log_text().into());
         });
     }
     {
@@ -734,6 +799,33 @@ fn main() {
                     send(&worker, cmd);
                 }
             }
+            // Automatic export of a finished roll, in the background (the next roll may start).
+            if let Some(dir) = a.state.take_finished_roll()
+                && win.get_auto_export()
+            {
+                match autoexport::spawn(dir.clone(), a.export_tx.clone()) {
+                    Ok(()) => {
+                        a.exports += 1;
+                        a.state.log_line(&format!("auto-export started: {}", dir.display()));
+                    }
+                    Err(e) => a.state.log_line(&format!("auto-export not started: {e}")),
+                }
+                changed = true;
+            }
+            while let Ok(m) = a.export_rx.try_recv() {
+                changed = true;
+                match m {
+                    autoexport::Msg::Line(t) => a.state.log_line(&t),
+                    autoexport::Msg::Done(dir, r) => {
+                        a.exports = a.exports.saturating_sub(1);
+                        let t = match r {
+                            Ok(r) => format!("{} ({})", r.text(), dir.join("export").display()),
+                            Err(e) => format!("auto-export of {} failed: {e}", dir.display()),
+                        };
+                        a.state.log_line(&t);
+                    }
+                }
+            }
             if let Some(s) = a.live.as_ref().and_then(|f| f.take_snapshot()) {
                 win.set_live_image(slint::Image::from_rgb8(s.image));
                 win.set_has_live(true);
@@ -741,8 +833,10 @@ fn main() {
             if a.state.dx.active {
                 draw_dx(&win, &mut a);
             }
+            // In a batch the Scan screen stays up for the next roll (the roll opens from its folder).
             if let Some(dir) = a.state.take_open_roll()
                 && a.closing_since.is_none()
+                && !win.get_batch()
             {
                 let dropped = a.live.as_ref().map_or(0, |f| f.dropped());
                 eprintln!("[live] scan ended; preview blocks dropped by the live view: {dropped}");

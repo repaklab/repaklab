@@ -134,6 +134,10 @@ Base 8 scans read DX since 2026-12-09 (DX started at every resolution); the 2026
   display order gets `_2`, `_3`, … (Kodak's client counts on from the bare name, `DX_ERROR1`, [I]); existing
   files in the export folder are never overwritten (the GUI leaves them alone and says so).
   Implemented once in `dxframes::naming`; used by the CLI `frames`, the GUI export and its tests.
+  **GUI, since 2026-12-10** (docs/design/gui.md §4.8): the GUI has a frame order of its own (film order,
+  reversed, or the user's), and its unlabelled frames are `frame_NN` with NN their place in the *shown*
+  order (`dxframes::stems_shown`), the number its frame list shows; labelled frames are unchanged. Same
+  as `naming` in film order of a forward roll or a roll without DX; the CLI keeps `naming`.
 - **Film order** is ours: no reordering was found in TLB or tlx (TLB only flips the index list's step for
   a backward read, §2; pictures stay in strip order [C, quick search]). When the index list's values fall
   along the strip (`dxframes::descending`: a roll read backward, barcode down or fed tail first) the GUI

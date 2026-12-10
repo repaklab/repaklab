@@ -330,21 +330,31 @@ pub struct ExportJob {
     pub names: Vec<String>,
 }
 
-/// File stems of `frames` from the roll's DX codes (pakon_fx35::dxframes::naming over these
-/// boxes in scan order): `frame_<label>`, else `frame_NN` by scan order, a counter on repeats.
+/// File stems of `frames` (in the order shown) from the roll's DX codes: see [`stems_shown`].
 pub fn stems_of(roll: &Roll, frames: &[(usize, FrameBox, Orient)]) -> Vec<String> {
-    use pakon_fx35::dxframes;
-    let mut scan: Vec<usize> = (0..frames.len()).collect();
-    scan.sort_by_key(|&i| (frames[i].1.first_line, frames[i].1.first_px));
-    let spans: Vec<(usize, usize)> = scan.iter().map(|&i| (frames[i].1.first_line, frames[i].1.last_line)).collect();
     // The roll's DX list (a cut-strips roll: every strip's, joined in feed order).
     let dx = roll.dx_list();
-    let n = dxframes::naming(dx.as_deref(), &spans);
-    let mut out = vec![String::new(); frames.len()];
+    let boxes: Vec<FrameBox> = frames.iter().map(|f| f.1).collect();
+    stems_shown(dx.as_deref(), &boxes)
+}
+
+/// File stems of `boxes` given in the order shown (docs/design/gui.md §4.8): the labels from
+/// `dxframes::naming` over the boxes in scan order, `frame_<label>`; a frame without a label is
+/// `frame_NN` with NN its place in the shown order (`dxframes::stems_shown`), a counter on repeats.
+/// Returned in the order given.
+pub fn stems_shown(dx: Option<&[pakon_fx35::dxframes::Entry]>, boxes: &[FrameBox]) -> Vec<String> {
+    use pakon_fx35::dxframes;
+    let mut scan: Vec<usize> = (0..boxes.len()).collect();
+    scan.sort_by_key(|&i| (boxes[i].first_line, boxes[i].first_px));
+    let spans: Vec<(usize, usize)> = scan.iter().map(|&i| (boxes[i].first_line, boxes[i].last_line)).collect();
+    let n = dxframes::naming(dx, &spans);
+    // rank[i]: scan-order index of shown entry i.
+    let mut rank = vec![0; boxes.len()];
     for (k, &i) in scan.iter().enumerate() {
-        out[i] = n.stems[k].clone();
+        rank[i] = k;
     }
-    out
+    let st = dxframes::stems_shown(&n.labels, &rank);
+    rank.iter().map(|&k| st[k].clone()).collect()
 }
 
 #[derive(Debug, Default, Clone)]
@@ -743,6 +753,13 @@ mod tests {
                 // The 16-bit samples (the header is a tiny part of the file) are lighter on average.
                 let mean = |t: &[u8]| t.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c) as f64).sum::<f64>() / (t.len() / 2) as f64;
                 assert!(mean(&t1) > mean(&t0));
+                // A tone curve lifting the middle (docs/design/gui.md §7.9) lightens the export too.
+                let mut c = Adjust::NONE;
+                c.curves[0] = pakon_fx35::adjust::Curve::from_points(&[(128, 170)]);
+                let ((p2, t2), log2) = run(Some(c), kodak8);
+                assert_ne!(p0, p2);
+                assert!(mean(&t2) > mean(&t0));
+                assert!(log2.contains("adjustments curve_rgb 0/0,128/170,255/255"), "{log2}");
             }
         }
     }

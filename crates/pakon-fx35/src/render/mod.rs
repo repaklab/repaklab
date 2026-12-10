@@ -137,7 +137,8 @@ fn adjust_domain(icc: &icc::Chain) -> crate::adjust::Domain {
         (o[0] as f32 + o[1] as f32 + o[2] as f32) / 3.0
     };
     let find = |level: f32| (0..4096u16).step_by(8).find(|&v| grey(v) >= level).unwrap_or(4095) as f32;
-    crate::adjust::Domain::kodak(find(0.05 * 255.0), find(0.95 * 255.0))
+    // The tone curves' ends: where the grey output reaches 1 % and 99 % (docs/design/gui.md §7.9).
+    crate::adjust::Domain::kodak(find(0.05 * 255.0), find(0.95 * 255.0)).with_ends(find(0.01 * 255.0), find(0.99 * 255.0))
 }
 
 /// What the roll analysis keeps of one frame.

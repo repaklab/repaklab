@@ -302,6 +302,11 @@ impl Sim {
     pub fn currents(&self) -> [u32; CHANNELS] {
         self.lock().hw.current
     }
+    /// The LED enable (PicL 0x80) and the motor (PicM 0xA0 .. 0xA2) as last written.
+    pub fn lamp_and_motor(&self) -> (bool, bool) {
+        let s = self.lock();
+        (s.hw.enabled, s.hw.motor)
+    }
     /// Make every later EP1 transfer fail, as if the cable was pulled (for tests of the
     /// worker's poll-error handling).
     pub fn unplug(&self) {

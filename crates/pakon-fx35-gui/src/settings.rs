@@ -27,6 +27,15 @@ pub struct Settings {
     pub dx_raw: bool,
     /// Infrared dust and scratch removal at Base 8 / 16 (colour negative only). On by default.
     pub ir_clean: bool,
+    /// The Scan screen's "Cut strips" choice (off = uncut roll).
+    pub cut_strips: bool,
+    /// Keep the scanner warm after a roll (LEDs lit, corrections kept, at most 5 min idle) so
+    /// the next roll of the same mode starts without calibrating. On by default.
+    pub hot_start: bool,
+    /// Batch: successive rolls go into one batch folder as roll_01, roll_02, ...
+    pub batch: bool,
+    /// Export each finished roll by itself with the current export settings.
+    pub auto_export: bool,
 }
 
 /// Defaults: IR and raw DX on (user decision 2026-12-09: read IR and DX by default).
@@ -41,6 +50,10 @@ impl Default for Settings {
             res: 0,
             dx_raw: true,
             ir_clean: true,
+            cut_strips: false,
+            hot_start: true,
+            batch: false,
+            auto_export: false,
         }
     }
 }
@@ -65,6 +78,10 @@ impl Settings {
                 // "1" / "0"; anything else keeps the default (on).
                 "dx_raw" => s.dx_raw = v != "0",
                 "ir_clean" => s.ir_clean = v != "0",
+                "cut_strips" => s.cut_strips = v == "1",
+                "hot_start" => s.hot_start = v != "0",
+                "batch" => s.batch = v == "1",
+                "auto_export" => s.auto_export = v == "1",
                 _ => {}
             }
         }
@@ -73,7 +90,7 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         format!(
-            "kodak_install = {}\nfirmware = {}\noutput_root = {}\nfilm = {}\nbw_c41 = {}\nres = {}\ndx_raw = {}\nir_clean = {}\n",
+            "kodak_install = {}\nfirmware = {}\noutput_root = {}\nfilm = {}\nbw_c41 = {}\nres = {}\ndx_raw = {}\nir_clean = {}\ncut_strips = {}\nhot_start = {}\nbatch = {}\nauto_export = {}\n",
             self.kodak_install,
             self.firmware,
             self.output_root,
@@ -81,7 +98,11 @@ impl Settings {
             u8::from(self.bw_c41),
             self.res,
             u8::from(self.dx_raw),
-            u8::from(self.ir_clean)
+            u8::from(self.ir_clean),
+            u8::from(self.cut_strips),
+            u8::from(self.hot_start),
+            u8::from(self.batch),
+            u8::from(self.auto_export)
         )
     }
 
@@ -162,6 +183,10 @@ mod tests {
             res: 1,
             dx_raw: true,
             ir_clean: true,
+            cut_strips: true,
+            hot_start: false,
+            batch: true,
+            auto_export: true,
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);

@@ -14,7 +14,14 @@
 //!   `1000 * log10(x)`.
 //!
 //! Order per pixel (Kodak's for the steps it has): shadows/highlights (on the neutral, so colour
-//! is kept), contrast, brightness + colour, saturation, then the unsharp mask on the neutral.
+//! is kept), contrast, brightness + colour, saturation, tone curves (master, then R/G/B), colour
+//! grading (shadows/midtones/highlights/global tints), then the unsharp mask on the neutral.
+//! Curves and grading (docs/design/gui.md §7.9) work on the tone `t` = (value - lo) / (hi - lo),
+//! 0..1 over the tones the rendering shows ([`Domain::lo`], [`Domain::hi`]).
+
+pub mod curve;
+
+pub use curve::Curve;
 
 use crate::colour::{Path, Render};
 
@@ -32,8 +39,10 @@ pub struct Control {
     pub max: i16,
 }
 
-/// The controls in panel order ([`Adjust::get`] / [`Adjust::set`] index).
-pub const CONTROLS: [Control; 9] = [
+/// The controls in panel order ([`Adjust::get`] / [`Adjust::set`] index). 9..=16 are the colour
+/// grading zones' hue and saturation (shadows, midtones, highlights, global), 17 and 18 its
+/// balance and blending ([`Grade`]).
+pub const CONTROLS: [Control; 19] = [
     Control { key: "brightness", label: "Brightness", min: -40, max: 40 },
     Control { key: "contrast", label: "Contrast", min: -40, max: 40 },
     Control { key: "highlights", label: "Highlights", min: -100, max: 100 },
@@ -43,7 +52,35 @@ pub const CONTROLS: [Control; 9] = [
     Control { key: "blue", label: "Yellow - Blue", min: -40, max: 40 },
     Control { key: "saturation", label: "Saturation", min: -100, max: 100 },
     Control { key: "sharpness", label: "Sharpness", min: 0, max: 100 },
+    Control { key: "shadow_hue", label: "Shadows hue", min: 0, max: 359 },
+    Control { key: "shadow_sat", label: "Shadows saturation", min: 0, max: 100 },
+    Control { key: "mid_hue", label: "Midtones hue", min: 0, max: 359 },
+    Control { key: "mid_sat", label: "Midtones saturation", min: 0, max: 100 },
+    Control { key: "high_hue", label: "Highlights hue", min: 0, max: 359 },
+    Control { key: "high_sat", label: "Highlights saturation", min: 0, max: 100 },
+    Control { key: "global_hue", label: "Global hue", min: 0, max: 359 },
+    Control { key: "global_sat", label: "Global saturation", min: 0, max: 100 },
+    Control { key: "grade_balance", label: "Balance", min: -100, max: 100 },
+    Control { key: "grade_blend", label: "Blending", min: -50, max: 50 },
 ];
+
+/// Curve channels: master (all three), red, green, blue; their keys in `edits.txt`.
+pub const CURVE_KEYS: [&str; 4] = ["curve_rgb", "curve_red", "curve_green", "curve_blue"];
+
+/// Colour grading: a tint per tonal zone (hue in degrees, 0 red, 120 green, 240 blue; saturation
+/// 0..100), weighted by the pixel's tone; zones 0 shadows, 1 midtones, 2 highlights, 3 global.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Grade {
+    pub hue: [i16; 4],
+    pub sat: [i16; 4],
+    /// -100..100: + moves the shadows/highlights split down (more of the range is highlights).
+    pub balance: i16,
+    /// -50..50: how far the zones overlap (0 = medium).
+    pub blend: i16,
+}
+
+/// Tint at saturation 100, as a fraction of the tone range (hi - lo) on the strongest channel.
+pub const GRADE_AMP: f32 = 0.12;
 
 /// A frame's adjustments; all zero = no change.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -64,6 +101,10 @@ pub struct Adjust {
     pub saturation: i16,
     /// 0..100: unsharp mask amount 0..2 (Kodak's kernel), 100 = Kodak's 200 units.
     pub sharpness: i16,
+    /// Tone curves: master, red, green, blue ([`CURVE_KEYS`]).
+    pub curves: [Curve; 4],
+    /// Colour grading.
+    pub grade: Grade,
 }
 
 impl Adjust {
@@ -77,6 +118,8 @@ impl Adjust {
         blue: 0,
         saturation: 0,
         sharpness: 0,
+        curves: [Curve::IDENTITY; 4],
+        grade: Grade { hue: [0; 4], sat: [0; 4], balance: 0, blend: 0 },
     };
 
     pub fn is_none(&self) -> bool {
@@ -94,6 +137,10 @@ impl Adjust {
             6 => self.blue,
             7 => self.saturation,
             8 => self.sharpness,
+            9..=16 if k % 2 == 1 => self.grade.hue[(k - 9) / 2],
+            9..=16 => self.grade.sat[(k - 9) / 2],
+            17 => self.grade.balance,
+            18 => self.grade.blend,
             _ => 0,
         }
     }
@@ -111,23 +158,37 @@ impl Adjust {
             5 => self.green = v,
             6 => self.blue = v,
             7 => self.saturation = v,
-            _ => self.sharpness = v,
+            8 => self.sharpness = v,
+            9..=16 if k % 2 == 1 => self.grade.hue[(k - 9) / 2] = v,
+            9..=16 => self.grade.sat[(k - 9) / 2] = v,
+            17 => self.grade.balance = v,
+            _ => self.grade.blend = v,
         }
     }
 
-    /// `key value` pairs of the non-zero controls (empty when none), as `edits.txt` stores them.
+    /// `key value` pairs of the non-zero controls and the non-default curves (empty when none),
+    /// as `edits.txt` stores them.
     pub fn to_words(&self) -> String {
-        let v: Vec<String> = (0..CONTROLS.len()).filter(|&k| self.get(k) != 0).map(|k| format!("{} {}", CONTROLS[k].key, self.get(k))).collect();
+        let mut v: Vec<String> = (0..CONTROLS.len()).filter(|&k| self.get(k) != 0).map(|k| format!("{} {}", CONTROLS[k].key, self.get(k))).collect();
+        for (c, key) in self.curves.iter().zip(CURVE_KEYS) {
+            if !c.is_identity() {
+                v.push(format!("{key} {}", c.to_word()));
+            }
+        }
         v.join(" ")
     }
 
-    /// Reads `key value` pairs (any order; missing keys are 0).
+    /// Reads `key value` pairs (any order; missing keys are 0, missing curves the identity).
     pub fn from_words(w: &[&str]) -> Result<Adjust, String> {
         if w.len() % 2 != 0 {
             return Err("adjustments must be key value pairs".into());
         }
         let mut a = Adjust::NONE;
         for p in w.chunks_exact(2) {
+            if let Some(c) = CURVE_KEYS.iter().position(|k| *k == p[0]) {
+                a.curves[c] = Curve::from_word(p[1]).map_err(|e| format!("{}: {e}", p[0]))?;
+                continue;
+            }
             let k = CONTROLS.iter().position(|c| c.key == p[0]).ok_or_else(|| format!("unknown adjustment {:?}", p[0]))?;
             let v: i16 = p[1].parse().map_err(|_| format!("bad value {:?} for {}", p[1], p[0]))?;
             a.set(k, v);
@@ -135,16 +196,18 @@ impl Adjust {
         Ok(a)
     }
 
-    /// For export.txt: "none" or "brightness +3, red -2".
+    /// For export.txt: "none" or "brightness +3, red -2, curve_rgb 0/0,64/40,255/255".
     pub fn describe(&self) -> String {
         if self.is_none() {
             return "none".into();
         }
-        (0..CONTROLS.len())
-            .filter(|&k| self.get(k) != 0)
-            .map(|k| format!("{} {:+}", CONTROLS[k].key, self.get(k)))
-            .collect::<Vec<_>>()
-            .join(", ")
+        let mut v: Vec<String> = (0..CONTROLS.len()).filter(|&k| self.get(k) != 0).map(|k| format!("{} {:+}", CONTROLS[k].key, self.get(k))).collect();
+        for (c, key) in self.curves.iter().zip(CURVE_KEYS) {
+            if !c.is_identity() {
+                v.push(format!("{key} {}", c.to_word()));
+            }
+        }
+        v.join(", ")
     }
 
     fn slope(&self) -> f32 {
@@ -168,8 +231,14 @@ impl Adjust {
         p
     }
 
-    /// One pixel without the sharpening.
+    /// One pixel without the sharpening (builds the curve tables each call: tests and single
+    /// samples only; images go through [`Self::apply`]).
     pub fn pixel(&self, p: [f32; 3], d: &Domain) -> [f32; 3] {
+        Stage::new(self).pixel(self.basic(p, d), d)
+    }
+
+    /// The steps before the curves: shadows/highlights, contrast, brightness + colour, saturation.
+    fn basic(&self, p: [f32; 3], d: &Domain) -> [f32; 3] {
         let mut p = self.tone(p, d);
         let off = [self.red, self.green, self.blue].map(|c| (c + self.brightness) as f32 * STEP_CV);
         for c in 0..3 {
@@ -202,8 +271,9 @@ impl Adjust {
         if self.is_none() {
             return;
         }
+        let st = Stage::new(self);
         for px in data.chunks_exact_mut(3) {
-            let o = self.pixel([px[0], px[1], px[2]], d);
+            let o = st.pixel(self.basic([px[0], px[1], px[2]], d), d);
             px.copy_from_slice(&o);
         }
         let amount = self.sharpness as f32 / 50.0 / scale.max(1) as f32;
@@ -251,6 +321,129 @@ fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// The curves and grading of one [`Adjust`], ready for many pixels; steps with no effect are
+/// left out (so neutral settings change no value at all).
+struct Stage {
+    master: Option<curve::Lut>,
+    ch: [Option<curve::Lut>; 3],
+    /// Tints (fractions of the tone range per channel) of shadows, midtones, highlights; global.
+    zones: Option<[[f32; 3]; 3]>,
+    global: [f32; 3],
+    balance: i16,
+    blend: i16,
+}
+
+impl Stage {
+    fn new(a: &Adjust) -> Stage {
+        let lut = |c: &Curve| (!c.is_neutral()).then(|| c.lut());
+        let g = &a.grade;
+        let tints: Vec<[f32; 3]> = (0..4).map(|z| tint(g.hue[z], g.sat[z])).collect();
+        Stage {
+            master: lut(&a.curves[0]),
+            ch: [lut(&a.curves[1]), lut(&a.curves[2]), lut(&a.curves[3])],
+            zones: g.sat[..3].iter().any(|&s| s != 0).then(|| [tints[0], tints[1], tints[2]]),
+            global: tints[3],
+            balance: g.balance,
+            blend: g.blend,
+        }
+    }
+
+    fn pixel(&self, mut p: [f32; 3], d: &Domain) -> [f32; 3] {
+        let span = (d.hi - d.lo).max(1.0);
+        if self.master.is_some() || self.ch.iter().any(Option::is_some) {
+            for (c, v) in p.iter_mut().enumerate() {
+                let mut t = (*v - d.lo) / span;
+                if let Some(m) = &self.master {
+                    t = m.apply(t);
+                }
+                if let Some(l) = &self.ch[c] {
+                    t = l.apply(t);
+                }
+                *v = d.lo + t * span;
+            }
+        }
+        if let Some(z) = &self.zones {
+            let t = ((p[0] + p[1] + p[2]) / 3.0 - d.lo) / span;
+            let w = zone_weights(t, self.balance, self.blend);
+            for c in 0..3 {
+                p[c] += span * (w[0] * z[0][c] + w[1] * z[1][c] + w[2] * z[2][c]);
+            }
+        }
+        if self.global != [0.0; 3] {
+            for c in 0..3 {
+                p[c] += span * self.global[c];
+            }
+        }
+        p
+    }
+}
+
+/// A tint as offsets per channel (fractions of the tone range): the hue's direction among R, G,
+/// B (120 degrees apart; the offsets sum to 0, so the neutral density is kept), scaled by the
+/// saturation. Zero at saturation 0.
+pub fn tint(hue: i16, sat: i16) -> [f32; 3] {
+    if sat == 0 {
+        return [0.0; 3];
+    }
+    let a = GRADE_AMP * sat as f32 / 100.0;
+    let h = (hue as f32).to_radians();
+    let third = std::f32::consts::TAU / 3.0;
+    [a * h.cos(), a * (h - third).cos(), a * (h - 2.0 * third).cos()]
+}
+
+/// How much the shadows, midtones and highlights tints apply at tone `t` (0..1): shadows fade
+/// out around `c - 0.2`, highlights fade in around `c + 0.2`, midtones take the rest; `c` = 0.5
+/// moved by the balance (+ = down), the fade half-width set by the blending.
+pub fn zone_weights(t: f32, balance: i16, blend: i16) -> [f32; 3] {
+    let c = 0.5 - 0.25 * balance as f32 / 100.0;
+    let w = 0.18 * (1.0 + 0.8 * blend as f32 / 50.0);
+    let sh = 1.0 - smoothstep((t - (c - 0.2) + w) / (2.0 * w));
+    let hi = smoothstep((t - (c + 0.2) + w) / (2.0 * w));
+    [sh, (1.0 - sh - hi).max(0.0), hi]
+}
+
+/// Bins of a [`Histogram`] over the tone range 0..1.
+pub const HIST_BINS: usize = 128;
+
+/// The tones the tone curve sees (after the steps before it), over 0..1 of the curve's x axis:
+/// `bins[0]` the neutral (mean of R, G, B), `bins[1..4]` red, green, blue. Values outside the
+/// range count in the end bins.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Histogram {
+    pub bins: [[u32; HIST_BINS]; 4],
+}
+
+impl Adjust {
+    /// The histogram of code-value pixels `px` (before any adjustment) as the curves see them.
+    fn histogram_of(&self, px: impl Iterator<Item = [f32; 3]>, d: &Domain) -> Histogram {
+        let mut h = Histogram { bins: [[0; HIST_BINS]; 4] };
+        let span = (d.hi - d.lo).max(1.0);
+        let bin = |v: f32| (((v - d.lo) / span * HIST_BINS as f32) as isize).clamp(0, HIST_BINS as isize - 1) as usize;
+        for p in px {
+            let q = self.basic(p, d);
+            h.bins[0][bin((q[0] + q[1] + q[2]) / 3.0)] += 1;
+            for c in 0..3 {
+                h.bins[c + 1][bin(q[c])] += 1;
+            }
+        }
+        h
+    }
+
+    /// [`Histogram`] of Kodak's 12-bit values (as given to [`Self::apply12`]); about 200 000
+    /// pixels sampled at most.
+    pub fn histogram12(&self, data: &[u16], d: &Domain) -> Histogram {
+        let step = (data.len() / 3 / 200_000).max(1);
+        self.histogram_of(data.chunks_exact(3).step_by(step).map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]), d)
+    }
+
+    /// [`Histogram`] of the plain rendering's display values (as given to [`Self::apply_display`]).
+    pub fn histogram_display(&self, x: &[f32], render: &Render) -> Histogram {
+        let d = Domain::plain(render);
+        let step = (x.len() / 3 / 200_000).max(1);
+        self.histogram_of(x.chunks_exact(3).step_by(step).map(|p| d.to_cv([p[0], p[1], p[2]])), &d)
+    }
+}
+
 /// Unsharp mask on the neutral (mean of R, G, B): kernel (1/4, 1/2, 1/4) both ways (Kodak's), the
 /// difference added to all three channels (no colour fringes).
 fn unsharp(data: &mut [f32], w: usize, h: usize, amount: f32) {
@@ -292,13 +485,24 @@ pub struct Domain {
     pub black: f32,
     pub white: f32,
     pub space: Space,
+    /// The tone curves' and grading's ends (tone 0 and 1): the darkest and lightest tones the
+    /// rendering shows apart.
+    pub lo: f32,
+    pub hi: f32,
 }
 
 impl Domain {
     /// Kodak's rendering: pivot 1550 (Kodak's own), black and white where the ICC transform's
-    /// grey output reaches 5 % and 95 % (found by [`crate::render::Kodak`] from the profiles).
+    /// grey output reaches 5 % and 95 % (found by [`crate::render::Kodak`] from the profiles);
+    /// curve ends 5 % of black..white beyond them until [`Self::with_ends`] sets the real ones.
     pub fn kodak(black: f32, white: f32) -> Domain {
-        Domain { pivot: KODAK_PIVOT, black, white, space: Space::Linear(1.0) }
+        let m = (white - black) / 18.0;
+        Domain { pivot: KODAK_PIVOT, black, white, space: Space::Linear(1.0), lo: black - m, hi: white + m }
+    }
+
+    /// The same with the curve ends `lo`, `hi`.
+    pub fn with_ends(self, lo: f32, hi: f32) -> Domain {
+        Domain { lo, hi, ..self }
     }
 
     /// The plain rendering of `render`: film base 0, the display's span as white, the pivot at
@@ -310,8 +514,10 @@ impl Domain {
                 black: -2000.0,
                 white: 0.0,
                 space: Space::Transmission,
+                lo: -2000.0,
+                hi: 0.0,
             },
-            (_, Some(d)) => Domain { pivot: 0.3 * d.span, black: 0.0, white: d.span, space: Space::Linear(d.span) },
+            (_, Some(d)) => Domain { pivot: 0.3 * d.span, black: 0.0, white: d.span, space: Space::Linear(d.span), lo: 0.0, hi: d.span },
         }
     }
 
@@ -352,6 +558,52 @@ mod tests {
         let mut c = vec![1000u16, 2000, 3000];
         Adjust::NONE.apply12(&mut c, 1, 1, &d, 1);
         assert_eq!(c, [1000, 2000, 3000]);
+        // Curve anchors left on the diagonal and grading hues without saturation change nothing.
+        let mut adj = Adjust::NONE;
+        adj.curves[0] = Curve::from_points(&[(64, 64), (192, 192)]);
+        adj.grade.hue = [30, 90, 200, 300];
+        let mut b = img.clone();
+        adj.apply(&mut b, 8, 6, &d, 1);
+        assert_eq!(b, img);
+    }
+
+    /// Raising a curve point lightens the tones around it more and more, keeps the curve's order
+    /// of tones (a ramp stays a ramp) and leaves the other channels alone for a channel curve.
+    #[test]
+    fn curve_point_moves_output_monotonically() {
+        let d = Domain::kodak(1000.0, 2040.0);
+        let mid = d.lo + 0.5 * (d.hi - d.lo);
+        let mut last = f32::MIN;
+        for y in [100u8, 128, 150, 180, 220] {
+            let mut a = Adjust::NONE;
+            a.curves[0] = Curve::from_points(&[(128, y)]);
+            let q = a.pixel([mid; 3], &d);
+            assert!(q[0] > last, "y {y}");
+            last = q[0];
+            let ramp: Vec<f32> = (0..=40).map(|i| a.pixel([d.lo + i as f32 * (d.hi - d.lo) / 40.0; 3], &d)[1]).collect();
+            assert!(ramp.windows(2).all(|w| w[1] >= w[0]), "y {y}");
+        }
+        let mut a = Adjust::NONE;
+        a.curves[1] = Curve::from_points(&[(128, 180)]);
+        let q = a.pixel([mid; 3], &d);
+        assert!(q[0] > mid + 50.0 && q[1] == mid && q[2] == mid, "{q:?}");
+    }
+
+    /// A shadows tint colours the dark tones and hardly the light ones, keeping the neutral.
+    #[test]
+    fn grading_tints_its_zone() {
+        let d = Domain::kodak(1000.0, 2040.0);
+        let mut a = Adjust::NONE;
+        a.grade.hue[0] = 240; // blue shadows
+        a.grade.sat[0] = 80;
+        let dark = a.pixel([d.lo + 0.1 * (d.hi - d.lo); 3], &d);
+        let light = a.pixel([d.lo + 0.9 * (d.hi - d.lo); 3], &d);
+        assert!(dark[2] - dark[0] > 50.0, "{dark:?}");
+        assert!((light[2] - light[0]).abs() < 2.0, "{light:?}");
+        let n = d.lo + 0.1 * (d.hi - d.lo);
+        assert!(((dark[0] + dark[1] + dark[2]) / 3.0 - n).abs() < 1e-2);
+        let w = zone_weights(0.5, 0, 0);
+        assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-6 && w[1] > 0.9);
     }
 
     #[test]
@@ -394,8 +646,8 @@ mod tests {
     fn kodak_domain_is_print_positive() {
         let k = crate::render::Kodak::bundled().unwrap();
         let d = k.adjust_domain;
-        eprintln!("Kodak adjust domain: black {} pivot {} white {}", d.black, d.pivot, d.white);
-        assert!(d.black < d.pivot && d.pivot < d.white, "{d:?}");
+        eprintln!("Kodak adjust domain: lo {} black {} pivot {} white {} hi {}", d.lo, d.black, d.pivot, d.white, d.hi);
+        assert!(d.lo < d.black && d.black < d.pivot && d.pivot < d.white && d.white < d.hi, "{d:?}");
         let lum = |v: u16| k.icc.pixel([v; 3]).iter().map(|&c| c as u32).sum::<u32>();
         assert!(lum(1550 + 256) > lum(1550));
     }
@@ -411,5 +663,18 @@ mod tests {
         assert!(Adjust::from_words(&["glow", "3"]).is_err());
         // Out of range values are clamped to the control's range.
         assert_eq!(Adjust::from_words(&["contrast", "999"]).unwrap().contrast, 40);
+        // Curves and grading.
+        let mut a = Adjust { brightness: 1, ..Adjust::NONE };
+        a.curves[0] = Curve::from_points(&[(64, 40), (192, 210)]);
+        a.curves[3] = Curve::from_points(&[(0, 12)]);
+        a.grade = Grade { hue: [220, 0, 40, 0], sat: [30, 0, 25, 0], balance: -20, blend: 10 };
+        let t = a.to_words();
+        assert_eq!(
+            t,
+            "brightness 1 shadow_hue 220 shadow_sat 30 high_hue 40 high_sat 25 grade_balance -20 grade_blend 10 \
+             curve_rgb 0/0,64/40,192/210,255/255 curve_blue 0/12,255/255"
+        );
+        let w: Vec<&str> = t.split_whitespace().collect();
+        assert_eq!(Adjust::from_words(&w).unwrap(), a);
     }
 }

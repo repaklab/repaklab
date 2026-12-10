@@ -3399,6 +3399,7 @@ dependencies = [
 name = "pakon-fx35"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "nusb",
  "sha2",
  "thiserror 2.0.21",

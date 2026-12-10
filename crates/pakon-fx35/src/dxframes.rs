@@ -343,6 +343,32 @@ pub fn naming(list: Option<&[Entry]>, spans: &[(usize, usize)]) -> Naming {
     Naming { labels, stems, order }
 }
 
+/// File stems of frames shown in a chosen order (the GUI's frame order, docs/design/gui.md §4.8):
+/// `labels` per frame in scan order (as [`Naming::labels`]), `shown` the scan-order indices in
+/// display order. A frame with a label is `frame_<label>`; one without is `frame_NN`, NN its place
+/// in `shown` from 1 (the number the frame list shows); a stem met again further down `shown` gets
+/// `_2`, `_3`, ... Returns the stems in scan order. In film order of a roll read forward (and of
+/// any roll without DX) this is exactly [`naming`]'s stems.
+pub fn stems_shown(labels: &[Option<String>], shown: &[usize]) -> Vec<String> {
+    let mut stems = vec![String::new(); labels.len()];
+    let mut seen: Vec<String> = Vec::new();
+    for (pos, &k) in shown.iter().enumerate() {
+        let base = match &labels[k] {
+            Some(l) => format!("frame_{l}"),
+            None => format!("frame_{:02}", pos + 1),
+        };
+        let mut stem = base.clone();
+        let mut c = 1;
+        while seen.contains(&stem) {
+            c += 1;
+            stem = format!("{base}_{c}");
+        }
+        seen.push(stem.clone());
+        stems[k] = stem;
+    }
+    stems
+}
+
 /// Index list and per-frame values.
 #[derive(Debug, Clone)]
 pub struct Numbers {
@@ -416,6 +442,35 @@ mod tests {
         let none = naming(None, &spans);
         assert_eq!(none.stems, ["frame_01", "frame_02", "frame_03", "frame_04"]);
         assert!(none.labels.iter().all(Option::is_none));
+        // In film order of a forward roll the GUI's stems are naming's.
+        assert_eq!(stems_shown(&n.labels, &n.order), n.stems);
+        assert_eq!(stems_shown(&none.labels, &none.order), none.stems);
+    }
+
+    /// The order shown is the export order: names by label stay, positional names follow the
+    /// place in the shown order (a manual order, or a roll without DX reversed).
+    #[test]
+    fn positional_names_follow_the_shown_order() {
+        use crate::roll::edits::{Order, move_items, parse_frames_txt};
+        let boxes = parse_frames_txt("01 0 2999 0 1999 P\n02 3200 6199 0 1999 P\n03 6400 9399 0 1999 P\n04 9600 12599 0 1999 P\n");
+        let labels = vec![None; 4];
+        // Reversed: the strip's last frame is shown first and exported as frame_01.
+        let shown = Order::Reversed.apply(&boxes, false);
+        assert_eq!(shown, [3, 2, 1, 0]);
+        assert_eq!(stems_shown(&labels, &shown), ["frame_04", "frame_03", "frame_02", "frame_01"]);
+        // Manual: the boxes list is the shown order; the export names follow it.
+        let manual = move_items(boxes.clone(), &[2], 0);
+        let shown = Order::Manual.apply(&manual, false);
+        let mut scan: Vec<usize> = (0..4).collect();
+        scan.sort_by_key(|&i| manual[i].first_line);
+        // Labels by scan index; the box at 6400 is shown first.
+        let in_scan: Vec<usize> = shown.iter().map(|&i| scan.iter().position(|&s| s == i).unwrap()).collect();
+        let stems = stems_shown(&labels, &in_scan);
+        let by_shown: Vec<(usize, &str)> = shown.iter().zip(&in_scan).map(|(&i, &k)| (manual[i].first_line, stems[k].as_str())).collect();
+        assert_eq!(by_shown, [(6400, "frame_01"), (0, "frame_02"), (3200, "frame_03"), (9600, "frame_04")]);
+        // Labelled frames keep their label wherever they are shown.
+        let some = vec![Some("17".to_string()), None, Some("19".to_string()), None];
+        assert_eq!(stems_shown(&some, &[2, 1, 0, 3]), ["frame_17", "frame_02", "frame_19", "frame_04"]);
     }
 
     /// A backward roll (values falling along the strip) is shown and exported in film order.

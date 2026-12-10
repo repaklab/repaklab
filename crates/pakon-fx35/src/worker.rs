@@ -261,6 +261,9 @@ pub struct WorkerOpts {
     pub enumerate_every: Option<Duration>,
     /// Unread live line blocks kept (design: 32 blocks of 64 lines, about 4 s).
     pub lines_queue: usize,
+    /// Hot start: longest idle time of the warm state ([`job::WARM_IDLE`], 5 min; tests set it
+    /// shorter). The idle poll ends it then (LEDs off confirmed).
+    pub warm_idle: Duration,
     /// Called after every event is queued, on the worker thread; must not block (the GUI bridge
     /// sets its "wake pending" flag and calls `invoke_from_event_loop` here).
     pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -276,6 +279,7 @@ impl Default for WorkerOpts {
             poll_every: Duration::from_millis(200),
             enumerate_every: Some(Duration::from_secs(1)),
             lines_queue: 32,
+            warm_idle: job::WARM_IDLE,
             wake: None,
             #[cfg(test)]
             event_hook: None,
@@ -459,10 +463,30 @@ impl Runner {
                 next_enum = Instant::now() + every;
             }
         }
-        if self.conn.take().is_some() {
-            self.push(Event::Disconnected {
-                why: "worker ended".into(),
-            });
+        self.disconnect("worker ended");
+    }
+
+    /// End the warm state, if any (LEDs off confirmed), reporting it; a failure is a warning
+    /// (the connection's own drop tries once more).
+    fn cool(&mut self, why: &str) {
+        let q = self.q.clone();
+        if let Some(c) = self.conn.as_mut()
+            && c.is_warm()
+        {
+            let mut fwd = |e: job::Event| {
+                if !matches!(e, job::Event::Step(_)) {
+                    q.push(Event::Job(e));
+                }
+            };
+            let r = catch_unwind(AssertUnwindSafe(|| job::end_warm(c, why, &mut fwd)));
+            match r {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => q.push(Event::Job(job::Event::Warning(e.to_string()))),
+                Err(p) => q.push(Event::Job(job::Event::Warning(format!(
+                    "ending the warm state panicked: {}",
+                    panic_text(p.as_ref())
+                )))),
+            }
         }
     }
 
@@ -581,6 +605,7 @@ impl Runner {
     }
 
     fn disconnect(&mut self, why: &str) {
+        self.cool(why);
         if self.conn.take().is_some() {
             self.push(Event::Disconnected { why: why.into() });
         }
@@ -612,9 +637,11 @@ impl Runner {
             self.refuse(JobKind::Connect, "already connected");
             return Vec::new();
         }
+        let warm_idle = self.opts.warm_idle;
         let (ok, pending) = self.exec(JobKind::Connect, rx, |slot, _, ev| {
             open(slot)?;
             let c = slot.as_mut().expect("opened");
+            c.warm_idle = warm_idle;
             let unit = job::read_unit(c, ev)?;
             let r = job::lamp_off(c, ev)?;
             Ok(JobDone::Connected { model: r.model, unit })
@@ -731,7 +758,15 @@ impl Runner {
         };
         self.tick_n += 1;
         let n = self.tick_n;
-        match catch_unwind(AssertUnwindSafe(|| job::poll(c, n))) {
+        let q = self.q.clone();
+        let mut fwd = |e: job::Event| {
+            if !matches!(e, job::Event::Step(_)) {
+                q.push(Event::Job(e));
+            }
+        };
+        // `poll_warm`: the same tick as `poll`, and the warm state's bounds (idle limit,
+        // faults, corrections' age) end it with the LEDs off confirmed.
+        match catch_unwind(AssertUnwindSafe(|| job::poll_warm(c, n, &mut fwd))) {
             Ok(Ok(st)) => self.push(Event::Status(st)),
             Ok(Err(e)) => {
                 self.conn = None;

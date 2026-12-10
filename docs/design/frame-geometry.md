@@ -49,8 +49,10 @@ placed without their own picture run (between found frames, towards the ends).
   marks every 19 mm (`17`, `17A`, `18`, ...), so half frames get one label each (`17`, `17A`); an XPan
   frame gets the label at its centre. [I: follows from the rule; no real half-frame roll checked.]
 - frames.txt: a `format (ours)` line (choice, main format, nominal runs per format) and a `format`
-  column per frame. GUI: the library default (Auto) through `OpenOpts::default()`; `Analysis::kind`
-  and `Analysis::kinds` give the formats.
+  column per frame. GUI (2026-12-10, gui.md §4.8): the Roll section's `Frame format` Auto / Full /
+  Half / XPan, saved per roll in edits.txt (`format` line, absent = Auto), opens the roll again with
+  `OpenOpts::format` and frames it again; the roll info shows `Analysis::kind` and the counts of
+  other formats in `Analysis::kinds`.
 
 Verified [V] on the three full rolls 2026-12-08_2225, _2234 (Base 16) and 2026-12-10_2245 (Base 8),
 scan5 and hw6-b16: Auto gives exactly the original's frames (frames 35-36 nominal full runs against
@@ -91,7 +93,8 @@ falloff that the open-gate calibration does not see. Cause not known [I: light p
 gate differs from the open gate].
 
 Correction (`flat.rs`, colour negative only, on by default, `--no-flatten` / `OpenOpts::no_flatten`
-off):
+off; GUI: the Roll section's `Even light (plain colour)` check, saved per roll as `even_light 0` in
+edits.txt when off, gui.md §4.8):
 - Sample up to 2000 registered lines evenly, corrected with the scan's tables. A line is film base
   when each of 20 bands is at least 0.9 x that band's 99th percentile over the sample, and the 99th
   percentile is at least 1.2 x the band's median line (the base must stand out; our rolls ~1.5).

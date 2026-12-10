@@ -8,7 +8,7 @@ use std::path::Path;
 
 use super::RollError;
 use crate::adjust::Adjust;
-use crate::frames::Framing;
+use crate::frames::{Choice, Framing};
 
 /// File name of the user's boxes and orientation in the roll folder.
 pub const EDITS_FILE: &str = "edits.txt";
@@ -174,10 +174,63 @@ pub enum FilmChoice {
     Code(u8, u8),
 }
 
+/// The order the frames of a roll are shown, exported and (where names are positional) named in
+/// (ours, docs/design/gui.md §4.8). Presentation only: every box keeps its own edits whatever its
+/// place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Order {
+    /// Film order: along the strip, reversed when the roll was read backward (DX numbers falling
+    /// along the strip, `dxframes::descending`).
+    #[default]
+    Film,
+    /// Film order reversed (the user's "Reverse order", e.g. a roll without DX fed tail first).
+    Reversed,
+    /// The boxes in the order of [`Edits::boxes`], as the user arranged them.
+    Manual,
+}
+
+impl Order {
+    /// Indices into `boxes` in the order they are shown (`backward`: the roll was read backward).
+    pub fn apply(self, boxes: &[FrameBox], backward: bool) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..boxes.len()).collect();
+        if self == Order::Manual {
+            return v;
+        }
+        v.sort_by_key(|&i| (boxes[i].first_line, boxes[i].first_px));
+        if backward != (self == Order::Reversed) {
+            v.reverse();
+        }
+        v
+    }
+}
+
+/// `items` with those at positions `moved` taken out and put back, keeping their relative order,
+/// in front of the item now at position `before` (`items.len()`: at the end; a moved position:
+/// in front of the next item that is not moved). The drag-to-reorder of the contact sheet.
+pub fn move_items<T>(items: Vec<T>, moved: &[usize], before: usize) -> Vec<T> {
+    let mut taken = Vec::new();
+    let mut rest = Vec::new();
+    let mut at = 0;
+    for (i, x) in items.into_iter().enumerate() {
+        if moved.contains(&i) {
+            taken.push(x);
+        } else {
+            if i < before {
+                at += 1;
+            }
+            rest.push(x);
+        }
+    }
+    rest.splice(at..at, taken);
+    rest
+}
+
 /// The user's boxes and the roll's orientation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edits {
     pub roll_orient: Orient,
+    /// The boxes in the order shown (in [`Order::Manual`] that order is the user's; otherwise the
+    /// reader sorts them again, as before orders existed).
     pub boxes: Vec<FrameBox>,
     /// The film choice; the `film` line of `edits.txt` is written only when it is not `FromScan`.
     pub film: FilmChoice,
@@ -186,6 +239,14 @@ pub struct Edits {
     pub ir_clean: bool,
     /// The roll's adjustments (frames without their own); `roll_adjust` line only when set.
     pub roll_adjust: Adjust,
+    /// The frame order; `order reversed|manual` line only when not film order.
+    pub order: Order,
+    /// The picture format(s) the roll is framed with (docs/design/frame-geometry.md §1);
+    /// `format full|half|xpan` line only when not auto.
+    pub format: Choice,
+    /// The even-light step of the plain rendering (`crate::flat`, frame-geometry.md §3): on by
+    /// default; `even_light 0` only when the user turned it off.
+    pub even_light: bool,
 }
 
 impl Default for Edits {
@@ -196,6 +257,9 @@ impl Default for Edits {
             film: FilmChoice::default(),
             ir_clean: true,
             roll_adjust: Adjust::NONE,
+            order: Order::Film,
+            format: Choice::Auto,
+            even_light: true,
         }
     }
 }
@@ -228,6 +292,17 @@ impl Edits {
 
     pub fn to_text(&self) -> String {
         let mut t = format!("{HEADER}\nroll_orient {} {}\n", self.roll_orient.quarter_turns, self.roll_orient.mirror as u8);
+        match self.order {
+            Order::Film => {}
+            Order::Reversed => t.push_str("order reversed\n"),
+            Order::Manual => t.push_str("order manual\n"),
+        }
+        if self.format != Choice::Auto {
+            t.push_str(&format!("format {}\n", self.format.name()));
+        }
+        if !self.even_light {
+            t.push_str("even_light 0\n");
+        }
         match self.film {
             FilmChoice::FromScan => {}
             FilmChoice::Unknown => t.push_str("film unknown\n"),
@@ -289,6 +364,11 @@ impl Edits {
                 ["film", "unknown"] => e.film = FilmChoice::Unknown,
                 ["film", "other"] => e.film = FilmChoice::Other,
                 ["ir_clean", v] => e.ir_clean = num(v)? != 0,
+                ["order", "film"] => e.order = Order::Film,
+                ["order", "reversed"] => e.order = Order::Reversed,
+                ["order", "manual"] => e.order = Order::Manual,
+                ["format", f] => e.format = Choice::parse(f).ok_or_else(bad)?,
+                ["even_light", v] => e.even_light = num(v)? != 0,
                 ["roll_adjust", rest @ ..] => e.roll_adjust = Adjust::from_words(rest).map_err(|x| format!("{}: {x}", bad()))?,
                 ["film", p, g] => {
                     let (p, g) = (num(p)?, num(g)?);
@@ -450,13 +530,20 @@ mod tests {
         // none` for its own neutral settings; old files (no such words) read as none.
         assert!(!e.to_text().contains("adjust"));
         e.roll_adjust = Adjust { brightness: 2, red: -1, ..Adjust::NONE };
-        e.boxes[0].adjust = Some(Adjust { contrast: 5, sharpness: 30, ..Adjust::NONE });
+        let mut own = Adjust { contrast: 5, sharpness: 30, ..Adjust::NONE };
+        // Tone curves and colour grading travel with the box too (docs/design/gui.md §7.9).
+        own.curves[0] = crate::adjust::Curve::from_points(&[(70, 40), (190, 215)]);
+        own.grade.hue[2] = 45;
+        own.grade.sat[2] = 20;
+        e.boxes[0].adjust = Some(own);
         e.boxes[1].adjust = Some(Adjust::NONE);
         let t = e.to_text();
         assert!(t.contains("roll_adjust brightness 2 red -1\n") && t.contains("adjust none\n"), "{t}");
+        assert!(t.contains("curve_rgb 0/0,70/40,190/215,255/255"), "{t}");
         let back = Edits::from_text(&t).unwrap();
         assert_eq!(back, e);
         assert_eq!(back.adjust_of(0).contrast, 5);
+        assert_eq!(back.adjust_of(0).curves[0], own.curves[0]);
         e.boxes[1].adjust = None;
         assert_eq!(Edits::from_text(&e.to_text()).unwrap().adjust_of(1), e.roll_adjust);
         std::fs::remove_dir_all(&dir).ok();
@@ -499,6 +586,53 @@ mod tests {
         // The overview's vertical flip: forward standard flips the rows, backward standard not.
         assert!(Orient::standard(false).flips_rows());
         assert!(!Orient::standard(true).flips_rows());
+    }
+
+    /// Order, format and even light round-trip; an old file (none of those lines) reads as film
+    /// order, auto format, even light on; a manual reorder keeps every box's own edits with it.
+    #[test]
+    fn order_format_and_even_light_round_trip() {
+        let bx = |l: usize| auto_box(l, l + 2999, 0, 1999);
+        let old = format!("{HEADER}\nroll_orient 2 1\nbox 01 auto 3200 6199 0 1999 include 1 orient default\nbox 02 auto 0 2999 0 1999 include 0 orient 1 0\n");
+        let e = Edits::from_text(&old).unwrap();
+        assert_eq!((e.order, e.format, e.even_light), (Order::Film, Choice::Auto, true));
+        // Film order sorts along the strip (the file's order does not count), reversed when backward.
+        assert_eq!(e.order.apply(&e.boxes, false), [1, 0]);
+        assert_eq!(e.order.apply(&e.boxes, true), [0, 1]);
+        assert_eq!(Order::Reversed.apply(&e.boxes, false), [0, 1]);
+        assert_eq!(Order::Manual.apply(&e.boxes, false), [0, 1]);
+        // Defaults write no new lines, so a file stays as older versions wrote it.
+        let t = e.to_text();
+        assert!(!t.contains("order") && !t.contains("format") && !t.contains("even_light"), "{t}");
+
+        // Five boxes with their own edits; frames 2 and 4 (positions 1 and 3) dragged to the front.
+        let mut e = Edits { boxes: (0..5).map(|k| bx(k * 3200)).collect(), ..Edits::default() };
+        e.boxes[1].adjust = Some(Adjust { contrast: 7, ..Adjust::NONE });
+        e.boxes[3].include = false;
+        e.boxes[3].orient = Some(Orient { quarter_turns: 1, mirror: false });
+        let before = e.boxes.clone();
+        e.boxes = move_items(e.boxes, &[1, 3], 0);
+        e.order = Order::Manual;
+        e.format = Choice::Force(crate::frames::Kind::Half);
+        e.even_light = false;
+        let t = e.to_text();
+        assert!(t.contains("order manual\n") && t.contains("format half\n") && t.contains("even_light 0\n"), "{t}");
+        let back = Edits::from_text(&t).unwrap();
+        assert_eq!(back, e);
+        let firsts: Vec<usize> = back.boxes.iter().map(|b| b.first_line).collect();
+        assert_eq!(firsts, [3200, 9600, 0, 6400, 12800]);
+        for b in &before {
+            assert_eq!(back.boxes.iter().find(|x| x.same_geometry(b)), Some(b), "box keeps its edits");
+        }
+        assert_eq!(Order::Manual.apply(&back.boxes, true), [0, 1, 2, 3, 4]);
+        // Moving to the end, and in front of a moved item (lands before the next unmoved one).
+        assert_eq!(move_items(vec!['a', 'b', 'c', 'd'], &[0], 4), ['b', 'c', 'd', 'a']);
+        assert_eq!(move_items(vec!['a', 'b', 'c', 'd'], &[1, 2], 2), ['a', 'b', 'c', 'd']);
+        assert_eq!(move_items(vec!['a', 'b', 'c', 'd'], &[3], 1), ['a', 'd', 'b', 'c']);
+        for (w, o) in [("reversed", Order::Reversed), ("film", Order::Film)] {
+            assert_eq!(Edits::from_text(&format!("{HEADER}\norder {w}\n")).unwrap().order, o);
+        }
+        assert!(Edits::from_text(&format!("{HEADER}\nformat wide\n")).is_err());
     }
 
     #[test]

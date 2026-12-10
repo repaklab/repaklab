@@ -576,6 +576,11 @@ export component Slider inherits Rectangle {
     in property <float> default-value: 0;
     in-out property <float> value;
     in property <bool> enabled: true;
+    // The track (a gradient for hue / colour sliders) and whether the default..value span is
+    // filled with the accent.
+    in property <brush> track: Theme.raised-hover;
+    in property <length> track-height: 3px;
+    in property <bool> fill: true;
     callback changed(float);
     // The pointer let go (or a double-click reset): the value is final.
     callback released(float);
@@ -590,13 +595,16 @@ export component Slider inherits Rectangle {
     accessible-enabled: enabled;
     // track
     Rectangle {
-        y: (parent.height - 3px) / 2;
-        height: 3px;
-        border-radius: 1.5px;
-        background: Theme.raised-hover;
+        x: root.track-height > 3px ? 5px : 0px;
+        width: parent.width - self.x * 2;
+        y: (parent.height - root.track-height) / 2;
+        height: root.track-height;
+        border-radius: root.track-height / 2;
+        background: root.track;
+        opacity: root.enabled ? 1 : 0.4;
     }
     // fill from the default to the value
-    Rectangle {
+    if root.fill: Rectangle {
         y: (parent.height - 3px) / 2;
         height: 3px;
         x: min(root.frac, root.base) * (parent.width - 10px) + 5px;
@@ -647,6 +655,11 @@ export component SliderRow inherits VerticalLayout {
     in property <bool> enabled: true;
     // Show a "+" before positive values (controls centred on 0).
     in property <bool> signed: true;
+    // After the value (e.g. a degree sign); the slider's track and fill (see Slider).
+    in property <string> suffix;
+    in property <brush> track: Theme.raised-hover;
+    in property <length> track-height: 3px;
+    in property <bool> fill: true;
     // The value differs from the default: the label is drawn in the main text colour.
     property <bool> moved: round(root.value) != round(root.default-value);
     callback changed(float);
@@ -660,7 +673,7 @@ export component SliderRow inherits VerticalLayout {
             horizontal-stretch: 1;
         }
         Text {
-            text: (root.signed && root.value > 0 ? "+" : "") + round(root.value);
+            text: (root.signed && root.value > 0 ? "+" : "") + round(root.value) + root.suffix;
             color: root.enabled ? Theme.text : Theme.text-disabled;
             font-size: Theme.font-small;
             horizontal-alignment: right;
@@ -672,8 +685,137 @@ export component SliderRow inherits VerticalLayout {
         default-value: root.default-value;
         value <=> root.value;
         enabled: root.enabled;
+        track: root.track;
+        track-height: root.track-height;
+        fill: root.fill;
         changed(v) => { root.changed(v); }
         released(v) => { root.released(v); }
+    }
+}
+
+// One control point of a CurveEditor (0..1 both ways, y up).
+export struct CurvePoint {
+    x: float,
+    y: float,
+    active: bool,
+}
+
+// A square tone-curve graph (docs/design/gui.md §7.9): quarter grid, the diagonal, a histogram
+// behind, the curve and its points. Paths are SVG commands in a 1000 x 1000 box, y down. The
+// pointer goes out as fractions of the graph (y up; beyond 0..1 while dragging off): press adds
+// or grabs a point, drag moves it, double-click removes it; the owner does the editing.
+export component CurveEditor inherits Rectangle {
+    in property <string> curve-path: "M 0 1000 L 1000 0";
+    in property <string> hist-path: "M 0 1000 L 1000 1000 Z";
+    in property <brush> curve-color: Theme.text;
+    in property <brush> hist-color: #ffffff28;
+    in property <[CurvePoint]> points;
+    // The curve's output (0..255) at each input 0..255, for the hover readout.
+    in property <[int]> lut;
+    // Readout while a point is dragged (set by the owner).
+    in property <string> drag-text;
+    in property <bool> enabled: true;
+    callback press(float, float);
+    callback drag(float, float);
+    callback release();
+    callback double(float, float);
+    height: self.width;
+    background: Theme.canvas;
+    border-width: Theme.border-width;
+    border-color: Theme.border;
+    border-radius: Theme.radius-small;
+    clip: true;
+    // The plot is inset so the end points are drawn whole.
+    property <length> pad: 6px;
+    property <length> pw: max(1px, root.width - 2 * root.pad);
+    property <length> ph: max(1px, root.height - 2 * root.pad);
+    property <float> fx: (ta.mouse-x - root.pad) / root.pw;
+    property <float> fy: 1 - (ta.mouse-y - root.pad) / root.ph;
+    property <int> hx: clamp(round(root.fx * 255), 0, 255);
+    Rectangle {
+        x: root.pad;
+        y: root.pad;
+        width: root.pw;
+        height: root.ph;
+        for i in 3: Rectangle {
+            x: root.pw * (i + 1) / 4;
+            y: 0;
+            width: 1px;
+            height: root.ph;
+            background: Theme.divider;
+        }
+        for i in 3: Rectangle {
+            y: root.ph * (i + 1) / 4;
+            x: 0;
+            height: 1px;
+            width: root.pw;
+            background: Theme.divider;
+        }
+        Path {
+            width: root.pw;
+            height: root.ph;
+            viewbox-width: 1000;
+            viewbox-height: 1000;
+            commands: root.hist-path;
+            fill: root.hist-color;
+            stroke-width: 0px;
+        }
+        Path {
+            width: root.pw;
+            height: root.ph;
+            viewbox-width: 1000;
+            viewbox-height: 1000;
+            commands: "M 0 1000 L 1000 0";
+            stroke: Theme.border;
+            stroke-width: 1px;
+        }
+        Path {
+            width: root.pw;
+            height: root.ph;
+            viewbox-width: 1000;
+            viewbox-height: 1000;
+            commands: root.curve-path;
+            stroke: root.enabled ? root.curve-color : Theme.text-disabled;
+            stroke-width: 1.5px;
+        }
+        for p in root.points: Rectangle {
+            x: p.x * root.pw - 4px;
+            y: (1 - p.y) * root.ph - 4px;
+            width: 8px;
+            height: 8px;
+            border-radius: 4px;
+            background: p.active ? root.curve-color : Theme.canvas;
+            border-width: 1.5px;
+            border-color: root.enabled ? root.curve-color : Theme.text-disabled;
+        }
+    }
+    Text {
+        x: root.pad + Theme.space-1;
+        y: root.pad;
+        text: ta.pressed || root.drag-text != "" ? root.drag-text
+            : ta.has-hover ? "In " + root.hx + "   Out " + root.lut[root.hx] : "";
+        color: Theme.text-secondary;
+        font-size: Theme.font-small;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: crosshair;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.press(root.fx, root.fy);
+            }
+            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                root.release();
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.drag(root.fx, root.fy);
+            }
+        }
+        double-clicked => {
+            root.double(root.fx, root.fy);
+        }
     }
 }
 

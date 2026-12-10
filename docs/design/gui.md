@@ -466,11 +466,17 @@ pakon-fx35 edits 1
 roll_orient 0 0                       quarter turns (0-3), mirror (0/1)
 ir_clean 0                            only when IR dust removal was turned off (§7.7)
 roll_adjust brightness 2 red -1       only when the roll has adjustments (§7.8)
+order manual                          only when not film order: reversed | manual (§4.8)
+format half                           only when not auto: full | half | xpan (frame-geometry.md §1)
+even_light 0                          only when the even-light step was turned off (frame-geometry.md §3)
 box 01 auto 1 3021 0 1999 include 1 orient default
 box 02 user 3315 6314 0 1999 include 1 orient 2 0 adjust contrast 5 sharpness 30
 ```
 
 If `edits.txt` is absent, boxes come from the auto framing. "Reset to auto" rewrites it from frames.txt.
+Older files (none of the `order` / `format` / `even_light` lines) read as film order, auto format, even
+light on, and a file with only defaults is written exactly as before; a program older than 2026-12-10 does
+not read a file that has one of these lines.
 
 ### 4.7 Export pipeline
 
@@ -518,6 +524,57 @@ film order and so differs from the frame view by a left-right mirror. Boxes are 
 last pixel when flipped, the arrow keys and drags act in screen directions (down on screen = towards pixel 0
 when flipped; Ctrl+arrow grows the screen's right/bottom edge), the cursor shape swaps top/bottom as drawn,
 and edits.txt stays in strip lines and pixels.
+
+### 4.8 Contact sheet, frame order, picture format (2026-12-10)
+
+**Contact sheet.** The centre view has a switch `Frame | Sheet` in its header (`RollState.view-mode`). The
+sheet (`ContactSheet` in ui/roll.slint) shows every frame of the roll as a grid of thumbnails in the order
+shown (the film reel's order, so a backward roll runs in film order), each labelled with its film frame
+number (the DX label, e.g. `17A`) or, without one (`DX_ERROR`, or no DX), `#N` with N its place in the shown
+order (= the NN of its `frame_NN` file name), its Use check and "edited" when it has its own orientation or
+adjustments. The thumbnails are the film reel's (the 1/8 renders of the render pool: Kodak or plain colour,
+IR dust removal, the frame's adjustments and orientation; nothing new is rendered for the sheet), so they
+fill in as the pool makes them. While the sheet is shown it reports the frames on screen
+(`sheet-visible(first, last)`, whole rows) and the pool's waiting thumbnails are re-prioritised: those on
+screen first in sheet order, the rest after (`Pool::prioritise`); nothing is dropped, because the film reel
+needs every thumbnail too, and when the sheet is hidden the plain order returns. Sizes S / M / L (cell width
+136 / 204 / 300 px; the 1/8 thumbnails are 375 px wide at Base 16, 281 at Base 8).
+Pointer: click selects a frame (the frame view's selection: one selection for reel, strip, sheet and view);
+Ctrl+click adds or removes a frame from the *marked* frames, Shift+click marks the range from the last plain
+click (Ctrl+Shift adds the range); double-click opens the frame in the frame view. Keys (the sheet has focus
+after a click): arrows move (Shift extends), Home / End, Enter opens, Space toggles Use, Ctrl+A marks all,
+Ctrl+C / Ctrl+V copy and paste adjustments. With several frames marked: the header's Use / Don't use set
+Use for all of them, and Paste (button or Ctrl+V) makes the copied settings each marked frame's own,
+whatever "Apply to" says (one frame marked: Paste works as before).
+
+**Frame order** (`roll::edits::Order`, saved in edits.txt). *Film order* (default): along the strip,
+reversed when the roll was read backward (DX numbers falling). *Reverse order* (sheet header) swaps film
+order and reversed film order (`order reversed`; a roll without DX fed tail first); on an own order it turns
+that order around. *Drag-to-reorder*: dragging marked frames in the sheet (pointer moved 8 px) shows an
+insertion bar and moves them, in their order, in front of the frame at the bar (`edits::move_items`); the
+order becomes the user's own (`order manual`: edits.txt lists the boxes in that order and the loader keeps
+it; in film / reversed order the loader sorts as before). *Film order* (header) goes back. A box added in an
+own order goes next to its neighbour along the strip; "Reset frames to automatic" and a format change go
+back to film order. Order is presentation only: each frame's Use, orientation and adjustments live in its
+box (`FrameBox`), never in a list position, and the roll balance always gets the boxes in strip order.
+**Export** writes the frames in the shown order. **File names**: DX-labelled frames stay
+`frame_<label>`; a frame without a label is `frame_NN` with **NN = its place in the shown order, from 1**
+(the number the frame list and the sheet show), a stem met again further down the order gets `_2`, `_3`
+(`dxframes::stems_shown`, `export::stems_shown`). In film order of a forward roll, and of every roll without
+DX, this is exactly the old rule (NN = scan order) and the CLI's `dxframes::naming`; it differs on a backward
+roll's unlabelled frames (now numbered in film order) and in reversed / own orders. Changed 2026-12-10;
+before, NN was always the scan order.
+
+**Picture format and even light** (Roll section, left panel; docs/design/frame-geometry.md). `Frame format`
+Auto / Full / Half / XPan (`format` line) and `Even light (plain colour)` (`even_light 0` when off; the
+step is the plain rendering's only, never Kodak's) are saved, then the roll is opened again with
+`OpenOpts { format, no_flatten }` (both are decided when a roll is read: the framing statistic and the flat
+profile are not kept). A format change frames the roll again (`open_roll` with `reframe`): the new boxes
+replace the old ones, each taking the Use mark, orientation and adjustments of the old box its centre lies
+in, the order goes back to film order, and edits.txt is written. frames.txt (the original's full-frame
+framing) is used for the automatic boxes only with Auto. The roll info shows the detected format: the main
+one, other formats mixed in with their counts (Auto: full frames with XPan), and "found automatically" or
+"your choice" (`Analysis::kind`, `Analysis::kinds`).
 
 ## 5. Platforms, packaging, licence
 
@@ -779,7 +836,8 @@ all after the scene balance and before the ICC transform.
 | Saturation | -100..100 % | distance from the pixel's neutral density x (1 + s/100) | Saturation (Kodak: 11 ICC profiles, about +-15 %) |
 | Sharpness | 0..100 | unsharp mask on the neutral (no colour fringes), Kodak's (1/4, 1/2, 1/4) kernel, amount 0..2 (100 = Kodak's 200 units) | Sharpness (Kodak per channel) |
 
-Order per pixel: shadows/highlights, contrast, brightness + colour, saturation, then sharpening.
+Order per pixel: shadows/highlights, contrast, brightness + colour, saturation, then sharpening
+(since 2026-12-11 the tone curves and colour grading come before sharpening, §7.9).
 
 **Where they apply.** All controls work on values linear in density with print-positive sense, so
 they act like a printer's density and colour keys whichever rendering is chosen:
@@ -827,7 +885,90 @@ are re-sorted. "Reset frames to automatic" makes new boxes (their own settings g
 export.txt has a line per frame `NAME: adjustments none | brightness +6, red +2`.
 
 **Not done (follow-up):** B&W effect / toning, noise and grain reduction (Kodak's PNR is not
-decoded), red-eye, a tone curve, crop/straighten beyond the frame box, an undo stack, vibrance.
+decoded), red-eye, crop/straighten beyond the frame box, an undo stack, vibrance. (The tone curve
+and colour grading came on 2026-12-11, §7.9.)
+
+### 7.9 Tone curve and colour grading (2026-12-11)
+
+User request: per-zone colour grading and "a tonal graph like in Lightroom". Neither is in Kodak's
+set (ansel.md §14); both are ours, in the same place and the same values as §7.8.
+
+**Where they act.** After saturation, before sharpening, so the per-pixel order is now:
+shadows/highlights, contrast, brightness + colour keys, saturation, **tone curves** (master, then
+the channel's), **colour grading**, sharpening. Like the other controls they work on code values
+linear in density with print-positive sense (Kodak's 12 bits after balance/falloff/tone, before
+the ICC chain; or the plain rendering's code values), but on a normalised tone
+`t = (v - lo) / (hi - lo)`:
+- Kodak colour: `lo`/`hi` are the 12-bit grey levels where the ICC chain's grey output reaches 1 %
+  and 99 % (704 and 2200 with the bundled profiles; `render::adjust_domain`). So the curve's x
+  axis spans exactly the tones the print shows apart, dark left, light right, and its y axis the
+  same. Density is roughly perceptual (the ICC chain's grey is close to linear in L* across the
+  middle), so the graph behaves like Lightroom's (which works on a perceptual, gamma-encoded
+  scale), not like a curve on linear light, where the shadows would be squeezed into the first few
+  percent.
+- Plain: `lo`/`hi` = film base .. white (display value 0..1 before the display gamma); positive
+  film: density -2.0..0.
+- Outside 0..1 a curve continues with slope 1 from its ends (values the print clips anyway); a
+  curve never folds back.
+- Why not output-referred (after the ICC chain, on sRGB)? The ICC step is Kodak's own and the
+  export's 16-bit TIFF has no ICC step; one place before it keeps Kodak and Plain, view and every
+  export identical, and keeps the user's Kodak-unit controls and the new ones in one domain.
+  Since `t` is a density, the tone curve is a "characteristic curve" edit, the way a printer's
+  contrast and paper grade work.
+
+**Tone curve** (`adjust::curve::Curve`; `Adjust::curves[4]`: master, red, green, blue). Control
+points on a 0..255 grid (Lightroom's readout scale), at most 16, endpoints fixed in x (their
+output moves: lifted blacks / lowered whites). Interpolation: monotone cubic Hermite with
+Fritsch-Carlson tangents: through every point, no overshoot (between two points the curve stays
+within their outputs), monotonic wherever the points are. The master curve is applied to each
+channel (like Lightroom's point curve; a steeper curve also raises saturation, as a harder paper
+does), then the channel's own curve. Tabulated at 1025 samples per apply.
+
+**Colour grading** (`adjust::Grade`; controls 9..18 of `CONTROLS`, so the slider plumbing,
+Whole roll, copy/paste work as for the others). A tint per zone: hue (0..359 degrees, 0 red,
+120 green, 240 blue) and saturation (0..100) become density offsets on R, G, B along the hue's
+direction (120 degrees apart, summing to 0, so the neutral density is kept), up to 12 % of the
+tone range (`GRADE_AMP`) at 100. Zones by the pixel's neutral tone: shadows fade out around
+`c - 0.2`, highlights fade in around `c + 0.2`, midtones take the rest, `c = 0.5 - 0.25 x
+balance/100`; Blending (-50..50) sets the fades' half-width 0.036..0.324 (0: 0.18). Global tints
+everything. The tint is added after the curves, so grading does not change with a curve edit.
+
+**UI** (Adjustments section, roll.slint; components in components.slint):
+- "Tone curve" group after Light: channel `Segmented` RGB / R / G / B (an edited channel gets a
+  dot), Reset (this channel), and `CurveEditor`: a square graph with a quarter grid, the diagonal,
+  the histogram behind (the neutral for RGB, the channel's own in its colour for R/G/B), the curve
+  and its points. Press: grabs the point within 10 grid units, else adds one on the curve at that
+  input (the image does not change until it moves); drag moves it (x stays between its
+  neighbours); dragging an inner point well off the graph takes it out (readout "Let go to remove
+  the point"); double-click removes a point (an endpoint goes back to the diagonal). Readout
+  top-left: "In x   Out y" under the pointer, or the dragged point's.
+- The histogram is of the tones the curve sees (after the steps before it; the channel curves
+  see it after the master curve, not shown), computed by the render thread with each view
+  (`Adjust::histogram12` / `histogram_display`, 128 bins, about 200 000 pixels sampled), kept with
+  the cached view; it is empty until the selected frame's view arrives.
+- "Colour grading" group after Colour: zone `Segmented` Shadows / Mids / Highs / Global (a tinted
+  zone gets a dot), Hue (track shows the hues), Saturation (track grey to the zone's hue), Balance,
+  Blending. Two sliders per zone rather than wheels: exact with the mouse, compact, and the same
+  component as every other control (double-click resets, value readout).
+- Live preview as §7.8 (curve drags and slider moves re-render only the shown frame; thumbnails
+  and edits.txt when let go); Before/after, Copy/Paste, This frame / Whole roll, Reset all and
+  multi-select paste carry curves and grading because they are part of `Adjust`. A curve change
+  in Whole roll mode sets that channel's curve on every frame with its own settings.
+- Before/after fix (2026-12-11): a view rendered for the other side of "Show before adjustments"
+  (still in flight when it was switched; both have the same adjustment generation) is dropped,
+  so it can no longer replace the view asked for (before, the adjusted view could win the race and
+  show under the "before adjustments" note).
+- The neutral picker sets the colour keys from the values before the curves and grading (a
+  channel curve or a tint moves the picked spot away from grey again).
+- Script actions: `curvech:N`, `curve:N:x/y,x/y,..`, `cpress:FX:FY`, `cdrag:FX:FY`, `crelease`,
+  `cdouble:FX:FY`, `creset`, `zone:N`; grading through `adj:shadow_hue:220` etc.
+
+**Storage** (`edits.txt`, same lines as §7.8): `curve_rgb 0/0,64/40,192/210,255/255` (and
+`curve_red` / `curve_green` / `curve_blue`) only for a curve other than the default; grading
+keys `shadow_hue shadow_sat mid_hue mid_sat high_hue high_sat global_hue global_sat
+grade_balance grade_blend` only when not 0. Old files read as before. A curve whose points all lie
+on the diagonal (anchors not moved) is stored (the anchors are the user's) but has no effect.
+export.txt's adjustments line lists them the same way.
 
 ### 7.4 Rules
 

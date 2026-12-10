@@ -197,7 +197,18 @@ pub struct AppState {
     pub dx: DxLive,
     /// A finished scan to open on the Roll screen (taken by the window).
     open_roll: Option<PathBuf>,
+    /// The activity log: timestamped plain-words lines (the Scan screen's panel), at most
+    /// [`LOG_MAX`] kept.
+    pub log: Vec<String>,
+    act: job::activity::Activity,
+    /// Batch scanning: the batch folder the next roll goes into (as `roll_NN`), once started.
+    pub batch_dir: Option<PathBuf>,
+    /// A finished roll for the automatic export (taken by the window).
+    finished_roll: Option<PathBuf>,
 }
+
+/// Activity lines kept in the panel.
+pub const LOG_MAX: usize = 2000;
 
 impl Default for AppState {
     fn default() -> Self {
@@ -229,6 +240,10 @@ impl Default for AppState {
             scan_status: None,
             dx: DxLive::default(),
             open_roll: None,
+            log: Vec::new(),
+            act: Default::default(),
+            batch_dir: None,
+            finished_roll: None,
         }
     }
 }
@@ -438,6 +453,57 @@ impl AppState {
         self.open_roll.take()
     }
 
+    /// A finished roll with frames, for the automatic export (once).
+    pub fn take_finished_roll(&mut self) -> Option<PathBuf> {
+        self.finished_roll.take()
+    }
+
+    /// One activity line, stamped with the local time (also used for export progress).
+    pub fn log_line(&mut self, text: &str) {
+        self.log.push(format!("{}  {text}", job::activity::now_text()));
+        if self.log.len() > LOG_MAX {
+            let cut = self.log.len() - LOG_MAX;
+            self.log.drain(..cut);
+        }
+    }
+
+    /// The activity panel's text (newest last).
+    pub fn log_text(&self) -> String {
+        self.log.join("\n")
+    }
+
+    /// The warm state (hot start) in plain words, or empty when the scanner is cold.
+    pub fn warm_text(&self) -> String {
+        match self.status.as_ref().and_then(|s| s.warm) {
+            Some(w) => {
+                let t = w.left.as_secs();
+                format!(
+                    "Warm: ready for the next {} roll without calibrating ({}:{:02} left)",
+                    w.mode.res.name(),
+                    t / 60,
+                    t % 60
+                )
+            }
+            None => String::new(),
+        }
+    }
+
+    /// Batch: the folder of the next roll (`roll_NN` in the batch folder), starting a new batch
+    /// folder `<root>/<stamp>_batch` if none is open. `None`: no folder could be made.
+    pub fn next_batch_roll(&mut self, root: &Path, stamp: &str) -> Option<PathBuf> {
+        if self.batch_dir.is_none() {
+            self.batch_dir = new_scan_dir(root, &format!("{stamp}_batch"));
+        }
+        job::next_roll_dir(self.batch_dir.as_ref()?).ok()
+    }
+
+    /// End the open batch: the next roll in batch mode starts a new batch folder.
+    pub fn new_batch(&mut self) {
+        if let Some(b) = self.batch_dir.take() {
+            self.log_line(&format!("batch closed: {}", b.display()));
+        }
+    }
+
     /// Calibrate at a mode's resolution (milestone 9 UI).
     #[allow(dead_code)]
     pub fn calibrate(&mut self, mode: Mode) -> Option<Command> {
@@ -470,13 +536,23 @@ impl AppState {
             return String::new();
         };
         let c = |v: u16| format!("{:.1} \u{b0}C", f64::from(v) / 16.0);
-        let lamp = if s.leds_off_confirmed { "Lamp: off" } else { "Lamp: on or not confirmed off" };
+        let lamp = if s.leds_off_confirmed {
+            "Lamp: off"
+        } else if s.warm.is_some() {
+            "Lamp: on (kept warm for the next roll)"
+        } else {
+            "Lamp: on or not confirmed off"
+        };
         let mut t = format!(
             "{lamp}\nLamp temperature: {} (target {})\nScanner temperature: {}",
             c(s.lamp.lamp),
             c(s.lamp.setpoint),
             c(s.lamp.board),
         );
+        let warm = self.warm_text();
+        if !warm.is_empty() {
+            t.push_str(&format!("\n{warm}"));
+        }
         for cond in &s.conditions {
             t.push_str(&format!("\n{}{}", if cond.fault { "Problem: " } else { "Warning: " }, cond.what));
         }
@@ -555,6 +631,7 @@ impl AppState {
                 self.dx.finish();
                 self.activity.clear();
                 self.message = format!("Disconnected: {why}");
+                self.log_line(&format!("disconnected: {why}"));
                 Some(Command::Refresh)
             }
             Event::JobStarted(kind) => {
@@ -566,6 +643,9 @@ impl AppState {
                 None
             }
             Event::Job(j) => {
+                if let Some(t) = self.act.text(j) {
+                    self.log_line(&t);
+                }
                 self.on_job_event(j);
                 None
             }
@@ -624,8 +704,16 @@ impl AppState {
                     leds_off_confirmed: t.reading.status & pakon_fx35::session::lamp::LAMP_STATUS_CURRENTS_ZERO != 0,
                     conditions: t.conditions.clone(),
                     fault_latched,
+                    warm: None,
                 });
             }
+            // Hot start: the idle status says what is left; the activity log has the words.
+            J::Warm(job::WarmChange::Ended { .. }) => {
+                if let Some(s) = self.status.as_mut() {
+                    s.warm = None;
+                }
+            }
+            J::Warm(_) => {}
             J::Dx(d) => self.dx.push(d),
             // Cut strips: between strips the transport waits for the next one.
             J::StripWaiting { index } => {
@@ -716,8 +804,10 @@ impl AppState {
                     (false, None) => "Scan finished".to_string(),
                     (false, Some(w)) => format!("Scan ended: {w}"),
                 };
+                self.log_line(&format!("saved in {}", d.dir.display()));
                 self.message = if d.frameable {
                     self.open_roll = Some(d.dir.clone());
+                    self.finished_roll = Some(d.dir.clone());
                     format!("{head}. Saved in the folder {folder}.")
                 } else if d.status.stored == 0 {
                     format!("{head}. No film was scanned (folder {folder}).")
@@ -798,7 +888,40 @@ mod tests {
             leds_off_confirmed: true,
             conditions: Vec::new(),
             fault_latched: fault.map(String::from),
+            warm: None,
         }
+    }
+
+    /// Hot start and batch in the window's state: the warm status line with the time left, the
+    /// activity log from the job events, batch folders `<stamp>_batch/roll_01`, `roll_02`.
+    #[test]
+    fn warm_status_activity_log_and_batch_folders() {
+        let mut s = connected_ready();
+        let mut st = status(None);
+        st.leds_off_confirmed = false;
+        st.warm = Some(job::WarmInfo {
+            mode: Mode::default(),
+            ir: false,
+            left: Duration::from_secs(272),
+            age: Duration::from_secs(30),
+        });
+        s.on_event(&Event::Status(st));
+        assert!(s.status_text().contains("kept warm") && s.warm_text().contains("4:32 left"), "{}", s.status_text());
+        s.on_event(&Event::Job(job::Event::Warm(job::WarmChange::HotStart { age: Duration::from_secs(30) })));
+        s.on_event(&Event::Job(job::Event::Warm(job::WarmChange::Ended { why: "idle for 300 s".into(), confirmed: true })));
+        assert!(s.warm_text().is_empty());
+        let log = s.log_text();
+        assert!(log.contains("hot start") && log.contains("LEDs off, confirmed"), "{log}");
+        let root = std::env::temp_dir().join(format!("pakon-gui-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let r1 = s.next_batch_roll(&root, "2026-12-10_2300").unwrap();
+        std::fs::create_dir_all(&r1).unwrap();
+        let r2 = s.next_batch_roll(&root, "2026-12-10_2310").unwrap();
+        assert_eq!(r1, root.join("2026-12-10_2300_batch").join("roll_01"));
+        assert_eq!(r2, root.join("2026-12-10_2300_batch").join("roll_02"));
+        s.new_batch();
+        assert_eq!(s.next_batch_roll(&root, "2026-12-10_2320").unwrap(), root.join("2026-12-10_2320_batch").join("roll_01"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn finished(kind: JobKind, outcome: Result<JobDone, JobError>) -> Event {

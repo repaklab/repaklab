@@ -234,6 +234,73 @@ fn cut_strips_done_after_a_strip_ends_the_roll() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
+/// Hot start in a batch: two rolls into `batch/roll_01` and `roll_02` (`job::next_roll_dir`)
+/// with `keep_warm`. The first runs the full init and corrections and leaves the LEDs lit with
+/// the motor stopped; the second starts hot: no 0x80 enable (the LEDs stayed on), no 0x81
+/// current write, no AFE gain write, one motor start closed by a motor stop, a fraction of the
+/// first roll's packets, and its strip.raw is the served range. Both folders get activity.txt.
+#[test]
+fn hot_start_second_roll_skips_the_corrections() {
+    let Some(ee) = eeprom_dir() else {
+        eprintln!("skipped: EEPROM backup not in work/eeprom-backup");
+        return;
+    };
+    let (dir, batch) = (scratch("hot"), scratch("hot-batch"));
+    fixture(&dir, 300);
+    let sim = Sim::open(&SimSource {
+        scan_dir: dir.clone(),
+        eeprom_dir: ee,
+        first_line: 40,
+        lines: Some(200),
+    })
+    .unwrap();
+    let mut c = job::open_sim(sim.clone());
+    let opts = ScanOpts {
+        mode: sim.mode(),
+        limits: Limits {
+            keep_warm: true,
+            ..Limits::default()
+        },
+    };
+    let roll = |c: &mut job::Connected| {
+        let out = job::next_roll_dir(&batch).unwrap();
+        let from = sim.sent().len();
+        let mut events = Vec::new();
+        let r = job::scan_to_dir(c, ScanFiles::create(&out).unwrap(), &opts, &StopToken::new(), &mut |e| events.push(e))
+            .unwrap();
+        assert_eq!((r.end, r.status.stored), (End::FilmEnd, 200));
+        (out, sim.sent()[from..].to_vec(), events)
+    };
+    let (out1, sent1, ev1) = roll(&mut c);
+    assert_eq!(out1.file_name().unwrap(), "roll_01");
+    assert!(c.is_warm() && ev1.iter().any(|e| matches!(e, Event::Warm(job::WarmChange::Kept { .. }))));
+    assert_eq!(sim.lamp_and_motor(), (true, false));
+    let (out2, sent2, ev2) = roll(&mut c);
+    assert_eq!(out2.file_name().unwrap(), "roll_02");
+    assert!(ev2.iter().any(|e| matches!(e, Event::Warm(job::WarmChange::HotStart { .. }))));
+    assert!(!ev2.iter().any(|e| matches!(e, Event::Phase(_))), "no calibration phase in the hot roll");
+    let m = Model::Plus;
+    let has = |sent: &[Vec<u8>], cmd: u8, addr: u8| sent.iter().any(|p| p[0] == 0x02 && p.len() > 4 && p[2] == addr && p[4] == cmd);
+    assert!(has(&sent1, 0x80, 0x40) && has(&sent1, 0x81, 0x40), "roll 1 lights the LEDs");
+    assert!(!has(&sent2, 0x80, 0x40) && !has(&sent2, 0x81, 0x40), "roll 2: LEDs already lit, currents unchanged");
+    // AFE writes (PicM 0x84: offsets, gains) belong to the corrections only.
+    assert!(has(&sent1, 0x84, 0x44) && !has(&sent2, 0x84, 0x44), "roll 2 sends no AFE offset/gain");
+    assert!(sent2.len() * 3 < sent1.len(), "{} vs {} packets", sent2.len(), sent1.len());
+    assert_eq!(count(&sent2, &scan::motor_run_request(m)), 1);
+    assert_eq!(count(&sent2, &init::motor_stop(m.pic_m())), 1);
+    let lb = scan::LINE_BYTES;
+    let all = std::fs::read(dir.join("strip.raw")).unwrap();
+    assert!(std::fs::read(out2.join("strip.raw")).unwrap() == all[40 * lb..240 * lb]);
+    let log2 = std::fs::read_to_string(out2.join(job::activity::FILE)).unwrap();
+    assert!(log2.contains("hot start") && log2.contains("stays warm"), "{log2}");
+    assert!(std::fs::read_to_string(out1.join(job::activity::FILE)).unwrap().contains("calibrating"));
+    // Ending the warm state: LEDs off, confirmed.
+    job::end_warm(&mut c, "test", &mut |_| {}).unwrap();
+    assert_eq!((sim.currents(), sim.lamp_and_motor()), ([0; 3], (false, false)));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&batch);
+}
+
 /// Live DX: with the stored dx.txt replayed, the job reports every 0x90 reply it reads as an
 /// `Event::Dx`, exactly the replies (and order) of the dx.txt it writes, and strip.raw is still
 /// the served range.

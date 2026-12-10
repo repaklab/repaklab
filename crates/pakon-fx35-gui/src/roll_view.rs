@@ -16,16 +16,18 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use pakon_fx35::adjust::{Adjust, CONTROLS, Domain};
+use pakon_fx35::adjust::{Adjust, CONTROLS, Curve, Domain, HIST_BINS, Histogram};
 use pakon_fx35::colour::Render;
+use pakon_fx35::frames::{Choice, Kind};
 use pakon_fx35::ir::Cleaner;
+use pakon_fx35::roll::edits::{Order, move_items};
 use pakon_fx35::roll::{self, Edits, FilmChoice, FrameBox, OpenOpts, Orient, Origin, Roll};
 use pakon_fx35::session::scan::display_lut8;
 use slint::{ComponentHandle, Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
 use crate::boxes::{self, Grab, Limits};
 use crate::export::{self, Bal, ExportJob, ExportResult, Kd};
-use crate::{AppWindow, BoxItem, FrameItem, RollState, TileItem};
+use crate::{AppWindow, BoxItem, CurvePoint, FrameItem, RollState, TileItem};
 
 /// Quiet time after the last box edit before the roll balance is made again.
 const BALANCE_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -108,6 +110,43 @@ struct Opened {
     rows: usize,
     bin: usize,
     note: String,
+    /// The detected picture format(s), in words (roll info).
+    formats: String,
+}
+
+/// The framing's formats in words: the main one, other formats mixed in with their counts, and
+/// whether the user chose it (docs/design/frame-geometry.md §1).
+fn format_words(choice: Choice, kind: Kind, kinds: &[Kind]) -> String {
+    let name = |k: Kind| match k {
+        Kind::Full => "full frame",
+        Kind::Half => "half frame",
+        Kind::XPan => "XPan",
+    };
+    let mut t = name(kind).to_string();
+    for k in Kind::ALL.into_iter().filter(|&k| k != kind) {
+        let n = kinds.iter().filter(|&&x| x == k).count();
+        if n > 0 {
+            t.push_str(&format!(", {n} {}", name(k)));
+        }
+    }
+    t + if choice == Choice::Auto { " (found automatically)" } else { " (your choice)" }
+}
+
+/// New boxes after framing again (another picture format): each takes the Use mark, orientation
+/// and adjustments of the old box its centre lies in, if any.
+fn carry_over(new: &[FrameBox], old: &[FrameBox]) -> Vec<FrameBox> {
+    new.iter()
+        .map(|b| {
+            let mid = (b.first_line + b.last_line) / 2;
+            let mut nb = *b;
+            if let Some(o) = old.iter().find(|o| (o.first_line..=o.last_line).contains(&mid)) {
+                nb.include = o.include;
+                nb.orient = o.orient;
+                nb.adjust = o.adjust;
+            }
+            nb
+        })
+        .collect()
 }
 
 enum Msg {
@@ -118,7 +157,8 @@ enum Msg {
     Tile { epoch: u64, col0: usize, cols: usize, buf: SharedPixelBuffer<Rgb8Pixel> },
     /// `gen` 0: plain rendering; else Kodak's rendering with the roll balance of that generation.
     /// `aepoch`: the frame's adjustment generation the image was made with; `adj` the settings.
-    Frame { epoch: u64, uid: u64, bepoch: u64, aepoch: u64, adj: Adjust, level: Level, bgen: u64, buf: SharedPixelBuffer<Rgb8Pixel> },
+    /// `hist`: the tones the tone curve sees (views only).
+    Frame { epoch: u64, uid: u64, bepoch: u64, aepoch: u64, adj: Adjust, level: Level, bgen: u64, buf: SharedPixelBuffer<Rgb8Pixel>, hist: Option<Arc<Histogram>> },
     FrameFailed { epoch: u64, err: String },
     /// Dust removal failed for a frame (it is shown as scanned).
     IrFailed { epoch: u64, err: String },
@@ -181,6 +221,19 @@ impl Pool {
         v.retain(|o| !(o.uid == j.uid && o.level == j.level) && !(j.prio == 0 && o.prio == 0));
         v.push(j);
         self.q.cv.notify_one();
+    }
+
+    /// Thumbnails waiting in the queue: those of `first` (frames on screen in the contact sheet)
+    /// before the rest, in their order there (the sheet scrolled; nothing is dropped, the film
+    /// reel needs every thumbnail too).
+    fn prioritise(&self, first: &[u64]) {
+        let Ok(mut v) = self.q.jobs.lock() else { return };
+        for j in v.iter_mut().filter(|j| j.level == Level::Thumb) {
+            match first.iter().position(|&u| u == j.uid) {
+                Some(k) => (j.prio, j.seq) = (1, k as u64),
+                None => j.prio = 2,
+            }
+        }
     }
 }
 
@@ -252,9 +305,16 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
                 })
             }
         };
+        let view = job.level != Level::Thumb;
         let res = prep.map(|p| match (&*p, &ctx.kd) {
-            (Prep::Kodak(img), Some(kd)) => kd.finish(img.clone(), job.orient, &job.adjust, scale),
-            (Prep::Plain(w, h, x), _) => export::plain_finish(&ctx.render, *w, *h, x.clone(), job.orient, &job.adjust, scale),
+            (Prep::Kodak(img), Some(kd)) => {
+                let hist = view.then(|| Arc::new(job.adjust.histogram12(&img.data, &kd.adjust_domain())));
+                (kd.finish(img.clone(), job.orient, &job.adjust, scale), hist)
+            }
+            (Prep::Plain(w, h, x), _) => {
+                let hist = view.then(|| Arc::new(job.adjust.histogram_display(x, &ctx.render)));
+                (export::plain_finish(&ctx.render, *w, *h, x.clone(), job.orient, &job.adjust, scale), hist)
+            }
             (Prep::Kodak(_), None) => unreachable!("Kodak image without Kodak data"),
         });
         if job.level != Level::Thumb {
@@ -267,7 +327,7 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
             );
         }
         let msg = match res {
-            Ok(img) => Msg::Frame {
+            Ok((img, hist)) => Msg::Frame {
                 epoch: job.epoch,
                 uid: job.uid,
                 bepoch: job.bepoch,
@@ -276,6 +336,7 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
                 level: job.level,
                 bgen,
                 buf: SharedPixelBuffer::clone_from_slice(&img.rgb, img.w as u32, img.h as u32),
+                hist,
             },
             Err(e) => Msg::FrameFailed { epoch: job.epoch, err: e },
         };
@@ -287,13 +348,22 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
 
 // ---- opening -----------------------------------------------------------------------------
 
-fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, total: &AtomicUsize) -> Result<(), String> {
+/// Opens the roll; `reframe`: the user chose another picture format, so the boxes are found
+/// again with it (each new box keeps the settings of the old box at its centre, the order goes
+/// back to film order) and saved.
+fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, total: &AtomicUsize, reframe: bool) -> Result<(), String> {
     let t0 = Instant::now();
-    let roll = Roll::open(dir, &OpenOpts::default()).map_err(|e| e.to_string())?;
+    // The saved choices that change the opening: picture format and even light.
+    let saved = roll::read_edits(dir).map_err(|e| e.to_string())?;
+    let (format, even_light) = saved.as_ref().map_or((Choice::Auto, true), |e| (e.format, e.even_light));
+    let opts = OpenOpts { format, no_flatten: !even_light, ..OpenOpts::default() };
+    let roll = Roll::open(dir, &opts).map_err(|e| e.to_string())?;
     total.store(roll.reg_lines, Ordering::Relaxed);
     let a = roll.analyse(Some(done)).map_err(|e| e.to_string())?;
+    let formats = format_words(format, a.kind, &a.kinds);
     let found = Edits::from_framing(&a.framing);
-    let txt = read_frames_txt_or_none(dir);
+    // frames.txt is the original's (full-frame) framing: used only with the automatic format.
+    let txt = if format == Choice::Auto { read_frames_txt_or_none(dir) } else { None };
     // The UI says only where the boxes come from; the framing comparison goes to the log.
     let auto = match &txt {
         Some(t) => {
@@ -312,7 +382,13 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
     // roll orientation is kept as it is.
     let dx = roll.dx_list();
     let backward = dx.as_deref().is_some_and(pakon_fx35::dxframes::descending);
-    let (edits, note) = match roll::read_edits(dir).map_err(|e| e.to_string())? {
+    let (edits, note) = match saved {
+        Some(mut e) if reframe => {
+            e.boxes = carry_over(&auto, &e.boxes);
+            e.order = Order::Film;
+            roll::write_edits(dir, &e).map_err(|x| x.to_string())?;
+            (e, "Frame boxes: found again for the chosen format".to_string())
+        }
         Some(e) => (e, "Frame boxes: edited by you".to_string()),
         None => (
             Edits {
@@ -356,6 +432,7 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
         rows,
         bin,
         note,
+        formats,
     })))?;
     // Overview tiles from the binned columns with the roll's display fit, in display order: a
     // roll read backward is drawn mirrored (film order left to right, boxes::Axis), each tile
@@ -415,6 +492,17 @@ struct Cached {
     bgen: u64,
     adj: Adjust,
     img: Image,
+    hist: Option<Arc<Histogram>>,
+}
+
+/// A tone-curve point being dragged: the channel, the curve when the press happened (with the
+/// point added if the press added one) and the point's index in it.
+struct CurveDrag {
+    ch: usize,
+    base: Curve,
+    idx: usize,
+    /// The pointer is off the graph: the point is out (removed when let go there).
+    off: bool,
 }
 
 struct Drag {
@@ -466,10 +554,29 @@ struct Loaded {
     before: bool,
     clip: Option<Adjust>,
     picking: bool,
+    /// The tones of the frame shown (uid, histogram as the tone curve sees them), the curve
+    /// point being dragged, and the curve channel and grading zone the panel shows.
+    hist: Option<(u64, Arc<Histogram>)>,
+    curve_drag: Option<CurveDrag>,
+    curve_ch: usize,
+    zone: usize,
     /// Overview tiles as made (strip rows top to bottom, display columns), and whether the
     /// tiles on screen are drawn upside down (they follow `roll_orient`, `Orient::flips_rows`).
     tile_src: Vec<(usize, usize, SharedPixelBuffer<Rgb8Pixel>)>,
     tiles_flipped: bool,
+    /// The frame order (saved in edits.txt; docs/design/gui.md §4.8), the picture format chosen
+    /// and the even-light step (both saved; a change opens the roll again), and the detected
+    /// format in words.
+    order: Order,
+    format: Choice,
+    even_light: bool,
+    formats: String,
+    /// Contact sheet: the frames marked (uids; the selected one among them, more with Ctrl or
+    /// Shift), the Shift range's anchor, and the frames on screen (uids, in sheet order) while
+    /// the sheet is shown.
+    marked: Vec<u64>,
+    anchor: Option<u64>,
+    on_screen: Option<Vec<u64>>,
 }
 
 /// The tile with its rows in reverse order (the overview drawn upside down).
@@ -574,6 +681,11 @@ impl RollUi {
 
     /// Starts opening `dir` (replaces the roll on show; the previous roll's threads stop).
     pub fn open(&mut self, dir: &str) {
+        self.open_with(dir, false);
+    }
+
+    /// Opens `dir`; `reframe`: find the boxes again with the saved picture format (open_roll).
+    fn open_with(&mut self, dir: &str, reframe: bool) {
         let dir = PathBuf::from(dir.trim());
         self.epoch += 1;
         self.export_cancel.store(true, Ordering::Relaxed);
@@ -597,7 +709,7 @@ impl RollUi {
         }
         let (epoch, tx, done, total) = (self.epoch, self.tx.clone(), self.done.clone(), self.total.clone());
         std::thread::spawn(move || {
-            if let Err(err) = open_roll(&dir, epoch, &tx, &done, &total) {
+            if let Err(err) = open_roll(&dir, epoch, &tx, &done, &total, reframe) {
                 let _ = tx.send(Msg::OpenFailed { epoch, err });
             }
         });
@@ -698,6 +810,23 @@ impl RollUi {
                 "copy" => self.adjust_copy(),
                 "paste" => self.adjust_paste(),
                 "adjreset" => self.adjust_reset_all(),
+                // Tone curve and grading (§7.9): curvech:N (0 RGB, 1-3 R/G/B), curve:N:x/y,x/y,..
+                // (set, released), cpress:FX:FY / cdrag:FX:FY / crelease / cdouble:FX:FY (the
+                // graph's pointer, fractions with y up), creset, zone:N.
+                "curvech" => self.curve_select(num(1) as usize),
+                "curve" => match Curve::from_word(p.get(2).copied().unwrap_or("")) {
+                    Ok(c) => {
+                        let ch = (num(1) as usize).min(3);
+                        self.adjust_change(move |a| a.curves[ch] = c, true);
+                    }
+                    Err(e) => eprintln!("[roll] curve: {e}"),
+                },
+                "cpress" => self.curve_press(num(1), num(2)),
+                "cdrag" => self.curve_drag(num(1), num(2)),
+                "crelease" => self.curve_release(),
+                "cdouble" => self.curve_double(num(1), num(2)),
+                "creset" => self.curve_reset(),
+                "zone" => self.grade_select(num(1) as usize),
                 // film:scan | film:unknown | film:P-G | film:filter=TEXT (types in the picker's filter)
                 "film" => match p.get(1).copied().unwrap_or("") {
                     "scan" => self.set_film(FilmChoice::FromScan),
@@ -729,6 +858,40 @@ impl RollUi {
                         g.set_export_selected(has("selected"));
                     }
                     self.start_export();
+                }
+                // Contact sheet: view:sheet|frame, size:0-2, click:I[:ctrl][:shift], all,
+                // open:I, use:0|1 (marked frames), move:BEFORE (marked frames), reverse,
+                // resetorder, format:auto|full|half|xpan, evenlight:0|1.
+                "view" => {
+                    if let Some(w) = self.win.upgrade() {
+                        w.global::<RollState>().set_view_mode(i32::from(p.get(1) == Some(&"sheet")));
+                    }
+                }
+                "size" => {
+                    if let Some(w) = self.win.upgrade() {
+                        w.global::<RollState>().set_sheet_size(num(1) as i32);
+                    }
+                }
+                "click" => self.sheet_click(num(1) as usize, p.contains(&"ctrl"), p.contains(&"shift")),
+                "all" => self.sheet_all(),
+                "open" => self.sheet_open(num(1) as usize),
+                "use" => self.sheet_use(num(1) != 0.0),
+                "move" => self.sheet_move(num(1) as usize),
+                "reverse" => self.reverse_order(),
+                "resetorder" => self.reset_order(),
+                "format" => {
+                    let k = ["auto", "full", "half", "xpan"].iter().position(|w| Some(w) == p.get(1)).unwrap_or(0);
+                    self.set_format(k);
+                    // The roll opens again; the rest of the script runs once it has.
+                    if self.loaded.is_none() {
+                        return;
+                    }
+                }
+                "evenlight" => {
+                    self.set_even_light(num(1) != 0.0);
+                    if self.loaded.is_none() {
+                        return;
+                    }
                 }
                 other => eprintln!("[roll] unknown script action {other:?}"),
             }
@@ -784,17 +947,50 @@ impl RollUi {
             let n = l.entries.len();
             g.set_info(
                 format!(
-                    "{name}\n{}, {n} frame{}, {} marked Use\n{}\nRoll: {}",
+                    "{name}\n{}, {n} frame{}, {} marked Use\nFormat: {}\n{}\nRoll: {}",
                     l.ctx.roll.mode.res.name(),
                     if n == 1 { "" } else { "s" },
                     l.entries.iter().filter(|e| e.bx.include).count(),
+                    l.formats,
                     l.note,
                     orient_text(l.roll_orient, Orient::standard(l.ctx.backward)),
                 )
                 .into(),
             );
+            g.set_format_current(match l.format {
+                Choice::Auto => 0,
+                Choice::Force(Kind::Full) => 1,
+                Choice::Force(Kind::Half) => 2,
+                Choice::Force(Kind::XPan) => 3,
+            });
+            g.set_even_light(l.even_light);
+            g.set_even_light_note(
+                match (&l.ctx.roll.flat, l.even_light) {
+                    (_, false) => "Off: plain colour shows the scan's own light correction.",
+                    (Some(_), true) => "Plain colour: the light falloff towards the film edges is evened out.",
+                    (None, true) => "Nothing to even out on this roll (not colour negative, or too little clear film between frames).",
+                }
+                .into(),
+            );
+            g.set_order_mode(match l.order {
+                Order::Film => 0,
+                Order::Reversed => 1,
+                Order::Manual => 2,
+            });
+            g.set_order_note(
+                match l.order {
+                    Order::Film if l.ctx.dx.is_some() => "Film order (by the film's frame numbers)",
+                    Order::Film => "Film order (as scanned)",
+                    Order::Reversed => "Reversed film order",
+                    Order::Manual => "Your order",
+                }
+                .into(),
+            );
+            g.set_marked_count(l.marked.len() as i32);
+            g.set_selected_index(l.selected.map_or(-1, |i| i as i32));
         } else {
             g.set_info("".into());
+            g.set_marked_count(0);
         }
     }
 
@@ -822,15 +1018,23 @@ impl RollUi {
         film_labels(&l.ctx, &boxes).into_iter().nth(i)
     }
 
-    fn frame_item(l: &Loaded, i: usize) -> FrameItem {
+    fn frame_item(l: &Loaded, i: usize, film: Option<&String>) -> FrameItem {
         let e = &l.entries[i];
         let thumb = match (Self::want_kodak(l), &e.thumb_k) {
             (true, Some((_, k))) => Some(k.clone()),
             _ => e.thumb_p.clone(),
         };
-        let label = match Self::film_of(l, i) {
+        let label = match film {
             Some(f) => format!("{}  \u{b7}  film {f}", i + 1),
             None => format!("{}", i + 1),
+        };
+        // DX_ERROR (a frame the DX list gives no number) counts as no film number in the sheet.
+        let film = film.filter(|f| f.as_str() != pakon_fx35::dxframes::NO_DX);
+        // The contact sheet's label: the film frame number, else the place in the shown order
+        // (the NN of its file name frame_NN).
+        let sheet = match film {
+            Some(f) => f.clone(),
+            None => format!("#{}", i + 1),
         };
         FrameItem {
             has_thumb: thumb.is_some(),
@@ -839,6 +1043,9 @@ impl RollUi {
             info: "".into(),
             selected: l.selected == Some(i),
             include: e.bx.include,
+            marked: l.marked.contains(&e.uid),
+            film: sheet.into(),
+            own: e.bx.adjust.is_some() || e.bx.orient.is_some(),
         }
     }
 
@@ -848,7 +1055,9 @@ impl RollUi {
         let Some(l) = &self.loaded else { return };
         let n = l.entries.len();
         let bi: Vec<BoxItem> = (0..n).map(|i| Self::box_item(l, i)).collect();
-        let fi: Vec<FrameItem> = (0..n).map(|i| Self::frame_item(l, i)).collect();
+        // Film labels once for all rows (not per row: every row would label the whole roll).
+        let films: Option<Vec<String>> = l.ctx.dx.as_ref().map(|_| film_labels(&l.ctx, &l.entries.iter().map(|e| e.bx).collect::<Vec<_>>()));
+        let fi: Vec<FrameItem> = (0..n).map(|i| Self::frame_item(l, i, films.as_ref().and_then(|f| f.get(i)))).collect();
         use slint::Model;
         if self.boxes.row_count() == n {
             for (i, b) in bi.into_iter().enumerate() {
@@ -921,12 +1130,18 @@ impl RollUi {
         let kodak = if Self::want_kodak(l) { Self::balance_for(l, i) } else { None };
         let adjust = Self::shown_adjust(l, i, level);
         let e = &l.entries[i];
+        // Thumbnails: those on screen in the contact sheet first (in sheet order), then the rest.
+        let (prio, seq) = match (level, &l.on_screen) {
+            (Level::Thumb, Some(v)) => v.iter().position(|&u| u == e.uid).map_or((2, i as u64), |k| (1, k as u64)),
+            (Level::Thumb, None) => (1, i as u64),
+            _ => (0, l.seq),
+        };
         l.pool.push(Job {
             adjust,
             aepoch: e.aepoch,
             kodak,
-            prio: if level == Level::Thumb { 1 } else { 0 },
-            seq: if level == Level::Thumb { i as u64 } else { l.seq },
+            prio,
+            seq,
             epoch,
             uid: e.uid,
             bepoch: e.epoch,
@@ -969,9 +1184,9 @@ impl RollUi {
                 let adj = Self::shown_adjust(l, i, level);
                 let e = &l.entries[i];
                 if let Some(c) = l.cache.iter().find(|c| c.uid == e.uid && c.bepoch == e.epoch && c.bgen == bgen && c.adj == adj) {
-                    let img = c.img.clone();
+                    let (img, hist) = (c.img.clone(), c.hist.clone());
                     l.entries[i].shown_aepoch = l.entries[i].aepoch;
-                    self.show_view(i, level, bgen, adj, img);
+                    self.show_view(i, level, bgen, adj, img, hist);
                     return;
                 }
             }
@@ -980,13 +1195,16 @@ impl RollUi {
     }
 
     /// Shows a finished view of frame `i` in the main frame.
-    fn show_view(&mut self, i: usize, level: Level, bgen: u64, adj: Adjust, img: Image) {
+    fn show_view(&mut self, i: usize, level: Level, bgen: u64, adj: Adjust, img: Image, hist: Option<Arc<Histogram>>) {
         let Some(l) = self.loaded.as_mut() else { return };
         let e = &l.entries[i];
         let (uid, bepoch) = (e.uid, e.epoch);
+        if let Some(h) = &hist {
+            l.hist = Some((uid, h.clone()));
+        }
         if level == Level::Screen {
             l.cache.retain(|c| !(c.uid == uid && c.bepoch == bepoch && c.bgen == bgen && c.adj == adj));
-            l.cache.push(Cached { uid, bepoch, bgen, adj, img: img.clone() });
+            l.cache.push(Cached { uid, bepoch, bgen, adj, img: img.clone(), hist: hist.clone() });
             if l.cache.len() > 6 {
                 l.cache.remove(0);
             }
@@ -1023,6 +1241,9 @@ impl RollUi {
             g.set_view_image(img);
             g.set_view_ready(true);
             g.set_view_note(note.into());
+        }
+        if hist.is_some() {
+            self.publish_curve();
         }
     }
 
@@ -1203,6 +1424,9 @@ impl RollUi {
             film: l.film,
             ir_clean: l.ir_on,
             roll_adjust: l.roll_adjust,
+            order: l.order,
+            format: l.format,
+            even_light: l.even_light,
         };
         self.status = match roll::write_edits(&l.dir, &e) {
             Ok(()) => "Changes saved.".into(),
@@ -1219,27 +1443,38 @@ impl RollUi {
     /// Entries in film order: along the strip, reversed when the roll was read backward (DX
     /// numbers falling along the strip). Presentation only: each entry keeps its own box and
     /// edits; the selection stays on the same box.
+    /// Entries in the roll's order (`Order::apply`): film order is along the strip, reversed when
+    /// the roll was read backward (DX numbers falling along the strip); Reversed the opposite;
+    /// Manual keeps the entries as the user arranged them. Presentation only: each entry keeps its
+    /// own box and edits; the selection stays on the same box.
     fn film_sort(l: &mut Loaded) {
         let sel = l.selected.map(|i| l.entries[i].uid);
-        l.entries.sort_by_key(|e| (e.bx.first_line, e.bx.first_px));
-        if l.ctx.backward {
-            l.entries.reverse();
-        }
+        let boxes: Vec<FrameBox> = l.entries.iter().map(|e| e.bx).collect();
+        let idx = l.order.apply(&boxes, l.ctx.backward);
+        let mut old: Vec<Option<Entry>> = std::mem::take(&mut l.entries).into_iter().map(Some).collect();
+        l.entries = idx.into_iter().filter_map(|i| old[i].take()).collect();
         l.selected = sel.and_then(|u| l.entries.iter().position(|e| e.uid == u));
     }
 
-    /// File stem of every entry (display order): `frame_<DX label>`, else `frame_NN` by scan
-    /// order, a counter on repeats (pakon_fx35::dxframes::naming).
-    fn stems(l: &Loaded) -> Vec<String> {
-        let mut scan: Vec<usize> = (0..l.entries.len()).collect();
-        scan.sort_by_key(|&i| (l.entries[i].bx.first_line, l.entries[i].bx.first_px));
-        let spans: Vec<(usize, usize)> = scan.iter().map(|&i| (l.entries[i].bx.first_line, l.entries[i].bx.last_line)).collect();
-        let n = pakon_fx35::dxframes::naming(l.ctx.dx.as_deref(), &spans);
-        let mut out = vec![String::new(); l.entries.len()];
-        for (k, &i) in scan.iter().enumerate() {
-            out[i] = n.stems[k].clone();
+    /// Where a new box goes in a manual order: next to its neighbour along the strip (after the
+    /// box before it, or in front of the box after it), else at the end.
+    fn manual_slot(l: &Loaded, b: &FrameBox) -> usize {
+        let key = |x: &FrameBox| (x.first_line, x.first_px);
+        let prev = (0..l.entries.len()).filter(|&i| key(&l.entries[i].bx) < key(b)).max_by_key(|&i| key(&l.entries[i].bx));
+        let next = (0..l.entries.len()).filter(|&i| key(&l.entries[i].bx) > key(b)).min_by_key(|&i| key(&l.entries[i].bx));
+        match (prev, next) {
+            (Some(p), Some(n)) if n + 1 == p => p,
+            (Some(p), _) => p + 1,
+            (None, Some(n)) => n,
+            (None, None) => l.entries.len(),
         }
-        out
+    }
+
+    /// File stem of every entry (display order): `frame_<DX label>`, else `frame_NN` with NN the
+    /// place in the shown order, a counter on repeats (export::stems_shown, gui.md §4.8).
+    fn stems(l: &Loaded) -> Vec<String> {
+        let boxes: Vec<FrameBox> = l.entries.iter().map(|e| e.bx).collect();
+        export::stems_shown(l.ctx.dx.as_deref(), &boxes)
     }
 
     fn select(&mut self, i: Option<usize>) {
@@ -1250,6 +1485,9 @@ impl RollUi {
                 l.view = None;
                 l.picking = false;
             }
+            // A plain selection marks only this frame (the contact sheet's Ctrl/Shift add more).
+            l.marked = i.map(|i| l.entries[i].uid).into_iter().collect();
+            l.anchor = l.marked.first().copied();
         }
         self.queue_view();
         self.refresh_all();
@@ -1308,8 +1546,10 @@ impl RollUi {
             let b = boxes::new_box(line.max(0.0) as usize, l.ctx.roll.fmt.length, lim);
             let uid = self.next_uid;
             self.next_uid += 1;
-            l.entries.push(Entry::new(uid, b));
-            l.selected = Some(l.entries.len() - 1);
+            let at = if l.order == Order::Manual { Self::manual_slot(l, &b) } else { l.entries.len() };
+            l.entries.insert(at, Entry::new(uid, b));
+            l.selected = Some(at);
+            l.marked = vec![uid];
             self.resort();
             self.finish_edit(true);
             return;
@@ -1392,6 +1632,7 @@ impl RollUi {
         let Some(i) = l.selected else { return };
         l.entries.remove(i);
         l.selected = None;
+        l.marked.clear();
         l.view = None;
         if let Some(win) = self.win.upgrade() {
             win.global::<RollState>().set_view_ready(false);
@@ -1490,7 +1731,11 @@ impl RollUi {
             })
             .collect();
         l.roll_orient = Orient::standard(l.ctx.backward);
+        // The automatic boxes in film order (the auto list is in strip order).
+        l.order = Order::Film;
+        Self::film_sort(l);
         l.selected = if l.entries.is_empty() { None } else { Some(0) };
+        l.marked = l.selected.map(|i| l.entries[i].uid).into_iter().collect();
         l.view = None;
         for i in 0..l.entries.len() {
             Self::queue(l, epoch, i, Level::Thumb);
@@ -1500,6 +1745,188 @@ impl RollUi {
         self.queue_view();
         self.save();
         self.refresh_all();
+    }
+
+    // ---- contact sheet, frame order, picture format (docs/design/gui.md §4.8) ----
+
+    /// A click on frame `i` in the contact sheet: alone it selects that frame (as the film reel
+    /// does); Ctrl adds it to the marked frames or takes it out; Shift marks the range from the
+    /// anchor (Ctrl+Shift adds the range). The selected frame (the frame view's) is the clicked
+    /// one while marked, else the last one marked.
+    fn sheet_click(&mut self, i: usize, ctrl: bool, shift: bool) {
+        let Some(l) = self.loaded.as_ref() else { return };
+        if i >= l.entries.len() {
+            return;
+        }
+        if !ctrl && !shift {
+            return self.select(Some(i));
+        }
+        let uid = l.entries[i].uid;
+        let anchor = l.anchor;
+        let pos = |l: &Loaded, u: u64| l.entries.iter().position(|e| e.uid == u);
+        let new: Vec<u64> = if shift {
+            let a = anchor.and_then(|a| pos(l, a)).unwrap_or(i);
+            let mut v = if ctrl { l.marked.clone() } else { Vec::new() };
+            for e in &l.entries[a.min(i)..=a.max(i)] {
+                if !v.contains(&e.uid) {
+                    v.push(e.uid);
+                }
+            }
+            v
+        } else {
+            let mut v = l.marked.clone();
+            match v.iter().position(|&u| u == uid) {
+                Some(k) => {
+                    v.remove(k);
+                }
+                None => v.push(uid),
+            }
+            v
+        };
+        let sel = if new.contains(&uid) { Some(i) } else { new.last().and_then(|&u| pos(l, u)) };
+        self.select(sel);
+        if let Some(l) = self.loaded.as_mut() {
+            l.marked = new;
+            l.anchor = if shift { anchor.or(Some(uid)) } else { Some(uid) };
+        }
+        self.refresh_all();
+    }
+
+    /// Ctrl+A in the contact sheet: every frame marked.
+    fn sheet_all(&mut self) {
+        if let Some(l) = self.loaded.as_mut() {
+            l.marked = l.entries.iter().map(|e| e.uid).collect();
+        }
+        self.refresh_all();
+    }
+
+    /// Double-click or Enter in the contact sheet: the frame in the frame view.
+    fn sheet_open(&mut self, i: usize) {
+        self.select(Some(i));
+        if let Some(w) = self.win.upgrade() {
+            w.global::<RollState>().set_view_mode(0);
+        }
+        self.publish_flags();
+    }
+
+    /// The contact sheet shows frames `first..=last` (display positions), or is hidden (`first`
+    /// negative): waiting thumbnails of the frames on screen are made first.
+    fn sheet_visible(&mut self, first: i32, last: i32) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        let all: Vec<u64> = l.entries.iter().map(|e| e.uid).collect();
+        if first < 0 || all.is_empty() {
+            l.on_screen = None;
+            l.pool.prioritise(&all);
+            return;
+        }
+        let (a, b) = (first.max(0) as usize, (last.max(first) as usize).min(all.len() - 1));
+        let v = if a <= b { all[a..=b].to_vec() } else { Vec::new() };
+        l.pool.prioritise(&v);
+        l.on_screen = Some(v);
+    }
+
+    /// Display positions of the marked frames, in display order.
+    fn marked_positions(l: &Loaded) -> Vec<usize> {
+        (0..l.entries.len()).filter(|&i| l.marked.contains(&l.entries[i].uid)).collect()
+    }
+
+    /// Use on or off for every marked frame.
+    fn sheet_use(&mut self, on: bool) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        let idx = Self::marked_positions(l);
+        if idx.is_empty() {
+            return;
+        }
+        for &i in &idx {
+            l.entries[i].bx.include = on;
+        }
+        self.geometry_changed();
+        self.queue_view();
+        self.save();
+        self.refresh_all();
+    }
+
+    /// Drag-to-reorder in the contact sheet: the marked frames go, in their order, in front of
+    /// the frame at display position `before` (the count: to the end). The order becomes the
+    /// user's own (saved); every frame keeps its box and edits.
+    fn sheet_move(&mut self, before: usize) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        let idx = Self::marked_positions(l);
+        if idx.is_empty() {
+            return;
+        }
+        let sel = l.selected.map(|i| l.entries[i].uid);
+        let entries = std::mem::take(&mut l.entries);
+        l.entries = move_items(entries, &idx, before);
+        l.selected = sel.and_then(|u| l.entries.iter().position(|e| e.uid == u));
+        l.order = Order::Manual;
+        self.status = "Frames moved; the order is now your own.".into();
+        self.save();
+        self.refresh_all();
+    }
+
+    /// "Reverse order": film order and reversed film order swap; an own order is turned around.
+    fn reverse_order(&mut self) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        match l.order {
+            Order::Film => l.order = Order::Reversed,
+            Order::Reversed => l.order = Order::Film,
+            Order::Manual => {
+                let sel = l.selected.map(|i| l.entries[i].uid);
+                l.entries.reverse();
+                l.selected = sel.and_then(|u| l.entries.iter().position(|e| e.uid == u));
+            }
+        }
+        Self::film_sort(l);
+        self.save();
+        self.refresh_all();
+    }
+
+    /// Back to film order.
+    fn reset_order(&mut self) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        l.order = Order::Film;
+        Self::film_sort(l);
+        self.save();
+        self.refresh_all();
+    }
+
+    /// The picture format chosen (0 auto, 1 full, 2 half, 3 XPan): saved, then the roll is
+    /// opened again and framed with it (open_roll `reframe`).
+    fn set_format(&mut self, k: usize) {
+        let choice = match k {
+            1 => Choice::Force(Kind::Full),
+            2 => Choice::Force(Kind::Half),
+            3 => Choice::Force(Kind::XPan),
+            _ => Choice::Auto,
+        };
+        let Some(l) = self.loaded.as_mut() else { return };
+        if l.format == choice {
+            return;
+        }
+        l.format = choice;
+        self.reopen(true);
+    }
+
+    /// Even light on or off (plain colour): saved, then the roll is opened again (the step is
+    /// measured when a roll opens and feeds the strip overview too).
+    fn set_even_light(&mut self, on: bool) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        if l.even_light == on {
+            return;
+        }
+        l.even_light = on;
+        self.reopen(false);
+    }
+
+    /// Saves the edits and opens the roll again on the same frame.
+    fn reopen(&mut self, reframe: bool) {
+        self.save();
+        let Some(l) = self.loaded.as_ref() else { return };
+        let dir = l.dir.to_string_lossy().into_owned();
+        self.pending_select = l.selected;
+        self.pending_full = l.zoom_full;
+        self.open_with(&dir, reframe);
     }
 
     // ---- export ----
@@ -1598,7 +2025,7 @@ impl RollUi {
                     w: cols as f32 * OV_SCALE,
                 });
             }
-            Msg::Frame { epoch, uid, bepoch, aepoch, adj, level, bgen, buf } if epoch == self.epoch => {
+            Msg::Frame { epoch, uid, bepoch, aepoch, adj, level, bgen, buf, hist } if epoch == self.epoch => {
                 let img = Image::from_rgb8(buf);
                 let Some(l) = self.loaded.as_mut() else { return };
                 let Some(i) = l.entries.iter().position(|e| e.uid == uid) else { return };
@@ -1611,7 +2038,9 @@ impl RollUi {
                     return;
                 }
                 if level != Level::Thumb {
-                    if aepoch < l.entries[i].shown_aepoch {
+                    // A view from the other side of "Show before adjustments" (still on its way
+                    // when it was switched) never replaces the one asked for.
+                    if aepoch < l.entries[i].shown_aepoch || adj.is_none() != Self::shown_adjust(l, i, level).is_none() {
                         return;
                     }
                     l.entries[i].shown_aepoch = aepoch;
@@ -1630,11 +2059,11 @@ impl RollUi {
                         l.entries[i].thumb_k = Some((bgen, img.clone()));
                     }
                     if stand_in {
-                        self.show_view(i, Level::Thumb, bgen, adj, img);
+                        self.show_view(i, Level::Thumb, bgen, adj, img, None);
                     }
                     self.refresh_rows();
                 } else if l.selected == Some(i) && (level == Level::Full) == l.zoom_full && bgen == cur {
-                    self.show_view(i, level, bgen, adj, img);
+                    self.show_view(i, level, bgen, adj, img, hist);
                     if !self.script.is_empty() {
                         self.run_script();
                     }
@@ -1749,8 +2178,19 @@ impl RollUi {
             before: false,
             clip: None,
             picking: false,
+            hist: None,
+            curve_drag: None,
+            curve_ch: 0,
+            zone: 0,
             tile_src: Vec::new(),
             tiles_flipped: o.edits.roll_orient.flips_rows(),
+            order: o.edits.order,
+            format: o.edits.format,
+            even_light: o.edits.even_light,
+            formats: o.formats,
+            marked: Vec::new(),
+            anchor: None,
+            on_screen: None,
         };
         if let Some(e) = &l.ctx.ir_err {
             l.note.push_str(&format!("\nDust removal not available: {e}"));
@@ -1760,6 +2200,8 @@ impl RollUi {
         }
         Self::film_sort(&mut l);
         l.selected = sel;
+        l.marked = sel.map(|i| l.entries[i].uid).into_iter().collect();
+        l.anchor = l.marked.first().copied();
         for i in 0..l.entries.len() {
             Self::queue(&mut l, epoch, i, Level::Thumb);
         }
@@ -1806,6 +2248,20 @@ impl RollUi {
         g.set_adj_saturation(v(7));
         g.set_adj_sharpness(v(8));
         let l = self.loaded.as_ref();
+        // Colour grading: the zone shown, its tint, and which zones are tinted (a dot).
+        let z = l.map_or(0, |l| l.zone);
+        g.set_grade_zone(z as i32);
+        g.set_grade_hue(a.grade.hue[z] as f32);
+        g.set_grade_sat(a.grade.sat[z] as f32);
+        g.set_grade_color(hue_colour(a.grade.hue[z]));
+        g.set_grade_balance(a.grade.balance as f32);
+        g.set_grade_blend(a.grade.blend as f32);
+        let zones: Vec<SharedString> = ["Shadows", "Mids", "Highs", "All"]
+            .iter()
+            .zip(a.grade.sat)
+            .map(|(n, s)| if s != 0 { format!("{n} \u{2022}").into() } else { (*n).into() })
+            .collect();
+        g.set_grade_zones(ModelRc::new(VecModel::from(zones)));
         g.set_adj_can_paste(l.is_some_and(|l| l.clip.is_some()));
         g.set_adj_before(l.is_some_and(|l| l.before));
         g.set_adj_picking(l.is_some_and(|l| l.picking));
@@ -1827,6 +2283,152 @@ impl RollUi {
             }
         };
         g.set_adj_note(note.into());
+        self.publish_curve();
+    }
+
+    /// The tone-curve graph: the shown channel's curve, points, output table and readout, and
+    /// the histogram of the selected frame's view behind it (docs/design/gui.md §7.9).
+    fn publish_curve(&self) {
+        let Some(win) = self.win.upgrade() else { return };
+        let g = win.global::<RollState>();
+        let a = self.panel_adjust();
+        let l = self.loaded.as_ref();
+        let ch = l.map_or(0, |l| l.curve_ch);
+        let drag = l.and_then(|l| l.curve_drag.as_ref()).filter(|d| d.ch == ch);
+        let c = a.curves[ch];
+        let mut path = String::with_capacity(4000);
+        for i in 0..=200 {
+            let x = i as f32 / 200.0;
+            path.push_str(&format!("{} {:.1} {:.1} ", if i == 0 { "M" } else { "L" }, x * 1000.0, 1000.0 - c.eval(x) * 1000.0));
+        }
+        g.set_curve_path(path.into());
+        let hist = l.and_then(|l| {
+            let uid = l.entries.get(l.selected?)?.uid;
+            l.hist.as_ref().filter(|(u, _)| *u == uid).map(|(_, h)| h.clone())
+        });
+        g.set_curve_hist(hist.map_or_else(|| "M 0 1000 L 1000 1000 Z".into(), |h| hist_path(&h.bins[ch]).into()));
+        let pts = c.points();
+        let active = drag.filter(|d| !d.off).map(|d| d.idx);
+        let model: Vec<CurvePoint> =
+            pts.iter().enumerate().map(|(i, p)| CurvePoint { x: p.0 as f32 / 255.0, y: p.1 as f32 / 255.0, active: Some(i) == active }).collect();
+        g.set_curve_points(ModelRc::new(VecModel::from(model)));
+        let lut: Vec<i32> = (0..256).map(|i| (c.eval(i as f32 / 255.0) * 255.0).round() as i32).collect();
+        g.set_curve_lut(ModelRc::new(VecModel::from(lut)));
+        g.set_curve_drag_text(
+            match drag {
+                Some(d) if d.off => "Let go to remove the point".into(),
+                Some(d) => pts.get(d.idx).map(|p| format!("In {}   Out {}", p.0, p.1)).unwrap_or_default(),
+                None => String::new(),
+            }
+            .into(),
+        );
+        // Channel colours: the curve, and its histogram behind it.
+        let (line, fill) = match ch {
+            1 => ((224, 112, 112), (224, 112, 112, 0x50)),
+            2 => ((112, 192, 112), (112, 192, 112, 0x50)),
+            3 => ((112, 144, 224), (112, 144, 224, 0x58)),
+            _ => ((227, 227, 227), (255, 255, 255, 0x28)),
+        };
+        g.set_curve_color(slint::Color::from_rgb_u8(line.0, line.1, line.2));
+        g.set_curve_hist_color(slint::Color::from_argb_u8(fill.3, fill.0, fill.1, fill.2));
+        g.set_curve_channel(ch as i32);
+        let names: Vec<SharedString> = ["RGB", "R", "G", "B"]
+            .iter()
+            .zip(a.curves)
+            .map(|(n, c)| if c.is_identity() { (*n).into() } else { format!("{n} \u{2022}").into() })
+            .collect();
+        g.set_curve_channels(ModelRc::new(VecModel::from(names)));
+        g.set_curve_edited(!c.is_identity());
+    }
+
+    /// Whether a change from the panel has frames to go to (a frame selected, or the whole roll).
+    fn can_adjust(&self) -> bool {
+        self.loaded.as_ref().is_some_and(|l| l.selected.is_some() || !self.adj_this_only())
+    }
+
+    /// The graph was pressed at (fx, fy) (fractions, y up): grab the point there, or add one on
+    /// the curve at that input (the image does not change until it is moved).
+    fn curve_press(&mut self, fx: f32, fy: f32) {
+        if !self.can_adjust() {
+            return;
+        }
+        let a = self.panel_adjust();
+        let Some(l) = self.loaded.as_mut() else { return };
+        let ch = l.curve_ch;
+        let c = a.curves[ch];
+        let (base, idx) = match c.nearest(fx * 255.0, fy * 255.0, CURVE_GRAB) {
+            Some(i) => (c, i),
+            None => {
+                let x = (fx * 255.0).round().clamp(0.0, 255.0) as u8;
+                let y = (c.eval(x as f32 / 255.0) * 255.0).round() as u8;
+                match c.inserted(x, y) {
+                    Some(v) => v,
+                    None => return,
+                }
+            }
+        };
+        l.curve_drag = Some(CurveDrag { ch, base, idx, off: false });
+        if base != c {
+            self.adjust_change(move |a| a.curves[ch] = base, false);
+        }
+        self.publish_curve();
+    }
+
+    /// The grabbed point follows the pointer; well off the graph it is taken out.
+    fn curve_drag(&mut self, fx: f32, fy: f32) {
+        let a = self.panel_adjust();
+        let Some(d) = self.loaded.as_mut().and_then(|l| l.curve_drag.as_mut()) else { return };
+        let interior = d.idx > 0 && d.idx + 1 < d.base.points().len();
+        d.off = interior && !(-0.1..=1.1).contains(&fx) || interior && !(-0.1..=1.1).contains(&fy);
+        let q = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+        let new = if d.off { d.base.removed(d.idx) } else { d.base.moved(d.idx, q(fx), q(fy)) };
+        let ch = d.ch;
+        if new != a.curves[ch] {
+            self.adjust_change(move |a| a.curves[ch] = new, false);
+        }
+        self.publish_curve();
+    }
+
+    /// The pointer let go: the curve as it is now is final (thumbnails, edits.txt).
+    fn curve_release(&mut self) {
+        let Some(d) = self.loaded.as_mut().and_then(|l| l.curve_drag.take()) else { return };
+        let cur = self.panel_adjust().curves[d.ch];
+        let ch = d.ch;
+        self.adjust_change(move |a| a.curves[ch] = cur, true);
+        self.publish_curve();
+    }
+
+    /// Double-click: a point goes; an end point goes back to the diagonal.
+    fn curve_double(&mut self, fx: f32, fy: f32) {
+        if !self.can_adjust() {
+            return;
+        }
+        let Some(ch) = self.loaded.as_ref().map(|l| l.curve_ch) else { return };
+        let c = self.panel_adjust().curves[ch];
+        let Some(i) = c.nearest(fx * 255.0, fy * 255.0, CURVE_GRAB) else { return };
+        let pts = c.points();
+        let new = if i == 0 || i + 1 == pts.len() { c.moved(i, pts[i].0, pts[i].0) } else { c.removed(i) };
+        self.adjust_change(move |a| a.curves[ch] = new, true);
+    }
+
+    fn curve_reset(&mut self) {
+        let Some(ch) = self.loaded.as_ref().map(|l| l.curve_ch) else { return };
+        self.adjust_change(move |a| a.curves[ch] = Curve::IDENTITY, true);
+    }
+
+    fn curve_select(&mut self, ch: usize) {
+        if let Some(l) = self.loaded.as_mut() {
+            l.curve_ch = ch.min(3);
+            l.curve_drag = None;
+        }
+        self.publish_curve();
+    }
+
+    fn grade_select(&mut self, z: usize) {
+        if let Some(l) = self.loaded.as_mut() {
+            l.zone = z.min(3);
+        }
+        self.publish_adjust();
     }
 
     /// Settings `f` changed for the frames they apply to: the view follows at once, thumbnails and
@@ -1881,6 +2483,14 @@ impl RollUi {
             return;
         }
         self.adjust_change(|a| a.set(k, v), done);
+        // A grading hue moved: the saturation slider's track follows at once.
+        if !done
+            && (9..=16).contains(&k)
+            && let Some(w) = self.win.upgrade()
+        {
+            let z = self.loaded.as_ref().map_or(0, |l| l.zone);
+            w.global::<RollState>().set_grade_color(hue_colour(self.panel_adjust().grade.hue[z]));
+        }
     }
 
     fn adjust_reset_all(&mut self) {
@@ -1897,8 +2507,27 @@ impl RollUi {
         self.publish_flags();
     }
 
+    /// Paste: with several frames marked in the contact sheet, the copied settings become each
+    /// one's own (whatever "Apply to" says); else as any other change.
     fn adjust_paste(&mut self) {
         let Some(c) = self.loaded.as_ref().and_then(|l| l.clip) else { return };
+        let epoch = self.epoch;
+        if let Some(l) = self.loaded.as_mut()
+            && l.marked.len() > 1
+        {
+            let idx = Self::marked_positions(l);
+            for &i in &idx {
+                l.entries[i].bx.adjust = if c == l.roll_adjust { None } else { Some(c) };
+                l.entries[i].aepoch += 1;
+                Self::queue(l, epoch, i, Level::Thumb);
+            }
+            self.status = format!("Adjustments pasted to {} frames.", idx.len());
+            self.queue_view();
+            self.save();
+            self.publish_adjust();
+            self.refresh_all();
+            return;
+        }
         self.adjust_change(|a| *a = c, true);
     }
 
@@ -1964,6 +2593,43 @@ impl RollUi {
         }
         self.publish_flags();
     }
+}
+
+/// How near (curve grid units, 0..255) a press must be to grab a curve point.
+const CURVE_GRAB: f32 = 10.0;
+
+/// A grading hue as a display colour (the saturation slider's track end).
+fn hue_colour(hue: i16) -> slint::Color {
+    let h = (hue.rem_euclid(360) as f32) / 60.0;
+    let (s, v) = (0.55f32, 0.8f32);
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    let u = |f: f32| ((f + m) * 255.0).round() as u8;
+    slint::Color::from_rgb_u8(u(r), u(g), u(b))
+}
+
+/// A histogram as a filled path in the graph's 1000 x 1000 box (y down), scaled to its highest
+/// bin apart from the two end bins (clipped tones pile up there and would flatten the rest).
+fn hist_path(bins: &[u32; HIST_BINS]) -> String {
+    let top = bins[1..HIST_BINS - 1].iter().copied().max().unwrap_or(0).max(1) as f32;
+    let mut s = String::with_capacity(HIST_BINS * 24);
+    s.push_str("M 0 1000 ");
+    for (i, &b) in bins.iter().enumerate() {
+        let h = (b as f32 / top).min(1.0) * 950.0;
+        let (x0, x1) = (i as f32 * 1000.0 / HIST_BINS as f32, (i + 1) as f32 * 1000.0 / HIST_BINS as f32);
+        s.push_str(&format!("L {x0:.1} {:.1} L {x1:.1} {:.1} ", 1000.0 - h, 1000.0 - h));
+    }
+    s.push_str("L 1000 1000 Z");
+    s
 }
 
 /// Wires the Roll screen into the window. Returns the shared state and the timer that drains the
@@ -2034,8 +2700,25 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
     hook!(on_set_before, |r, on| r.set_before(on));
     hook!(on_set_picking, |r, on| r.set_picking(on));
     hook!(on_pick_neutral_at, |r, fx, fy| r.pick_neutral(fx, fy));
+    hook!(on_curve_select, |r, ch| r.curve_select(ch.max(0) as usize));
+    hook!(on_curve_press, |r, x, y| r.curve_press(x, y));
+    hook!(on_curve_drag, |r, x, y| r.curve_drag(x, y));
+    hook!(on_curve_release, |r| r.curve_release());
+    hook!(on_curve_double, |r, x, y| r.curve_double(x, y));
+    hook!(on_curve_reset, |r| r.curve_reset());
+    hook!(on_grade_select, |r, z| r.grade_select(z.max(0) as usize));
     hook!(on_film_filter, |r, q| r.film_filter(&q));
     hook!(on_film_pick, |r, i| r.film_pick(i.max(0) as usize));
+    hook!(on_sheet_click, |r, i, ctrl, shift| r.sheet_click(i.max(0) as usize, ctrl, shift));
+    hook!(on_sheet_all, |r| r.sheet_all());
+    hook!(on_sheet_open, |r, i| r.sheet_open(i.max(0) as usize));
+    hook!(on_sheet_visible, |r, a, b| r.sheet_visible(a, b));
+    hook!(on_sheet_use, |r, on| r.sheet_use(on));
+    hook!(on_sheet_move, |r, before| r.sheet_move(before.max(0) as usize));
+    hook!(on_reverse_order, |r| r.reverse_order());
+    hook!(on_reset_order, |r| r.reset_order());
+    hook!(on_set_format, |r, k| r.set_format(k.max(0) as usize));
+    hook!(on_set_even_light, |r, on| r.set_even_light(on));
     hook!(on_export_start, |r| r.start_export());
     hook!(on_export_cancel, |r| r.cancel_export());
     {

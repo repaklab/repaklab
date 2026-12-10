@@ -1452,6 +1452,59 @@ CLI `--dx-raw`; GUI check box "Record raw DX sensor data (experimental)"). Code:
   Kodak's colour (GUI export, CLI `frames`) is the chip's vote (dx.txt, >= `dx::MIN_VOTES`), else ours under the
   same rule, and the note says which.
 
+### 11.11 Cut strips: several strips as one roll (`scan --strips`, GUI "Cut strips", 2026-12-10)
+
+**Kodak (static reading of TLB/TLX, no capture of a multi-strip session yet).**
+
+- The COM call is `ScanPictures(iResolution, iFilmColor, iFilmFormat, iStripMode, iScanControl, bstrRollId)`
+  (TLX type library). One call scans **one strip**: `FuncScanPictures` 10035040 runs `bBeforeScan`, `iScanStrips`
+  10029b80 (one data flow, ended by the image rule of capture-scan.md §9.5), then `bAfterScan` 1002a900, which turns
+  the LEDs off (PicL 0x80 = 0), resets the FIFOs, sends the DX stop and stops the motor, then frames that strip's
+  buffer on its own [C]. So between two strips the original has the **LEDs off and the motor stopped**; the next
+  call's `bBeforeScan` lights the LEDs and starts the motor again and the image rule waits for the film [C]. The
+  corrections are re-run only when older than `DarkPointCorrectIntervalMinutes` (scanner-control.md §5.4 step 2)
+  [C]; the interval's default was not found.
+- Strip mode: `STRIP_MODE_000` = FULL_ROLL 0, MULTI_STRIPS_4/5/6_FRAMES 4/5/6; `ScanPictures1` 1003c1d0 accepts 0
+  or 4..6 and stores it (+0x45c of the interface) [C]; where it is read was not traced [I: a framing / UI hint].
+- Grouping: strips carry a roll index and a strip index (`GetStripInfo`, `GetPictureInfo`:
+  `piRollIndexFromStrip`, `piStripIndexFromStrip`), and the scan group counts rolls, strips and pictures
+  (`GetRollCountScanGroup`, `GetPictureCountScanGroup(iRollIndex, &strips, &pictures, ...)`,
+  `MoveOldestRollToSaveGroup`) [C]. That strips of one roll share `bstrRollId` and that the client application
+  (PSI, not decompiled) decides when a roll is complete and calls ScanPictures again for each strip is inferred
+  [I]. TLB refuses a new scan once rolls + pending strips in the scan group reach 25 (`EC_TooManyRolls`) [C].
+- DX: each call starts its own DX session (0x91 in `bDrvCcdAcquireAndDxStart`) and keeps the film product per strip
+  (`GetStripInfo` `piFilmProduct`) [C]; frame numbers are the film's own DX numbers, per strip [I].
+- `NoFilmTimeOut` in `uiGetScanLines_5` (1002f550): with a flag of the scan-driver object set (+0x10) the timeout
+  ends the read quietly (status bit 1) instead of raising `EC_NoFilmTimeOut` (status bit 2) [C]; that this is the
+  "no further strip" end of a client loop is inferred [I].
+
+**Ours** (`Limits::strips`, `scan::Strips { wait, max }`; `None` = the uncut roll, unchanged packet for packet).
+
+- Per strip exactly TLB's bracket, minus the corrections: `Run::scan` (forced poll pass, ResetFifos, LampOn with the
+  scan on-times and its settle, motor speed + run, front LED scan, EP6 queued, acquire on, DX start where the
+  resolution has a word), the read loop; after the film end the DX drain and our full stop path (acquire off, LEDs
+  off confirmed by 0x83 bit 4, ResetFifos, motor stop, front LED stopped then ready). The corrections and tables
+  of the one calibration are kept for all strips.
+- Lamp shadow rule: our stop path zeroes the 0x81 currents (TLB's LampOff only clears the enable), so after it the
+  host's lamp state is reset to dark (`ledcal::Lamp::zeroed`); the next LampOn then sends 0x81 again and settles
+  from dark. Without it the second strip ran with zero currents (found by the simulator test).
+- Bounds: the first strip as today (`no_film`, `max_seconds`); each later strip must arrive within `wait` (default
+  120 s, at most 600 s), else the roll ends cleanly (`End::NoFilm` on the empty wait); at most 25 strips
+  (`MAX_STRIPS`, TLB's number); `max_seconds`, `max_lines` per strip.
+- Done (`run_strips`/`scan_with_strips` `done`, `job::scan_to_dir_strips`, `Worker::done`, CLI Enter, GUI "Done —
+  finish roll"): with the gate empty it ends the read (`End::Done`) and the stop path runs; during a strip it takes
+  effect after that strip's own stop path. Stop / Ctrl-C stop at once as before.
+- Files: the roll folder holds scan.txt (mode lines, one line per strip) and `roll.txt` (strip folders in feed
+  order); each strip that stored film gets `strip_NN/` (01, 02, ...) holding a complete single-strip scan exactly
+  as an uncut roll's folder (strip.raw / strip-ir.raw as received, scan.txt, strip.png, tables, negmatrix.txt,
+  dx.txt, dx-raw.csv). Reason: every per-folder tool (`frames`, `dx-decode`, IR, the simulator) works on a strip
+  unchanged, and a strip's raw data is never mixed with another's. A folder with strip.raw is an uncut roll
+  (`roll::strip_dirs`), so every older scan loads as before.
+- Joined roll (`roll::Roll`): `parts` in feed order; each cut strip's registered lines rounded down to whole
+  framing lines so the overview columns join; each strip framed on its own (as TLB frames each strip buffer), frames
+  moved to roll lines; one display fit over all strips; a frame box spanning two strips is refused; DX lists per
+  strip moved and joined (`Roll::dx_list`). IR cleaning of a cut-strips roll is not joined yet (no patch offered).
+
 ## 12. Rendering colour negatives: TLB, Kodak's Ansel, ours
 
 Three renderings of the same TLB 12-bit planes (§11.8 steps 1-3), kept apart:

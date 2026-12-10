@@ -59,6 +59,82 @@ impl Format {
     pub fn edge_skip(&self) -> usize {
         (self.pixels / self.decimation) * 25_400 / LINE_HEIGHT_UM
     }
+
+    /// This resolution's constants for picture format `k`: the full frame's length and pitch
+    /// scaled by [`Kind::scale`] (ours; TLB knows the full frame only).
+    pub fn of_kind(&self, k: Kind) -> Format {
+        let ((ln, ld), (pn, pd)) = k.scale();
+        Format {
+            length: self.length * ln / ld,
+            pitch: self.pitch * pn / pd,
+            ..*self
+        }
+    }
+}
+
+/// Picture format on 135 film (ours, docs/design/frame-geometry.md; the original frames the
+/// 24 x 36 mm frame only, its other sizes are APS print formats).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// 24 x 36 mm, pitch 38 mm (8 perforations): TLB's frame.
+    Full,
+    /// Half frame 18 x 24 mm (portrait), pitch 19 mm (4 perforations).
+    Half,
+    /// Panorama 24 x 65 mm (Hasselblad XPan / Fuji TX), pitch taken as 68 mm [I].
+    XPan,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 3] = [Kind::Full, Kind::Half, Kind::XPan];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Full => "full",
+            Kind::Half => "half",
+            Kind::XPan => "xpan",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.name().eq_ignore_ascii_case(s.trim()))
+    }
+
+    /// Picture length and pitch along the film as fractions of the full frame's (36 and 38 mm).
+    pub fn scale(self) -> ((usize, usize), (usize, usize)) {
+        match self {
+            Kind::Full => ((1, 1), (1, 1)),
+            Kind::Half => ((1, 2), (1, 2)),
+            Kind::XPan => ((65, 36), (68, 38)),
+        }
+    }
+}
+
+/// Which picture format(s) to frame a strip with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Choice {
+    /// Pick the roll's format from its picture runs; full frames and panoramas may mix.
+    #[default]
+    Auto,
+    /// One format for the whole strip (`Force(Kind::Full)` is exactly the original's framing).
+    Force(Kind),
+}
+
+impl Choice {
+    /// `auto`, `full`, `half` or `xpan`.
+    pub fn parse(s: &str) -> Option<Choice> {
+        if s.trim().eq_ignore_ascii_case("auto") {
+            Some(Choice::Auto)
+        } else {
+            Kind::parse(s).map(Choice::Force)
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Choice::Auto => "auto",
+            Choice::Force(k) => k.name(),
+        }
+    }
 }
 
 /// Film type for the statistic's polarity (TLB `FILM_COLOR`: positive = 2, the rest inverted).
@@ -398,6 +474,128 @@ pub fn find(stat: &[u8], lines: usize, fmt: &Format) -> Framing {
     out
 }
 
+/// Result of [`find_layout`]: the frames of every format, in strip order.
+#[derive(Debug, Clone)]
+pub struct Layout {
+    /// The frames (all formats), sorted by first line; `threshold`/`runs` are those of the main
+    /// format's framing.
+    pub framing: Framing,
+    /// The roll's main format.
+    pub kind: Kind,
+    /// Format of each frame of `framing.frames`.
+    pub kinds: Vec<Kind>,
+    /// Picture runs of nominal length per format tried, with that format's tuned threshold
+    /// (Auto: all three; forced: the one).
+    pub nominal: Vec<(Kind, usize)>,
+}
+
+/// A run of `len` framing lines is of nominal length for a picture of `l` framing lines (the
+/// original's 95..115 % window).
+fn nominal(len: usize, l: usize) -> bool {
+    let (len, l) = (len as i64, l as i64);
+    l * 95 / 100 < len && len < l * 115 / 100
+}
+
+/// Overlap of two inclusive line spans, in lines.
+fn overlap(a: (usize, usize), b: (usize, usize)) -> usize {
+    (a.1.min(b.1) + 1).saturating_sub(a.0.max(b.0))
+}
+
+/// Frames a strip in one or several picture formats (ours, docs/design/frame-geometry.md §1).
+///
+/// Each candidate format runs the original's framing ([`find`]) with its own length and pitch
+/// and counts its nominal-length picture runs at its own tuned threshold. The full frame stays
+/// the main format unless half frame or panorama has more than 1.5 times as many, and at least
+/// three. In Auto, full frames and panoramas then mix: a run of
+/// nominal length for the other of the two replaces the main framing's frames over it when all
+/// of those were filled in between two found pictures (never at the strip ends, never over a
+/// frame found on its own picture run). `Choice::Force(Kind::Full)` gives exactly [`find`].
+pub fn find_layout(stat: &[u8], lines: usize, fmt: &Format, choice: Choice) -> Layout {
+    let kinds: Vec<Kind> = match choice {
+        Choice::Auto => Kind::ALL.to_vec(),
+        Choice::Force(k) => vec![k],
+    };
+    let d = fmt.decimation.max(1);
+    let tried: Vec<(Kind, Format, Framing, usize)> = kinds
+        .iter()
+        .map(|&k| {
+            let f = fmt.of_kind(k);
+            let r = find(stat, lines, &f);
+            let n = r.runs.iter().filter(|&&(_, len)| nominal(len, f.length / d)).count();
+            (k, f, r, n)
+        })
+        .collect();
+    // Counts, not film covered: a lowered threshold can join two half frames into one
+    // full-length run, but rarely splits a picture into nominal halves.
+    let mut main = 0;
+    for i in 1..tried.len() {
+        if tried[i].3 >= 3 && tried[i].3 * 2 > tried[0].3 * 3 && tried[i].3 > tried[main].3 {
+            main = i;
+        }
+    }
+    let nominal_counts = tried.iter().map(|t| (t.0, t.3)).collect();
+    let (kind, _, framing, _) = tried[main].clone();
+    let mut frames: Vec<(Frame, Kind)> = framing.frames.iter().map(|&f| (f, kind)).collect();
+    // Mixed rolls: full frames among panoramas and the other way round.
+    let other = match kind {
+        Kind::Full => Some(Kind::XPan),
+        Kind::XPan => Some(Kind::Full),
+        Kind::Half => None,
+    };
+    if let Some(o) = other.filter(|_| choice == Choice::Auto)
+        && let Some((_, of, or, _)) = tried.iter().find(|t| t.0 == o)
+    {
+        let l = of.length / d;
+        for &(start, len) in &or.runs {
+            if !nominal(len, l) {
+                continue;
+            }
+            // Placed as the original places a nice picture: a third of the excess before it.
+            let a = (start + (len - l.min(len)) / 3) * d;
+            if a == 0 || a >= lines {
+                continue;
+            }
+            let span = (a, (a + of.length - 1).min(lines - 1));
+            let hits: Vec<usize> = (0..frames.len())
+                .filter(|&i| {
+                    let f = &frames[i].0;
+                    let s = (f.first_line, f.last_line);
+                    let small = (s.1 - s.0 + 1).min(span.1 - span.0 + 1);
+                    overlap(s, span) * 4 > small
+                })
+                .collect();
+            // Only inside the roll, where the main framing filled in between two nice pictures:
+            // at the ends a fogged leader merged with the first picture looks like a panorama.
+            if hits.is_empty() || hits.iter().any(|&i| frames[i].0.found != Found::Between) {
+                continue;
+            }
+            for &i in hits.iter().rev() {
+                frames.remove(i);
+            }
+            frames.push((
+                Frame {
+                    first_line: span.0,
+                    last_line: span.1,
+                    first_px: 0,
+                    last_px: fmt.pixels - 1,
+                    found: Found::Picture,
+                },
+                o,
+            ));
+        }
+        frames.sort_by_key(|f| f.0.first_line);
+    }
+    Layout {
+        kinds: frames.iter().map(|f| f.1).collect(),
+        framing: Framing {
+            frames: frames.into_iter().map(|f| f.0).collect(),
+            ..framing
+        },
+        kind,
+        nominal: nominal_counts,
+    }
+}
+
 /// `iFramingFindPictures`: nominal runs, then gaps between them, then both ends.
 fn find_pictures(ctx: &mut Ctx, runs: &[(usize, usize)], s: i64, e: i64) {
     let (p, l) = (ctx.p, ctx.l);
@@ -575,5 +773,139 @@ mod tests {
         }
         assert_eq!(r.frames[13].found, Found::Picture);
         assert_eq!(r.frames[20].found, Found::Between);
+    }
+
+    /// A synthetic Base 16 statistic: film base 40, then pictures of the given lengths (strip
+    /// lines), each followed by `gap` lines of base, with a little texture; returns the framing
+    /// statistic, the strip length and the picture starts.
+    fn synth(pictures: &[usize], gap: usize) -> (Vec<u8>, usize, Vec<usize>) {
+        let lead = 4000;
+        let lines = lead + pictures.iter().map(|p| p + gap).sum::<usize>() + 3000;
+        let mut s = vec![40u8; lines];
+        let mut a = lead;
+        let mut starts = Vec::new();
+        for (k, &len) in pictures.iter().enumerate() {
+            starts.push(a);
+            for (i, v) in s.iter_mut().enumerate().skip(a).take(len) {
+                *v = 100 + (k as u8 % 5) * 10 - ((i / 97) % 3) as u8 * 5;
+            }
+            a += len + gap;
+        }
+        (s.chunks_exact(BASE16.decimation).map(|c| c[0]).collect(), lines, starts)
+    }
+
+    /// Half-frame and panorama rolls are recognised and cut at their own length; a full-frame
+    /// roll stays exactly the original's framing; a panorama among full frames is cut as one.
+    #[test]
+    fn half_frame_panorama_and_mixed_rolls() {
+        // Half frames: 1540-line pictures every 1620 lines (this unit's pitch / 2).
+        let (stat, lines, starts) = synth(&[1540; 60], 80);
+        let r = find_layout(&stat, lines, &BASE16, Choice::Auto);
+        assert_eq!(r.kind, Kind::Half);
+        assert_eq!(r.framing.frames.len(), 60);
+        for (f, a) in r.framing.frames.iter().zip(&starts) {
+            assert!(f.first_line.abs_diff(*a) <= 40 && f.last_line - f.first_line + 1 == 1500, "{f:?} {a}");
+        }
+        // Panoramas: 5530-line pictures with 330-line gaps.
+        let (stat, lines, starts) = synth(&[5530; 18], 330);
+        let r = find_layout(&stat, lines, &BASE16, Choice::Auto);
+        assert_eq!(r.kind, Kind::XPan);
+        assert_eq!(r.framing.frames.len(), 18);
+        assert!(r.framing.frames.iter().zip(&starts).all(|(f, a)| f.first_line.abs_diff(*a) <= 60));
+        // Full frames: Auto equals the original's framing.
+        let (stat, lines, _) = synth(&[3080; 30], 160);
+        let r = find_layout(&stat, lines, &BASE16, Choice::Auto);
+        assert_eq!(r.kind, Kind::Full);
+        assert_eq!(r.framing.frames, find(&stat, lines, &BASE16).frames);
+        // Mixed: full frames with panoramas 5, 6 and 12.
+        let pics: Vec<usize> = (0..24).map(|k| if [5, 6, 12].contains(&k) { 5530 } else { 3080 }).collect();
+        let (stat, lines, starts) = synth(&pics, 160);
+        let r = find_layout(&stat, lines, &BASE16, Choice::Auto);
+        assert_eq!(r.kind, Kind::Full);
+        assert_eq!(r.framing.frames.len(), 24, "{:?}", r.framing.frames);
+        for (k, (f, a)) in r.framing.frames.iter().zip(&starts).enumerate() {
+            let want = if pics[k] > 4000 { Kind::XPan } else { Kind::Full };
+            assert_eq!(r.kinds[k], want, "frame {k}");
+            assert!(f.first_line.abs_diff(*a) <= 80, "frame {k}: {f:?} vs {a}");
+        }
+        // Forcing a format.
+        let r = find_layout(&stat, lines, &BASE16, Choice::Force(Kind::Full));
+        assert!(r.kinds.iter().all(|&k| k == Kind::Full));
+    }
+
+    /// Real full-frame rolls (work/captures/rolls, skipped where absent; slow, run by hand with
+    /// `--ignored --nocapture` in release): Auto keeps the original's framing; half-frame,
+    /// panorama and mixed strips recombined from the roll's own statistic are recognised.
+    #[test]
+    #[ignore]
+    fn real_rolls_and_recombined_strips() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/captures");
+        for name in ["rolls/2026-12-08_2225", "rolls/2026-12-08_2234", "rolls/2026-12-10_2245", "scan5", "hw6-b16"] {
+            let dir = root.join(name);
+            let Ok(roll) = crate::roll::Roll::open(&dir, &Default::default()) else {
+                eprintln!("{name}: skipped");
+                continue;
+            };
+            let fmt = roll.fmt;
+            let d = fmt.decimation;
+            let mut st = Statistic::new(roll.mode.film.framing(), d);
+            let t = &roll.tables;
+            let mut l16 = vec![0u16; fmt.pixels * 3];
+            roll.strip
+                .registered(0, roll.reg_lines - 1, |_, raw| {
+                    for (i, v) in l16.iter_mut().enumerate() {
+                        *v = crate::session::scan::correct(raw[i], t.dark[i % 3][i / 3], t.bright[i % 3][i / 3]);
+                    }
+                    st.push(&l16);
+                })
+                .unwrap();
+            let stat = st.finish();
+            let full = find(&stat, roll.reg_lines, &fmt);
+            let auto = find_layout(&stat, roll.reg_lines, &fmt, Choice::Auto);
+            eprintln!("{name}: {} frames, auto {:?} {:?}, flat {:?}", full.frames.len(), auto.kind, auto.nominal, roll.flat.as_ref().map(|f| f.edges(fmt.pixels / 20)));
+            assert_eq!(auto.framing.frames, full.frames, "{name}");
+            // Recombine the roll's nice pictures (framing lines).
+            let l = fmt.length / d;
+            let pics: Vec<usize> = full.frames.iter().filter(|f| f.found == Found::Picture).map(|f| f.first_line / d).collect();
+            let mut sorted = stat.clone();
+            sorted.sort_unstable();
+            let base = sorted[sorted.len() / 20];
+            let gap = |v: &mut Vec<u8>, n: usize| v.extend((0..n).map(|i| base + (i % 3) as u8));
+            let build = |parts: &[(usize, usize)], g: usize| {
+                let mut v = Vec::new();
+                gap(&mut v, 600);
+                for &(a, n) in parts {
+                    v.extend_from_slice(&stat[a..(a + n).min(stat.len())]);
+                    gap(&mut v, g);
+                }
+                gap(&mut v, 300);
+                v
+            };
+            let h = l / 2 + l / 50;
+            let half: Vec<(usize, usize)> = pics.iter().flat_map(|&a| [(a, h), (a + h, h)]).collect();
+            let s = build(&half, 10);
+            let r = find_layout(&s, s.len() * d, &fmt, Choice::Auto);
+            eprintln!("  half: {} pictures -> {:?} {} frames {:?}", half.len(), r.kind, r.framing.frames.len(), r.nominal);
+            assert_eq!(r.kind, Kind::Half, "{name} half");
+            let x = l * 65 / 36 + l / 40;
+            // A panorama: most of one picture and most of the next, without the gap between.
+            let n1 = l - l / 20;
+            let pano: Vec<(usize, usize)> = pics.chunks_exact(2).map(|c| (c[0], c[1])).filter(|&(_, b)| b + x - n1 <= stat.len()).collect();
+            let mut v = Vec::new();
+            gap(&mut v, 600);
+            for &(a, b) in &pano {
+                v.extend_from_slice(&stat[a..a + n1]);
+                v.extend_from_slice(&stat[b..b + x - n1]);
+                gap(&mut v, 40);
+            }
+            gap(&mut v, 300);
+            let r = find_layout(&v, v.len() * d, &fmt, Choice::Auto);
+            eprintln!("  xpan: {} pictures -> {:?} {} frames {:?}", pano.len(), r.kind, r.framing.frames.len(), r.nominal);
+            // A format other than full needs at least three nominal runs.
+            if pano.len() >= 3 {
+                assert_eq!(r.kind, Kind::XPan, "{name} xpan");
+                assert_eq!(r.framing.frames.len(), pano.len(), "{name} xpan");
+            }
+        }
     }
 }

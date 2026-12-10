@@ -337,8 +337,9 @@ pub fn stems_of(roll: &Roll, frames: &[(usize, FrameBox, Orient)]) -> Vec<String
     let mut scan: Vec<usize> = (0..frames.len()).collect();
     scan.sort_by_key(|&i| (frames[i].1.first_line, frames[i].1.first_px));
     let spans: Vec<(usize, usize)> = scan.iter().map(|&i| (frames[i].1.first_line, frames[i].1.last_line)).collect();
-    let dx = dxframes::for_dir(&roll.dir, &roll.fmt, roll.reg_lines, &[]);
-    let n = dxframes::naming(dx.as_ref().map(|d| d.list.as_slice()), &spans);
+    // The roll's DX list (a cut-strips roll: every strip's, joined in feed order).
+    let dx = roll.dx_list();
+    let n = dxframes::naming(dx.as_deref(), &spans);
     let mut out = vec![String::new(); frames.len()];
     for (k, &i) in scan.iter().enumerate() {
         out[i] = n.stems[k].clone();

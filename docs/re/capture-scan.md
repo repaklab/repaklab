@@ -506,6 +506,10 @@ and frames shorter than 16 × d lines are stretched to that [C, not used by us].
 - After the 2 % fallback threshold TLB keeps the run counts of the peak threshold for the first tuning test; we
   recount. Slot indices outside the array are dropped (TLB does not check).
 - Roll mode only; no APS hole test; strip-mode anchoring not implemented.
+- Picture formats: TLB/tlx know one 35 mm frame size (tlx `FRAME_SIZES_000` `_35` entries; the `_24`
+  entries and `FRAME_TYPE_000` H/P/C print aspect ratios are APS) [C]. Our half-frame and XPan framing,
+  the default `auto` choice and the even-light step are ours: docs/design/frame-geometry.md. With
+  `--format full` (and on every full-frame roll we have under `auto`) the frames are the ones above.
 - If a scan kept no correction tables, `frames` derives per-pixel gains from the strip's own film base (99.5th
   percentile of each pixel, no dark subtraction); the thresholds are histogram-relative, so framing does not depend
   on the absolute scale.

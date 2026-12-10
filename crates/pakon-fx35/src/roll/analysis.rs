@@ -20,6 +20,11 @@ use crate::session::scan::{Tables, correct, display_lut8};
 pub struct OpenOpts {
     pub tables: Option<PathBuf>,
     pub eeprom: Option<PathBuf>,
+    /// Picture format(s) to frame with (default: auto, docs/design/frame-geometry.md §1).
+    pub format: fr::Choice,
+    /// Keep the scan's correction as it is: no even-light step across the line
+    /// ([`crate::flat`], docs/design/frame-geometry.md §3).
+    pub no_flatten: bool,
 }
 
 /// A scan directory opened for offline work.
@@ -31,10 +36,33 @@ pub struct Roll {
     pub fmt: Format,
     pub tables: Tables,
     pub tables_src: String,
+    /// The even-light step across the line ([`crate::flat`]): `None` when off, not colour
+    /// negative, or without enough clear film base. Applied to the plain rendering only
+    /// ([`Roll::frame_x`], the overview), never to TLB's 12-bit output that the Kodak-style
+    /// rendering starts from ([`Roll::box_x14`] stays the scan's own correction).
+    pub flat: Option<crate::flat::Flat>,
+    /// Picture format(s) the roll is framed with.
+    pub format: fr::Choice,
     pub matrix: NegMatrix,
     pub matrix_src: String,
     pub strip: StripFile,
-    /// Registered lines (the strip's lines less the colour stagger at its end).
+    /// Registered lines (the strip's lines less the colour stagger at its end). A cut-strips
+    /// roll: all strips' registered lines, joined in feed order ([`Roll::parts`]).
+    pub reg_lines: usize,
+    /// The strips in feed order (one for an uncut roll, whose part is `strip` itself). Line
+    /// numbers of the roll (frame boxes, the overview) run through the parts one after another;
+    /// a frame box lies inside one part.
+    pub parts: Vec<Part>,
+}
+
+/// One strip of a roll in the roll's line numbering.
+pub struct Part {
+    pub dir: PathBuf,
+    pub strip: StripFile,
+    /// The roll line of this strip's registered line 0.
+    pub offset: usize,
+    /// Registered lines of the strip used by the roll (a cut strip: rounded down to whole
+    /// framing lines, so the overview columns of the strips join without a gap).
     pub reg_lines: usize,
 }
 
@@ -50,6 +78,10 @@ pub struct Overview {
 /// What one pass over the strip gives.
 pub struct Analysis {
     pub framing: Framing,
+    /// The roll's main picture format ([`fr::find_layout`]; a cut-strips roll: the first
+    /// strip's) and the format of each frame of `framing`.
+    pub kind: fr::Kind,
+    pub kinds: Vec<fr::Kind>,
     pub render: Render,
     pub overview: Overview,
 }
@@ -62,7 +94,12 @@ pub struct Rgb8 {
 }
 
 impl Roll {
-    pub fn open(dir: &Path, o: &OpenOpts) -> Result<Roll, RollError> {
+    /// Open a scan folder: an uncut roll (strip.raw in `dir`) or a cut-strips roll (`dir`'s
+    /// roll.txt, [`super::strip_dirs`]: the strips joined in feed order; the mode, tables and
+    /// matrix of the first strip, which all strips of one scan share).
+    pub fn open(top: &Path, o: &OpenOpts) -> Result<Roll, RollError> {
+        let dirs = super::strip_dirs(top)?;
+        let dir = dirs[0].as_path();
         let (mode, mode_src) = read_mode(dir)?;
         let fmt = mode.res.format();
         let path = ColourPath::of(mode.film);
@@ -73,10 +110,31 @@ impl Roll {
         };
         let stagger = fmt.decimation;
         let strip = StripFile::open(dir, fmt.pixels, stagger)?;
-        if strip.lines <= 2 * stagger + fmt.decimation {
-            return Err(RollError::Bad(format!("{}: strip too short ({} lines)", dir.display(), strip.lines)));
+        let mut parts = Vec::new();
+        let mut reg_lines = 0;
+        for d in &dirs {
+            let s = StripFile::open(d, fmt.pixels, stagger)?;
+            if s.lines <= 2 * stagger + fmt.decimation {
+                if dirs.len() > 1 {
+                    // A cut strip too short to frame adds nothing to the roll.
+                    continue;
+                }
+                return Err(RollError::Bad(format!("{}: strip too short ({} lines)", d.display(), s.lines)));
+            }
+            let r = s.lines - 2 * stagger;
+            // An uncut roll keeps every registered line, as before cut strips.
+            let r = if dirs.len() > 1 { r / fmt.decimation * fmt.decimation } else { r };
+            parts.push(Part {
+                dir: d.clone(),
+                strip: s,
+                offset: reg_lines,
+                reg_lines: r,
+            });
+            reg_lines += r;
         }
-        let reg_lines = strip.lines - 2 * stagger;
+        if parts.is_empty() {
+            return Err(RollError::Bad(format!("{}: every strip is too short", top.display())));
+        }
         let (tables, tables_src) = match load_tables(dir, o.tables.as_deref(), fmt.pixels)? {
             Some(t) => t,
             None => (
@@ -84,35 +142,111 @@ impl Roll {
                 "no tables kept: gains from each pixel's film base".into(),
             ),
         };
+        // Even light across the line, measured on the first strip's film base.
+        let flat = if o.no_flatten || mode.film.framing() != fr::Film::Negative {
+            None
+        } else {
+            crate::flat::estimate(&parts[0].strip, &tables, parts[0].reg_lines)?
+        };
         Ok(Roll {
-            dir: dir.to_path_buf(),
+            dir: top.to_path_buf(),
             mode,
             mode_src,
             fmt,
             tables,
             tables_src,
+            flat,
+            format: o.format,
             matrix,
             matrix_src,
             strip,
             reg_lines,
+            parts,
         })
+    }
+
+    /// The roll's DX index list (`crate::dxframes`): each strip's own list from its folder
+    /// (dx.txt, scan.txt), moved to the roll's line numbers and joined in feed order; `None` when
+    /// no strip has one. The numbers are the film's own, so they carry across the strips.
+    pub fn dx_list(&self) -> Option<Vec<crate::dxframes::Entry>> {
+        if self.parts.len() == 1 {
+            return crate::dxframes::for_dir(&self.parts[0].dir, &self.fmt, self.reg_lines, &[]).map(|n| n.list);
+        }
+        let mut all = Vec::new();
+        for p in &self.parts {
+            if let Some(n) = crate::dxframes::for_dir(&p.dir, &self.fmt, p.reg_lines, &[]) {
+                all.extend(n.list.into_iter().map(|mut e| {
+                    e.line += p.offset as i64;
+                    e
+                }));
+            }
+        }
+        (!all.is_empty()).then_some(all)
+    }
+
+    /// The part holding roll lines `first..=last`, or `None` if they are not inside one strip.
+    pub fn part_of(&self, first: usize, last: usize) -> Option<&Part> {
+        self.parts
+            .iter()
+            .find(|p| first >= p.offset && last < p.offset + p.reg_lines)
     }
 
     /// One pass over the registered strip: the framing (as `frames`), the display fit (as
     /// `frames`: every 8th line, every 4th pixel) and the overview. Runs on several threads;
-    /// `progress` (if given) counts finished lines.
+    /// `progress` (if given) counts finished lines. A cut-strips roll: each strip framed on its
+    /// own (as TLB frames each strip buffer), the frames and runs moved to the roll's line
+    /// numbers, one display fit over all strips, the overviews joined.
     pub fn analyse(&self, progress: Option<&AtomicUsize>) -> Result<Analysis, RollError> {
+        if self.parts.len() == 1 {
+            return self.analyse_part(&self.strip, self.reg_lines, progress);
+        }
         let bin = self.fmt.decimation;
-        let total_cols = self.reg_lines / bin;
+        let mut joined: Option<Analysis> = None;
+        let mut samples_all: Vec<[u16; 3]> = Vec::new();
+        for p in &self.parts {
+            let (a, samples) = self.scan_part(&p.strip, p.reg_lines, progress)?;
+            samples_all.extend(samples);
+            let mut a = a;
+            for f in &mut a.framing.frames {
+                f.first_line += p.offset;
+                f.last_line += p.offset;
+            }
+            for r in &mut a.framing.runs {
+                r.0 += p.offset / bin;
+            }
+            match joined.as_mut() {
+                None => joined = Some(a),
+                Some(j) => {
+                    j.framing.frames.extend(a.framing.frames);
+                    j.kinds.extend(a.kinds);
+                    j.framing.runs.extend(a.framing.runs);
+                    j.overview.cols += a.overview.cols;
+                    j.overview.x14.extend(a.overview.x14);
+                }
+            }
+        }
+        let mut j = joined.ok_or_else(|| RollError::Bad("no strips".into()))?;
+        j.render = Render::fit(ColourPath::of(self.mode.film), self.matrix, &samples_all);
+        Ok(j)
+    }
+
+    fn analyse_part(&self, strip: &StripFile, reg_lines: usize, progress: Option<&AtomicUsize>) -> Result<Analysis, RollError> {
+        self.scan_part(strip, reg_lines, progress).map(|(a, _)| a)
+    }
+
+    /// [`Self::analyse`] of one strip, with its display-fit samples.
+    fn scan_part(&self, strip: &StripFile, reg_lines: usize, progress: Option<&AtomicUsize>) -> Result<(Analysis, Vec<[u16; 3]>), RollError> {
+        let bin = self.fmt.decimation;
+        let total_cols = reg_lines / bin;
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8).min(total_cols.max(1));
         // Column ranges per thread; the last one also reads the tail lines (they feed the samples).
         let per = total_cols.div_ceil(threads);
-        let parts: Vec<Result<Part, RollError>> = std::thread::scope(|s| {
+        let parts: Vec<Result<Chunk, RollError>> = std::thread::scope(|s| {
             let hs: Vec<_> = (0..threads)
                 .map(|t| {
                     let (c0, c1) = ((t * per).min(total_cols), ((t + 1) * per).min(total_cols));
-                    let end = if c1 == total_cols && c0 < c1 { self.reg_lines } else { c1 * bin };
-                    s.spawn(move || self.part(c0, c1, end, progress))
+                    let end = if c1 == total_cols && c0 < c1 { reg_lines } else { c1 * bin };
+                    s.spawn(move || self.part(strip, c0, c1, end, progress))
                 })
                 .collect();
             hs.into_iter()
@@ -129,22 +263,27 @@ impl Roll {
             samples.extend(p.samples);
             x.extend(p.cells);
         }
-        let framing = fr::find(&stat, self.reg_lines, &self.fmt);
+        let layout = fr::find_layout(&stat, reg_lines, &self.fmt, self.format);
         let render = Render::fit(ColourPath::of(self.mode.film), self.matrix, &samples);
-        Ok(Analysis {
-            framing,
-            render,
-            overview: Overview {
-                bin,
-                cols: total_cols,
-                rows,
-                x14: x,
+        Ok((
+            Analysis {
+                framing: layout.framing,
+                kind: layout.kind,
+                kinds: layout.kinds,
+                render,
+                overview: Overview {
+                    bin,
+                    cols: total_cols,
+                    rows,
+                    x14: x,
+                },
             },
-        })
+            samples,
+        ))
     }
 
-    /// Framing columns `c0..c1` (and, up to line `end`, the sample lines).
-    fn part(&self, c0: usize, c1: usize, end: usize, progress: Option<&AtomicUsize>) -> Result<Part, RollError> {
+    /// Framing columns `c0..c1` of `strip` (and, up to line `end`, the sample lines).
+    fn part(&self, strip: &StripFile, c0: usize, c1: usize, end: usize, progress: Option<&AtomicUsize>) -> Result<Chunk, RollError> {
         let (px, bin) = (self.fmt.pixels, self.fmt.decimation);
         let rows = px / bin;
         let t = &self.tables;
@@ -156,10 +295,10 @@ impl Roll {
         let mut line16 = vec![0u16; px * 3];
         let (first, last) = (c0 * bin, end);
         if first >= last {
-            return Ok(Part { stat: vec![], samples, cells });
+            return Ok(Chunk { stat: vec![], samples, cells });
         }
         let mut done = 0usize;
-        self.strip.registered(first, last - 1, |j, raw| {
+        strip.registered(first, last - 1, |j, raw| {
             for p in 0..px {
                 for c in 0..3 {
                     line16[p * 3 + c] = correct(raw[p * 3 + c], t.dark[c][p], t.bright[c][p]);
@@ -170,7 +309,8 @@ impl Roll {
                 // Two lines per framing line feed the overview (offsets 0 and 4).
                 if (j % bin) % 4 == 0 {
                     for p in 0..px {
-                        let v = x14(t, raw, p);
+                        // The overview is the plain rendering: with the even-light step.
+                        let v = self.flat.as_ref().map_or_else(|| x14(t, raw, p), |f| f.x14(p, x14(t, raw, p)));
                         let a = &mut acc[(p / bin) * 3..(p / bin) * 3 + 3];
                         for c in 0..3 {
                             a[c] += v[c] as u32;
@@ -198,7 +338,7 @@ impl Roll {
                 g.fetch_add(512, Ordering::Relaxed);
             }
         })?;
-        Ok(Part {
+        Ok(Chunk {
             stat: stat.finish(),
             samples,
             cells,
@@ -224,7 +364,8 @@ impl Roll {
     }
 
     /// The frame's display values 0..=1 (`colour::Render::x`) at 1/`scale` size, interleaved RGB,
-    /// film travel along the width (not turned), with the adjustments applied.
+    /// film travel along the width (not turned), with the even-light step ([`Roll::flat`]) and
+    /// the adjustments applied.
     pub fn frame_x(&self, b: &FrameBox, render: &Render, scale: usize, patch: Option<&Patch>, adj: &Adjust) -> Result<(usize, usize, Vec<f32>), RollError> {
         let scale = scale.max(1);
         let (fw, fh) = (b.lines(), b.pixels());
@@ -239,7 +380,8 @@ impl Roll {
                 let mut acc = [0f32; 3];
                 let n = scale.min(fh - y * scale).max(1);
                 for k in 0..n {
-                    let v = render.x(line[y * scale + k]);
+                    let i = y * scale + k;
+                    let v = render.x(self.flat.as_ref().map_or(line[i], |f| f.x14(b.first_px + i, line[i])));
                     for c in 0..3 {
                         acc[c] += v[c];
                     }
@@ -263,6 +405,20 @@ impl Roll {
         }
         let t = &self.tables;
         let mut line = vec![[0u16; 3]; b.pixels()];
+        if self.parts.len() > 1 {
+            // A cut strip: the box's lines read from its strip; IR cleaning is per strip folder
+            // and not joined (no strip-ir.raw in the roll folder, so no patch is offered).
+            let p = self
+                .part_of(b.first_line, b.last_line)
+                .ok_or_else(|| RollError::Bad("frame box spans two cut strips".into()))?;
+            let off = p.offset;
+            return p.strip.registered_step(b.first_line - off, b.last_line - off, step.max(1), |j, raw| {
+                for (k, v) in line.iter_mut().enumerate() {
+                    *v = x14(t, raw, b.first_px + k);
+                }
+                f(j + off - b.first_line, &line);
+            });
+        }
         self.strip.registered_step(b.first_line, b.last_line, step.max(1), |j, raw| {
             for (k, v) in line.iter_mut().enumerate() {
                 *v = x14(t, raw, b.first_px + k);
@@ -275,7 +431,7 @@ impl Roll {
     }
 }
 
-struct Part {
+struct Chunk {
     stat: Vec<u8>,
     samples: Vec<[u16; 3]>,
     cells: Vec<u16>,

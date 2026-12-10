@@ -381,6 +381,39 @@ pub struct Limits {
     /// Base 4 always has it, [`Resolution::with_ir`]). Carried here because [`Mode`] is built
     /// literally by the GUI. Off by default.
     pub ir: bool,
+    /// Cut strips (ours, docs/design/session.md §11.11): `Some` = after a strip's film end the
+    /// roll goes on with the next strip fed by hand, until Done, the wait bound or the strip
+    /// bound. `None` (the default) = one uncut roll, today's scan unchanged packet for packet.
+    pub strips: Option<Strips>,
+}
+
+/// Cut-strips bounds. Each strip is bracketed as TLB brackets one `ScanPictures` call (the
+/// strip's own stop path after its film end, then the scan start again for the next strip:
+/// forced poll pass, ResetFifos, LampOn, motor, acquire, DX start); the corrections are kept.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Strips {
+    /// The next strip must arrive within this time after the previous strip's end; then the roll
+    /// ends cleanly ([`End::NoFilm`] on the empty wait). [`Limits::no_film`] bounds the first.
+    pub wait: Duration,
+    /// At most this many strips per roll.
+    pub max: usize,
+}
+
+/// Default wait for the next cut strip (ours).
+pub const STRIP_WAIT: Duration = Duration::from_secs(120);
+/// Longest allowed wait for the next cut strip.
+pub const STRIP_WAIT_MAX: Duration = Duration::from_secs(600);
+/// Strips per roll: TLB refuses a new `ScanPictures` once 25 rolls/strips are held in its scan
+/// group (`EC_TooManyRolls`, `ScanPictures1` 1003c1d0); we use the same number per roll.
+pub const MAX_STRIPS: usize = 25;
+
+impl Default for Strips {
+    fn default() -> Self {
+        Strips {
+            wait: STRIP_WAIT,
+            max: MAX_STRIPS,
+        }
+    }
 }
 
 impl Default for Limits {
@@ -391,6 +424,7 @@ impl Default for Limits {
             no_film: None,
             dx_raw: false,
             ir: false,
+            strips: None,
         }
     }
 }
@@ -547,6 +581,8 @@ pub enum End {
     Calibration(String),
     /// Our transfer bound.
     TransferBound,
+    /// Cut strips: the user pressed Done while the gate was empty (no strip in the transport).
+    Done,
 }
 
 /// Running state, reported at every poll tick.
@@ -578,6 +614,27 @@ pub enum Progress<'a> {
     /// [`Outcome::dx_replies`]: each reply is reported once, in order, right after it was read
     /// (poll ticks of the scan loop and the drain before the stop path). Nothing is sent for it.
     Dx(&'a [u8]),
+    /// Cut strips: the transport runs and waits for strip `index` (from 1); the lines stored
+    /// from now on until [`Progress::StripEnd`] belong to it.
+    StripStart { index: usize },
+    /// Cut strips: strip `index` was scanned and its own stop path has run (LEDs off, motor
+    /// stopped); `end` is why its data flow ended.
+    StripEnd {
+        index: usize,
+        end: &'a End,
+        status: &'a Status,
+    },
+}
+
+/// One scanned cut strip ([`Limits::strips`]).
+#[derive(Debug, Clone)]
+pub struct StripOutcome {
+    pub end: End,
+    pub status: Status,
+    pub dx_started: bool,
+    pub dx_replies: Vec<Vec<u8>>,
+    pub dx_raw: Option<dxraw::Capture>,
+    pub thresholds: (f64, f64),
 }
 
 /// Result of a scan whose stop path and final probe succeeded.
@@ -606,6 +663,28 @@ pub struct Outcome {
     pub thresholds: (f64, f64),
     /// Correction tables of the calibration (empty if it did not get that far).
     pub tables: Tables,
+    /// Cut strips: every strip that stored film, in feed order (empty for an uncut roll). The
+    /// fields above then describe the roll: `end` why the roll ended, `status` the last read
+    /// (the wait that ended it), `dx_replies` / `dx_raw` empty.
+    pub strips: Vec<StripOutcome>,
+}
+
+impl Outcome {
+    /// Strip `k` of a cut-strips roll seen as a scan of its own (what an uncut scan's
+    /// `Outcome` holds for its one strip).
+    pub fn strip(&self, k: usize) -> Option<Outcome> {
+        let s = self.strips.get(k)?;
+        Some(Outcome {
+            end: s.end.clone(),
+            status: s.status.clone(),
+            dx_started: s.dx_started,
+            dx_replies: s.dx_replies.clone(),
+            dx_raw: s.dx_raw.clone(),
+            thresholds: s.thresholds,
+            strips: Vec::new(),
+            ..self.clone()
+        })
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -650,6 +729,11 @@ struct Run<'a, R, T, P, S, K> {
     dx: Vec<Vec<u8>>,
     /// The raw DX sensor capture ([`Limits::dx_raw`]).
     dx_raw: Option<dxraw::Capture>,
+    /// Cut strips: the user's "Done" (checked only while the gate is empty).
+    done: &'a mut dyn FnMut() -> bool,
+    /// No-film bound of the current read ([`Limits::no_film`], or [`Strips::wait`] after the
+    /// first cut strip).
+    no_film: Option<Duration>,
 }
 
 fn data_of(r: Reply) -> (u8, Vec<u8>) {
@@ -785,6 +869,81 @@ where
         self.read(ch, data, tables, det, st)
     }
 
+    /// Cut strips ([`Limits::strips`]): strip after strip, each bracketed as TLB brackets one
+    /// `ScanPictures` call: [`Run::scan`] (forced pass, ResetFifos, LampOn, motor, acquire, DX
+    /// start, read), and after a film end the DX drain and the strip's own stop path (acquire
+    /// off, LEDs off confirmed, ResetFifos, motor stop, front LED ready). The corrections are
+    /// kept. A read that stores nothing (Done, the wait bound, a stop while the gate is empty)
+    /// ends the roll. Returns the roll's end and whether the last read stored lines that are not
+    /// yet in `out` (an abnormal end: the caller's drain and stop path follow, then it adds it).
+    #[allow(clippy::too_many_arguments)]
+    fn strips<C: Channel + Send, D: DataChannel>(
+        &mut self,
+        ch: &mut C,
+        data: &mut D,
+        cal: &mut ledcal::Outcome,
+        film: [f64; CHANNELS],
+        speed: u16,
+        tables: &Tables,
+        cut: Strips,
+        det: &mut Detector,
+        st: &mut Status,
+        out: &mut Vec<StripOutcome>,
+        errs: &mut Vec<String>,
+        main: &mut Result<(), BodyErr<C, D>>,
+    ) -> (End, bool) {
+        let max = cut.max.max(1);
+        for index in 1..=max {
+            (self.progress)(Progress::StripStart { index });
+            *det = Detector::for_film(cal.film_type);
+            *st = new_status();
+            self.no_film = if index == 1 { self.limits.no_film } else { Some(cut.wait) };
+            let e = match self.scan(ch, data, cal, film, speed, tables, det, st) {
+                Ok(e) => e,
+                Err(e) => {
+                    *main = Err(e);
+                    return (End::Fault("command or data channel error".into()), st.stored > 0);
+                }
+            };
+            if st.stored == 0 {
+                return (e, false);
+            }
+            if e != End::FilmEnd {
+                return (e, true);
+            }
+            self.drain_dx(ch);
+            let stop_errs = self.stop_path(ch, data, false);
+            // The stop path zeroed the currents: the next strip's LampOn must send them again.
+            cal.lamp.zeroed();
+            out.push(self.strip_outcome(e.clone(), st, det));
+            (self.progress)(Progress::StripEnd {
+                index,
+                end: &e,
+                status: st,
+            });
+            if !stop_errs.is_empty() {
+                errs.extend(stop_errs);
+                return (e, false);
+            }
+            if (self.done)() {
+                return (End::Done, false);
+            }
+        }
+        (End::FilmEnd, false)
+    }
+
+    /// The strip just read, its DX replies and sensor capture taken out of the run.
+    fn strip_outcome(&mut self, end: End, st: &Status, det: &Detector) -> StripOutcome {
+        StripOutcome {
+            end,
+            status: st.clone(),
+            dx_started: self.dx_on,
+            dx_replies: std::mem::take(&mut self.dx),
+            dx_raw: self.dx_raw.take(),
+            thresholds: (det.white, det.film),
+        }
+    }
+
     /// The forced pass's 0x90 read at the end of the transport, drained (at most
     /// [`DX_DRAIN_MAX`] reads, until a reply holds no record). Failures are not fatal here: the
     /// stop path follows and reports a dead channel itself.
@@ -888,8 +1047,13 @@ where
             if st.elapsed >= self.limits.max_seconds {
                 return Ok(End::TimeLimit);
             }
-            if det.state == Film::Gate && self.limits.no_film.is_some_and(|t| st.elapsed >= t) {
+            if det.state == Film::Gate && self.no_film.is_some_and(|t| st.elapsed >= t) {
                 return Ok(End::NoFilm);
+            }
+            // Cut strips: Done ends the roll only while no strip is in the gate; during a strip
+            // it takes effect after that strip's film end.
+            if det.state == Film::Gate && self.limits.strips.is_some() && (self.done)() {
+                return Ok(End::Done);
             }
             let got = data.next(DATA_TIMEOUT).map_err(BodyError::Data)?;
             let poll = match got {
@@ -1116,10 +1280,29 @@ pub fn run<C: Channel + Send, D: DataChannel>(
     unit: Unit,
     mode: Mode,
     limits: Limits,
+    report: impl FnMut(&Step),
+    on_tick: impl FnMut(&Tick),
+    progress: impl FnMut(Progress),
+    stop: impl FnMut() -> bool,
+    sink: impl FnMut(&[u16]) -> Result<(), String>,
+) -> Result<Outcome, ScanError<C::Error, D::Error>> {
+    run_strips(ch, data, unit, mode, limits, report, on_tick, progress, stop, || false, sink)
+}
+
+/// [`run`] with the cut-strips "Done" signal `done` (used only with [`Limits::strips`]): checked
+/// while the gate is empty, it ends the roll; during a strip it ends the roll after that strip.
+#[allow(clippy::too_many_arguments)]
+pub fn run_strips<C: Channel + Send, D: DataChannel>(
+    ch: &mut C,
+    data: &mut D,
+    unit: Unit,
+    mode: Mode,
+    limits: Limits,
     mut report: impl FnMut(&Step),
     mut on_tick: impl FnMut(&Tick),
     mut progress: impl FnMut(Progress),
     mut stop: impl FnMut() -> bool,
+    mut done: impl FnMut() -> bool,
     mut sink: impl FnMut(&[u16]) -> Result<(), String>,
 ) -> Result<Outcome, ScanError<C::Error, D::Error>> {
     let ir = mode.res.with_ir(limits.ir);
@@ -1144,7 +1327,7 @@ pub fn run<C: Channel + Send, D: DataChannel>(
     );
     finish(
         ch, data, unit, limits, cal, main, started, &mut report, &mut on_tick, &mut progress,
-        &mut stop, &mut sink,
+        &mut stop, &mut done, &mut sink,
     )
 }
 
@@ -1160,16 +1343,46 @@ pub fn scan_with<C: Channel + Send, D: DataChannel>(
     unit: Unit,
     limits: Limits,
     cal: ledcal::Outcome,
+    report: impl FnMut(&Step),
+    on_tick: impl FnMut(&Tick),
+    progress: impl FnMut(Progress),
+    stop: impl FnMut() -> bool,
+    sink: impl FnMut(&[u16]) -> Result<(), String>,
+) -> Result<Outcome, ScanError<C::Error, D::Error>> {
+    scan_with_strips(ch, data, unit, limits, cal, report, on_tick, progress, stop, || false, sink)
+}
+
+/// [`scan_with`] with the cut-strips "Done" signal (see [`run_strips`]).
+#[allow(clippy::too_many_arguments)]
+pub fn scan_with_strips<C: Channel + Send, D: DataChannel>(
+    ch: &mut C,
+    data: &mut D,
+    unit: Unit,
+    limits: Limits,
+    cal: ledcal::Outcome,
     mut report: impl FnMut(&Step),
     mut on_tick: impl FnMut(&Tick),
     mut progress: impl FnMut(Progress),
     mut stop: impl FnMut() -> bool,
+    mut done: impl FnMut() -> bool,
     mut sink: impl FnMut(&[u16]) -> Result<(), String>,
 ) -> Result<Outcome, ScanError<C::Error, D::Error>> {
     finish(
         ch, data, unit, limits, cal, Ok(()), false, &mut report, &mut on_tick, &mut progress,
-        &mut stop, &mut sink,
+        &mut stop, &mut done, &mut sink,
     )
+}
+
+fn new_status() -> Status {
+    Status {
+        lines: 0,
+        stored: 0,
+        film: Film::Gate,
+        transfers: 0,
+        timeouts: 0,
+        elapsed: Duration::ZERO,
+        markers_ok: true,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1185,6 +1398,7 @@ fn finish<C: Channel + Send, D: DataChannel>(
     on_tick: &mut impl FnMut(&Tick),
     progress: &mut impl FnMut(Progress),
     stop: &mut impl FnMut() -> bool,
+    done: &mut impl FnMut() -> bool,
     sink: &mut impl FnMut(&[u16]) -> Result<(), String>,
 ) -> Result<Outcome, ScanError<C::Error, D::Error>> {
     let model = cal.model();
@@ -1208,17 +1422,16 @@ fn finish<C: Channel + Send, D: DataChannel>(
         dx_on: cal.dx_started,
         dx: Vec::new(),
         dx_raw: None,
+        done,
+        no_film: limits.no_film,
     };
-    let mut st = Status {
-        lines: 0,
-        stored: 0,
-        film: Film::Gate,
-        transfers: 0,
-        timeouts: 0,
-        elapsed: Duration::ZERO,
-        markers_ok: true,
-    };
+    let mut st = new_status();
     let mut det = Detector::for_film(mode.film);
+    let mut strips: Vec<StripOutcome> = Vec::new();
+    // Failures of a cut strip's own stop path (the roll then ends at once).
+    let mut strip_errs: Vec<String> = Vec::new();
+    // The last cut strip ended abnormally with lines stored: it is added after the stop path.
+    let mut pending = false;
     let mut on_times = None;
     let mut og_on = None;
     let mut tables = Tables {
@@ -1246,13 +1459,32 @@ fn finish<C: Channel + Send, D: DataChannel>(
                 });
                 main = run.end_corrections(ch, data, &mut cal, film);
                 if main.is_ok() {
-                    match run.scan(ch, data, &mut cal, film, speed, &tables, &mut det, &mut st) {
-                        Ok(e) => end = e,
-                        Err(e) => main = Err(e),
+                    match limits.strips {
+                        None => match run.scan(ch, data, &mut cal, film, speed, &tables, &mut det, &mut st) {
+                            Ok(e) => end = e,
+                            Err(e) => main = Err(e),
+                        },
+                        Some(cut) => {
+                            (end, pending) = run.strips(
+                                ch, data, &mut cal, film, speed, &tables, cut, &mut det, &mut st, &mut strips,
+                                &mut strip_errs, &mut main,
+                            );
+                        }
                     }
                 }
             }
         }
+    }
+    if !strip_errs.is_empty() {
+        // A strip's stop path failed: the final stop path below is attempted again and both
+        // are reported.
+        let errs = run.stop_path(ch, data, false);
+        cal.lamp.off();
+        strip_errs.extend(errs);
+        return Err(ScanError::Stop {
+            main: String::new(),
+            err: strip_errs.join("; "),
+        });
     }
     let marker_lost = matches!(end, End::MarkerLost { .. });
     // The DX drain only after a clean data flow: after a fault or a channel error the LEDs go
@@ -1262,6 +1494,15 @@ fn finish<C: Channel + Send, D: DataChannel>(
     }
     let errs = run.stop_path(ch, data, marker_lost);
     cal.lamp.off();
+    if pending {
+        let s = run.strip_outcome(end.clone(), &st, &det);
+        (run.progress)(Progress::StripEnd {
+            index: strips.len() + 1,
+            end: &s.end,
+            status: &s.status,
+        });
+        strips.push(s);
+    }
     let main_text = match &main {
         Ok(()) => String::new(),
         Err(e) => format!(" (after: {e})"),
@@ -1295,6 +1536,7 @@ fn finish<C: Channel + Send, D: DataChannel>(
         dx_raw: run.dx_raw.take(),
         thresholds: (det.white, det.film),
         tables,
+        strips,
     })
 }
 

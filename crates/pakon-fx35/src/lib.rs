@@ -9,6 +9,7 @@ pub mod dxframes;
 pub mod dxsoft;
 pub mod eeprom;
 pub mod firmware;
+pub mod flat;
 pub mod frames;
 pub mod ids;
 pub mod ice;

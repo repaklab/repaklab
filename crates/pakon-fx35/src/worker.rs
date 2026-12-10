@@ -287,6 +287,8 @@ impl Default for WorkerOpts {
 pub struct Worker {
     tx: Sender<Command>,
     stop: StopToken,
+    /// Cut strips: the user's "Done" for the running scan ([`Worker::done`]).
+    done: StopToken,
     quit: Arc<AtomicBool>,
     /// Closed (its sender dropped) when the thread ends.
     ended: Receiver<()>,
@@ -310,11 +312,13 @@ impl Worker {
             wake: opts.wake.clone(),
         });
         let stop = StopToken::new();
+        let done = StopToken::new();
         let quit = Arc::new(AtomicBool::new(false));
         let mut runner = Runner {
             conn: None,
             q: queue.clone(),
             stop: stop.clone(),
+            done: done.clone(),
             quit: quit.clone(),
             opts,
             gone: false,
@@ -333,6 +337,7 @@ impl Worker {
             Worker {
                 tx,
                 stop,
+                done,
                 quit,
                 ended,
                 join: Some(join),
@@ -350,6 +355,13 @@ impl Worker {
     /// idle. Only a stop sent after [`Event::JobStarted`] is guaranteed to reach that job.
     pub fn stop(&self) {
         self.stop.request();
+    }
+
+    /// Cut strips: finish the roll ("Done"). The running scan ends at once if no strip is in the
+    /// gate, else after that strip; either way through its clean stop path. Never blocks;
+    /// harmless otherwise (cleared when the next scan starts).
+    pub fn done(&self) {
+        self.done.request();
     }
 
     fn request_end(&self) {
@@ -392,6 +404,7 @@ struct Runner {
     conn: Option<Connected>,
     q: Arc<Queue>,
     stop: StopToken,
+    done: StopToken,
     quit: Arc<AtomicBool>,
     opts: WorkerOpts,
     /// The scanner went away (or shows as waiting for firmware): a firmware load that completes
@@ -528,9 +541,11 @@ impl Runner {
                 })
             }
             Command::Scan { dir, opts } => {
+                let done = self.done.clone();
+                done.clear();
                 pending = self.on_conn(JobKind::Scan, rx, move |c, stop, ev| {
-                    let files = ScanFiles::create(&dir)?;
-                    let r = job::scan_to_dir_live(c, files, &opts, true, stop, ev);
+                    let files = ScanFiles::create_for(&dir, opts.limits.strips.is_some())?;
+                    let r = job::scan_to_dir_strips(c, files, &opts, true, stop, &done, ev);
                     // Ended cleanly (e.g. stopped) before any film line was stored: no empty folder
                     // left. A failed scan keeps its folder: its scan.txt says what went wrong.
                     // (The files are closed by now; a folder holding data is never touched.)

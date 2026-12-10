@@ -121,16 +121,26 @@ impl Grab {
     pub fn swapped(self) -> Grab {
         Grab { left: self.right, right: self.left, ..self }
     }
+
+    /// The same grab with top and bottom swapped (an overview drawn upside down).
+    pub fn swapped_v(self) -> Grab {
+        Grab { top: self.bottom, bottom: self.top, ..self }
+    }
 }
 
-/// The overview's horizontal axis: where strip lines are drawn. Positions are in strip-line
-/// units from the overview's left edge; `len` is the overview's length in lines (columns x bin).
+/// The overview's geometry: where strip lines and pixels are drawn. Positions are in strip
+/// units (lines along x, pixels along y) from the overview's top-left corner; `len` / `px_len`
+/// are the overview's size in lines (columns x bin) and pixels (rows x bin).
 /// A roll read backward is drawn mirrored (`mirror`), so the film runs in film order left to
-/// right; boxes, edits and storage stay in strip lines (docs/design/gui.md §4.7).
+/// right; `yflip` turns the strip upside down so its frames stand as the roll orientation shows
+/// them (`Orient::flips_rows`). Boxes, edits and storage stay in strip lines and pixels
+/// (docs/design/gui.md §4.7).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Axis {
     pub len: usize,
     pub mirror: bool,
+    pub px_len: usize,
+    pub yflip: bool,
 }
 
 impl Axis {
@@ -140,6 +150,11 @@ impl Axis {
         if self.mirror { self.len as f64 - u } else { u }
     }
 
+    /// Strip pixel (a boundary, continuous) under the display position `v`, and back.
+    pub fn flip_px(self, v: f64) -> f64 {
+        if self.yflip { self.px_len as f64 - v } else { v }
+    }
+
     /// Where box `b` is drawn: start and length along the overview, in lines.
     pub fn span(self, b: &FrameBox) -> (f64, f64) {
         let (a, e) = (b.first_line as f64, b.last_line as f64 + 1.0);
@@ -147,9 +162,17 @@ impl Axis {
         (start, e - a)
     }
 
+    /// Where box `b` is drawn across the overview: start and height, in pixels.
+    pub fn span_px(self, b: &FrameBox) -> (f64, f64) {
+        let (a, e) = (b.first_px as f64, b.last_px as f64 + 1.0);
+        let start = if self.yflip { self.flip_px(e) } else { a };
+        (start, e - a)
+    }
+
     /// A grab in strip terms as the user sees it on screen (for the pointer shape).
     pub fn shown(self, g: Grab) -> Grab {
-        if self.mirror { g.swapped() } else { g }
+        let g = if self.mirror { g.swapped() } else { g };
+        if self.yflip { g.swapped_v() } else { g }
     }
 
     /// An arrow-key nudge: `dx` / `dy` in screen directions (right / down positive); `resize`
@@ -157,7 +180,8 @@ impl Axis {
     pub fn nudge(self, orig: &FrameBox, dx: i64, dy: i64, resize: bool, lim: Limits) -> FrameBox {
         let grab = if resize { Grab { right: true, bottom: true, ..Grab::default() } } else { Grab::default() };
         let (grab, dl) = if self.mirror { (grab.swapped(), -dx) } else { (grab, dx) };
-        drag(orig, grab, dl, dy, lim)
+        let (grab, dp) = if self.yflip { (grab.swapped_v(), -dy) } else { (grab, dy) };
+        drag(orig, grab, dl, dp, lim)
     }
 }
 
@@ -221,7 +245,7 @@ mod tests {
     #[test]
     fn mirrored_overview_maps_back_to_the_strip() {
         let lim = Limits { lines: 12_703, px: 2000 };
-        let fwd = Axis { len: 12_696, mirror: false };
+        let fwd = Axis { len: 12_696, mirror: false, px_len: 2000, yflip: false };
         let rev = Axis { mirror: true, ..fwd };
         for u in [0.0, 1.0, 3031.5, 12_696.0] {
             assert_eq!(rev.flip(rev.flip(u)), u);
@@ -261,6 +285,44 @@ mod tests {
         // Add box at a display position: centred on the strip line drawn there.
         let a = new_box(rev.flip(1500.0) as usize, 3000, lim);
         assert_eq!((a.first_line, a.last_line), (12_696 - 1500 - 1500, 12_696 - 1500 + 1499));
+    }
+
+    /// The overview follows the roll orientation: upside down (yflip) for a forward roll in the
+    /// standard orientation, mirrored only for a backward one. Drawn positions map back to the
+    /// same strip lines and pixels, and drags / nudges act in the screen's directions.
+    #[test]
+    fn oriented_overview_maps_back_to_the_strip() {
+        use pakon_fx35::roll::Orient;
+        let lim = Limits { lines: 12_703, px: 2000 };
+        let ax = |backward: bool| Axis { len: 12_696, mirror: backward, px_len: 2000, yflip: Orient::standard(backward).flips_rows() };
+        let (fwd, rev) = (ax(false), ax(true));
+        assert!(fwd.yflip && !fwd.mirror && rev.mirror && !rev.yflip);
+        // A box over the strip's top part (pixels 100..1499) is drawn at the bottom when flipped.
+        let mut b = bx(32, 3031);
+        (b.first_px, b.last_px) = (100, 1499);
+        assert_eq!(fwd.span_px(&b), (500.0, 1400.0));
+        assert_eq!(rev.span_px(&b), (100.0, 1400.0));
+        for v in [0.0, 499.5, 2000.0] {
+            assert_eq!(fwd.flip_px(fwd.flip_px(v)), v);
+        }
+        // A press at the drawn top edge grabs the strip's last pixel (shown as the top edge).
+        let (s, h) = fwd.span_px(&b);
+        let g = hit(&[b], 1500.0, fwd.flip_px(s + 2.0), 20.0, 20.0).unwrap();
+        assert_eq!(g, (0, Grab { bottom: true, ..Grab::default() }));
+        assert_eq!(fwd.shown(g.1), Grab { top: true, ..Grab::default() });
+        // Dragging it 100 down on screen lowers last_px by 100; the drawn top moves down 100.
+        let d = drag(&b, g.1, 0, (fwd.flip_px(s + 102.0) - fwd.flip_px(s + 2.0)).round() as i64, lim);
+        assert_eq!((d.first_px, d.last_px), (100, 1399));
+        assert_eq!(fwd.span_px(&d), (s + 100.0, h - 100.0));
+        // Arrow down moves the box down on screen (toward pixel 0); Ctrl+down grows the screen
+        // bottom edge, which is first_px.
+        let n = fwd.nudge(&b, 0, 1, false, lim);
+        assert_eq!((n.first_px, n.last_px), (99, 1498));
+        let r = fwd.nudge(&b, 0, 1, true, lim);
+        assert_eq!((r.first_line, r.last_line, r.first_px, r.last_px), (32, 3031, 99, 1499));
+        // Unflipped (backward roll): screen down is pixel up, as before.
+        let nr = rev.nudge(&b, 0, 1, false, lim);
+        assert_eq!((nr.first_px, nr.last_px), (101, 1500));
     }
 
     /// The cursor follows the same hit-test a press uses: edges resize, corners resize both

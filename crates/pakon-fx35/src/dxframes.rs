@@ -80,13 +80,19 @@ impl Geometry {
         (self.pitch / 2) as i64 * self.counts_per_line as i64
     }
 
-    /// Strip line of a code position (TMR1, wrap-extended) read on `side` (1 = top pair).
+    /// Strip line of the half-frame position a code (TMR1 position, wrap-extended, read on
+    /// `side`, 1 = top pair) names: where TLB's constants put the code, moved one code spacing
+    /// (half a pitch) towards the film's tail end, i.e. along the strip forward and against it
+    /// backward. That shift is our calibration against numbers read off the film edge
+    /// (docs/re/dx-framing.md §3: without it both reading directions named every frame one half
+    /// frame too high, e.g. 3A for the frame printed 3).
     pub fn line(&self, pos: i64, side: u8, backward: bool) -> i64 {
         let mut l = pos / self.counts_per_line as i64;
         if side == 1 {
             l += self.lines(STAGGER);
         }
-        l - self.film_start as i64 - self.lines(if backward { BACKWARD } else { FORWARD })
+        let named = (self.pitch / 2) as i64 * if backward { -1 } else { 1 };
+        l - self.film_start as i64 - self.lines(if backward { BACKWARD } else { FORWARD }) + named
     }
 }
 
@@ -380,7 +386,8 @@ mod tests {
     }
 
     /// A strip like hw6-b16 with field 37 unread and 38 misread as 12: the list still runs
-    /// 35..40 in order and the frames get 17A..20A.
+    /// 35..40 in order and the frames get 17..20 (each code names the half frame one code
+    /// spacing behind it, `Geometry::line`).
     #[test]
     fn missing_and_wrong_codes_are_filled() {
         let g = Geometry::new(&BASE16, false, 2459);
@@ -393,7 +400,7 @@ mod tests {
         assert!(!e37.read);
         let frames = [(120, 3119), (3320, 6319), (6552, 9551), (9728, 12727)];
         let labels: Vec<String> = assign(&frames, &list).iter().map(|v| label(*v)).collect();
-        assert_eq!(labels, ["17A", "18A", "19A", "20A"]);
+        assert_eq!(labels, ["17", "18", "19", "20"]);
     }
 
     /// File stems: DX labels, `frame_NN` (scan order) without, a counter for a repeated label.
@@ -444,15 +451,36 @@ mod tests {
         assert_eq!(label(assign(&[(0, 2999)], &[])[0]), NO_DX);
     }
 
+    /// Ground truth read off the film (user, 2026-12-10): on the barcode-down Portra roll
+    /// (work/captures/rolls/2026-12-10_2245, its reference framing in ref-frames/frames.txt;
+    /// skipped where absent) the two "NO ENTRY" frames carry the printed numbers 3 and 4. The
+    /// whole roll then runs 00, 0, 1 .. 36 in film order.
+    #[test]
+    fn barcode_down_roll_matches_the_film_edge() {
+        let w = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work");
+        let dir = w.join("captures/rolls/2026-12-10_2245");
+        let Some(frames) = crate::roll::edits::read_frames_txt(&dir.join("ref-frames")) else { return };
+        if !dir.join("dx.txt").exists() {
+            return;
+        }
+        let f: Vec<(usize, usize)> = frames.iter().map(|b| (b.first_line, b.last_line)).collect();
+        let n = for_dir(&dir, &crate::frames::BASE8, 96_966, &f).expect("dx numbers");
+        let at = |first: usize| n.label(f.iter().position(|s| s.0 == first).unwrap());
+        assert_eq!((at(82_902).as_str(), at(80_466).as_str()), ("3", "4"));
+        let film: Vec<String> = (0..f.len()).rev().map(|k| n.label(k)).collect();
+        let want: Vec<String> = ["00", "0"].iter().map(|s| s.to_string()).chain((1..=36).map(|i| i.to_string())).collect();
+        assert_eq!(film, want);
+    }
+
     /// On the real captures (skipped where absent) the frames get the codes nearest their
     /// centres, with every chosen code within an eighth of a pitch of the frame centre.
     #[test]
     fn captures_map_codes_onto_frames() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/captures");
         for (name, fmt, want) in [
-            ("hw6-b16", BASE16, ["17A", "18A", "19A", "20A"]),
-            ("b16ir-1", BASE16, ["17A", "18A", "19A", "20A"]),
-            ("b4ir-1", crate::frames::BASE4, ["17A", "18A", "19A", "20A"]),
+            ("hw6-b16", BASE16, ["17", "18", "19", "20"]),
+            ("b16ir-1", BASE16, ["17", "18", "19", "20"]),
+            ("b4ir-1", crate::frames::BASE4, ["17", "18", "19", "20"]),
         ] {
             let dir = root.join(name);
             let Some(frames) = crate::roll::edits::read_frames_txt(&dir) else { continue };

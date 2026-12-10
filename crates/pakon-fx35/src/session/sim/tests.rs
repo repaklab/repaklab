@@ -118,6 +118,122 @@ fn scan_of_a_stored_fixture_equals_the_served_range() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
+/// Cut strips through the job: the stored strip is fed `fed` times (one per motor start), then
+/// the gate stays empty. `done_after` requests Done when that strip has been scanned. Returns
+/// the job's result, the strips reported and the packets sent.
+type CutRun = (PathBuf, job::ScanDone, Vec<(usize, usize)>, Vec<Vec<u8>>);
+
+fn cut_strips_run(name: &str, fed: usize, done_after: Option<usize>) -> Option<CutRun> {
+    let ee = eeprom_dir()?;
+    let (dir, out) = (scratch(name), scratch(&format!("{name}-out")));
+    fixture(&dir, 300);
+    let sim = Sim::open(&SimSource {
+        scan_dir: dir.clone(),
+        eeprom_dir: ee,
+        first_line: 40,
+        lines: Some(200),
+    })
+    .unwrap();
+    sim.set_pace(SimPace {
+        strips: Some(fed),
+        ..Default::default()
+    });
+    let mut c = job::open_sim(sim.clone());
+    let limits = Limits {
+        strips: Some(scan::Strips {
+            wait: Duration::from_millis(300),
+            max: 5,
+        }),
+        ..Limits::default()
+    };
+    let (stop, done) = (StopToken::new(), StopToken::new());
+    let mut strips = Vec::new();
+    let r = job::scan_to_dir_strips(
+        &mut c,
+        ScanFiles::create_for(&out, true).unwrap(),
+        &ScanOpts { mode: sim.mode(), limits },
+        false,
+        &stop,
+        &done,
+        &mut |e| {
+            if let Event::StripScanned { index, stored, .. } = e {
+                strips.push((index, stored));
+                if done_after == Some(index) {
+                    done.request();
+                }
+            }
+        },
+    )
+    .unwrap();
+    let all = std::fs::read(dir.join("strip.raw")).unwrap();
+    let lb = scan::LINE_BYTES;
+    for k in 1..=r.strips {
+        let got = std::fs::read(out.join(crate::roll::strip_dir_name(k)).join("strip.raw")).unwrap();
+        let want = &all[40 * lb..240 * lb];
+        let first_diff = got.chunks(lb).zip(want.chunks(lb)).position(|(a, b)| a != b);
+        assert!(
+            got == want,
+            "strip {k}: strip.raw = the served range, as received ({} vs {} lines, first differing line {first_diff:?})",
+            got.len() / lb,
+            want.len() / lb
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Some((out, r, strips, sim.sent()))
+}
+
+fn count(sent: &[Vec<u8>], r: &crate::session::Request) -> usize {
+    sent.iter().filter(|p| p.as_slice() == r.packet.bytes()).count()
+}
+
+/// Two cut strips with a gap, then nothing until the wait bound: two strip folders, one roll
+/// (roll.txt; `Roll::open` joins them in feed order), each motor start followed by its stop
+/// path (LEDs off, motor stop) before the next, and the roll ends cleanly on the wait.
+#[test]
+fn cut_strips_two_strips_then_the_wait_ends_the_roll() {
+    let Some((out, r, strips, sent)) = cut_strips_run("cut2", 2, None) else {
+        eprintln!("skipped: EEPROM backup not in work/eeprom-backup");
+        return;
+    };
+    assert_eq!((r.strips, r.end.clone()), (2, End::NoFilm));
+    assert_eq!(strips, vec![(1, 200), (2, 200)]);
+    assert!(!out.join("strip.raw").exists(), "no strip.raw in the roll folder");
+    assert_eq!(std::fs::read_to_string(out.join(crate::roll::ROLL_FILE)).unwrap(), "strip_01\nstrip_02\n");
+    let m = Model::Plus;
+    let (run, stop) = (scan::motor_run_request(m), init::motor_stop(m.pic_m()));
+    // Two strips and the final (empty) wait: three motor starts, each closed by a motor stop.
+    assert_eq!(count(&sent, &run), 3);
+    let mut open = false;
+    for p in &sent {
+        if p.as_slice() == run.packet.bytes() {
+            assert!(!open, "a motor start before the previous one was stopped");
+            open = true;
+        } else if p.as_slice() == stop.packet.bytes() {
+            open = false;
+        }
+    }
+    assert!(!open, "the motor was left running");
+    let roll = crate::roll::Roll::open(&out, &Default::default()).unwrap();
+    assert_eq!(roll.parts.len(), 2);
+    assert_eq!((roll.parts[1].offset, roll.reg_lines), (roll.parts[0].reg_lines, 2 * roll.parts[0].reg_lines));
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// Done pressed after the first strip ends the roll there (no second motor start).
+#[test]
+fn cut_strips_done_after_a_strip_ends_the_roll() {
+    let Some((out, r, strips, sent)) = cut_strips_run("cutdone", 3, Some(1)) else {
+        eprintln!("skipped: EEPROM backup not in work/eeprom-backup");
+        return;
+    };
+    assert_eq!((r.strips, r.end.clone()), (1, End::Done));
+    assert_eq!(strips, vec![(1, 200)]);
+    assert_eq!(count(&sent, &scan::motor_run_request(Model::Plus)), 1);
+    // A single-strip roll in cut mode still opens (one part).
+    assert_eq!(crate::roll::Roll::open(&out, &Default::default()).unwrap().parts.len(), 1);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
 /// Live DX: with the stored dx.txt replayed, the job reports every 0x90 reply it reads as an
 /// `Event::Dx`, exactly the replies (and order) of the dx.txt it writes, and strip.raw is still
 /// the served range.

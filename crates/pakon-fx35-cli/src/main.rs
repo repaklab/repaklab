@@ -261,6 +261,14 @@ enum Command {
         /// Record the raw DX sensors (the default; kept for scripts).
         #[arg(long, hide = true)]
         dx_raw: bool,
+        /// Cut strips: feed the strips one after another; each goes into its own folder
+        /// strip_01, strip_02, ... of the roll. Press Enter when the last strip is through
+        /// ("done"); Ctrl-C stops at once. Without it: one uncut roll, ending at its film end.
+        #[arg(long)]
+        strips: bool,
+        /// Cut strips: the longest wait for the next strip, 1..=600 s; then the roll ends cleanly.
+        #[arg(long, default_value_t = 120, requires = "strips")]
+        strip_wait: u64,
         /// The framing after the scan also writes the Kodak-style rendering (as `frames
         /// --kodak`), with Kodak's bundled data.
         #[arg(long)]
@@ -341,6 +349,16 @@ enum Command {
         /// docs/design/ir-clean.md. The uncleaned frames are written as always.
         #[arg(long)]
         ir_clean: bool,
+        /// Picture format: auto (full frame, half frame or XPan panorama from the strip; full
+        /// frames and panoramas may mix), or full (exactly the original's framing), half,
+        /// xpan for the whole strip (ours, docs/design/frame-geometry.md).
+        #[arg(long, default_value = "auto", value_parser = parse_format)]
+        format: pakon_fx35::frames::Choice,
+        /// Leave out the even-light step across the line (colour negative: gains from the
+        /// scan's own film base that undo the falloff towards the line ends; ours,
+        /// docs/design/frame-geometry.md §3). strip.raw is never changed either way.
+        #[arg(long)]
+        no_flatten: bool,
     },
     /// The IR plane of a Base 4 + IR scan (offline, no USB): writes <dir>/ir/ir.png (the IR
     /// plane corrected with its dark/bright tables), ir-mask.png (the dust and scratch mask)
@@ -387,6 +405,10 @@ fn parse_range(s: &str) -> std::result::Result<(usize, usize), String> {
     let (a, b) = s.split_once('-').ok_or("expected FIRST-LAST, e.g. 19-26")?;
     let n = |x: &str| x.trim().parse::<usize>().map_err(|e| format!("{x}: {e}"));
     Ok((n(a)?, n(b)?))
+}
+
+fn parse_format(s: &str) -> std::result::Result<pakon_fx35::frames::Choice, String> {
+    pakon_fx35::frames::Choice::parse(s).ok_or_else(|| format!("{s}: expected auto, full, half or xpan"))
 }
 
 fn parse_dx(s: &str) -> std::result::Result<(i16, i16), String> {
@@ -449,6 +471,8 @@ fn main() -> Result<()> {
             max_seconds,
             no_dx_raw,
             dx_raw,
+            strips,
+            strip_wait,
             kodak,
             kodak_install,
             dry_run,
@@ -465,7 +489,11 @@ fn main() -> Result<()> {
             // unless --no-ir (an explicit --ir with another film is refused by the mode check).
             let ir = !no_ir && (ir || film == "neg");
             let dx_raw = dx_raw || !no_dx_raw;
-            scan(&out, &res, &film, ir, max_seconds, dx_raw, kodak, kodak_install.as_deref(), dry_run, simulated)
+            let strips = strips.then(|| session::scan::Strips {
+                wait: Duration::from_secs(strip_wait).clamp(Duration::from_secs(1), session::scan::STRIP_WAIT_MAX),
+                max: session::scan::MAX_STRIPS,
+            });
+            scan(&out, &res, &film, ir, max_seconds, dx_raw, strips, kodak, kodak_install.as_deref(), dry_run, simulated)
         }
         Command::DxDiag {
             set_thresholds,
@@ -498,6 +526,8 @@ fn main() -> Result<()> {
             kodak_scplut,
             kodak_dx,
             ir_clean,
+            format,
+            no_flatten,
         } => frames::frames(
             &dir,
             &frames::Opts {
@@ -512,6 +542,8 @@ fn main() -> Result<()> {
                 kodak_scplut,
                 kodak_dx,
                 ir_clean,
+                format,
+                no_flatten,
             },
         ),
         Command::Ir { dir, out } => ir::ir(&dir, out.as_deref()),
@@ -2307,6 +2339,7 @@ fn scan(
     ir: bool,
     max_seconds: u64,
     dx_raw: bool,
+    strips: Option<session::scan::Strips>,
     kodak: bool,
     kodak_install: Option<&Path>,
     dry_run: bool,
@@ -2524,15 +2557,29 @@ fn scan(
                 session::dxraw::HEADER
             );
         }
+        if let Some(s) = strips {
+            println!(
+                "\n--strips (cut strips, ours; TLB brackets each strip the same way): after each strip's film end the DX drain and the full stop path above run (LEDs off confirmed, motor stopped, front LED ready), then the scan start again for the next strip WITHOUT new corrections: the forced poll pass, ResetFifos, LampOn (80 01, 81, 82 + settle), motor speed + run, front LED scan, EP6 queued, acquire on, DX start 0x91 if the resolution has a word; the next strip must arrive within {} s (else the roll ends, clean stop path). At most {} strips. Enter = done (ends now if no strip is in the gate, else after it); Ctrl-C = stop at once. Strips go to {}/strip_01, strip_02, ... (each a complete scan folder), roll.txt lists them.",
+                s.wait.as_secs(),
+                s.max,
+                out.display()
+            );
+        }
         return Ok(());
     }
 
     // Output files are created before any USB access and never overwritten.
-    let files = job::ScanFiles::create(out)?;
-    let stop = stop_flag()?;
-    println!(
-        "Film scan: the corrections run first and need an open gate (no film in the light path); have the strip at the film entry as for the original's Scan, the motor starts only after the corrections and waits for the film (up to --max-seconds). Press Enter or Ctrl-C to stop: the LED off and the motor stop still run."
-    );
+    let files = job::ScanFiles::create_for(out, strips.is_some())?;
+    let (stop, done) = if strips.is_some() { stop_done_flags()? } else { (stop_flag()?, job::StopToken::new()) };
+    if strips.is_some() {
+        println!(
+            "Film scan, CUT STRIPS: the corrections run first and need an open gate (no film in the light path); then the motor starts and waits for the first strip (up to --max-seconds). Feed the strips one after another; after each one the LEDs go off and the motor stops, then both start again for the next strip. Press Enter when the last strip is through (done); Ctrl-C stops at once. Either way the LED off and the motor stop run."
+        );
+    } else {
+        println!(
+            "Film scan: the corrections run first and need an open gate (no film in the light path); have the strip at the film entry as for the original's Scan, the motor starts only after the corrections and waits for the film (up to --max-seconds). Press Enter or Ctrl-C to stop: the LED off and the motor stop still run."
+        );
+    }
     let mut c = match simulated {
         #[cfg(feature = "sim")]
         Some((scan_dir, eeprom_dir)) => {
@@ -2559,6 +2606,7 @@ fn scan(
         max_seconds: Duration::from_secs(max_seconds),
         dx_raw,
         ir,
+        strips,
         ..sc::Limits::for_res(mode.res)
     };
     let mut last = Instant::now();
@@ -2586,6 +2634,13 @@ fn scan(
             s.speed
         ),
         Event::Note(t) => println!("{t}"),
+        Event::StripWaiting { index } => println!(
+            "--> strip {index}: feed it now{}",
+            if index > 1 { " (or press Enter if the roll is done)" } else { "" }
+        ),
+        Event::StripScanned { index, stored, end } => println!(
+            "--> strip {index} scanned ({stored} lines, end {end:?}); LEDs off, motor stopped. Feed the next strip or press Enter (done)."
+        ),
         Event::ScanProgress(s) if last.elapsed() >= Duration::from_secs(2) => {
             last = Instant::now();
             println!(
@@ -2601,26 +2656,68 @@ fn scan(
         }
         _ => {}
     };
-    let result = job::scan_to_dir(&mut c, files, &job::ScanOpts { mode, limits }, &stop, &mut print);
+    let result =
+        job::scan_to_dir_strips(&mut c, files, &job::ScanOpts { mode, limits }, false, &stop, &done, &mut print);
     drop(c);
     let done = result?;
-    print_dx(out, kodak_install);
-    if done.frameable {
-        // Framing is offline work on the files just written (mode from scan.txt); a failure
-        // here does not fail the scan.
-        let fo = frames::Opts {
-            kodak,
-            kodak_install,
-            ..Default::default()
-        };
-        if let Err(e) = frames::frames(out, &fo) {
-            eprintln!("framing failed: {e:#} (run `pakon-fx35 frames {}` to retry)", out.display());
+    // Each strip folder is a complete single-strip scan: DX report and framing per strip.
+    let dirs: Vec<PathBuf> = if strips.is_some() {
+        (1..=done.strips).map(|k| out.join(pakon_fx35::roll::strip_dir_name(k))).collect()
+    } else {
+        vec![out.to_path_buf()]
+    };
+    for d in &dirs {
+        if strips.is_some() {
+            println!("== {}", d.display());
+        }
+        print_dx(d, kodak_install);
+        if done.frameable {
+            // Framing is offline work on the files just written (mode from scan.txt); a
+            // failure here does not fail the scan.
+            let fo = frames::Opts {
+                kodak,
+                kodak_install,
+                ..Default::default()
+            };
+            if let Err(e) = frames::frames(d, &fo) {
+                eprintln!("framing failed: {e:#} (run `pakon-fx35 frames {}` to retry)", d.display());
+            }
         }
     }
+    if strips.is_some() {
+        println!("cut strips: {} strip(s) in {} (roll.txt); the GUI's Roll screen shows them as one roll", done.strips, out.display());
+    }
     match done.end {
-        sc::End::FilmEnd | sc::End::MaxLines | sc::End::TimeLimit | sc::End::UserStop => Ok(()),
+        sc::End::FilmEnd | sc::End::MaxLines | sc::End::TimeLimit | sc::End::UserStop | sc::End::Done => Ok(()),
+        // Cut strips: the wait for the next strip ran out after at least one strip.
+        sc::End::NoFilm if done.strips > 0 => Ok(()),
         e => bail!("scan ended: {e:?}"),
     }
+}
+
+/// Cut strips: Enter on stdin = done (finish the roll after the strip in the gate), Ctrl-C =
+/// stop at once. Both only set flags; the scan takes its clean stop path.
+fn stop_done_flags() -> Result<(job::StopToken, job::StopToken)> {
+    let (stop, done) = (job::StopToken::new(), job::StopToken::new());
+    {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            if matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) && done.request() {
+                println!("Enter: finishing the roll (after the strip in the gate, if any)...");
+            }
+        });
+    }
+    {
+        let stop = stop.clone();
+        ctrlc::set_handler(move || {
+            if stop.request() {
+                eprintln!("\nCtrl-C: stopping cleanly (LEDs off, motor stop)...");
+            }
+        })
+        .context("installing the Ctrl-C handler")?;
+    }
+    Ok((stop, done))
 }
 
 /// After a scan: the film's DX code (product, generation, ISO, label) and the frame codes read,

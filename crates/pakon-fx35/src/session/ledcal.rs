@@ -394,6 +394,18 @@ impl Lamp {
         self.enabled = false;
         self.ir.enabled = false;
     }
+
+    /// The LEDs as our stop path leaves them (`lamp::switch_off`: currents zeroed, enable off;
+    /// TLB's LampOff only clears the enable). A later `bDrvLampOn` then sends 0x81 again (it
+    /// sends 0x81 only for a changed current) and settles from dark. Found by the cut-strips
+    /// simulator test: without it the second strip ran with the currents still zero.
+    pub fn zeroed(&mut self) {
+        self.off();
+        self.currents = [0; CHANNELS];
+        self.duties = [0.0; CHANNELS];
+        self.on_times = [0; CHANNELS];
+        self.ir = IrLamp::default();
+    }
 }
 
 /// `bDrvLampOn`'s settle wait in ms (truncated): with the enable rising, the largest

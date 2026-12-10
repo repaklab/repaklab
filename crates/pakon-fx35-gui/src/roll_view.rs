@@ -307,11 +307,16 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
         }
         None => found.boxes.clone(),
     };
+    // The DX index list (film frame numbers, Kodak's labels); none without DX codes. A roll read
+    // backward opens turned 180 degrees from the forward standard (Orient::standard); a saved
+    // roll orientation is kept as it is.
+    let dx = roll.dx_list();
+    let backward = dx.as_deref().is_some_and(pakon_fx35::dxframes::descending);
     let (edits, note) = match roll::read_edits(dir).map_err(|e| e.to_string())? {
         Some(e) => (e, "Frame boxes: edited by you".to_string()),
         None => (
             Edits {
-                roll_orient: Orient::STANDARD,
+                roll_orient: Orient::standard(backward),
                 boxes: auto.clone(),
                 ..Edits::default()
             },
@@ -338,9 +343,6 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
             (None, Some(e.to_string()))
         }
     };
-    // The DX index list (film frame numbers, Kodak's labels); none without DX codes.
-    let dx = pakon_fx35::dxframes::for_dir(dir, &roll.fmt, roll.reg_lines, &[]).map(|n| n.list);
-    let backward = dx.as_deref().is_some_and(pakon_fx35::dxframes::descending);
     let ctx = Arc::new(Ctx { roll, render: a.render, kd, kd_err, ir, ir_err, dx, backward, prepared: Mutex::new(None) });
     let (cols, rows, bin) = (ov.cols, ov.rows, ov.bin);
     eprintln!("[roll] strip read in {:.1} s", t0.elapsed().as_secs_f32());
@@ -464,6 +466,22 @@ struct Loaded {
     before: bool,
     clip: Option<Adjust>,
     picking: bool,
+    /// Overview tiles as made (strip rows top to bottom, display columns), and whether the
+    /// tiles on screen are drawn upside down (they follow `roll_orient`, `Orient::flips_rows`).
+    tile_src: Vec<(usize, usize, SharedPixelBuffer<Rgb8Pixel>)>,
+    tiles_flipped: bool,
+}
+
+/// The tile with its rows in reverse order (the overview drawn upside down).
+fn flip_rows(buf: &SharedPixelBuffer<Rgb8Pixel>) -> SharedPixelBuffer<Rgb8Pixel> {
+    let (w, h) = (buf.width() as usize, buf.height() as usize);
+    let mut out = SharedPixelBuffer::<Rgb8Pixel>::new(w as u32, h as u32);
+    let src = buf.as_slice();
+    for (r, row) in out.make_mut_slice().chunks_exact_mut(w.max(1)).enumerate() {
+        let s = (h - 1 - r) * w;
+        row.copy_from_slice(&src[s..s + w]);
+    }
+    out
 }
 
 pub struct RollUi {
@@ -487,10 +505,11 @@ pub struct RollUi {
     exporting: bool,
 }
 
-/// The orientation in words, relative to the standard one (film fed barcode up): it describes
-/// what the user changed, never judges how the film was fed.
-fn orient_text(o: Orient) -> String {
-    // The user's change u with o = u applied after STANDARD: try the eight orientations.
+/// The orientation in words, relative to the roll's standard one `base` (`Orient::standard`:
+/// forward or backward reading): it describes what the user changed, never judges how the film
+/// was fed.
+fn orient_text(o: Orient, base: Orient) -> String {
+    // The user's change u with o = u applied after the standard: try the eight orientations.
     let mut all = Vec::new();
     for m in [false, true] {
         for q in 0..4 {
@@ -498,7 +517,7 @@ fn orient_text(o: Orient) -> String {
         }
     }
     let after = |u: Orient| {
-        let mut r = Orient::STANDARD;
+        let mut r = base;
         if u.mirror {
             r = r.mirrored();
         }
@@ -770,7 +789,7 @@ impl RollUi {
                     if n == 1 { "" } else { "s" },
                     l.entries.iter().filter(|e| e.bx.include).count(),
                     l.note,
-                    orient_text(l.roll_orient),
+                    orient_text(l.roll_orient, Orient::standard(l.ctx.backward)),
                 )
                 .into(),
             );
@@ -782,12 +801,14 @@ impl RollUi {
     fn box_item(l: &Loaded, i: usize) -> BoxItem {
         let e = &l.entries[i];
         let s = OV_SCALE / l.bin as f32;
-        let (x, w) = Self::axis(l).span(&e.bx);
+        let ax = Self::axis(l);
+        let (x, w) = ax.span(&e.bx);
+        let (y, h) = ax.span_px(&e.bx);
         BoxItem {
             x: x as f32 * s,
-            y: e.bx.first_px as f32 * s,
+            y: y as f32 * s,
             w: w as f32 * s,
-            h: e.bx.pixels() as f32 * s,
+            h: h as f32 * s,
             selected: l.selected == Some(i),
             include: e.bx.include,
             label: format!("{}{}", i + 1, if e.bx.origin == Origin::User { "+" } else { "" }).into(),
@@ -987,7 +1008,7 @@ impl RollUi {
             Self::film_of(l, i).map(|f| format!(" (film {f})")).unwrap_or_default(),
             size.width * k,
             size.height * k,
-            orient_text(Self::orient_of(l, i)),
+            orient_text(Self::orient_of(l, i), Orient::standard(l.ctx.backward)),
             if Self::want_ir(l) { ", dust removed (IR)" } else { "" }
         ) + if l.before && level != Level::Thumb && !Self::adjust_of(l, i).is_none() {
             "  \u{b7}  before adjustments"
@@ -1258,19 +1279,23 @@ impl RollUi {
         }
     }
 
-    /// The overview's horizontal axis: mirrored when the roll was read backward, so the strip
-    /// runs in film order like the frame list (docs/design/gui.md §4.7).
+    /// The overview's geometry: mirrored when the roll was read backward, so the strip runs in
+    /// film order like the frame list; upside down when the roll orientation flips the rows, so
+    /// its frames stand as in the frame view (docs/design/gui.md §4.7).
     fn axis(l: &Loaded) -> boxes::Axis {
         boxes::Axis {
             len: l.cols * l.bin,
             mirror: l.ctx.backward,
+            px_len: l.rows * l.bin,
+            yflip: l.roll_orient.flips_rows(),
         }
     }
 
     /// Overview screen position -> strip line and pixel.
     fn to_strip(l: &Loaded, x: f32, y: f32) -> (f64, f64) {
         let k = l.bin as f64 / OV_SCALE as f64;
-        (Self::axis(l).flip(x as f64 * k), y as f64 * k)
+        let ax = Self::axis(l);
+        (ax.flip(x as f64 * k), ax.flip_px(y as f64 * k))
     }
 
     fn press(&mut self, x: f32, y: f32) {
@@ -1425,9 +1450,31 @@ impl RollUi {
                 (0..l.entries.len()).collect()
             }
         };
+        self.sync_tiles();
         self.touched(&all);
         self.save();
         self.refresh_all();
+    }
+
+    /// Redraws the overview tiles when the roll orientation changed whether they stand upside
+    /// down (boxes follow through `axis`).
+    fn sync_tiles(&mut self) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        let want = l.roll_orient.flips_rows();
+        if want == l.tiles_flipped {
+            return;
+        }
+        l.tiles_flipped = want;
+        let items: Vec<TileItem> = l
+            .tile_src
+            .iter()
+            .map(|(col0, cols, buf)| TileItem {
+                image: Image::from_rgb8(if want { flip_rows(buf) } else { buf.clone() }),
+                x: *col0 as f32 * OV_SCALE,
+                w: *cols as f32 * OV_SCALE,
+            })
+            .collect();
+        self.tiles.set_vec(items);
     }
 
     fn reset_auto(&mut self) {
@@ -1442,13 +1489,14 @@ impl RollUi {
                 Entry::new(uid, *b)
             })
             .collect();
-        l.roll_orient = Orient::STANDARD;
+        l.roll_orient = Orient::standard(l.ctx.backward);
         l.selected = if l.entries.is_empty() { None } else { Some(0) };
         l.view = None;
         for i in 0..l.entries.len() {
             Self::queue(l, epoch, i, Level::Thumb);
         }
         self.geometry_changed();
+        self.sync_tiles();
         self.queue_view();
         self.save();
         self.refresh_all();
@@ -1539,9 +1587,13 @@ impl RollUi {
             }
             Msg::Opened(o) if o.epoch == self.epoch => self.on_opened(*o),
             Msg::Tile { epoch, col0, cols, buf } if epoch == self.epoch => {
-                // col0 counts display columns (open_roll mirrors backward rolls).
+                // col0 counts display columns (open_roll mirrors backward rolls); rows follow
+                // the roll orientation (upside down when it flips the rows).
+                let Some(l) = self.loaded.as_mut() else { return };
+                let shown = if l.tiles_flipped { flip_rows(&buf) } else { buf.clone() };
+                l.tile_src.push((col0, cols, buf));
                 self.tiles.push(TileItem {
-                    image: Image::from_rgb8(buf),
+                    image: Image::from_rgb8(shown),
                     x: col0 as f32 * OV_SCALE,
                     w: cols as f32 * OV_SCALE,
                 });
@@ -1697,6 +1749,8 @@ impl RollUi {
             before: false,
             clip: None,
             picking: false,
+            tile_src: Vec::new(),
+            tiles_flipped: o.edits.roll_orient.flips_rows(),
         };
         if let Some(e) = &l.ctx.ir_err {
             l.note.push_str(&format!("\nDust removal not available: {e}"));
@@ -2040,9 +2094,14 @@ mod orient_tests {
     /// as Kodak says "upside down"); the words describe the user's change from it.
     #[test]
     fn orientation_words_are_relative_to_the_standard() {
-        assert_eq!(orient_text(Orient::STANDARD), "standard orientation");
-        assert_eq!(orient_text(Orient::STANDARD.rotated(true).rotated(true)), "turned 180\u{b0}");
-        assert_eq!(orient_text(Orient::STANDARD.rotated(true)), "turned right");
-        assert_eq!(orient_text(Orient::STANDARD.mirrored()), "flipped");
+        let fwd = Orient::STANDARD;
+        assert_eq!(orient_text(Orient::STANDARD, fwd), "standard orientation");
+        assert_eq!(orient_text(Orient::STANDARD.rotated(true).rotated(true), fwd), "turned 180\u{b0}");
+        assert_eq!(orient_text(Orient::STANDARD.rotated(true), fwd), "turned right");
+        assert_eq!(orient_text(Orient::STANDARD.mirrored(), fwd), "flipped");
+        // A roll read backward opens in its own standard (STANDARD turned 180 degrees).
+        let back = Orient::standard(true);
+        assert_eq!(orient_text(back, back), "standard orientation");
+        assert_eq!(orient_text(Orient::STANDARD, back), "turned 180\u{b0}");
     }
 }

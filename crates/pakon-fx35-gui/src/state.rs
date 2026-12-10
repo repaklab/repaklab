@@ -126,7 +126,7 @@ pub fn new_scan_dir(root: &Path, stamp: &str) -> Option<PathBuf> {
 fn end_words(e: &scan::End) -> Option<String> {
     use scan::End as E;
     Some(match e {
-        E::FilmEnd => return None,
+        E::FilmEnd | E::Done => return None,
         E::UserStop => "stopped by you".into(),
         E::MaxLines => "the film was longer than the scanner's limit".into(),
         E::TimeLimit => "the scan reached its time limit".into(),
@@ -158,6 +158,12 @@ pub struct AppState {
     started: Option<JobKind>,
     scanning: bool,
     stop_requested: bool,
+    /// The running scan is a cut-strips roll ("Done — finish roll" offered).
+    cut: bool,
+    /// The user pressed Done.
+    done_requested: bool,
+    /// Cut strips scanned so far in the running scan.
+    pub strips_scanned: usize,
     /// The user closed the window while a job ran.
     closing: bool,
     /// Firmware load progress (done, total).
@@ -205,6 +211,9 @@ impl Default for AppState {
             started: None,
             scanning: false,
             stop_requested: false,
+            cut: false,
+            done_requested: false,
+            strips_scanned: 0,
             closing: false,
             fw_progress: None,
             activity: String::new(),
@@ -305,6 +314,19 @@ impl AppState {
     pub fn can_stop(&self) -> bool {
         matches!(self.started, Some(JobKind::Scan | JobKind::Calibrate | JobKind::Advance))
     }
+    /// Done (finish the roll): while a cut-strips scan runs, until Stop or Done was pressed.
+    pub fn can_done(&self) -> bool {
+        self.started == Some(JobKind::Scan) && self.cut && !self.stop_requested && !self.done_requested
+    }
+    /// The user pressed Done: `true` if the running scan should be told.
+    pub fn done(&mut self) -> bool {
+        if !self.can_done() {
+            return false;
+        }
+        self.done_requested = true;
+        self.activity = "Finishing the roll...".into();
+        true
+    }
     /// Advance film: when ready (not during a job).
     pub fn can_advance(&self) -> bool {
         self.state() == State::Ready
@@ -385,6 +407,9 @@ impl AppState {
         self.scan_mode = Some(opts.mode);
         self.scan_dir = Some(dir.clone());
         self.scan_status = None;
+        self.cut = opts.limits.strips.is_some();
+        self.done_requested = false;
+        self.strips_scanned = 0;
         self.dx = DxLive::start_ir(opts.mode, opts.limits.ir);
         self.message.clear();
         Some(Command::Scan { dir, opts })
@@ -602,6 +627,21 @@ impl AppState {
                 });
             }
             J::Dx(d) => self.dx.push(d),
+            // Cut strips: between strips the transport waits for the next one.
+            J::StripWaiting { index } => {
+                if *index > 1 {
+                    self.scan_phase = Some(ScanPhase::WaitingForFilm);
+                    if !self.stop_requested {
+                        self.activity = format!("Strip {} scanned \u{2014} feed the next strip or press Done", index - 1);
+                    }
+                }
+            }
+            J::StripScanned { index, .. } => {
+                self.strips_scanned = *index;
+                if !self.stop_requested {
+                    self.activity = format!("Strip {index} scanned \u{2014} feed the next strip or press Done");
+                }
+            }
             J::Step(_) | J::Note(_) | J::Lines(_) => {}
         }
     }
@@ -979,6 +1019,7 @@ mod tests {
                 },
                 frameable: false,
                 dx_soft: None,
+                strips: 0,
             })),
         ));
         assert!(s.ready_to_close());
@@ -1011,6 +1052,7 @@ mod tests {
                 },
                 frameable: true,
                 dx_soft: None,
+                strips: 0,
             })),
         ));
         let n = s.notice.clone().expect("an early end is a notice");
@@ -1051,6 +1093,7 @@ mod tests {
                 },
                 frameable: false,
                 dx_soft: None,
+                strips: 0,
             })),
         ));
         assert!(s.notice.is_none());
@@ -1126,6 +1169,7 @@ mod tests {
                 status: st,
                 frameable: true,
                 dx_soft: None,
+                strips: 0,
             })),
         ));
         assert_eq!(s.state(), State::Ready);

@@ -27,6 +27,37 @@ use crate::session::scan::Tables;
 /// The colour-negative matrix as `scan` saves it next to strip.raw.
 pub const NEG_MATRIX_FILE: &str = "negmatrix.txt";
 
+/// A cut-strips roll folder's list of its strip folders, one name per line, in feed order.
+pub const ROLL_FILE: &str = "roll.txt";
+
+/// Folder of cut strip `index` (from 1) in a roll folder: `strip_01`, `strip_02`, ...
+pub fn strip_dir_name(index: usize) -> String {
+    format!("strip_{index:02}")
+}
+
+/// The strip folders of a scan folder in feed order: the folder itself when it holds
+/// `strip.raw` (an uncut roll, every scan before cut strips), else the folders listed in its
+/// [`ROLL_FILE`] (a cut-strips roll). Each one is a complete single-strip scan folder.
+pub fn strip_dirs(dir: &Path) -> Result<Vec<std::path::PathBuf>, RollError> {
+    if dir.join("strip.raw").exists() {
+        return Ok(vec![dir.to_path_buf()]);
+    }
+    let p = dir.join(ROLL_FILE);
+    let t = std::fs::read_to_string(&p)
+        .map_err(|e| RollError::io(format!("{}: no strip.raw and no {ROLL_FILE}", dir.display()), e))?;
+    let mut v = Vec::new();
+    for name in t.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if name.contains(['/', '\\']) || name == ".." {
+            return Err(RollError::Bad(format!("{}: bad strip folder name {name:?}", p.display())));
+        }
+        v.push(dir.join(name));
+    }
+    if v.is_empty() {
+        return Err(RollError::Bad(format!("{}: lists no strips", p.display())));
+    }
+    Ok(v)
+}
+
 /// Lines per read in [`StripFile::registered`].
 const CHUNK: usize = 1024;
 /// Every this many strip lines go into the base-level histograms.

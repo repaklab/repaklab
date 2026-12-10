@@ -148,6 +148,7 @@ fn start_scan(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
         limits: scan::Limits {
             dx_raw: win.get_dx_raw(),
             ir,
+            strips: win.get_cut_strips().then(scan::Strips::default),
             ..scan::Limits::for_res(mode.res)
         },
     };
@@ -196,6 +197,7 @@ fn refresh(win: &AppWindow, app: &App) {
     win.set_can_disconnect(st.can_disconnect());
     win.set_can_lamp_off(st.can_lamp_off());
     win.set_can_stop(st.can_stop());
+    win.set_can_done(st.can_done());
     win.set_can_advance(st.can_advance());
     let mode_err = mode_from_window(win).err();
     let mode_ok = mode_err.is_none();
@@ -377,7 +379,7 @@ fn sim_command(dir: &std::path::Path, eeprom: &std::path::Path, pace: bool, rate
     if pace {
         // The sessions' own settle delays at their length, about 3 s of open gate before the
         // film, then about 2000 lines a second.
-        sim.set_pace(SimPace { delay_scale: 1.0, lead_in: Some(6000), lines_per_sec: Some(rate.unwrap_or(2000.0)) });
+        sim.set_pace(SimPace { delay_scale: 1.0, lead_in: Some(6000), lines_per_sec: Some(rate.unwrap_or(2000.0)), strips: None });
     }
     // The stored scan's DX replies at their lines, for the live DX display (read only).
     let n = sim.replay_dx().map_err(|e| e.to_string())?;
@@ -575,6 +577,20 @@ fn main() {
                 && let Some(w) = worker.borrow().as_ref()
             {
                 w.stop();
+            }
+            refresh(&win, &a);
+        });
+    }
+    {
+        // Cut strips: "Done — finish roll" (the clean stop path; the strip in the gate first).
+        let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
+        win.on_done_roll(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            if a.state.done()
+                && let Some(w) = worker.borrow().as_ref()
+            {
+                w.done();
             }
             refresh(&win, &a);
         });

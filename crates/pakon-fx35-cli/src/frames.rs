@@ -48,6 +48,10 @@ pub struct Opts<'a> {
     /// Base 4 + IR scans: also write frame_NN_clean.tif/png cleaned under the IR defect mask
     /// and frame_NN_mask.png (`crate::ir`, ours).
     pub ir_clean: bool,
+    /// Picture format(s) to frame with (`pakon_fx35::frames::find_layout`; default auto).
+    pub format: fr::Choice,
+    /// No even-light step across the line (`pakon_fx35::flat`): the scan's correction as is.
+    pub no_flatten: bool,
 }
 
 /// The film's DX code as the scan read it (`dx.txt`): the voted product and generation, if at
@@ -201,6 +205,27 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
             )
         }
     };
+    // Even light across the line (ours): gains from the scan's own film base, for the plain
+    // frame images only; the framing, the display fit and TLB's 12-bit output (--kodak12,
+    // --kodak) keep the scan's correction.
+    let flat = if o.no_flatten || mode.film.framing() != fr::Film::Negative {
+        None
+    } else {
+        pakon_fx35::flat::estimate(&strip, &t, reg_lines)?
+    };
+    let flat_note = match &flat {
+        Some(f) => {
+            let e = f.edges(fmt.pixels / 20);
+            format!(
+                "even light (ours): on for frame_NN.tif/png (not for --kodak12 / --kodak, Kodak's input stays TLB's), film base measured on {} sampled lines; outer 1/20 of the line before the step R {:.3}/{:.3} G {:.3}/{:.3} B {:.3}/{:.3} of the centre",
+                f.lines, e[0][0], e[0][1], e[1][0], e[1][1], e[2][0], e[2][1]
+            )
+        }
+        None if o.no_flatten => "even light: off (--no-flatten)".into(),
+        None if mode.film.framing() != fr::Film::Negative => "even light: off (not a negative film)".into(),
+        None => "even light: off (not enough clear film base, or an implausible profile)".into(),
+    };
+    println!("{flat_note}");
     println!("framing statistic over {reg_lines} registered lines");
     let mut stat = Statistic::new(mode.film.framing(), fmt.decimation);
     let mut samples: Vec<[u16; 3]> = Vec::new();
@@ -218,7 +243,8 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         }
     })?;
     let stat = stat.finish();
-    let r = fr::find(&stat, reg_lines, fmt);
+    let layout = fr::find_layout(&stat, reg_lines, fmt, o.format);
+    let r = &layout.framing;
     // Film frame numbers from the DX code (Kodak's labels; names only, the framing is the
     // image's), docs/re/dx-framing.md.
     let spans: Vec<(usize, usize)> = r.frames.iter().map(|f| (f.first_line, f.last_line)).collect();
@@ -267,6 +293,14 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         r.runs.len(),
         r.frames.len()
     ));
+    txt.push_str(&format!(
+        "format (ours): {} ({}), main {}; nominal picture runs {}\n",
+        o.format.name(),
+        if o.format == fr::Choice::Auto { "full, half frame or XPan; full and XPan may mix" } else { "forced" },
+        layout.kind.name(),
+        layout.nominal.iter().map(|(k, n)| format!("{} {n}", k.name())).collect::<Vec<_>>().join(", ")
+    ));
+    txt.push_str(&format!("{flat_note}\n"));
     match &dx_numbers {
         Some(n) => txt.push_str(&format!(
             "film frame numbers: from dx.txt, {} index entries ({} read), Kodak's labels (DX_ERROR = no number)\n",
@@ -278,11 +312,11 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     if naming.order.first().is_some_and(|&k| k != 0) {
         txt.push_str("film order: the roll was read backward (DX numbers fall along the strip); rows in film order, `scan` = scan-order index\n");
     }
-    txt.push_str("frame first_line last_line first_px last_px found film file scan\n");
+    txt.push_str("frame first_line last_line first_px last_px found film file scan format\n");
     for (d, &k) in naming.order.iter().enumerate() {
         let f = &r.frames[k];
         txt.push_str(&format!(
-            "{:02} {} {} {} {} {:?} {} {} {:02}\n",
+            "{:02} {} {} {} {} {:?} {} {} {:02} {}\n",
             d + 1,
             f.first_line,
             f.last_line,
@@ -291,7 +325,8 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
             f.found,
             film_label(k),
             naming.stems[k],
-            k + 1
+            k + 1,
+            layout.kinds[k].name()
         ));
     }
     print!("{txt}");
@@ -309,7 +344,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
             let x = j - f.first_line;
             for y in 0..h {
                 let p14 = x14(&t, raw, f.first_px + y);
-                let v = render.x(p14);
+                let v = render.x(flat.as_ref().map_or(p14, |fl| fl.x14(f.first_px + y, p14)));
                 let i = (y * w + x) * 3;
                 for c in 0..3 {
                     img16[i + c] = (v[c] * 65535.0).round() as u16;

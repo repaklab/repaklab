@@ -267,6 +267,13 @@ pub mod export { pub fn tiff16(..); pub fn png8(..); pub fn jpeg8(..); }
 a shared cursor and without memory-mapping a 1.5 GB file. `roll` is what CLI `frames` and the GUI both use; the
 frames output files must stay byte-identical (2.9).
 
+Picture formats and even light (2026-12-10, docs/design/frame-geometry.md): `OpenOpts::default()` frames with
+`Choice::Auto` (full, half frame or XPan; `Analysis::kind` / `kinds`) and measures the even-light gains
+(`Roll::flat`, colour negative, off with `OpenOpts::no_flatten`), which `Roll::frame_x` and the overview apply:
+the plain rendering only. `Roll::tables` / `box_x14` stay the scan's own correction, so `export::frame12` (the
+Kodak-style input) stays TLB's 12-bit. The GUI takes these defaults; it has no control for them yet (follow-up: a format choice
+and an even-light switch in Settings or the Roll screen, and the format in the frame info line).
+
 ### 2.9 What must not change
 
 - Every allow-list, the compile-time forbidden-byte checks, `FORBIDDEN_CMDS`, `BOOTLOADER_ADDRS`, the lamp-write gate.
@@ -486,13 +493,31 @@ mirrored left-right (strip end at the left; `boxes::Axis`, 2026-12-09). Every po
 the overview goes through the same mapping, so a click selects the box drawn there, a drag or an arrow key
 moves the box the way the pointer or the key goes on screen, the edge drawn on the right is the box's first
 line, and Add box centres the new box on the line drawn under the click; the geometry stays in strip
-lines. Mirroring only (no vertical flip): on a roll fed barcode down and tail first this shows the frames
-upright and reading correctly, the same as the frame view once the roll is turned 180 degrees [I: derived
-from `Orient::STANDARD`, no such capture yet]. Forward rolls are drawn as before. The overview scrolls to
-keep the selected box in view (both directions). The order is presentation only:
+lines. The overview scrolls to keep the selected box in view (both directions). The order is presentation only:
 entries are sorted by `film_sort`, each entry keeps its own box with its edits, edits.txt stores boxes in the
 displayed order and `read_frames_txt` / the loader sort them back, and the roll balance gets the boxes in
 strip order.
+
+**Roll orientation and the overview (user decisions 2026-12-10).** A new roll (no `roll_orient` in
+edits.txt) opens in `Orient::standard(backward)`: forward rolls in `Orient::STANDARD` (rows reversed, Kodak's
+reading of film fed barcode up), rolls read backward (`dxframes::descending`) in `Orient::STANDARD_BACKWARD`
+= STANDARD turned 180 degrees = mirrored left-right only. A saved `roll_orient` is always used as saved;
+"Reset to auto" goes back to the roll's standard. The orientation words ("standard orientation", "turned
+180°", …) are relative to the roll's own standard. Evidence [V, work/reports/roll-orient.txt]: on the real
+barcode-down roll of 2026-12-10 the raw frames are left-right mirrors of the scene (a "NO ENTRY" sign reads
+correctly only after mirroring), as the strip turned 180 degrees in its plane predicts.
+The strip overview follows the roll orientation (corrected 2026-12-10; it used to be the strip as stored,
+which showed forward rolls upside down against the frame view): its tiles are drawn upside down when the roll
+orientation reverses the rows (`Orient::flips_rows`: half a turn, or three quarter turns; a roll turned a
+quarter turn takes the orientation one quarter turn back, since the strip stays horizontal) and are redrawn
+when the user turns the roll. Left-right the overview keeps film order (mirrored on backward rolls, above), so
+with the standard orientations (forward: rows reversed = upside down; backward: mirrored, not upside down)
+overview, thumbnails and frame view all show the frames upright; after a user mirror the overview stays in
+film order and so differs from the frame view by a left-right mirror. Boxes are drawn and hit-tested through
+`boxes::Axis` (`mirror` along the strip, `yflip` across it, `px_len` = rows x bin): a box's drawn top is its
+last pixel when flipped, the arrow keys and drags act in screen directions (down on screen = towards pixel 0
+when flipped; Ctrl+arrow grows the screen's right/bottom edge), the cursor shape swaps top/bottom as drawn,
+and edits.txt stays in strip lines and pixels.
 
 ## 5. Platforms, packaging, licence
 

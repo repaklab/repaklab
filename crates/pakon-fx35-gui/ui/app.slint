@@ -50,6 +50,9 @@ export component AppWindow inherits Window {
     in-out property <bool> dx-raw: false;
     // Infrared dust and scratch removal at Base 8 / 16 (Base 4 always scans infrared).
     in-out property <bool> ir-clean: false;
+    // Cut strips: strips fed one after another, joined into one roll; Done finishes it.
+    in-out property <bool> cut-strips: false;
+    in property <bool> can-done;
     in-out property <int> res-index: 0;
     in property <bool> can-scan;
     in property <string> scan-note;
@@ -93,6 +96,7 @@ export component AppWindow inherits Window {
     callback disconnect();
     callback lamp-off();
     callback stop();
+    callback done-roll();
     callback start-scan();
     callback scan-settings-changed();
     callback settings-edited();
@@ -133,6 +137,11 @@ export component AppWindow inherits Window {
                 selected(i) => { root.screen = i; }
             }
             Rectangle { horizontal-stretch: 1; }
+            if root.can-done: Button {
+                text: "Done \u{2014} finish roll";
+                kind: ButtonKind.primary;
+                clicked => { root.done-roll(); }
+            }
             if root.action-text != "": Button {
                 text: root.action-text;
                 kind: root.can-stop ? ButtonKind.danger : root.can-disconnect ? ButtonKind.quiet : ButtonKind.secondary;
@@ -235,6 +244,19 @@ export component AppWindow inherits Window {
                             enabled: !root.can-stop;
                             selected(i) => { root.res-index = i; root.scan-settings-changed(); }
                         }
+                    }
+                    Segmented {
+                        items: ["Uncut roll", "Cut strips"];
+                        current: root.cut-strips ? 1 : 0;
+                        enabled: !root.can-stop;
+                        selected(i) => { root.cut-strips = i == 1; }
+                    }
+                    Label {
+                        text: root.cut-strips
+                            ? "Feed the strips one after another; they are joined into one roll. Press Done when the last strip is through."
+                            : "The scan ends when the film has passed through.";
+                        secondary: true;
+                        small: true;
                     }
                     // Infrared dust and scratch removal: Base 4 always scans infrared (shown
                     // ticked, fixed); at Base 8 / 16 the user's choice, colour negative only.

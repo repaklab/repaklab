@@ -35,6 +35,28 @@ impl Orient {
         mirror: true,
     };
 
+    /// The standard orientation of a roll read backward (DX numbers falling along the strip:
+    /// barcode down, tail first, i.e. the strip turned 180 degrees in its plane): STANDARD turned
+    /// 180 degrees = mirrored left-right only. Checked on a real barcode-down roll
+    /// (work/reports/roll-orient.txt: a "NO ENTRY" sign reads correctly only with this).
+    pub const STANDARD_BACKWARD: Orient = Orient {
+        quarter_turns: 0,
+        mirror: true,
+    };
+
+    /// The standard orientation for a roll read forward or backward.
+    pub fn standard(backward: bool) -> Orient {
+        if backward { Orient::STANDARD_BACKWARD } else { Orient::STANDARD }
+    }
+
+    /// The vertical part of this orientation, as the roll's strip overview can show it (the strip
+    /// stays horizontal there): true when the turned frame has the strip's pixel 0 at the bottom.
+    /// Exact for half turns (0 / 2 quarter turns); a quarter-turned roll takes the orientation
+    /// one quarter turn counter-clockwise back.
+    pub fn flips_rows(self) -> bool {
+        matches!(self.quarter_turns % 4, 2 | 3)
+    }
+
     /// The orientation after the user turns the displayed image a quarter turn.
     pub fn rotated(self, clockwise: bool) -> Orient {
         let d = if clockwise { 1 } else { 3 };
@@ -469,6 +491,14 @@ mod tests {
         // becomes c d / a b).
         let sq = [1u8, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4];
         assert_eq!(Orient::STANDARD.apply(&sq, 2, 2), (2, 2, vec![3, 3, 3, 4, 4, 4, 1, 1, 1, 2, 2, 2]));
+        // A roll read backward (strip turned 180 degrees in its plane): STANDARD turned 180
+        // degrees, i.e. the columns reversed, rows kept (a b / c d becomes b a / d c).
+        assert_eq!(Orient::standard(false), Orient::STANDARD);
+        assert_eq!(Orient::standard(true), Orient::STANDARD.rotated(true).rotated(true));
+        assert_eq!(Orient::standard(true).apply(&sq, 2, 2), (2, 2, vec![2, 2, 2, 1, 1, 1, 4, 4, 4, 3, 3, 3]));
+        // The overview's vertical flip: forward standard flips the rows, backward standard not.
+        assert!(Orient::standard(false).flips_rows());
+        assert!(!Orient::standard(true).flips_rows());
     }
 
     #[test]

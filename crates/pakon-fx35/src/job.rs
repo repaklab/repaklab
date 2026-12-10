@@ -155,6 +155,16 @@ pub enum Event {
     /// same replies, in the same order, that end up in dx.txt (`session::dx::read` decodes
     /// them). A copy for display; reading them changes nothing in what is sent or stored.
     Dx(Vec<u8>),
+    /// Cut strips: the transport runs and waits for strip `index` (from 1): "feed the next
+    /// strip or press Done".
+    StripWaiting { index: usize },
+    /// Cut strips: strip `index` was scanned (`stored` lines, into `strip_NN/strip.raw`) and its
+    /// own stop path ran (LEDs off, motor stopped).
+    StripScanned {
+        index: usize,
+        stored: usize,
+        end: scan::End,
+    },
 }
 
 /// Lines per [`Event::Lines`] block (design §2.6).
@@ -583,9 +593,10 @@ pub const IR_FILE: &str = "strip-ir.raw";
 /// The output files of a scan, created (`create_new`: never overwritten) before any USB access.
 pub struct ScanFiles {
     dir: PathBuf,
-    raw: File,
+    /// `None` for cut strips (each strip's files are created in its own folder).
+    raw: Option<File>,
     meta: File,
-    png: File,
+    png: Option<File>,
 }
 
 fn create_new(dir: &Path, name: &str) -> Result<File, JobError> {
@@ -603,12 +614,25 @@ fn create_new(dir: &Path, name: &str) -> Result<File, JobError> {
 impl ScanFiles {
     /// Create `dir` if missing and strip.raw, scan.txt and strip.png in it.
     pub fn create(dir: &Path) -> Result<ScanFiles, JobError> {
+        Self::create_for(dir, false)
+    }
+    /// [`Self::create`] for an uncut roll; with `cut` (cut strips) only scan.txt: the strips'
+    /// own folders and files are created as each strip arrives.
+    pub fn create_for(dir: &Path, cut: bool) -> Result<ScanFiles, JobError> {
         std::fs::create_dir_all(dir).map_err(file_err(format!("creating {}", dir.display())))?;
+        if cut {
+            return Ok(ScanFiles {
+                dir: dir.to_path_buf(),
+                raw: None,
+                meta: create_new(dir, "scan.txt")?,
+                png: None,
+            });
+        }
         Ok(ScanFiles {
             dir: dir.to_path_buf(),
-            raw: create_new(dir, "strip.raw")?,
+            raw: Some(create_new(dir, "strip.raw")?),
             meta: create_new(dir, "scan.txt")?,
-            png: create_new(dir, "strip.png")?,
+            png: Some(create_new(dir, "strip.png")?),
         })
     }
     pub fn dir(&self) -> &Path {
@@ -631,6 +655,7 @@ pub fn discard_if_no_film(dir: &Path) -> std::io::Result<bool> {
                 | roll::NEG_MATRIX_FILE
                 | crate::session::dx::FILE
                 | crate::session::dxraw::FILE
+                | roll::ROLL_FILE
         )
             || ((n.starts_with("dark_") || n.starts_with("bright_") || n.starts_with("irlag_"))
                 && (n.ends_with(".u16") || n.ends_with(".u32")))
@@ -667,6 +692,8 @@ pub struct ScanDone {
     /// Our own DX decode of the raw sensor trace (`crate::dxsoft`, searched levels), when the
     /// scan recorded one (`Limits::dx_raw`).
     pub dx_soft: Option<crate::dxsoft::Decoding>,
+    /// Cut strips: strips scanned (folders `strip_01` ...); 0 for an uncut roll.
+    pub strips: usize,
 }
 
 /// The note the scan writes for positive film.
@@ -698,6 +725,25 @@ pub fn scan_to_dir_live(
     stop: &StopToken,
     ev: &mut dyn FnMut(Event),
 ) -> Result<ScanDone, JobError> {
+    scan_to_dir_strips(c, files, opts, live, stop, &StopToken::new(), ev)
+}
+
+/// [`scan_to_dir_live`] with the cut-strips "Done" token (used only with
+/// `opts.limits.strips`; `files` from [`ScanFiles::create_for`] with `cut` set). Each strip
+/// that stored film gets its own folder `strip_NN/` (NN from 01, feed order) holding a complete
+/// single-strip scan (strip.raw, strip-ir.raw, scan.txt, strip.png, tables, negmatrix.txt,
+/// dx.txt, dx-raw.csv); the roll folder gets scan.txt (mode and one line per strip) and
+/// roll.txt (the strip folders in feed order). `done` ends the roll while the gate is empty,
+/// or after the strip in the gate; `stop` stops at once (the clean stop path either way).
+pub fn scan_to_dir_strips(
+    c: &mut Connected,
+    files: ScanFiles,
+    opts: &ScanOpts,
+    live: bool,
+    stop: &StopToken,
+    done: &StopToken,
+    ev: &mut dyn FnMut(Event),
+) -> Result<ScanDone, JobError> {
     let unit = unit_of(c, ev)?;
     let from = ScanFrom::Run {
         unit,
@@ -706,10 +752,10 @@ pub fn scan_to_dir_live(
     let done = match &mut c.backend {
         Backend::Usb { ch, link } => {
             let mut data = link.data()?;
-            scan_core_live(ch, &mut data, from, opts.limits, files, live, stop, ev)?
+            scan_core_live(ch, &mut data, from, opts.limits, files, live, stop, done, ev)?
         }
         #[cfg(feature = "sim")]
-        Backend::Sim(s) => scan_core_live(&mut s.channel(), &mut s.data(), from, opts.limits, files, live, stop, ev)?,
+        Backend::Sim(s) => scan_core_live(&mut s.channel(), &mut s.data(), from, opts.limits, files, live, stop, done, ev)?,
     };
     c.model = Some(done.model);
     Ok(done)
@@ -755,7 +801,52 @@ where
     C::Error: Send + Sync,
     D::Error: Send + Sync,
 {
-    scan_core_live(ch, data, from, limits, files, false, stop, ev)
+    scan_core_live(ch, data, from, limits, files, false, stop, &StopToken::new(), ev)
+}
+
+/// The raw files being written: the uncut roll's strip.raw, or the current cut strip's.
+struct Writers {
+    raw: Option<BufWriter<File>>,
+    ir: Option<BufWriter<File>>,
+    /// Folder of the files open now (the roll folder, or `strip_NN`).
+    dir: PathBuf,
+    /// Cut strips: the strip being read (0: uncut roll).
+    strip: usize,
+    /// Cut strips: the strip whose files are open (0: none / uncut).
+    open: usize,
+}
+
+impl Writers {
+    fn flush(&mut self) -> Result<(), JobError> {
+        if let Some(mut w) = self.raw.take() {
+            w.flush().map_err(file_err(format!("writing {}", self.dir.join("strip.raw").display())))?;
+        }
+        if let Some(mut w) = self.ir.take() {
+            w.flush().map_err(file_err(format!("writing {}", self.dir.join(IR_FILE).display())))?;
+        }
+        Ok(())
+    }
+
+    /// Close the previous cut strip's files; create `strip_NN/` (it must not exist) and its
+    /// strip.raw for the current strip.
+    fn next_strip(&mut self) -> Result<(), JobError> {
+        self.flush()?;
+        let roll = if self.open == 0 {
+            self.dir.clone()
+        } else {
+            self.dir.parent().map(Path::to_path_buf).unwrap_or_default()
+        };
+        let d = roll.join(roll::strip_dir_name(self.strip));
+        std::fs::create_dir(&d).map_err(file_err(format!("creating {} (existing folders are never reused)", d.display())))?;
+        self.raw = Some(BufWriter::with_capacity(1 << 20, create_new(&d, "strip.raw")?));
+        self.dir = d;
+        self.open = self.strip;
+        Ok(())
+    }
+
+    fn close(mut self) -> Result<(), JobError> {
+        self.flush()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -767,6 +858,7 @@ fn scan_core_live<C: Channel + Send, D: DataChannel>(
     files: ScanFiles,
     live: bool,
     stop: &StopToken,
+    done: &StopToken,
     ev: &mut dyn FnMut(Event),
 ) -> Result<ScanDone, JobError>
 where
@@ -776,9 +868,15 @@ where
     let ScanFiles {
         dir,
         raw: raw_file,
-        meta: mut meta_file,
+        meta: meta_file,
         png: png_file,
     } = files;
+    if raw_file.is_some() == limits.strips.is_some() {
+        return Err(JobError::Refused(
+            "the output files do not match the roll kind (ScanFiles::create_for with `cut` = Limits::strips.is_some())"
+                .into(),
+        ));
+    }
     let (unit, mode, entry) = match &from {
         ScanFrom::Run { unit, mode } => (
             *unit,
@@ -797,7 +895,14 @@ where
     };
     let ev = RefCell::new(ev);
     let emit = |e: Event| (ev.borrow_mut())(e);
-    let mut raw = BufWriter::with_capacity(1 << 20, raw_file);
+    // strip.raw of the uncut roll, or of the current cut strip (opened at its first line).
+    let writers = RefCell::new(Writers {
+        raw: raw_file.map(|f| BufWriter::with_capacity(1 << 20, f)),
+        ir: None,
+        dir: dir.clone(),
+        strip: 0,
+        open: 0,
+    });
     let t0 = Instant::now();
     let report = |s: &Step| emit(Event::Step(s.clone()));
     let on_tick = |t: &Tick| emit(Event::Tick(t.clone()));
@@ -824,8 +929,18 @@ where
         }
         scan::Progress::Scan(s) => emit(Event::ScanProgress(s.clone())),
         scan::Progress::Dx(d) => emit(Event::Dx(d.to_vec())),
+        scan::Progress::StripStart { index } => {
+            writers.borrow_mut().strip = index;
+            emit(Event::StripWaiting { index })
+        }
+        scan::Progress::StripEnd { index, end, status } => emit(Event::StripScanned {
+            index,
+            stored: status.stored,
+            end: end.clone(),
+        }),
     };
     let stop_fn = || stop.is_requested();
+    let done_fn = || done.is_requested();
     // Live preview hand-off: a copy of every stored line into a block of LINES_PER_BLOCK, sent
     // through `emit` (which never blocks); strip.raw is written first and does not depend on it.
     // (index of the next block's first line, samples so far, samples per line)
@@ -844,24 +959,33 @@ where
     // first line) the IR plane, each byte for byte as received; line j of both together is the
     // EP6 line j.
     let rgb_len = entry.filter(|e| e.ir).map(|e| e.p as usize * 3);
-    let mut ir_raw: Option<BufWriter<File>> = None;
     let sink = |line: &[u16]| {
         let (line, ir) = match rgb_len {
             Some(n) if line.len() > n => (&line[..n], Some(&line[n..])),
             _ => (line, None),
         };
+        let mut w = writers.borrow_mut();
+        // Cut strips: the strip's folder and strip.raw at its first stored line.
+        if w.strip != w.open {
+            w.next_strip().map_err(|e| e.to_string())?;
+        }
         let b: Vec<u8> = line.iter().flat_map(|s| s.to_le_bytes()).collect();
-        raw.write_all(&b).map_err(|e| e.to_string())?;
+        w.raw
+            .as_mut()
+            .ok_or("no strip.raw open")?
+            .write_all(&b)
+            .map_err(|e| e.to_string())?;
         if let Some(ir) = ir {
-            if ir_raw.is_none() {
-                let f = create_new(&dir, IR_FILE).map_err(|e| e.to_string())?;
-                ir_raw = Some(BufWriter::with_capacity(1 << 18, f));
+            if w.ir.is_none() {
+                let f = create_new(&w.dir, IR_FILE).map_err(|e| e.to_string())?;
+                w.ir = Some(BufWriter::with_capacity(1 << 18, f));
             }
             let b: Vec<u8> = ir.iter().flat_map(|s| s.to_le_bytes()).collect();
-            if let Some(w) = ir_raw.as_mut() {
+            if let Some(w) = w.ir.as_mut() {
                 w.write_all(&b).map_err(|e| e.to_string())?;
             }
         }
+        drop(w);
         if live {
             let full = {
                 let mut lb = live_block.borrow_mut();
@@ -876,22 +1000,70 @@ where
         Ok(())
     };
     let result = match from {
-        ScanFrom::Run { unit, mode } => scan::run(
-            ch, data, unit, mode, limits, report, on_tick, progress, stop_fn, sink,
+        ScanFrom::Run { unit, mode } => scan::run_strips(
+            ch, data, unit, mode, limits, report, on_tick, progress, stop_fn, done_fn, sink,
         ),
         #[cfg(test)]
-        ScanFrom::With { unit, cal } => scan::scan_with(
-            ch, data, unit, limits, *cal, report, on_tick, progress, stop_fn, sink,
+        ScanFrom::With { unit, cal } => scan::scan_with_strips(
+            ch, data, unit, limits, *cal, report, on_tick, progress, stop_fn, done_fn, sink,
         ),
     };
     flush_block();
-    raw.flush().map_err(file_err("writing strip.raw".into()))?;
-    drop(raw);
-    if let Some(mut w) = ir_raw {
-        w.flush().map_err(file_err(format!("writing {IR_FILE}")))?;
-    }
+    writers.into_inner().close()?;
     let o = result.map_err(scan_err)?;
+    let emit_ref: &dyn Fn(Event) = &emit;
+    if limits.strips.is_none() {
+        let png_file = png_file.ok_or_else(|| JobError::File {
+            what: "uncut roll without strip.png".into(),
+            source: "ScanFiles::create_for(dir, false) creates it".into(),
+        })?;
+        let (frameable, dx_soft) = write_outputs(&dir, &o, meta_file, png_file, t0, emit_ref)?;
+        return Ok(ScanDone {
+            dir,
+            model: o.model,
+            end: o.end.clone(),
+            status: o.status.clone(),
+            frameable,
+            dx_soft,
+            strips: 0,
+        });
+    }
+    let (mut frameable, mut dx_soft) = (false, None);
+    for k in 0..o.strips.len() {
+        let sdir = dir.join(roll::strip_dir_name(k + 1));
+        let Some(so) = o.strip(k) else { break };
+        let meta = create_new(&sdir, "scan.txt")?;
+        let png = create_new(&sdir, "strip.png")?;
+        let (f, d) = write_outputs(&sdir, &so, meta, png, t0, emit_ref)?;
+        frameable |= f;
+        if dx_soft.is_none() {
+            dx_soft = d;
+        }
+    }
+    write_roll_files(&dir, &o, meta_file, emit_ref)?;
+    Ok(ScanDone {
+        dir,
+        model: o.model,
+        end: o.end.clone(),
+        status: o.status.clone(),
+        frameable,
+        dx_soft,
+        strips: o.strips.len(),
+    })
+}
 
+/// The files of one scanned strip in `dir` beside its strip.raw (and strip-ir.raw): scan.txt
+/// (each line also as [`Event::Note`]), strip.png, the correction tables, the IR tables,
+/// negmatrix.txt, dx.txt, dx-raw.csv. Returns (frameable, our DX decode).
+fn write_outputs(
+    dir: &Path,
+    o: &scan::Outcome,
+    mut meta_file: File,
+    png_file: File,
+    t0: Instant,
+    emit: &dyn Fn(Event),
+) -> Result<(bool, Option<crate::dxsoft::Decoding>), JobError> {
+    let dir = dir.to_path_buf();
     let s = &o.status;
     let mut meta = String::new();
     let mut line = |t: String| {
@@ -1118,14 +1290,51 @@ where
     meta_file
         .write_all(meta.as_bytes())
         .map_err(file_err("writing scan.txt".into()))?;
-    Ok(ScanDone {
-        dir,
-        model: o.model,
-        end: o.end.clone(),
-        status: o.status.clone(),
-        frameable: lines_stored > 2 * stagger + 8 && o.tables.usable(),
-        dx_soft,
-    })
+    Ok((lines_stored > 2 * stagger + 8 && o.tables.usable(), dx_soft))
+}
+
+/// Cut strips: the roll folder's own scan.txt (the mode lines, so the roll's mode reads back
+/// from it, and one line per strip) and roll.txt (the strip folders in feed order).
+fn write_roll_files(
+    dir: &Path,
+    o: &scan::Outcome,
+    mut meta_file: File,
+    emit: &dyn Fn(Event),
+) -> Result<(), JobError> {
+    let mut meta = String::new();
+    let mut line = |t: String| {
+        emit(Event::Note(t.clone()));
+        meta.push_str(&t);
+        meta.push('\n');
+    };
+    line(format!("model {}", o.model));
+    for l in o.mode.to_text().lines() {
+        line(l.to_string());
+    }
+    line(format!(
+        "cut strips: {} strip(s) in feed order ({}), roll end: {:?}",
+        o.strips.len(),
+        roll::ROLL_FILE,
+        o.end
+    ));
+    let mut list = String::new();
+    for (k, s) in o.strips.iter().enumerate() {
+        let name = roll::strip_dir_name(k + 1);
+        line(format!(
+            "{name}: end {:?}, lines stored {}, data {:.2} s",
+            s.end,
+            s.status.stored,
+            s.status.elapsed.as_secs_f64()
+        ));
+        list.push_str(&name);
+        list.push('\n');
+    }
+    create_new(dir, roll::ROLL_FILE)?
+        .write_all(list.as_bytes())
+        .map_err(file_err(format!("writing {}", roll::ROLL_FILE)))?;
+    meta_file
+        .write_all(meta.as_bytes())
+        .map_err(file_err("writing scan.txt".into()))
 }
 
 #[cfg(test)]

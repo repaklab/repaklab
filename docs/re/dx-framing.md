@@ -56,29 +56,49 @@ edge reaching the top and bottom pair on three Base-16 scans: 1097, 1125 and 110
 one per line read, two per stored line on IR scans (each line is read twice) [V: code spacing 1603 counts
 at Base 16, 3206 at Base 16 + IR, 1603 at Base 4 + IR]. So, in stored strip lines:
 
-    line = pos / k + (top pair ? 26975 u : 0) − film_start − (forward ? 16042 u : 6617 u)
+    line = pos / k + (top pair ? 26975 u : 0) − film_start − (forward ? 16042 u : 6617 u) + (forward ? +h : −h)
     u = pixels / 47 400 lines; k = 2 on IR scans, else 1; film_start = scan.txt `start:` (read line of
-    stored line 0)
+    stored line 0); h = pitch / 2 (one code spacing), added 2026-12-10, below
 
-Residuals (forward reads, top pair; the entry chosen for each frame minus the frame centre, strip lines;
-the fourth frame's entry, value 41, is inserted at one half pitch after code 40):
+**Calibration against the film edge (2026-12-10) [V film, one roll].** Without the `±h` term every frame was
+named one half frame too high in film order. Ground truth: on the barcode-down Portra 160 roll scanned
+2026-12-10 at Base 8 + IR (76 backward codes, bottom pair), the user read the printed numbers on the film:
+"3" above the first of the two "NO ENTRY" frames, "4" above the second; we had named them 3A and 4A (the
+whole roll 00A, 0A, 1A .. 36A). With the term they are 3 and 4, and the roll reads 00, 0, 1 .. 36 in film
+order (test `dxframes::barcode_down_roll_matches_the_film_edge`, on a copy under work/, skipped where absent).
+The term moves every entry one code spacing towards the film's tail end (along the strip on a forward
+read, against it on a backward read), i.e. each code names the half-frame position one code behind it in
+film order. On the uniform index list this is exactly the same as naming every entry value − 1, in both
+reading directions and both naming passes (the distances `assign` sums are unchanged); only the list's
+ends (extension to the strip ends, the −6..90 window) differ by one entry.
+Why the shift is direction dependent [I]: a common error in the reference line (film_start versus the
+type-7 film-found record) or in the unit scale would move both directions the same way in strip lines, and
+the measured offsets rule that out as the cause: the bottom pair's film-found record lies a fixed distance
+after `film_start` in every capture (869, 873, 852 Base-16-equivalent lines on hw6-b16, b16ir-1, b4ir-1;
+888 on the backward roll), and the stagger (scale) is measured (above). A common shift that makes the
+backward roll right would name the forward test strip 18..21, the direction-dependent one names it 17..20.
+**Open:** the forward direction is not checked against the film: the frames of a camera are not tied to the
+edge numbers, so "all A" on the Fuji test strip was no evidence either way. One reading of the printed number
+above the Fuji strip's first frame (17 → this calibration; 18 → a common reference-line error instead)
+settles it.
+
+Residuals with the calibration (the entry chosen for each frame minus the frame centre, strip lines; on the
+forward strips the fourth frame's entry is inserted at one half pitch after the last code read):
 
 | scan | resolution | codes read | chosen (labels) | chosen − centre |
 |---|---|---|---|---|
-| hw6-b16 | Base 16 | 35..40 | 35, 37, 39, 41 (17A..20A) | +198, +190, +160, +143 |
-| b16ir-1 | Base 16 + IR | 35..40 | 35, 37, 39, 41 | +186, +174, +161, +126 |
-| b4ir-1 | Base 4 + IR | 35..40 | 35, 37, 39, 41 | +133, +125, +81, +71 (Base-4 lines) |
-| hw6-stop2 | Base 16, stopped | 35..37 | 35, 37 | +186, +540 (second frame cut short by the stop) |
+| hw6-b16 | Base 16 | 35..40 | 34, 36, 38, 40 (17..20) | +198, +190, +160, +143 |
+| b16ir-1 | Base 16 + IR | 35..40 | 34, 36, 38, 40 | +186, +174, +161, +126 |
+| b4ir-1 | Base 4 + IR | 35..40 | 34, 36, 38, 40 | +133, +125, +81, +71 (Base-4 lines) |
+| 2026-12-10_2245 (backward) | Base 8 + IR | 76 codes | −2, 0, 2 .. 72 (00, 0, 1 .. 36) | −470 .. −670, drifting along the roll (pass 0 picks them; h = 1202) |
 
-Codes fall every half pitch (±801 lines at Base 16), so any phase error below a quarter pitch picks the same
-code; the residuals use under a quarter of that margin. Which code is "right" depends on TLB's reference
-line (§2, not fully decoded): the labels above (17A, 18A, 19A, 20A on this test strip) are ours until a
-Kodak run with DX codes on the same strip confirms them [I]. Backward reads (barcode down) use the 6617-unit
-offset and are not verified against frames (the full barcode-down roll was kept without its strip); the
-index list of that roll (76 codes, one TMR1 wrap slip, one misread `0`) comes out as one descending
-sequence with 75 codes read [V list only].
+Before the calibration the same tables gave 35, 37, 39, 41 (17A..20A) with the same residuals forward, and on
+the backward roll 7 / 8 (3A / 4A) on the NO ENTRY frames. Codes fall every half pitch (±801 lines at Base 16),
+so any phase error below a quarter pitch picks the same code. On the backward roll the chosen entries lie
+0.4 h from the frame centres (the next entry 0.6 h on the other side), so the backward phase has less margin
+than the forward one; the drift (about 200 lines over 90 000) is the transport, not the mapping [I].
 
-Base 8 scans read no DX (session.md §11.10): no numbers.
+Base 8 scans read DX since 2026-12-09 (DX started at every resolution); the 2026-12-10 roll above is one.
 
 ## 4. Naming a frame (`CiPicture` 10027650, 10026430) [C]
 
@@ -124,3 +144,11 @@ Base 8 scans read no DX (session.md §11.10): no numbers.
   either order and `read_frames_txt` sorts boxes back to strip order. The GUI's strip overview is drawn
   mirrored on such a roll (film order left to right; corrected 2026-12-09, it was in strip order), with
   its box edits mapped back to strip lines (docs/design/gui.md §4.7).
+- **Orientation of a backward roll (user decision 2026-12-10)** [V on the barcode-down roll of 2026-12-10]:
+  such a roll is the strip turned 180 degrees in its plane, so its raw frames are left-right mirrors of the
+  scene (a "NO ENTRY" sign reads correctly only after mirroring; forward rolls are top-bottom mirrors). A new
+  backward roll therefore opens in `Orient::STANDARD_BACKWARD` = STANDARD turned 180 degrees = mirrored only,
+  and its frames stand upright and read correctly at once; a saved roll orientation is kept. The overview
+  follows the roll orientation (upside down only when the orientation reverses the rows), so on both kinds of
+  roll overview, thumbnails and frame view agree (gui.md §4.7). The mirrored overview of backward rolls,
+  derived on 2026-12-09 without a real strip [I], is now confirmed by this roll.

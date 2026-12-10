@@ -96,6 +96,9 @@ pub struct SimPace {
     pub lead_in: Option<usize>,
     /// Lines per second while the motor runs (`None`: as fast as they are read).
     pub lines_per_sec: Option<f64>,
+    /// Cut strips: the stored strip is served on this many motor starts only (one per strip
+    /// fed); later starts see an empty gate. `None`: on every start.
+    pub strips: Option<usize>,
 }
 
 /// Everything the sensor model needs, fitted to the stored scan.
@@ -150,6 +153,8 @@ struct State {
     lead: bool,
     scan_line: usize,
     src_left: usize,
+    /// Motor starts (PicM 0xA0) so far.
+    motor_starts: usize,
     next_reply: Vec<u8>,
     sent: Vec<Vec<u8>>,
     /// The scanner was "unplugged": every EP1 transfer fails from now on.
@@ -266,6 +271,7 @@ impl Sim {
             lead: true,
             scan_line: 0,
             src_left: 0,
+            motor_starts: 0,
             next_reply: Vec::new(),
             sent: Vec::new(),
             unplugged: false,
@@ -678,7 +684,12 @@ fn apply(st: &mut State, b: &[u8]) {
         (COMMAND, 0x44, 0xA0) => {
             hw.motor = true;
             st.scan_line = 0;
-            st.src_left = st.strip.count;
+            st.motor_starts += 1;
+            st.src_left = if st.pace.strips.is_some_and(|n| st.motor_starts > n) {
+                0
+            } else {
+                st.strip.count
+            };
             let off = (st.strip.first * st.sensor.p * CHANNELS * 2) as u64;
             // A failed seek shows up as a failed read of the first strip line.
             let _ = st.strip.file.seek(SeekFrom::Start(off));

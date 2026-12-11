@@ -97,6 +97,18 @@ so any phase error below a quarter pitch picks the same code. On the backward ro
 0.4 h from the frame centres (the next entry 0.6 h on the other side), so the backward phase has less margin
 than the forward one; the drift (about 200 lines over 90 000) is the transport, not the mapping [I].
 
+**Backward shift reduced to a quarter spacing (2026-12-11) [V film, two rolls].** The first cut-strips roll
+(2026-12-11_1815, Base 16 + IR, ten strips each read backward, another camera) came out one half frame low
+with the −h term: every frame an `A` (00A, XA, XXA on the first strip). A flatbed scan of that strip and the
+user's reading settle the convention: the bold whole number at a frame's leading edge is its number, the `A`
+lies past the frame's middle; the strip's frames are X (cut off by the leader), 00, 0. Measured from the frame
+centre, the entry of the frame's own number lay at −0.94 h on this roll and −0.55 h on 2026-12-10_2245: where
+a camera puts its frames against the edge print differs by roll (this camera loads the film half a frame
+"late", the user's observation), so no fit to one roll holds. The backward term is now −h/4 (`Geometry::line`,
+−pitch/8): both rolls' own numbers lie about 0.2 h from the frame centre (−0.19 h, +0.20 h), well inside the
+±0.5 h that picks the same code, and both read as printed (00, 0, 1 .. 36 with 3 / 4 on NO ENTRY; XX, X, 00,
+0, 1 .. 35; test `roll::analysis::tests::real_cut_strip_roll_opens_in_film_order`). The forward term stays +h.
+
 Base 8 scans read DX since 2026-12-09 (DX started at every resolution); the 2026-12-10 roll above is one.
 
 ## 4. Naming a frame (`CiPicture` 10027650, 10026430) [C]

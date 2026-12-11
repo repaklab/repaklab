@@ -536,8 +536,9 @@ mod tests {
         let boxes = crate::roll::edits::Edits::from_framing(&a.framing).boxes;
         let order = crate::roll::edits::Order::Film.apply(&boxes, &roll.dirs);
         let shown: Vec<String> = order.iter().map(|&i| n.labels[i].clone().unwrap_or_default()).collect();
-        assert_eq!(shown[..6], ["XX", "XXA", "XA", "00A", "0A", "1A"]);
-        assert_eq!(shown.last().map(String::as_str), Some("34A"));
+        // As printed on the film edge (flatbed check of the first strip: X, 00, 0 after the leader).
+        assert_eq!(shown[..6], ["XX", "X", "00", "0", "1", "2"]);
+        assert_eq!(shown.last().map(String::as_str), Some("35"));
         assert_eq!(roll.dirs, Directions { backward: true, against: vec![] });
         let cl = crate::ir::Cleaner::open(&roll).unwrap().expect("IR planes");
         let b = boxes[order[5]];

@@ -91,7 +91,10 @@ impl Geometry {
         if side == 1 {
             l += self.lines(STAGGER);
         }
-        let named = (self.pitch / 2) as i64 * if backward { -1 } else { 1 };
+        // Backward: a quarter of a code spacing against the strip (2026-12-11: half a pitch put
+        // the frames of a Base 16 roll one half frame low; a quarter spacing leaves both checked
+        // backward rolls about 0.2 spacing from the frame centre, docs/re/dx-framing.md §3).
+        let named = if backward { -((self.pitch / 8) as i64) } else { (self.pitch / 2) as i64 };
         l - self.film_start as i64 - self.lines(if backward { BACKWARD } else { FORWARD }) + named
     }
 }

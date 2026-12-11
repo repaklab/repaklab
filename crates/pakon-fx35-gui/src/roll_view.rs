@@ -879,7 +879,15 @@ impl RollUi {
                 }
                 "size" => {
                     if let Some(w) = self.win.upgrade() {
-                        w.global::<RollState>().set_sheet_size(num(1) as i32);
+                        // size:0..2 (small, medium, large) or a cell width in px.
+                        let n = num(1);
+                        let px = match n as i32 {
+                            0 => 136.0,
+                            1 => 204.0,
+                            2 => 300.0,
+                            _ => n,
+                        };
+                        w.global::<RollState>().set_sheet_cell(px);
                     }
                 }
                 "click" => self.sheet_click(num(1) as usize, p.contains(&"ctrl"), p.contains(&"shift")),

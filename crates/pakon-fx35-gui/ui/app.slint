@@ -6,7 +6,7 @@
 // All scanner traffic goes through Rust callbacks to the worker. Built only from components.slint.
 import { AboutSlint, Palette, TextEdit } from "std-widgets.slint";
 import { Button, ButtonKind, Canvas, Check,Dialog, DialogFooter, EmptyState, FormField, Label, MessageLine, PanelHandle, ProgressBar, Section, Segmented, SidePanel, SliderRow, StatusChip, TextField, Theme, Tone, Toolbar } from "components.slint";
-import { AdjustSection, BoxItem, ExportSection, FilmReel, FrameItem, FrameSection, MainFrameView, RenderingSection, RollSection, RollState, TileItem } from "roll.slint";
+import { AdjustSection, BoxItem, ExportBar, ExportForm, FilmReel, FrameItem, FrameSection, MainFrameView, RenderingSection, RollSection, RollState, TileItem } from "roll.slint";
 export { RollState, TileItem, BoxItem, FrameItem }
 
 export component AppWindow inherits Window {
@@ -46,8 +46,11 @@ export component AppWindow inherits Window {
     // picture of the newest part of the strip
     in-out property <int> film-index: 0;
     in-out property <bool> bw-c41: false;
-    // Experimental: record the raw DX sensor readings during a scan (dx-raw.csv).
-    in-out property <bool> dx-raw: false;
+    // Record the raw DX sensor readings during a scan (dx-raw.csv); on unless turned off under
+    // Settings > Advanced.
+    in-out property <bool> dx-raw: true;
+    // Settings > Advanced: the activity log panel on the Scan screen.
+    in-out property <bool> debug-log: false;
     // Infrared dust and scratch removal at Base 8 / 16 (Base 4 always scans infrared).
     in-out property <bool> ir-clean: false;
     // Cut strips: strips fed one after another, joined into one roll; Done finishes it.
@@ -73,8 +76,6 @@ export component AppWindow inherits Window {
     in property <bool> can-done;
     in-out property <int> res-index: 0;
     in property <bool> can-scan;
-    // "Scan more": the last scan was a cut-strips roll that more strips can be added to.
-    in property <bool> can-scan-more;
     in property <string> scan-note;
     in property <int> scan-phase: -1;
     in property <string> progress-text;
@@ -118,7 +119,6 @@ export component AppWindow inherits Window {
     callback stop();
     callback done-roll();
     callback start-scan();
-    callback scan-more();
     callback scan-settings-changed();
     callback settings-edited();
     callback settings-save();
@@ -344,23 +344,14 @@ export component AppWindow inherits Window {
                         secondary: true;
                         small: true;
                     }
-                    Check {
-                        text: "Record raw DX sensor data";
-                        checked <=> root.dx-raw;
-                        enabled: !root.can-stop;
-                        toggled => { root.scan-settings-changed(); }
-                    }
-                    if root.dx-raw: Label {
-                        text: "Experimental. Saves the film-edge sensor readings to dx-raw.csv in the scan folder, for decoding film codes later.";
-                        secondary: true;
-                        small: true;
-                    }
                 }
             }
-            // roll context, left: the roll
+            // roll context, left: the roll, its colour and the selected frame's orientation
             if root.context == 1 && root.left-open: SidePanel {
                 panel-width: Theme.left-panel-width;
                 RollSection { }
+                RenderingSection { }
+                FrameSection { }
             }
             PanelHandle {
                 left: true;
@@ -438,10 +429,6 @@ export component AppWindow inherits Window {
                         large: true;
                         enabled: root.can-scan;
                         clicked => { root.start-scan(); }
-                    }
-                    if root.can-scan-more: Button {
-                        text: "Scan more strips into this roll";
-                        clicked => { root.scan-more(); }
                     }
                     if root.warm-text != "": MessageLine {
                         text: root.warm-text;
@@ -533,7 +520,7 @@ export component AppWindow inherits Window {
                         small: true;
                     }
                 }
-                Section {
+                if root.debug-log: Section {
                     title: "Activity";
                     TextEdit {
                         text: root.activity-log != "" ? root.activity-log : "What the scanner does appears here, step by step.";
@@ -554,13 +541,13 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            // roll context, right: the selected frame, adjustments, export
+            // roll context, right: export, then the adjustments
             if root.context == 1 && root.right-open: SidePanel {
                 panel-width: Theme.right-panel-width;
-                RenderingSection { }
-                FrameSection { }
+                ExportBar {
+                    open => { root.overlay = 4; }
+                }
                 AdjustSection { }
-                ExportSection { }
             }
         }
 
@@ -626,6 +613,26 @@ export component AppWindow inherits Window {
                     edited => { root.settings-edited(); }
                 }
             }
+            Check {
+                text: "Record raw DX sensor data";
+                checked <=> root.dx-raw;
+                toggled => { root.scan-settings-changed(); }
+            }
+            Label {
+                text: "Saves the film-edge sensor readings to dx-raw.csv in each scan folder, so film codes the scanner misses can still be decoded. Saved at once.";
+                secondary: true;
+                small: true;
+            }
+            Check {
+                text: "Debug logging";
+                checked <=> root.debug-log;
+                toggled => { root.scan-settings-changed(); }
+            }
+            Label {
+                text: "Shows the scanner's activity log on the Scan screen. Each roll's folder gets it as activity.txt either way. Saved at once.";
+                secondary: true;
+                small: true;
+            }
         }
         DialogFooter {
             note: root.settings-note;
@@ -639,6 +646,13 @@ export component AppWindow inherits Window {
                 kind: ButtonKind.primary;
                 clicked => { root.settings-save(); }
             }
+        }
+    }
+    if root.overlay == 4: Dialog {
+        title: "Export frames";
+        close => { root.overlay = 0; }
+        ExportForm {
+            close => { root.overlay = 0; }
         }
     }
     if root.overlay == 2: Dialog {

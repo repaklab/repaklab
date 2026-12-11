@@ -715,10 +715,17 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
   before the film); right = Scan (Start scan, large red Stop, not collapsible, the five steps Warming up /
   Calibrating / Waiting for film / Scanning / Finishing, a progress line), Scanner status (lamp state and
   temperatures in plain words; during a job from the job's own poll ticks). See §7.5 for milestone 9 as built.
-- **Roll context**: left = Roll (scan folder, Open, summary, Reset frames to automatic); main = header (frame
-  name and size, Show strip, Fit / 100 %), the strip band with the frame boxes (drag, resize, add, keys), the
-  selected frame; right = Frame (rotate left / right, flip, apply to this frame or the whole roll, add / remove
-  box), Adjustments (collapsed, "Coming later"), Export ("Coming later").
+- **Roll context** (rearranged 2026-12-11 after the user's review): left = Roll (scan folder, Open, summary,
+  "Scan more strips into this roll" on a cut-strips roll, which switches to the scan view while it runs, frame
+  format, even light, Reset frames to automatic), Colour (Kodak / Plain, film, IR dust removal), Frame
+  (rotate left / right, flip, apply to this frame or the whole roll; the add / remove box buttons are gone:
+  framing is automatic, boxes still drag and resize on the strip); main = header (Frame | Sheet; the frame's
+  name and size, or the sheet's Order Film / Reversed (/ Custom after a drag), "N selected: Use all / Skip all"
+  only with several marked, a Size slider for the thumbnails; Show strip, Fit / 100 %), the strip band, the
+  selected frame or the contact sheet; right = Export (a button opening the export dialog, with the running
+  export's progress below it), Adjustments. The selected frame has a 3 px accent ring and an accent label tag
+  in the reel, the sheet and the strip. The Scan context's Activity log shows only with Settings > Advanced
+  "Debug logging"; "Record raw DX sensor data" moved there too (on by default).
 - A side panel is absent when its context has nothing for it, and the user can hide either with its edge handle
   (left remembered per context), giving the frame the space. Panel widths are fixed (resizable later).
 - The device bar holds one device action that follows the state: Stop (danger) while a job runs, else Start

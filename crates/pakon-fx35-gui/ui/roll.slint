@@ -3,7 +3,7 @@
 // and the selected frame. Driven from Rust through the RollState global; built only from
 // components.slint.
 import { ScrollView } from "std-widgets.slint";
-import { Button, ButtonKind, Canvas, Check, CurveEditor, CurvePoint, EmptyState, FormField, Label, MessageLine, Picker, ProgressBar, Section, Segmented, SliderRow, TextField, Theme, Tile, Toolbar, Tone } from "components.slint";
+import { Button, ButtonKind, Canvas, Check, CurveEditor, CurvePoint, EmptyState, FormField, Label, MessageLine, Picker, ProgressBar, Section, Segmented, Slider, SliderRow, TextField, Theme, Tile, Toolbar, Tone } from "components.slint";
 
 export struct TileItem {
     image: image,
@@ -36,9 +36,9 @@ export struct FrameItem {
 }
 
 export global RollState {
-    // The centre view: 0 the selected frame, 1 the contact sheet; the sheet's thumbnail size (0-2).
+    // The centre view: 0 the selected frame, 1 the contact sheet; the sheet's cell width (px).
     in-out property <int> view-mode: 0;
-    in-out property <int> sheet-size: 1;
+    in-out property <float> sheet-cell: 204;
     in property <int> marked-count;
     in property <int> selected-index: -1;
     // Frame order: 0 film order, 1 reversed, 2 the user's own; in words.
@@ -179,6 +179,10 @@ export global RollState {
     callback export-cancel();
 
     callback open(string);
+    // The open roll is a cut-strips roll; Scan more can start now (scanner ready); start it.
+    in property <bool> is-cut-roll;
+    in property <bool> can-scan-more;
+    callback scan-more();
     // Open roll...: the system folder picker (Rust side).
     callback browse();
     callback toggle-add();
@@ -234,7 +238,7 @@ component StripBand inherits Canvas {
             width: b.w;
             height: b.h;
             background: b.selected ? Theme.accent-subtle : transparent;
-            border-width: b.selected ? Theme.focus-width : Theme.border-width;
+            border-width: b.selected ? Theme.select-width : Theme.border-width;
             border-color: !b.include ? Theme.text-disabled : b.selected ? Theme.accent : #ffffffb0;
             Rectangle {
                 x: 0;
@@ -292,7 +296,7 @@ component StripBand inherits Canvas {
 component ContactSheet inherits Canvas {
     in property <int> selected-index;
     property <length> gap: Theme.space-2;
-    property <length> cell-w: RollState.sheet-size == 0 ? 136px : RollState.sheet-size == 2 ? 300px : 204px;
+    property <length> cell-w: RollState.sheet-cell * 1px;
     property <length> label-h: 20px;
     property <length> pic-h: root.cell-w * 2 / 3;
     property <length> cell-h: root.pic-h + root.label-h + 3 * Theme.space-1;
@@ -367,8 +371,8 @@ component ContactSheet inherits Canvas {
                 width: root.cell-w;
                 height: root.cell-h;
                 border-radius: Theme.radius;
-                background: f.selected ? Theme.raised-hover : f.marked ? Theme.accent-subtle : ta.has-hover ? Theme.raised : Theme.panel;
-                border-width: f.selected || f.marked ? Theme.focus-width : Theme.border-width;
+                background: f.selected || f.marked ? Theme.accent-subtle : ta.has-hover ? Theme.raised : Theme.panel;
+                border-width: f.selected ? Theme.select-width : f.marked ? Theme.focus-width : Theme.border-width;
                 border-color: f.selected ? Theme.accent : f.marked ? Theme.accent-hover : Theme.border;
                 opacity: root.dragging && f.marked ? 0.5 : 1;
                 accessible-role: list-item;
@@ -434,14 +438,25 @@ component ContactSheet inherits Canvas {
                     width: parent.width - 2 * Theme.space-1;
                     height: root.label-h;
                     spacing: Theme.space-1;
-                    Text {
-                        text: f.film;
-                        color: f.selected ? Theme.text : Theme.text-secondary;
-                        font-size: Theme.font-body;
-                        font-weight: Theme.weight-strong;
-                        vertical-alignment: center;
-                        overflow: elide;
+                    HorizontalLayout {
+                        alignment: start;
                         horizontal-stretch: 1;
+                        Rectangle {
+                            background: f.selected ? Theme.accent : transparent;
+                            border-radius: 3px;
+                            HorizontalLayout {
+                                padding-left: 5px;
+                                padding-right: 5px;
+                                Text {
+                                    text: f.film;
+                                    color: f.selected ? Theme.text-on-fill : Theme.text-secondary;
+                                    font-size: Theme.font-body;
+                                    font-weight: Theme.weight-strong;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
                     }
                     if f.own: Text {
                         text: "edited";
@@ -497,39 +512,51 @@ export component MainFrameView inherits VerticalLayout {
             overflow: TextOverflow.elide;
             horizontal-stretch: 1;
         }
+        // Sheet: the order (film order, reversed, or the user's own after a drag), what to do
+        // with several selected frames (Ctrl/Shift-click), and the thumbnail size.
         if RollState.view-mode == 1: Label {
-            text: RollState.order-note + (RollState.marked-count > 1 ? "  \u{b7}  " + RollState.marked-count + " frames marked" : "");
+            text: "Order";
             secondary: true;
             small: true;
-            wrap: TextWrap.no-wrap;
-            overflow: TextOverflow.elide;
-            horizontal-stretch: 1;
-        }
-        if RollState.view-mode == 1: Button {
-            text: "Use";
-            enabled: RollState.marked-count > 0;
-            clicked => { RollState.sheet-use(true); }
-        }
-        if RollState.view-mode == 1: Button {
-            text: "Don't use";
-            enabled: RollState.marked-count > 0;
-            clicked => { RollState.sheet-use(false); }
-        }
-        if RollState.view-mode == 1: Button {
-            text: "Reverse order";
-            enabled: RollState.has-roll;
-            clicked => { RollState.reverse-order(); }
-        }
-        if RollState.view-mode == 1: Button {
-            text: "Film order";
-            kind: ButtonKind.quiet;
-            enabled: RollState.order-mode != 0;
-            clicked => { RollState.reset-order(); }
         }
         if RollState.view-mode == 1: Segmented {
-            items: ["S", "M", "L"];
-            current: RollState.sheet-size;
-            selected(i) => { RollState.sheet-size = i; }
+            items: RollState.order-mode == 2 ? ["Film", "Reversed", "Custom"] : ["Film", "Reversed"];
+            current: RollState.order-mode;
+            enabled: RollState.has-roll;
+            selected(i) => {
+                if (i == 0 && RollState.order-mode != 0) { RollState.reset-order(); }
+                if (i == 1 && RollState.order-mode != 1) {
+                    if (RollState.order-mode == 2) { RollState.reset-order(); }
+                    RollState.reverse-order();
+                }
+            }
+        }
+        if RollState.view-mode == 1: Rectangle { horizontal-stretch: 1; }
+        if RollState.view-mode == 1 && RollState.marked-count > 1: Label {
+            text: RollState.marked-count + " selected:";
+            small: true;
+            wrap: TextWrap.no-wrap;
+        }
+        if RollState.view-mode == 1 && RollState.marked-count > 1: Button {
+            text: "Use all";
+            clicked => { RollState.sheet-use(true); }
+        }
+        if RollState.view-mode == 1 && RollState.marked-count > 1: Button {
+            text: "Skip all";
+            clicked => { RollState.sheet-use(false); }
+        }
+        if RollState.view-mode == 1: Label {
+            text: "Size";
+            secondary: true;
+            small: true;
+        }
+        if RollState.view-mode == 1: Slider {
+            width: 140px;
+            minimum: 100;
+            maximum: 480;
+            default-value: 204;
+            fill: false;
+            value <=> RollState.sheet-cell;
         }
         Check {
             text: "Show strip";
@@ -665,6 +692,17 @@ export component RollSection inherits Section {
         secondary: true;
         small: true;
     }
+    // A cut-strips roll: feed more strips into it (switches to the scan view while it runs).
+    if RollState.is-cut-roll: Button {
+        text: "Scan more strips into this roll";
+        enabled: RollState.can-scan-more;
+        clicked => { RollState.scan-more(); }
+    }
+    if RollState.is-cut-roll && !RollState.can-scan-more: Label {
+        text: "Connect the scanner to scan more strips into this roll.";
+        dim: true;
+        small: true;
+    }
     FormField {
         label: "Frame format";
         help: "Another format finds the frames again (your boxes are replaced; each keeps Use, orientation and adjustments).";
@@ -694,7 +732,7 @@ export component RollSection inherits Section {
     }
 }
 
-// Right panel while reviewing: orientation and the frame box of the selected frame.
+// Left panel while reviewing: orientation of the selected frame or the roll.
 export component FrameSection inherits Section {
     title: "Frame";
     Label {
@@ -737,35 +775,6 @@ export component FrameSection inherits Section {
             enabled: RollState.has-roll;
             selected(i) => { RollState.this-only = i == 0; }
         }
-    }
-    Label {
-        text: "Frame box";
-        secondary: true;
-        small: true;
-    }
-    HorizontalLayout {
-        spacing: Theme.space-1;
-        Button {
-            text: RollState.add-mode ? "Click the strip..." : "Add box";
-            kind: RollState.add-mode ? ButtonKind.primary : ButtonKind.secondary;
-            enabled: RollState.has-roll;
-            horizontal-stretch: 1;
-            clicked => {
-                RollState.show-strip = true;
-                RollState.toggle-add();
-            }
-        }
-        Button {
-            text: "Remove box";
-            enabled: RollState.has-selection;
-            horizontal-stretch: 1;
-            clicked => { RollState.remove(); }
-        }
-    }
-    Label {
-        text: "Drag a box on the strip to move it, or its edges to resize it.";
-        dim: true;
-        small: true;
     }
 }
 
@@ -1008,7 +1017,7 @@ export component AdjustSection inherits Section {
     }
 }
 
-// Right panel while reviewing: how the frames are coloured on screen.
+// Left panel while reviewing: how the frames are coloured.
 export component RenderingSection inherits Section {
     title: "Colour";
     Segmented {
@@ -1054,9 +1063,33 @@ export component RenderingSection inherits Section {
     }
 }
 
-// Right panel while reviewing: save the frames as files.
-export component ExportSection inherits Section {
+// Right panel while reviewing: the Export button (opens the export dialog) and, while an export
+// runs or after it, its progress and result.
+export component ExportBar inherits Section {
     title: "Export";
+    collapsible: false;
+    callback open();
+    Button {
+        text: RollState.export-busy ? "Exporting..." : "Export frames...";
+        kind: ButtonKind.primary;
+        enabled: RollState.has-roll;
+        clicked => { root.open(); }
+    }
+    if RollState.export-progress >= 0: ProgressBar {
+        value: RollState.export-progress;
+    }
+    if RollState.export-text != "": MessageLine {
+        text: RollState.export-text;
+        tone: RollState.export-failed ? Tone.danger : RollState.export-busy ? Tone.busy : Tone.neutral;
+    }
+}
+
+// The export dialog's body: file types, colour, frames, folder, then Export (the dialog stays open
+// to show progress; Close leaves the export running).
+export component ExportForm inherits VerticalLayout {
+    callback close();
+    padding: Theme.space-4;
+    spacing: Theme.space-3;
     FormField {
         label: "File types";
         Check {
@@ -1115,21 +1148,30 @@ export component ExportSection inherits Section {
             clicked => { RollState.export-browse(); }
         }
     }
-    if !RollState.export-busy: Button {
-        text: "Export";
-        kind: ButtonKind.primary;
-        enabled: RollState.has-roll;
-        clicked => { RollState.export-start(); }
-    }
-    if RollState.export-busy: Button {
-        text: "Cancel export";
-        clicked => { RollState.export-cancel(); }
-    }
     if RollState.export-progress >= 0: ProgressBar {
         value: RollState.export-progress;
     }
-    MessageLine {
+    if RollState.export-text != "": MessageLine {
         text: RollState.export-text;
         tone: RollState.export-failed ? Tone.danger : RollState.export-busy ? Tone.busy : Tone.neutral;
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: Theme.space-2;
+        Button {
+            text: "Close";
+            kind: ButtonKind.quiet;
+            clicked => { root.close(); }
+        }
+        if RollState.export-busy: Button {
+            text: "Cancel export";
+            clicked => { RollState.export-cancel(); }
+        }
+        if !RollState.export-busy: Button {
+            text: "Export";
+            kind: ButtonKind.primary;
+            enabled: RollState.has-roll;
+            clicked => { RollState.export-start(); }
+        }
     }
 }

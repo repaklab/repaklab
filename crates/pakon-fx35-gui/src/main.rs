@@ -267,7 +267,12 @@ fn refresh(win: &AppWindow, app: &App) {
     let mode_ok = mode_err.is_none();
     // The library scans the F-135 Plus only (it would refuse the F-135 before sending anything).
     win.set_can_scan(st.can_scan() && mode_ok && st.model != Some(pakon_fx35::session::Model::F135));
-    win.set_can_scan_more(st.can_scan() && st.model != Some(pakon_fx35::session::Model::F135) && st.more_target().is_some());
+    {
+        let rs = win.global::<RollState>();
+        let cut = st.roll_open.as_deref().is_some_and(|d| d.join(pakon_fx35::roll::ROLL_FILE).exists());
+        rs.set_is_cut_roll(cut);
+        rs.set_can_scan_more(cut && st.can_scan() && st.model != Some(pakon_fx35::session::Model::F135));
+    }
     win.set_scan_phase(st.scan_phase.map_or(-1, |p| p.index()));
     win.set_progress_text(st.progress_text().into());
     let dx = st.dx.view();
@@ -331,6 +336,7 @@ fn settings_from_window(win: &AppWindow) -> Settings {
         hot_start: win.get_hot_start(),
         batch: win.get_batch(),
         auto_export: win.get_auto_export(),
+        debug_log: win.get_debug_log(),
     }
 }
 
@@ -433,7 +439,9 @@ fn parse_args() -> Result<Args, String> {
                     Some("about") => 3,
                     // The stop-failed message with a sample text (its layout only).
                     Some("stop-failed") => 4,
-                    _ => return Err("--show settings|help|about|stop-failed".into()),
+                    // The export dialog (overlay 4).
+                    Some("export") => 5,
+                    _ => return Err("--show settings|help|about|stop-failed|export".into()),
                 }
             }
             "-h" | "--help" => return Err("usage: pakon-fx35-gui".into()),
@@ -529,10 +537,15 @@ fn main() {
     win.set_hot_start(loaded.hot_start);
     win.set_batch(loaded.batch);
     win.set_auto_export(loaded.auto_export);
+    win.set_debug_log(loaded.debug_log);
     win.set_driver_help(help::driver_help().into());
     win.set_licence_text(help::LICENCE.into());
     refresh_settings_checks(&win, &loaded);
-    win.set_overlay(if args.show == 4 { 0 } else { args.show });
+    win.set_overlay(match args.show {
+        4 => 0,
+        5 => 4,
+        n => n,
+    });
     if let Some((w, h)) = args.size {
         win.window().set_size(slint::LogicalSize::new(w, h));
     }
@@ -695,10 +708,12 @@ fn main() {
     }
     {
         let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
-        win.on_scan_more(move || {
+        win.global::<RollState>().on_scan_more(move || {
             let Some(win) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();
             start_scan_more(&win, &mut a, &worker);
+            // The scan view shows the live picture while it runs; the roll opens again after.
+            win.set_screen(0);
             refresh(&win, &a);
         });
     }
@@ -713,10 +728,13 @@ fn main() {
                 let (film, bw_c41, res, dx_raw, ir_clean) =
                     (win.get_film_index(), win.get_bw_c41(), win.get_res_index().min(2), win.get_dx_raw(), win.get_ir_clean());
                 let lab = (win.get_cut_strips(), win.get_hot_start(), win.get_batch(), win.get_auto_export());
+                let debug_log = win.get_debug_log();
                 let s = &a.settings;
                 if (s.film, s.bw_c41, s.res, s.dx_raw, s.ir_clean) != (film, bw_c41, res, dx_raw, ir_clean)
                     || (s.cut_strips, s.hot_start, s.batch, s.auto_export) != lab
+                    || s.debug_log != debug_log
                 {
+                    a.settings.debug_log = debug_log;
                     a.settings.film = film;
                     a.settings.bw_c41 = bw_c41;
                     a.settings.res = res;

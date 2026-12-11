@@ -37,6 +37,9 @@ pub struct Settings {
     pub batch: bool,
     /// Export each finished roll by itself with the current export settings.
     pub auto_export: bool,
+    /// Show the activity log on the Scan screen (Settings > Advanced; activity.txt is written
+    /// either way).
+    pub debug_log: bool,
 }
 
 /// Defaults: IR and raw DX on (user decision 2026-12-09: read IR and DX by default).
@@ -55,6 +58,7 @@ impl Default for Settings {
             hot_start: true,
             batch: false,
             auto_export: false,
+            debug_log: false,
         }
     }
 }
@@ -84,6 +88,7 @@ impl Settings {
                 "hot_start" => s.hot_start = v != "0",
                 "batch" => s.batch = v == "1",
                 "auto_export" => s.auto_export = v == "1",
+                "debug_log" => s.debug_log = v == "1",
                 _ => {}
             }
         }
@@ -92,7 +97,7 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         format!(
-            "kodak_install = {}\nfirmware = {}\noutput_root = {}\nfilm = {}\nbw_c41 = {}\nres = {}\ndx_raw = {}\nir_clean = {}\ncut_strips = {}\nhot_start = {}\nbatch = {}\nauto_export = {}\n",
+            "kodak_install = {}\nfirmware = {}\noutput_root = {}\nfilm = {}\nbw_c41 = {}\nres = {}\ndx_raw = {}\nir_clean = {}\ncut_strips = {}\nhot_start = {}\nbatch = {}\nauto_export = {}\ndebug_log = {}\n",
             self.kodak_install,
             self.firmware,
             self.output_root,
@@ -104,7 +109,8 @@ impl Settings {
             u8::from(self.cut_strips),
             u8::from(self.hot_start),
             u8::from(self.batch),
-            u8::from(self.auto_export)
+            u8::from(self.auto_export),
+            u8::from(self.debug_log)
         )
     }
 
@@ -189,6 +195,7 @@ mod tests {
             hot_start: false,
             batch: true,
             auto_export: true,
+            debug_log: true,
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);

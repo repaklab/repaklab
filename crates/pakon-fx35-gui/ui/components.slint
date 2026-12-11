@@ -848,8 +848,8 @@ export component Tile inherits Rectangle {
     callback include-toggled(bool);
     width: Theme.tile-width;
     border-radius: Theme.radius;
-    background: selected ? Theme.raised-hover : ta.has-hover ? Theme.raised : Theme.panel;
-    border-width: selected ? Theme.focus-width : Theme.border-width;
+    background: selected ? Theme.accent-subtle : ta.has-hover ? Theme.raised : Theme.panel;
+    border-width: selected ? Theme.select-width : Theme.border-width;
     border-color: selected ? Theme.accent : Theme.border;
     accessible-role: list-item;
     accessible-label: "Frame " + label;
@@ -875,13 +875,24 @@ export component Tile inherits Rectangle {
         HorizontalLayout {
             height: 16px;
             padding-left: 2px;
-            Text {
-                text: root.label;
-                color: root.selected ? Theme.text : Theme.text-secondary;
-                font-size: Theme.font-small;
-                font-weight: root.selected ? Theme.weight-strong : Theme.weight-normal;
-                vertical-alignment: center;
+            HorizontalLayout {
+                alignment: start;
                 horizontal-stretch: 1;
+                Rectangle {
+                    background: root.selected ? Theme.accent : transparent;
+                    border-radius: 3px;
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        Text {
+                            text: root.label;
+                            color: root.selected ? Theme.text-on-fill : Theme.text-secondary;
+                            font-size: Theme.font-small;
+                            font-weight: root.selected ? Theme.weight-strong : Theme.weight-normal;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
             }
             Check {
                 text: "Use";

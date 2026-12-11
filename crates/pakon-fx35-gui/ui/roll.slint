@@ -271,6 +271,8 @@ component StripBand inherits Canvas {
                 if (e.text == Key.UpArrow) { RollState.nudge(0, -1, e.modifiers.control); return accept; }
                 if (e.text == Key.DownArrow) { RollState.nudge(0, 1, e.modifiers.control); return accept; }
                 if (e.text == Key.Delete || e.text == Key.Backspace) { RollState.remove(); return accept; }
+                if (!e.modifiers.control && (e.text == "g" || e.text == "G")) { RollState.view-mode = 1; return accept; }
+                if (!e.modifiers.control && (e.text == "e" || e.text == "E")) { RollState.view-mode = 0; return accept; }
                 reject
             }
             TouchArea {
@@ -363,6 +365,7 @@ component ContactSheet inherits Canvas {
             if (e.text == Key.Return && cur >= 0) { RollState.sheet-open(cur); return accept; }
             if (e.text == " " && cur >= 0) { RollState.set-include(cur, !RollState.frames[cur].include); return accept; }
             if (e.modifiers.control && (e.text == "a" || e.text == "A")) { RollState.sheet-all(); return accept; }
+            if (!e.modifiers.control && (e.text == "e" || e.text == "E")) { RollState.view-mode = 0; return accept; }
             if (e.modifiers.control && (e.text == "c" || e.text == "C")) { RollState.adjust-copy(); return accept; }
             if (e.modifiers.control && (e.text == "v" || e.text == "V")) { RollState.adjust-paste(); return accept; }
             reject
@@ -492,6 +495,37 @@ component ContactSheet inherits Canvas {
     }
 }
 
+// One of the view header's two view buttons: a single picture (Frame, key E) or a grid (Sheet,
+// key G); filled with the accent when its view is shown.
+component ViewIcon inherits Rectangle {
+    in property <bool> grid;
+    in property <bool> on;
+    in property <bool> enabled: true;
+    callback clicked();
+    width: 30px;
+    border-radius: Theme.radius-small;
+    background: root.on ? Theme.accent : ta.has-hover && root.enabled ? Theme.raised-hover : transparent;
+    accessible-role: button;
+    accessible-label: root.grid ? "Sheet view (G)" : "Frame view (E)";
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    Path {
+        width: 18px;
+        height: 14px;
+        viewbox-width: 18;
+        viewbox-height: 14;
+        stroke: root.on ? Theme.text-on-fill : root.enabled ? (ta.has-hover ? Theme.text : Theme.text-secondary) : Theme.text-disabled;
+        stroke-width: 1.6px;
+        fill: transparent;
+        commands: root.grid
+            ? "M 1 1 L 7.5 1 L 7.5 6 L 1 6 Z M 10.5 1 L 17 1 L 17 6 L 10.5 6 Z M 1 8 L 7.5 8 L 7.5 13 L 1 13 Z M 10.5 8 L 17 8 L 17 13 L 10.5 13 Z"
+            : "M 1 1 L 17 1 L 17 13 L 1 13 Z";
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
 // The selected frame, zoomable from fit to 200 % (RollState.zoom-pos, log scale): the mouse wheel
 // zooms about the pointer, dragging pans a picture larger than the view, a click while picking a
 // neutral spot picks it. Percentages are of the full-resolution frame (RollState.view-scale).
@@ -532,6 +566,13 @@ component FrameZoom inherits Rectangle {
         image-fit: fill;
         image-rendering: smooth;
     }
+    // Keys while the frame has focus (a click on it): G shows the sheet.
+    zfs := FocusScope {
+        key-pressed(e) => {
+            if (!e.modifiers.control && (e.text == "g" || e.text == "G")) { RollState.view-mode = 1; return accept; }
+            reject
+        }
+    }
     TouchArea {
         // The centre point when the press began (the shown one, after any clamping).
         property <float> sx;
@@ -542,6 +583,7 @@ component FrameZoom inherits Rectangle {
             : MouseCursor.default;
         pointer-event(e) => {
             if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                zfs.focus();
                 self.sx = (root.width / 2 - root.x0) / 1px / root.eff;
                 self.sy = (root.height / 2 - root.y0) / 1px / root.eff;
                 self.dragged = false;
@@ -589,11 +631,27 @@ export component MainFrameView inherits VerticalLayout {
     Toolbar {
         bar: 32px;
         surface: Theme.background;
-        Segmented {
-            items: ["Frame", "Sheet"];
-            current: RollState.view-mode;
-            enabled: RollState.has-roll;
-            selected(i) => { RollState.view-mode = i; }
+        // Frame | Sheet as two icon buttons (one picture, a grid); keys E and G switch too.
+        Rectangle {
+            width: 66px;
+            border-radius: Theme.radius;
+            background: Theme.panel;
+            HorizontalLayout {
+                padding: 2px;
+                spacing: 2px;
+                ViewIcon {
+                    grid: false;
+                    on: RollState.view-mode == 0;
+                    enabled: RollState.has-roll;
+                    clicked => { RollState.view-mode = 0; }
+                }
+                ViewIcon {
+                    grid: true;
+                    on: RollState.view-mode == 1;
+                    enabled: RollState.has-roll;
+                    clicked => { RollState.view-mode = 1; }
+                }
+            }
         }
         if RollState.view-mode == 0: Label {
             text: RollState.view-ready ? RollState.view-note : "";

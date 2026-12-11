@@ -719,7 +719,9 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
   "Scan more strips into this roll" on a cut-strips roll, which switches to the scan view while it runs, frame
   format, even light, Reset frames to automatic), Colour (Kodak / Plain, film, IR dust removal), Frame
   (rotate left / right, flip, apply to this frame or the whole roll; the add / remove box buttons are gone:
-  framing is automatic, boxes still drag and resize on the strip); main = header (Frame | Sheet; the frame's
+  framing is automatic, boxes still drag and resize on the strip); main = header (Frame | Sheet as two icon
+  buttons, one picture and a grid, the shown one filled with the accent, keys E and G, option A of the user's
+  mock-up review 2026-12-11; the frame's
   name and size, or the sheet's Order Film / Reversed (/ Custom after a drag), "N selected: Use all / Skip all"
   only with several marked, a Size slider for the thumbnails; Show strip, and for the frame a Fit button, a zoom
   slider from fit to 200 % on a log scale with the percentage of the full-resolution frame; the mouse wheel zooms

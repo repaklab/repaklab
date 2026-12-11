@@ -641,17 +641,24 @@ export component MainFrameView inherits VerticalLayout {
             secondary: true;
             small: true;
         }
-        if RollState.view-mode == 1: Slider {
-            width: 140px;
-            minimum: 100;
-            maximum: 480;
-            default-value: 204;
-            fill: false;
-            value <=> RollState.sheet-cell;
+        // Fixed-height controls sit in a centring layout (the toolbar row is taller).
+        if RollState.view-mode == 1: VerticalLayout {
+            alignment: center;
+            Slider {
+                width: 140px;
+                minimum: 100;
+                maximum: 480;
+                default-value: 204;
+                fill: false;
+                value <=> RollState.sheet-cell;
+            }
         }
-        Check {
-            text: "Show strip";
-            checked <=> RollState.show-strip;
+        VerticalLayout {
+            alignment: center;
+            Check {
+                text: "Show strip";
+                checked <=> RollState.show-strip;
+            }
         }
         if RollState.view-mode == 0: Button {
             text: "Fit";
@@ -659,14 +666,17 @@ export component MainFrameView inherits VerticalLayout {
             enabled: RollState.has-selection;
             clicked => { RollState.zoom-pos = 0; }
         }
-        if RollState.view-mode == 0: Slider {
-            width: 140px;
-            minimum: 0;
-            maximum: 1;
-            default-value: 0;
-            fill: false;
-            enabled: RollState.has-selection;
-            value <=> RollState.zoom-pos;
+        if RollState.view-mode == 0: VerticalLayout {
+            alignment: center;
+            Slider {
+                width: 140px;
+                minimum: 0;
+                maximum: 1;
+                default-value: 0;
+                fill: false;
+                enabled: RollState.has-selection;
+                value <=> RollState.zoom-pos;
+            }
         }
         if RollState.view-mode == 0: Label {
             text: round(RollState.zoom-eff * 100) + " %";

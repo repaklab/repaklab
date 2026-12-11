@@ -77,10 +77,9 @@ the measured offsets rule that out as the cause: the bottom pair's film-found re
 after `film_start` in every capture (869, 873, 852 Base-16-equivalent lines on hw6-b16, b16ir-1, b4ir-1;
 888 on the backward roll), and the stagger (scale) is measured (above). A common shift that makes the
 backward roll right would name the forward test strip 18..21, the direction-dependent one names it 17..20.
-**Open:** the forward direction is not checked against the film: the frames of a camera are not tied to the
-edge numbers, so "all A" on the Fuji test strip was no evidence either way. One reading of the printed number
-above the Fuji strip's first frame (17 → this calibration; 18 → a common reference-line error instead)
-settles it.
+**Forward direction checked on the film (2026-12-11):** the Fuji test strip's first frame has `17` printed
+on the edge at its leading side and `17A` (smaller) at its trailing side, so the frame lies between 17 and
+17A and its label is 17, as this calibration gives. Both directions now agree with the printed edge.
 
 Residuals with the calibration (the entry chosen for each frame minus the frame centre, strip lines; on the
 forward strips the fourth frame's entry is inserted at one half pitch after the last code read):

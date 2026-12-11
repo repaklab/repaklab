@@ -40,6 +40,10 @@ pub struct Settings {
     /// Show the activity log on the Scan screen (Settings > Advanced; activity.txt is written
     /// either way).
     pub debug_log: bool,
+    /// The window's last position and size in physical pixels (x, y, width, height), kept from
+    /// its last unmaximized state, and whether it was maximized.
+    pub window: Option<(i32, i32, u32, u32)>,
+    pub window_max: bool,
 }
 
 /// Defaults: IR and raw DX on (user decision 2026-12-09: read IR and DX by default).
@@ -59,6 +63,8 @@ impl Default for Settings {
             batch: false,
             auto_export: false,
             debug_log: false,
+            window: None,
+            window_max: false,
         }
     }
 }
@@ -89,6 +95,19 @@ impl Settings {
                 "batch" => s.batch = v == "1",
                 "auto_export" => s.auto_export = v == "1",
                 "debug_log" => s.debug_log = v == "1",
+                "window" => {
+                    let n: Vec<i64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                    // Only a plausible window: four numbers, at least 400 x 300.
+                    if let [x, y, w, h] = n[..]
+                        && (400..=20_000).contains(&w)
+                        && (300..=20_000).contains(&h)
+                        && x.abs() <= 50_000
+                        && y.abs() <= 50_000
+                    {
+                        s.window = Some((x as i32, y as i32, w as u32, h as u32));
+                    }
+                }
+                "window_max" => s.window_max = v == "1",
                 _ => {}
             }
         }
@@ -111,7 +130,10 @@ impl Settings {
             u8::from(self.batch),
             u8::from(self.auto_export),
             u8::from(self.debug_log)
-        )
+        ) + &match self.window {
+            Some((x, y, w, h)) => format!("window = {x},{y},{w},{h}\nwindow_max = {}\n", u8::from(self.window_max)),
+            None => String::new(),
+        }
     }
 
     /// Read `dir/settings.txt`; a missing or unreadable file gives the defaults.
@@ -196,6 +218,8 @@ mod tests {
             batch: true,
             auto_export: true,
             debug_log: true,
+            window: Some((-1200, 40, 1400, 900)),
+            window_max: true,
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);

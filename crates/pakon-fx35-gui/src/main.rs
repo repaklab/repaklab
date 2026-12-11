@@ -63,6 +63,8 @@ struct App {
     export_rx: std::sync::mpsc::Receiver<autoexport::Msg>,
     /// Automatic exports running.
     exports: usize,
+    /// Save the window's place at close (off for hidden screenshot and sized runs).
+    remember_window: bool,
 }
 
 /// The DX drawing (display only, never stored): the latest code as a barcode, made again only
@@ -337,6 +339,25 @@ fn settings_from_window(win: &AppWindow) -> Settings {
         batch: win.get_batch(),
         auto_export: win.get_auto_export(),
         debug_log: win.get_debug_log(),
+        // The window's place is kept by the caller (remember_window).
+        window: None,
+        window_max: false,
+    }
+}
+
+/// Remembers the window's place and size in the settings file (at close), so the next start
+/// opens it there. A maximized window keeps its last normal size and place.
+fn remember_window(win: &AppWindow, a: &mut App) {
+    let w = win.window();
+    a.settings.window_max = w.is_maximized();
+    if !w.is_maximized() && !w.is_minimized() {
+        let (p, s) = (w.position(), w.size());
+        a.settings.window = Some((p.x, p.y, s.width, s.height));
+    }
+    if let Some(d) = a.cfg_dir.clone()
+        && let Err(e) = a.settings.save(&d)
+    {
+        eprintln!("[settings] window place not saved: {e}");
     }
 }
 
@@ -548,6 +569,13 @@ fn main() {
     });
     if let Some((w, h)) = args.size {
         win.window().set_size(slint::LogicalSize::new(w, h));
+    } else if let Some((x, y, w, h)) = loaded.window {
+        // Where the window was when it last closed.
+        win.window().set_position(slint::PhysicalPosition::new(x, y));
+        win.window().set_size(slint::PhysicalSize::new(w, h));
+        if loaded.window_max {
+            win.window().set_maximized(true);
+        }
     }
     // The Roll screen works offline on any scan folder; no device is involved.
     let (roll_ui, _roll_timer) = roll_view::install(&win);
@@ -595,6 +623,7 @@ fn main() {
             }
             s
         },
+        remember_window: args.size.is_none() && args.shots.is_empty(),
         settings: loaded,
         cfg_dir,
         settings_note: String::new(),
@@ -816,7 +845,7 @@ fn main() {
         win.on_settings_save(move || {
             let Some(win) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();
-            a.settings = settings_from_window(&win);
+            a.settings = Settings { window: a.settings.window, window_max: a.settings.window_max, ..settings_from_window(&win) };
             a.state.firmware_path = a.settings.firmware_path();
             a.settings_note = match a.cfg_dir.as_deref().map(|d| a.settings.save(d)) {
                 Some(Ok(())) => "Saved.".into(),
@@ -829,9 +858,15 @@ fn main() {
 
     // ---- closing: a running job gets its clean stop path first ----
     {
-        let (app, worker) = (app.clone(), worker.clone());
+        let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
         win.window().on_close_requested(move || {
             let mut a = app.borrow_mut();
+            // Hidden screenshot runs (--size) leave the remembered place alone.
+            if a.remember_window
+                && let Some(w) = weak.upgrade()
+            {
+                remember_window(&w, &mut a);
+            }
             if a.close_forced {
                 return slint::CloseRequestResponse::HideWindow;
             }

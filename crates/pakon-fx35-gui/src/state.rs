@@ -122,6 +122,15 @@ pub fn new_scan_dir(root: &Path, stamp: &str) -> Option<PathBuf> {
     (1..1000).map(|i| if i == 1 { root.join(stamp) } else { root.join(format!("{stamp}_{i}")) }).find(|p| !p.exists())
 }
 
+/// A new packed roll in `root`: `stamp.fx35`, or `stamp_2.fx35`, ... when that name (as a packed
+/// roll, a folder, or an export folder beside one) is taken. docs/design/session.md §11.13.
+pub fn new_scan_file(root: &Path, stamp: &str) -> Option<PathBuf> {
+    (1..1000)
+        .map(|i| if i == 1 { stamp.to_string() } else { format!("{stamp}_{i}") })
+        .find(|n| !root.join(n).exists() && !root.join(format!("{n}.{}", pakon_fx35::pack::EXT)).exists())
+        .map(|n| root.join(format!("{n}.{}", pakon_fx35::pack::EXT)))
+}
+
 /// Why a scan ended, in plain words (`None` for the normal end).
 fn end_words(e: &scan::End) -> Option<String> {
     use scan::End as E;
@@ -421,7 +430,7 @@ impl AppState {
     /// The cut-strips roll "Scan more" would add to: the roll open on the Roll screen, else the
     /// last scan's folder, when it is a cut-strips roll.
     pub fn more_target(&self) -> Option<&Path> {
-        let cut = |d: &&Path| d.join(pakon_fx35::roll::ROLL_FILE).exists();
+        let cut = |d: &&Path| pakon_fx35::pack::exists(&d.join(pakon_fx35::roll::ROLL_FILE));
         if self.scanning {
             return None;
         }
@@ -511,7 +520,8 @@ impl AppState {
         if self.batch_dir.is_none() {
             self.batch_dir = new_scan_dir(root, &format!("{stamp}_batch"));
         }
-        job::next_roll_dir(self.batch_dir.as_ref()?).ok()
+        // Packed: `roll_NN.fx35`.
+        job::next_roll_dir(self.batch_dir.as_ref()?).ok().map(|p| p.with_extension(pakon_fx35::pack::EXT))
     }
 
     /// End the open batch: the next roll in batch mode starts a new batch folder.
@@ -819,22 +829,31 @@ impl AppState {
                 // Scan more: the new strips join the roll they were scanned for.
                 if let Some(target) = self.more_into.take() {
                     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    if d.strips == 0 {
+                    // A packed roll: the scan wrote its strips straight into it.
+                    if target == d.dir {
+                        self.scan_dir = Some(target.clone());
+                        if d.strips == 0 {
+                            self.message = format!("No more film was scanned; the roll {name} is unchanged.");
+                            return;
+                        }
+                        self.log_line(&format!("added {} strip(s) to {}", d.strips, target.display()));
+                    } else if d.strips == 0 {
                         let _ = std::fs::remove_dir_all(&d.dir);
                         self.scan_dir = Some(target);
                         self.message = format!("No more film was scanned; the roll {name} is unchanged.");
                         return;
-                    }
-                    match pakon_fx35::roll::append_strips(&target, &d.dir) {
-                        Ok(added) => {
-                            self.log_line(&format!("added {} to {}", added.join(", "), target.display()));
-                            dir = target.clone();
-                            self.scan_dir = Some(target);
-                        }
-                        Err(e) => {
-                            self.message = format!("The new strips could not be added to the roll {name}: {e}. They are saved in {}.", d.dir.display());
-                            self.notice = Some(self.message.clone());
-                            return;
+                    } else {
+                        match pakon_fx35::roll::append_strips(&target, &d.dir) {
+                            Ok(added) => {
+                                self.log_line(&format!("added {} to {}", added.join(", "), target.display()));
+                                dir = target.clone();
+                                self.scan_dir = Some(target);
+                            }
+                            Err(e) => {
+                                self.message = format!("The new strips could not be added to the roll {name}: {e}. They are saved in {}.", d.dir.display());
+                                self.notice = Some(self.message.clone());
+                                return;
+                            }
                         }
                     }
                 }
@@ -959,12 +978,13 @@ mod tests {
         let root = std::env::temp_dir().join(format!("pakon-gui-batch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let r1 = s.next_batch_roll(&root, "2026-12-10_2300").unwrap();
-        std::fs::create_dir_all(&r1).unwrap();
+        // Packed rolls: roll_NN.fx35.
+        std::fs::write(&r1, b"").unwrap();
         let r2 = s.next_batch_roll(&root, "2026-12-10_2310").unwrap();
-        assert_eq!(r1, root.join("2026-12-10_2300_batch").join("roll_01"));
-        assert_eq!(r2, root.join("2026-12-10_2300_batch").join("roll_02"));
+        assert_eq!(r1, root.join("2026-12-10_2300_batch").join("roll_01.fx35"));
+        assert_eq!(r2, root.join("2026-12-10_2300_batch").join("roll_02.fx35"));
         s.new_batch();
-        assert_eq!(s.next_batch_roll(&root, "2026-12-10_2320").unwrap(), root.join("2026-12-10_2320_batch").join("roll_01"));
+        assert_eq!(s.next_batch_roll(&root, "2026-12-10_2320").unwrap(), root.join("2026-12-10_2320_batch").join("roll_01.fx35"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

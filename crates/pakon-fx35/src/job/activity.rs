@@ -133,15 +133,44 @@ pub fn now_text() -> String {
 /// `activity.txt` of one roll folder: one timestamped line per described event, written as it
 /// happens (buffered, flushed at the end of the job).
 pub struct Log {
-    out: BufWriter<File>,
+    out: Out,
     act: Activity,
+}
+
+enum Out {
+    File(BufWriter<File>),
+    /// A packed roll's log, stored in the archive when the job ends ([`Log::into_text`]).
+    Memory(Vec<u8>),
+}
+
+impl Write for Out {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Out::File(f) => f.write(b),
+            Out::Memory(v) => v.write(b),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Out::File(f) => f.flush(),
+            Out::Memory(_) => Ok(()),
+        }
+    }
 }
 
 impl Log {
     /// Create (or append to) `dir/activity.txt`.
     pub fn create(dir: &Path) -> std::io::Result<Log> {
         let f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(FILE))?;
-        let mut out = BufWriter::new(f);
+        Self::start(Out::File(BufWriter::new(f)), dir)
+    }
+
+    /// A log kept in memory (a packed roll: `roll` is the archive's path).
+    pub fn memory(roll: &Path) -> Log {
+        Self::start(Out::Memory(Vec::new()), roll).expect("writing to memory")
+    }
+
+    fn start(mut out: Out, dir: &Path) -> std::io::Result<Log> {
         writeln!(
             out,
             "{}  activity log of {}",
@@ -152,6 +181,14 @@ impl Log {
             out,
             act: Activity::default(),
         })
+    }
+
+    /// The text of a memory log (empty for a file log).
+    pub fn into_text(self) -> String {
+        match self.out {
+            Out::Memory(v) => String::from_utf8_lossy(&v).into_owned(),
+            Out::File(_) => String::new(),
+        }
     }
 
     /// Log `e` if [`Activity::text`] has words for it.

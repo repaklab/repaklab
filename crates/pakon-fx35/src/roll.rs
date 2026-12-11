@@ -21,6 +21,7 @@ use thiserror::Error;
 
 use crate::colour::{NegMatrix, correct14};
 use crate::eeprom;
+use crate::pack;
 use crate::session::mode::Mode;
 use crate::session::scan::Tables;
 
@@ -39,11 +40,11 @@ pub fn strip_dir_name(index: usize) -> String {
 /// `strip.raw` (an uncut roll, every scan before cut strips), else the folders listed in its
 /// [`ROLL_FILE`] (a cut-strips roll). Each one is a complete single-strip scan folder.
 pub fn strip_dirs(dir: &Path) -> Result<Vec<std::path::PathBuf>, RollError> {
-    if dir.join("strip.raw").exists() {
+    if pack::exists(&dir.join("strip.raw")) {
         return Ok(vec![dir.to_path_buf()]);
     }
     let p = dir.join(ROLL_FILE);
-    let t = std::fs::read_to_string(&p)
+    let t = pack::read_to_string(&p)
         .map_err(|e| RollError::io(format!("{}: no strip.raw and no {ROLL_FILE}", dir.display()), e))?;
     let mut v = Vec::new();
     for name in t.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -140,7 +141,7 @@ impl RollError {
 /// it came from.
 pub fn read_mode(dir: &Path) -> Result<(Mode, String), RollError> {
     let p = dir.join("scan.txt");
-    match std::fs::read_to_string(&p) {
+    match pack::read_to_string(&p) {
         Ok(t) => {
             let m = Mode::from_text(&t).map_err(RollError::Bad)?;
             Ok((m, format!("mode from {}", p.display())))
@@ -157,7 +158,7 @@ pub fn read_mode(dir: &Path) -> Result<(Mode, String), RollError> {
 pub fn load_tables(dir: &Path, tables: Option<&Path>, pixels: usize) -> Result<Option<(Tables, String)>, RollError> {
     for d in std::iter::once(dir).chain(tables) {
         let names = ["r", "g", "b"];
-        if !names.iter().all(|c| d.join(format!("dark_{c}.u16")).exists()) {
+        if !names.iter().all(|c| pack::exists(&d.join(format!("dark_{c}.u16")))) {
             if Some(d) == tables {
                 return Err(RollError::Bad(format!(
                     "{}: no dark_r/g/b.u16 and bright_r/g/b.u32",
@@ -166,7 +167,7 @@ pub fn load_tables(dir: &Path, tables: Option<&Path>, pixels: usize) -> Result<O
             }
             continue;
         }
-        let read = |n: String| std::fs::read(d.join(&n)).map_err(|e| RollError::io(format!("reading {n}"), e));
+        let read = |n: String| pack::read(&d.join(&n)).map_err(|e| RollError::io(format!("reading {n}"), e));
         let mut t = Tables {
             dark: Default::default(),
             bright: Default::default(),
@@ -208,12 +209,12 @@ pub fn load_tables(dir: &Path, tables: Option<&Path>, pixels: usize) -> Result<O
 /// Returns whether the IR-lag tables were found and applied.
 fn ir_lag_as_dark(d: &Path, t: &mut Tables) -> Result<bool, RollError> {
     let names = ["r", "g", "b"];
-    if !names.iter().all(|c| d.join(format!("irlag_{c}.u16")).exists()) {
+    if !names.iter().all(|c| pack::exists(&d.join(format!("irlag_{c}.u16")))) {
         return Ok(false);
     }
     for (c, n) in names.iter().enumerate() {
         let f = format!("irlag_{n}.u16");
-        let lag: Vec<u16> = std::fs::read(d.join(&f))
+        let lag: Vec<u16> = pack::read(&d.join(&f))
             .map_err(|e| RollError::io(format!("reading {f}"), e))?
             .chunks_exact(2)
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
@@ -262,8 +263,8 @@ pub fn load_matrix(dir: &Path, eeprom_dir: Option<&Path>) -> Result<(NegMatrix, 
         return Err(RollError::Bad(format!("{}: no CRC-good section A copy", e.display())));
     }
     let p = dir.join(NEG_MATRIX_FILE);
-    if p.exists() {
-        let t = std::fs::read_to_string(&p).map_err(|e| RollError::io(format!("reading {}", p.display()), e))?;
+    if pack::exists(&p) {
+        let t = pack::read_to_string(&p).map_err(|e| RollError::io(format!("reading {}", p.display()), e))?;
         let m = NegMatrix::from_text(&t).map_err(|e| RollError::Bad(format!("{}: {e}", p.display())))?;
         return Ok((m, format!("NegMatrix from {}", p.display())));
     }
@@ -298,7 +299,7 @@ pub(crate) fn read_exact_at(f: &File, buf: &mut [u8], at: u64) -> std::io::Resul
 /// several threads). A line is `px` pixels × R,G,B as u16 LE, as received; bit 0 is the
 /// start-of-line marker and is cleared by the readers here.
 pub struct StripFile {
-    f: File,
+    f: pack::Plane,
     /// Complete lines in the file.
     pub lines: usize,
     /// Pixels per line.
@@ -308,10 +309,12 @@ pub struct StripFile {
 }
 
 impl StripFile {
+    /// `dir` may be a folder or a strip inside a packed roll (`strip.raw` or its seekable `.zst`,
+    /// [`pack::open_plane`]).
     pub fn open(dir: &Path, px: usize, stagger: usize) -> Result<StripFile, RollError> {
         let p = dir.join("strip.raw");
-        let f = File::open(&p).map_err(|e| RollError::io(format!("opening {}", p.display()), e))?;
-        let len = f.metadata().map_err(|e| RollError::io(format!("reading {}", p.display()), e))?.len();
+        let f = pack::open_plane(&p).map_err(|e| RollError::io(format!("opening {}", p.display()), e))?;
+        let len = f.len();
         Ok(StripFile {
             f,
             lines: (len / (px * 6) as u64) as usize,
@@ -329,7 +332,7 @@ impl StripFile {
     pub fn read(&self, first: usize, count: usize, out: &mut Vec<u16>) -> Result<(), RollError> {
         let lb = self.samples() * 2;
         let mut b = vec![0u8; count * lb];
-        read_exact_at(&self.f, &mut b, (first * lb) as u64).map_err(|e| RollError::io("reading strip.raw", e))?;
+        self.f.read_at(&mut b, (first * lb) as u64).map_err(|e| RollError::io("reading strip.raw", e))?;
         out.clear();
         out.extend(b.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]]) & !1));
         Ok(())

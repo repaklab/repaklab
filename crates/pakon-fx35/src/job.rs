@@ -13,8 +13,8 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::colour::NegMatrix;
@@ -22,6 +22,7 @@ use crate::eeprom;
 use crate::ids::DeviceState;
 use crate::ihex::{Image, Record, parse_records};
 use crate::loader::{self, Started};
+use crate::pack::{self, scan::ScanPack};
 use crate::roll;
 use crate::session::capture::DataChannel;
 use crate::session::lamp::{self, Condition, LampReading, Tick};
@@ -779,10 +780,16 @@ pub const IR_FILE: &str = "strip-ir.raw";
 /// The output files of a scan, created (`create_new`: never overwritten) before any USB access.
 pub struct ScanFiles {
     dir: PathBuf,
-    /// `None` for cut strips (each strip's files are created in its own folder).
+    /// `None` for cut strips (each strip's files are created in its own folder) and packed rolls.
     raw: Option<File>,
-    meta: File,
+    /// `None` for packed rolls.
+    meta: Option<File>,
     png: Option<File>,
+    /// A packed roll (`dir` ends with `.fx35`): the archive being written, shared so the job can
+    /// finish it after the scan (activity log). docs/design/session.md §11.13.
+    pack: Option<Arc<Mutex<ScanPack>>>,
+    /// Cut strips (packed rolls; a folder knows it from `raw`).
+    cut: bool,
 }
 
 fn create_new(dir: &Path, name: &str) -> Result<File, JobError> {
@@ -804,22 +811,55 @@ impl ScanFiles {
     }
     /// [`Self::create`] for an uncut roll; with `cut` (cut strips) only scan.txt: the strips'
     /// own folders and files are created as each strip arrives.
+    ///
+    /// A `dir` ending with `.fx35` makes a packed roll instead ([`crate::pack`]): the archive is
+    /// created (never overwritten; its parent folder created if missing) and written as the scan
+    /// goes, no working folder; no strip.png.
     pub fn create_for(dir: &Path, cut: bool) -> Result<ScanFiles, JobError> {
+        if pack::is_pack_path(dir) {
+            if let Some(p) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(p).map_err(file_err(format!("creating {}", p.display())))?;
+            }
+            let p = ScanPack::create(dir).map_err(file_err(format!("creating {} (existing files are never overwritten)", dir.display())))?;
+            return Ok(Self::packed(dir, p, cut));
+        }
         std::fs::create_dir_all(dir).map_err(file_err(format!("creating {}", dir.display())))?;
         if cut {
             return Ok(ScanFiles {
                 dir: dir.to_path_buf(),
                 raw: None,
-                meta: create_new(dir, "scan.txt")?,
+                meta: Some(create_new(dir, "scan.txt")?),
                 png: None,
+                pack: None,
+                cut,
             });
         }
         Ok(ScanFiles {
             dir: dir.to_path_buf(),
             raw: Some(create_new(dir, "strip.raw")?),
-            meta: create_new(dir, "scan.txt")?,
+            meta: Some(create_new(dir, "scan.txt")?),
             png: Some(create_new(dir, "strip.png")?),
+            pack: None,
+            cut,
         })
+    }
+
+    /// Scan more into the packed cut-strips roll `path`: the new strips go straight into it
+    /// (`strip_NN` numbered on), see [`ScanPack::finish`].
+    pub fn more_into(path: &Path) -> Result<ScanFiles, JobError> {
+        let p = ScanPack::more(path).map_err(file_err(format!("opening {}", path.display())))?;
+        Ok(Self::packed(path, p, true))
+    }
+
+    fn packed(dir: &Path, p: ScanPack, cut: bool) -> ScanFiles {
+        ScanFiles {
+            dir: dir.to_path_buf(),
+            raw: None,
+            meta: None,
+            png: None,
+            pack: Some(Arc::new(Mutex::new(p))),
+            cut,
+        }
     }
     pub fn dir(&self) -> &Path {
         &self.dir
@@ -830,7 +870,20 @@ impl ScanFiles {
 /// except files this scan creates (strip.raw, scan.txt, strip.png, negmatrix.txt, dx.txt, dx-raw.csv, the
 /// dark_/bright_ tables) and strip.raw has no data. Anything else (a strip.raw with bytes, a file
 /// or sub-folder we did not create) leaves the folder untouched. `Ok(true)` = removed.
+///
+/// A packed roll (`.fx35` file) is removed only when it holds no plane (`strip.raw.zst`), so a
+/// scan more that stored nothing never removes the roll it was adding to.
 pub fn discard_if_no_film(dir: &Path) -> std::io::Result<bool> {
+    if pack::is_pack_path(dir) && dir.is_file() {
+        // Not a valid archive (yet): created by the scan, nothing committed.
+        let planes = pack::zip::Archive::open(dir).is_ok_and(|a| a.entries().iter().any(|e| e.name.ends_with("strip.raw.zst") || e.name.ends_with("strip.raw")));
+        if planes {
+            return Ok(false);
+        }
+        pack::forget(dir);
+        std::fs::remove_file(dir)?;
+        return Ok(true);
+    }
     let ours = |n: &str| {
         matches!(
             n,
@@ -932,7 +985,12 @@ pub fn scan_to_dir_strips(
     ev: &mut dyn FnMut(Event),
 ) -> Result<ScanDone, JobError> {
     // The roll's activity log (activity.txt): every event in plain words, as the GUI shows it.
-    let log = RefCell::new(activity::Log::create(files.dir()).ok());
+    // A packed roll's log is kept in memory and stored in the archive when the job ends.
+    let pack = files.pack.clone();
+    let log = RefCell::new(match &pack {
+        Some(_) => Some(activity::Log::memory(files.dir())),
+        None => activity::Log::create(files.dir()).ok(),
+    });
     let mut ev = |e: Event| {
         if let Some(l) = log.borrow_mut().as_mut() {
             l.event(&e);
@@ -947,7 +1005,21 @@ pub fn scan_to_dir_strips(
     if let Some(l) = log.borrow_mut().as_mut() {
         l.flush();
     }
-    r
+    let Some(pack) = pack else { return r };
+    // The packed roll: its roll files (kept by scan_core_live), the activity log, the commit.
+    let text = log.borrow_mut().take().map(|l| l.into_text()).unwrap_or_default();
+    let fin = Arc::try_unwrap(pack)
+        .map_err(|_| "the packed roll is still in use".to_string())
+        .and_then(|m| {
+            let p = m.into_inner().unwrap_or_else(|e| e.into_inner());
+            let path = p.path().to_path_buf();
+            p.finish(&text).map_err(|e| format!("writing {}: {e}", path.display()))
+        });
+    match (r, fin) {
+        (Ok(d), Ok(())) => Ok(d),
+        (Ok(_), Err(e)) => Err(JobError::File { what: "finishing the packed roll".into(), source: e.into() }),
+        (Err(e), _) => Err(e),
+    }
 }
 
 /// [`scan_to_dir_strips`] without the log: hot start from the warm state when it matches the
@@ -1039,6 +1111,8 @@ pub fn next_roll_dir(batch: &Path) -> Result<PathBuf, JobError> {
     for e in std::fs::read_dir(batch).map_err(file_err(format!("reading {}", batch.display())))? {
         let Ok(e) = e else { continue };
         let n = e.file_name().to_string_lossy().into_owned();
+        // Folders `roll_NN` and packed rolls `roll_NN.fx35` (the caller adds the extension).
+        let n = n.strip_suffix(&format!(".{}", pack::EXT)).unwrap_or(&n);
         if let Some(k) = n.strip_prefix(BATCH_ROLL_PREFIX).and_then(|d| d.parse::<usize>().ok()) {
             max = max.max(k);
         }
@@ -1107,10 +1181,23 @@ struct Writers {
     strip: usize,
     /// Cut strips: the strip whose files are open (0: none / uncut).
     open: usize,
+    /// A packed roll: the planes go into the archive instead of `raw` / `ir`.
+    pack: Option<Arc<Mutex<ScanPack>>>,
+}
+
+fn pack_err(p: &Path) -> impl FnOnce(std::io::Error) -> JobError + '_ {
+    move |e| JobError::File { what: format!("writing {}", p.display()), source: Box::new(e) }
+}
+
+fn lock(p: &Mutex<ScanPack>) -> std::sync::MutexGuard<'_, ScanPack> {
+    p.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Writers {
     fn flush(&mut self) -> Result<(), JobError> {
+        if let Some(p) = &self.pack {
+            return lock(p).end_planes().map_err(pack_err(&self.dir));
+        }
         if let Some(mut w) = self.raw.take() {
             w.flush().map_err(file_err(format!("writing {}", self.dir.join("strip.raw").display())))?;
         }
@@ -1123,6 +1210,12 @@ impl Writers {
     /// Close the previous cut strip's files; create `strip_NN/` (it must not exist) and its
     /// strip.raw for the current strip.
     fn next_strip(&mut self) -> Result<(), JobError> {
+        if let Some(p) = &self.pack {
+            // The previous strip's planes are completed and committed (a valid archive).
+            lock(p).next_strip(self.strip).map_err(pack_err(&self.dir))?;
+            self.open = self.strip;
+            return Ok(());
+        }
         self.flush()?;
         let roll = if self.open == 0 {
             self.dir.clone()
@@ -1164,8 +1257,11 @@ where
         raw: raw_file,
         meta: meta_file,
         png: png_file,
+        pack,
+        cut,
     } = files;
-    if raw_file.is_some() == limits.strips.is_some() {
+    let cut_files = if pack.is_some() { cut } else { raw_file.is_none() };
+    if cut_files != limits.strips.is_some() {
         return Err(JobError::Refused(
             "the output files do not match the roll kind (ScanFiles::create_for with `cut` = Limits::strips.is_some())"
                 .into(),
@@ -1204,6 +1300,7 @@ where
         dir: dir.clone(),
         strip: 0,
         open: 0,
+        pack: pack.clone(),
     });
     let t0 = Instant::now();
     let report = |s: &Step| emit(Event::Step(s.clone()));
@@ -1272,6 +1369,11 @@ where
             w.next_strip().map_err(|e| e.to_string())?;
         }
         let b: Vec<u8> = line.iter().flat_map(|s| s.to_le_bytes()).collect();
+        if let Some(p) = &w.pack {
+            // Packed: compressed frame by frame into the archive (IR into memory).
+            let irb: Option<Vec<u8>> = ir.map(|ir| ir.iter().flat_map(|s| s.to_le_bytes()).collect());
+            lock(p).line(&b, irb.as_deref()).map_err(|e| e.to_string())?;
+        } else {
         w.raw
             .as_mut()
             .ok_or("no strip.raw open")?
@@ -1286,6 +1388,7 @@ where
             if let Some(w) = w.ir.as_mut() {
                 w.write_all(&b).map_err(|e| e.to_string())?;
             }
+        }
         }
         drop(w);
         if live {
@@ -1325,11 +1428,18 @@ where
     let o = result.map_err(scan_err)?;
     let emit_ref: &dyn Fn(Event) = &emit;
     if limits.strips.is_none() {
-        let png_file = png_file.ok_or_else(|| JobError::File {
-            what: "uncut roll without strip.png".into(),
-            source: "ScanFiles::create_for(dir, false) creates it".into(),
-        })?;
-        let (frameable, dx_soft) = write_outputs(&dir, &o, meta_file, png_file, t0, emit_ref)?;
+        let (frameable, dx_soft) = match &pack {
+            Some(p) => write_outputs(&Out::Pack(p, String::new()), None, None, &o, t0, emit_ref)?,
+            None => {
+                if meta_file.is_none() || png_file.is_none() {
+                    return Err(JobError::File {
+                        what: "uncut roll without scan.txt / strip.png".into(),
+                        source: "ScanFiles::create_for(dir, false) creates them".into(),
+                    });
+                }
+                write_outputs(&Out::Dir(dir.clone()), meta_file, png_file, &o, t0, emit_ref)?
+            }
+        };
         return Ok(ScanDone {
             dir,
             model: o.model,
@@ -1341,18 +1451,39 @@ where
         });
     }
     let (mut frameable, mut dx_soft) = (false, None);
-    for k in 0..o.strips.len() {
-        let sdir = dir.join(roll::strip_dir_name(k + 1));
+    let names: Vec<String> = (1..=o.strips.len())
+        .map(|k| match &pack {
+            Some(p) => lock(p).strip_name(k),
+            None => roll::strip_dir_name(k),
+        })
+        .collect();
+    for (k, name) in names.iter().enumerate() {
         let Some(so) = o.strip(k) else { break };
-        let meta = create_new(&sdir, "scan.txt")?;
-        let png = create_new(&sdir, "strip.png")?;
-        let (f, d) = write_outputs(&sdir, &so, meta, png, t0, emit_ref)?;
+        let (f, d) = match &pack {
+            Some(p) => write_outputs(&Out::Pack(p, name.clone()), None, None, &so, t0, emit_ref)?,
+            None => {
+                let sdir = dir.join(name);
+                let (meta, png) = (create_new(&sdir, "scan.txt")?, create_new(&sdir, "strip.png")?);
+                write_outputs(&Out::Dir(sdir), Some(meta), Some(png), &so, t0, emit_ref)?
+            }
+        };
         frameable |= f;
         if dx_soft.is_none() {
             dx_soft = d;
         }
     }
-    write_roll_files(&dir, &o, meta_file, emit_ref)?;
+    let meta = write_roll_files(&o, &names, emit_ref);
+    match (&pack, meta_file) {
+        (Some(p), _) => lock(p).set_roll(names, meta),
+        (None, Some(mut f)) => {
+            let list: String = names.iter().map(|n| format!("{n}\n")).collect();
+            create_new(&dir, roll::ROLL_FILE)?
+                .write_all(list.as_bytes())
+                .map_err(file_err(format!("writing {}", roll::ROLL_FILE)))?;
+            f.write_all(meta.as_bytes()).map_err(file_err("writing scan.txt".into()))?;
+        }
+        (None, None) => return Err(JobError::File { what: "cut-strips roll without scan.txt".into(), source: "ScanFiles::create_for creates it".into() }),
+    }
     Ok(ScanDone {
         dir,
         model: o.model,
@@ -1366,16 +1497,16 @@ where
 
 /// The files of one scanned strip in `dir` beside its strip.raw (and strip-ir.raw): scan.txt
 /// (each line also as [`Event::Note`]), strip.png, the correction tables, the IR tables,
-/// negmatrix.txt, dx.txt, dx-raw.csv. Returns (frameable, our DX decode).
+/// negmatrix.txt, dx.txt, dx-raw.csv. Returns (frameable, our DX decode). A packed roll gets the
+/// same files in the strip's folder inside the archive, but no strip.png (derived; nothing reads it).
 fn write_outputs(
-    dir: &Path,
+    out: &Out,
+    meta_file: Option<File>,
+    png_file: Option<File>,
     o: &scan::Outcome,
-    mut meta_file: File,
-    png_file: File,
     t0: Instant,
     emit: &dyn Fn(Event),
 ) -> Result<(bool, Option<crate::dxsoft::Decoding>), JobError> {
-    let dir = dir.to_path_buf();
     let s = &o.status;
     let mut meta = String::new();
     let mut line = |t: String| {
@@ -1456,7 +1587,10 @@ fn write_outputs(
         line(format!("note: {POSITIVE_NOTE}"));
     }
     let lines_stored = s.stored;
-    if lines_stored > 2 * stagger && o.tables.usable() {
+    if let (Out::Dir(dir), Some(png_file)) = (out, png_file)
+        && lines_stored > 2 * stagger
+        && o.tables.usable()
+    {
         let bin = if lines_stored <= 40_000 {
             2
         } else if lines_stored <= 100_000 {
@@ -1498,15 +1632,15 @@ fn write_outputs(
                 .unwrap_or_default(),
             scan::GAMMA
         ));
+    } else if let Out::Pack(..) = out {
+        line("strip.png: not stored (packed roll: derived from strip.raw, nothing reads it)".into());
     } else {
         line("strip.png: not written (too few lines or no correction tables)".into());
     }
     // The scan's own correction tables, for `frames` on this directory later.
     if o.tables.usable() {
         for (name, bytes) in roll::table_files(&o.tables) {
-            create_new(&dir, &name)?
-                .write_all(&bytes)
-                .map_err(file_err(format!("writing {name}")))?;
+            out.put(&name, &bytes)?;
         }
         line(format!(
             "tables: dark_r/g/b.u16 and bright_r/g/b.u32 (the scan's corrections, {} px each)",
@@ -1539,9 +1673,7 @@ fn write_outputs(
             }
         }
         for (name, bytes) in &files {
-            create_new(&dir, name)?
-                .write_all(bytes)
-                .map_err(file_err(format!("writing {name}")))?;
+            out.put(name, bytes)?;
         }
         line(format!(
             "ir tables: {} (dark / bright of the IR plane, IR-lag tables of R, G, B: TLB bCalibrateFixedPatternIrLag)",
@@ -1549,9 +1681,7 @@ fn write_outputs(
         ));
     }
     // The unit's colour-negative matrix, for `frames` on this directory later.
-    create_new(&dir, roll::NEG_MATRIX_FILE)?
-        .write_all(o.unit.neg_matrix.to_text().as_bytes())
-        .map_err(file_err(format!("writing {}", roll::NEG_MATRIX_FILE)))?;
+    out.put(roll::NEG_MATRIX_FILE, o.unit.neg_matrix.to_text().as_bytes())?;
     line(format!(
         "{}: the unit's NegMatrix (EEPROM section A +0x26)",
         roll::NEG_MATRIX_FILE
@@ -1564,9 +1694,7 @@ fn write_outputs(
     }
     // DX edge codes: the raw 0x90 replies for `frames` and the CLI's report.
     if o.dx_started {
-        create_new(&dir, crate::session::dx::FILE)?
-            .write_all(crate::session::dx::replies_to_text(&o.dx_replies).as_bytes())
-            .map_err(file_err(format!("writing {}", crate::session::dx::FILE)))?;
+        out.put(crate::session::dx::FILE, crate::session::dx::replies_to_text(&o.dx_replies).as_bytes())?;
         let r = crate::session::dx::read(&o.dx_replies);
         line(match r.vote {
             Some(v) => format!(
@@ -1587,9 +1715,7 @@ fn write_outputs(
     // The optional raw DX sensor capture (`Limits::dx_raw`): as read, busy replies counted.
     let mut dx_soft = None;
     if let Some(cap) = &o.dx_raw {
-        create_new(&dir, crate::session::dxraw::FILE)?
-            .write_all(cap.to_csv().as_bytes())
-            .map_err(file_err(format!("writing {}", crate::session::dxraw::FILE)))?;
+        out.put(crate::session::dxraw::FILE, cap.to_csv().as_bytes())?;
         line(cap.summary());
         // Our own decode of the trace (crate::dxsoft): one line, no file. The chip's reader
         // runs with the levels the guide step left the PicL with (what scan.txt says above).
@@ -1599,20 +1725,33 @@ fn write_outputs(
         line(both.line());
         dx_soft = Some(both.ours);
     }
-    meta_file
-        .write_all(meta.as_bytes())
-        .map_err(file_err("writing scan.txt".into()))?;
+    match meta_file {
+        Some(mut f) => f.write_all(meta.as_bytes()).map_err(file_err("writing scan.txt".into()))?,
+        None => out.put("scan.txt", meta.as_bytes())?,
+    }
     Ok((lines_stored > 2 * stagger + 8 && o.tables.usable(), dx_soft))
 }
 
+/// Where a strip's small files go: its folder (files created new), or its folder inside the
+/// packed roll being written.
+enum Out<'a> {
+    Dir(PathBuf),
+    Pack(&'a Mutex<ScanPack>, String),
+}
+
+impl Out<'_> {
+    fn put(&self, name: &str, b: &[u8]) -> Result<(), JobError> {
+        match self {
+            Out::Dir(dir) => create_new(dir, name)?.write_all(b).map_err(file_err(format!("writing {name}"))),
+            Out::Pack(p, prefix) => lock(p).add(prefix, name, b).map_err(file_err(format!("writing {prefix}/{name} into the packed roll"))),
+        }
+    }
+}
+
 /// Cut strips: the roll folder's own scan.txt (the mode lines, so the roll's mode reads back
-/// from it, and one line per strip) and roll.txt (the strip folders in feed order).
-fn write_roll_files(
-    dir: &Path,
-    o: &scan::Outcome,
-    mut meta_file: File,
-    emit: &dyn Fn(Event),
-) -> Result<(), JobError> {
+/// from it, and one line per strip), returned; the caller writes it and roll.txt (`names`, the
+/// strip folders in feed order).
+fn write_roll_files(o: &scan::Outcome, names: &[String], emit: &dyn Fn(Event)) -> String {
     let mut meta = String::new();
     let mut line = |t: String| {
         emit(Event::Note(t.clone()));
@@ -1629,24 +1768,15 @@ fn write_roll_files(
         roll::ROLL_FILE,
         o.end
     ));
-    let mut list = String::new();
-    for (k, s) in o.strips.iter().enumerate() {
-        let name = roll::strip_dir_name(k + 1);
+    for (name, s) in names.iter().zip(&o.strips) {
         line(format!(
             "{name}: end {:?}, lines stored {}, data {:.2} s",
             s.end,
             s.status.stored,
             s.status.elapsed.as_secs_f64()
         ));
-        list.push_str(&name);
-        list.push('\n');
     }
-    create_new(dir, roll::ROLL_FILE)?
-        .write_all(list.as_bytes())
-        .map_err(file_err(format!("writing {}", roll::ROLL_FILE)))?;
-    meta_file
-        .write_all(meta.as_bytes())
-        .map_err(file_err("writing scan.txt".into()))
+    meta
 }
 
 #[cfg(test)]

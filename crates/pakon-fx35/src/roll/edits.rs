@@ -3,7 +3,6 @@
 //! never touched. Orientation is a display/output choice applied to the frame image when it is
 //! made.
 
-use std::fs;
 use std::path::Path;
 
 use super::RollError;
@@ -478,19 +477,18 @@ fn auto_box(first_line: usize, last_line: usize, first_px: usize, last_px: usize
 /// `dir/edits.txt` if there is one.
 pub fn read_edits(dir: &Path) -> Result<Option<Edits>, RollError> {
     let p = dir.join(EDITS_FILE);
-    if !p.exists() {
+    if !crate::pack::exists(&p) {
         return Ok(None);
     }
-    let t = fs::read_to_string(&p).map_err(|e| RollError::io(format!("reading {}", p.display()), e))?;
+    let t = crate::pack::read_to_string(&p).map_err(|e| RollError::io(format!("reading {}", p.display()), e))?;
     Edits::from_text(&t).map(Some).map_err(|e| RollError::Bad(format!("{}: {e}", p.display())))
 }
 
-/// Writes `dir/edits.txt` (as `.part`, then renamed over the old file).
+/// Writes `dir/edits.txt`: in a folder as `.part`, then renamed over the old file; in a packed
+/// roll by append-update ([`crate::pack::write_file`]).
 pub fn write_edits(dir: &Path, e: &Edits) -> Result<(), RollError> {
     let p = dir.join(EDITS_FILE);
-    let part = dir.join(format!("{EDITS_FILE}.part"));
-    fs::write(&part, e.to_text()).map_err(|x| RollError::io(format!("writing {}", part.display()), x))?;
-    fs::rename(&part, &p).map_err(|x| RollError::io(format!("renaming to {}", p.display()), x))
+    crate::pack::write_file(&p, e.to_text().as_bytes()).map_err(|x| RollError::io(format!("writing {}", p.display()), x))
 }
 
 /// The rows of a `frames.txt` as the `frames` command writes it (after the header line
@@ -510,8 +508,10 @@ pub fn parse_frames_txt(t: &str) -> Vec<FrameBox> {
 
 /// The auto framing the `frames` command saved: `dir/frames/frames.txt`, else `dir/frames.txt`.
 pub fn read_frames_txt(dir: &Path) -> Option<Vec<FrameBox>> {
-    for p in [dir.join("frames").join("frames.txt"), dir.join("frames.txt")] {
-        if let Ok(t) = fs::read_to_string(&p) {
+    // A packed roll: the `frames` output folder is beside it (`<stem>_frames`).
+    let beside = crate::pack::beside(dir, "frames").join("frames.txt");
+    for p in [dir.join("frames").join("frames.txt"), dir.join("frames.txt"), beside] {
+        if let Ok(t) = crate::pack::read_to_string(&p) {
             let mut v = parse_frames_txt(&t);
             // Rows may be in film order (a roll read backward); boxes are kept in scan order.
             v.sort_by_key(|b| (b.first_line, b.first_px));

@@ -149,13 +149,13 @@ fn start_scan(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
         return;
     }
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H%M").to_string();
-    // Batch: roll after roll into one batch folder, roll_01, roll_02, ...; else one folder per
-    // roll named by date and time.
+    // Batch: roll after roll into one batch folder, roll_01.fx35, roll_02.fx35, ...; else one
+    // packed roll per scan named by date and time (docs/design/session.md §11.13).
     let dir = if win.get_batch() {
         a.state.next_batch_roll(&root, &stamp)
     } else {
         a.state.new_batch();
-        state::new_scan_dir(&root, &stamp)
+        state::new_scan_file(&root, &stamp)
     };
     let Some(dir) = dir else {
         a.state.message = format!("No free folder name for {stamp} in {}.", root.display());
@@ -191,10 +191,17 @@ fn start_scan_more(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
     };
     let ir = pakon_fx35::roll::strip_dirs(&target)
         .ok()
-        .and_then(|d| d.first().map(|s| s.join(pakon_fx35::ir::IR_FILE).exists()))
+        .and_then(|d| d.first().map(|s| pakon_fx35::pack::exists(&s.join(pakon_fx35::ir::IR_FILE))))
         .unwrap_or(false);
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let Some(dir) = target.parent().and_then(|p| state::new_scan_dir(p, &format!("{name}_more"))) else {
+    // A packed roll: the new strips go straight into it (the worker opens it with
+    // `ScanFiles::more_into`); a roll folder: a folder beside it, joined afterwards.
+    let dir = if pakon_fx35::pack::is_pack_path(&target) {
+        Some(target.clone())
+    } else {
+        target.parent().and_then(|p| state::new_scan_dir(p, &format!("{name}_more")))
+    };
+    let Some(dir) = dir else {
         a.state.message = format!("No free folder beside {}.", target.display());
         return;
     };
@@ -271,7 +278,7 @@ fn refresh(win: &AppWindow, app: &App) {
     win.set_can_scan(st.can_scan() && mode_ok && st.model != Some(pakon_fx35::session::Model::F135));
     {
         let rs = win.global::<RollState>();
-        let cut = st.roll_open.as_deref().is_some_and(|d| d.join(pakon_fx35::roll::ROLL_FILE).exists());
+        let cut = st.roll_open.as_deref().is_some_and(|d| pakon_fx35::pack::exists(&d.join(pakon_fx35::roll::ROLL_FILE)));
         rs.set_is_cut_roll(cut);
         rs.set_can_scan_more(cut && st.can_scan() && st.model != Some(pakon_fx35::session::Model::F135));
     }
@@ -291,7 +298,7 @@ fn refresh(win: &AppWindow, app: &App) {
         e.to_string()
     } else if st.can_scan() {
         let root = app.out_root.clone().unwrap_or_else(|| PathBuf::from(app.settings.output_root.trim()));
-        format!("Each scan is saved in a new folder in {}.", root.display())
+        format!("Each scan is saved as a new roll file (.fx35) in {}.", root.display())
     } else {
         String::new()
     };
@@ -303,7 +310,10 @@ fn refresh(win: &AppWindow, app: &App) {
         Some(b) => format!(
             "Batch folder: {} \u{b7} next: {}",
             b.display(),
-            job::next_roll_dir(b).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default()
+            job::next_roll_dir(b)
+                .ok()
+                .and_then(|p| p.with_extension(pakon_fx35::pack::EXT).file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_default()
         )
         .into(),
         None => "".into(),
@@ -411,7 +421,7 @@ fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--roll" => a.roll = Some(it.next().ok_or("--roll needs a scan directory")?.into()),
+            "--roll" => a.roll = Some(it.next().ok_or("--roll needs a roll folder or a packed roll (.fx35)")?.into()),
             "--roll-select" => {
                 a.roll_select = Some(it.next().and_then(|s| s.parse().ok()).ok_or("--roll-select needs a 0-based frame number")?)
             }
@@ -731,16 +741,20 @@ fn main() {
         });
     }
     {
-        let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
+        let (app, worker, weak, ru) = (app.clone(), worker.clone(), win.as_weak(), roll_ui.clone());
         win.on_start_scan(move || {
             let Some(win) = weak.upgrade() else { return };
+            // The new roll opens when the scan ends: unsaved edits of the roll shown first.
+            if !ru.borrow_mut().ask_leave(roll_view::Leave::StartScan) {
+                return;
+            }
             let mut a = app.borrow_mut();
             start_scan(&win, &mut a, &worker);
             refresh(&win, &a);
         });
     }
     {
-        let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
+        let (app, worker, weak, ru) = (app.clone(), worker.clone(), win.as_weak(), roll_ui.clone());
         let w2 = win.as_weak();
         win.global::<RollState>().on_go_scan(move || {
             if let Some(w) = w2.upgrade() {
@@ -749,12 +763,48 @@ fn main() {
         });
         win.global::<RollState>().on_scan_more(move || {
             let Some(win) = weak.upgrade() else { return };
+            if !ru.borrow_mut().ask_leave(roll_view::Leave::ScanMore) {
+                return;
+            }
             let mut a = app.borrow_mut();
             start_scan_more(&win, &mut a, &worker);
             // The scan view shows the live picture while it runs; the roll opens again after.
             win.set_screen(0);
             refresh(&win, &a);
         });
+    }
+    {
+        // The unsaved-edits prompt's answer: Save or Discard, then what was asked for.
+        let (app, worker, weak, ru) = (app.clone(), worker.clone(), win.as_weak(), roll_ui.clone());
+        let answer = move |ans: roll_view::Answer| {
+            let Some(win) = weak.upgrade() else { return };
+            let Some(leave) = ru.borrow_mut().take_leave(ans) else { return };
+            match leave {
+                roll_view::Leave::Open(p) => ru.borrow_mut().open(&p),
+                roll_view::Leave::StartScan => {
+                    let mut a = app.borrow_mut();
+                    start_scan(&win, &mut a, &worker);
+                    refresh(&win, &a);
+                }
+                roll_view::Leave::ScanMore => {
+                    let mut a = app.borrow_mut();
+                    start_scan_more(&win, &mut a, &worker);
+                    win.set_screen(0);
+                    refresh(&win, &a);
+                }
+                roll_view::Leave::Close => {
+                    // The close request again, now without unsaved edits (a running job still
+                    // gets its clean stop path there).
+                    let _ = win.window().dispatch_event_with_result(slint::platform::WindowEvent::CloseRequested);
+                }
+            }
+        };
+        let g = win.global::<RollState>();
+        let a1 = Rc::new(answer);
+        let (s, d) = (a1.clone(), a1.clone());
+        g.on_leave_save(move || s(roll_view::Answer::Save));
+        g.on_leave_discard(move || d(roll_view::Answer::Discard));
+        g.on_leave_cancel(move || a1(roll_view::Answer::Cancel));
     }
     {
         let (app, weak) = (app.clone(), win.as_weak());
@@ -873,8 +923,12 @@ fn main() {
 
     // ---- closing: a running job gets its clean stop path first ----
     {
-        let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
+        let (app, worker, weak, ru) = (app.clone(), worker.clone(), win.as_weak(), roll_ui.clone());
         win.window().on_close_requested(move || {
+            // Unsaved roll edits: Save / Discard / Cancel first (the answer closes again).
+            if !app.borrow().close_forced && !ru.borrow_mut().ask_leave(roll_view::Leave::Close) {
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
             let mut a = app.borrow_mut();
             // Hidden screenshot runs (--size) leave the remembered place alone.
             if a.remember_window
@@ -945,7 +999,7 @@ fn main() {
                     autoexport::Msg::Done(dir, r) => {
                         a.exports = a.exports.saturating_sub(1);
                         let t = match r {
-                            Ok(r) => format!("{} ({})", r.text(), dir.join("export").display()),
+                            Ok(r) => format!("{} ({})", r.text(), pakon_fx35::pack::beside(&dir, "export").display()),
                             Err(e) => format!("auto-export of {} failed: {e}", dir.display()),
                         };
                         a.state.log_line(&t);
@@ -967,7 +1021,12 @@ fn main() {
                 let dropped = a.live.as_ref().map_or(0, |f| f.dropped());
                 eprintln!("[live] scan ended; preview blocks dropped by the live view: {dropped}");
                 win.set_screen(1);
-                roll_ui.borrow_mut().open(&dir.to_string_lossy());
+                // Unsaved edits on the roll shown (made while the scan ran): asked first.
+                let p = dir.to_string_lossy().into_owned();
+                let mut r = roll_ui.borrow_mut();
+                if r.ask_leave(roll_view::Leave::Open(p.clone())) {
+                    r.open(&p);
+                }
                 changed = true;
             }
             // The roll on the Roll screen ("Scan more" can add to it).

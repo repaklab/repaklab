@@ -858,13 +858,13 @@ impl Both {
 /// Decode `dir/dx-raw.csv` with the levels of `dir/scan.txt`; `None` without a trace.
 pub fn read_dir(dir: &Path) -> Result<Option<Both>, String> {
     let p = dir.join(crate::session::dxraw::FILE);
-    let text = match std::fs::read_to_string(&p) {
+    let text = match crate::pack::read_to_string(&p) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", p.display())),
     };
     let rows = parse_csv(&text).map_err(|e| format!("{}: {e}", p.display()))?;
-    let levels = std::fs::read_to_string(dir.join("scan.txt")).ok().and_then(|t| levels_from_scan_txt(&t));
+    let levels = crate::pack::read_to_string(&dir.join("scan.txt")).ok().and_then(|t| levels_from_scan_txt(&t));
     Ok(Some(Both::run(&rows, levels)))
 }
 

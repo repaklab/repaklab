@@ -38,7 +38,7 @@ fn grey_png(path: &Path, lines: usize, px: usize, v: impl Fn(usize) -> u8) -> Re
 pub fn ir(dir: &Path, out: Option<&Path>) -> Result<()> {
     let (mode, mode_src) = read_mode(dir)?;
     let fmt = mode.res.format();
-    if !dir.join(ir::IR_FILE).exists() {
+    if !pakon_fx35::pack::exists(&dir.join(ir::IR_FILE)) {
         bail!("{}: no {} (only `scan --res 4 --ir` writes the IR plane)", dir.display(), ir::IR_FILE);
     }
     let px = fmt.pixels;
@@ -66,7 +66,7 @@ pub fn ir(dir: &Path, out: Option<&Path>) -> Result<()> {
     s.sort_unstable();
     let med = s[s.len() / 2].max(1) as f32;
     let masked = mask.iter().filter(|&&m| m).count();
-    let out = out.map(Path::to_path_buf).unwrap_or_else(|| dir.join("ir"));
+    let out = out.map(Path::to_path_buf).unwrap_or_else(|| pakon_fx35::pack::beside(dir, "ir"));
     std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
     grey_png(&out.join("ir.png"), lines, px, |i| {
         let v = (irv[i] as f32 / med - SHOW_LO) / (SHOW_HI - SHOW_LO);
@@ -101,7 +101,7 @@ pub struct Clean {
 
 impl Clean {
     pub fn open(dir: &Path, px: usize) -> Result<Clean> {
-        if !dir.join(ir::IR_FILE).exists() {
+        if !pakon_fx35::pack::exists(&dir.join(ir::IR_FILE)) {
             bail!("--ir-clean: {} has no {} (only `scan --res 4 --ir` writes the IR plane)", dir.display(), ir::IR_FILE);
         }
         Ok(Clean {

@@ -101,6 +101,8 @@ impl Roll {
     /// roll.txt, [`super::strip_dirs`]: the strips joined in feed order, or by their DX frame
     /// numbers when every strip has some ([`strip_order`]); the mode, tables and matrix of the
     /// first strip fed, which all strips of one scan share).
+    /// `top` may also be a packed roll (`.fx35`, [`crate::pack`]): its parts' `dir` are then
+    /// virtual paths inside the archive.
     pub fn open(top: &Path, o: &OpenOpts) -> Result<Roll, RollError> {
         let dirs = super::strip_dirs(top)?;
         let dir = dirs[0].as_path();

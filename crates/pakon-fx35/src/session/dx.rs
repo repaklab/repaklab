@@ -245,7 +245,7 @@ pub const MIN_VOTES: usize = 2;
 /// The reading of `dir/dx.txt`; `None` if the scan wrote none (DX not read).
 pub fn read_dir(dir: &Path) -> Result<Option<Reading>, String> {
     let p = dir.join(FILE);
-    match std::fs::read_to_string(&p) {
+    match crate::pack::read_to_string(&p) {
         Ok(t) => Ok(Some(read(&replies_from_text(&t)?))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", p.display())),

@@ -363,5 +363,13 @@ fn a_scan_folder_without_film_is_removed_but_never_one_with_data_or_foreign_file
     std::fs::write(foreign.join("notes.txt"), "mine").unwrap();
     assert!(!discard_if_no_film(&foreign).unwrap());
     assert!(foreign.join("strip.png").exists() && foreign.join("notes.txt").exists());
+    // A packed roll: removed while it holds no plane, kept once it holds one.
+    let packed = base.join("d.fx35");
+    drop(ScanFiles::create(&packed).unwrap());
+    assert!(discard_if_no_film(&packed).unwrap() && !packed.exists());
+    let mut w = pack::zip::Writer::create(&packed).unwrap();
+    w.add("strip.raw.zst", b"x").unwrap();
+    w.commit().unwrap();
+    assert!(!discard_if_no_film(&packed).unwrap() && packed.exists());
     let _ = std::fs::remove_dir_all(&base);
 }

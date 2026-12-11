@@ -399,6 +399,15 @@ enum Command {
     /// Print our stage-1 loader as Intel HEX (for the emulator and review).
     #[command(hide = true)]
     Stage1Hex,
+    /// Pack a roll folder (uncut or cut strips) into a packed roll file (.fx35): the same files,
+    /// strip.raw / strip-ir.raw as seekable zstd, no strip.png. Offline; the folder is only read.
+    #[command(hide = true)]
+    Pack {
+        /// The roll folder.
+        dir: PathBuf,
+        /// The new .fx35 file (never overwritten).
+        out: PathBuf,
+    },
 }
 
 /// `FIRST-LAST` (two 1-based frame numbers).
@@ -552,6 +561,17 @@ fn main() -> Result<()> {
         Command::KodakData { install, out } => kodak_data::kodak_data(&install, &out),
         Command::Stage1Hex => {
             print!("{}", pakon_fx35::stage1::to_hex());
+            Ok(())
+        }
+        Command::Pack { dir, out } => {
+            let t = Instant::now();
+            let (raw, packed) = pakon_fx35::pack::pack_folder(&dir, &out).map_err(anyhow::Error::msg)?;
+            println!(
+                "{}: raw planes {raw} bytes -> {packed} ({:.1} %), {:.1} s",
+                out.display(),
+                100.0 * packed as f64 / raw.max(1) as f64,
+                t.elapsed().as_secs_f64()
+            );
             Ok(())
         }
     }

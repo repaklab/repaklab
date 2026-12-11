@@ -64,7 +64,8 @@ pub fn run(dir: &Path, cancel: &AtomicBool, mut line: impl FnMut(String)) -> Res
     let ir: Option<Cleaner> = Cleaner::open(&roll).ok().flatten();
     let job = ExportJob {
         names: Vec::new(),
-        dir: dir.join("export"),
+        // A roll folder: <dir>/export; a packed roll: <stem>_export beside it.
+        dir: pakon_fx35::pack::beside(dir, "export"),
         tiff: false,
         jpeg: true,
         png: false,

@@ -351,10 +351,14 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
 /// Opens the roll; `reframe`: the user chose another picture format, so the boxes are found
 /// again with it (each new box keeps the settings of the old box at its centre, the order goes
 /// back to film order) and saved.
-fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, total: &AtomicUsize, reframe: bool) -> Result<(), String> {
+fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, total: &AtomicUsize, reframe: bool, edits: Option<Edits>) -> Result<(), String> {
     let t0 = Instant::now();
-    // The saved choices that change the opening: picture format and even light.
-    let saved = roll::read_edits(dir).map_err(|e| e.to_string())?;
+    // The saved choices that change the opening: picture format and even light (the unsaved
+    // edits when the roll is opened again with them).
+    let saved = match edits {
+        Some(e) => Some(e),
+        None => roll::read_edits(dir).map_err(|e| e.to_string())?,
+    };
     let (format, even_light) = saved.as_ref().map_or((Choice::Auto, true), |e| (e.format, e.even_light));
     let opts = OpenOpts { format, no_flatten: !even_light, ..OpenOpts::default() };
     let roll = Roll::open(dir, &opts).map_err(|e| e.to_string())?;
@@ -386,7 +390,7 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
         Some(mut e) if reframe => {
             e.boxes = carry_over(&auto, &e.boxes);
             e.order = Order::Film;
-            roll::write_edits(dir, &e).map_err(|x| x.to_string())?;
+            // Not written: the edits are saved with Save.
             (e, "Frame boxes: found again for the chosen format".to_string())
         }
         Some(e) => (e, "Frame boxes: edited by you".to_string()),
@@ -610,6 +614,27 @@ pub struct RollUi {
     script: Vec<String>,
     export_cancel: Arc<AtomicBool>,
     exporting: bool,
+    /// Edits not saved yet (Save button, the prompt before leaving the roll).
+    dirty: bool,
+    /// The action waiting for the unsaved-edits prompt.
+    leave: Option<Leave>,
+}
+
+/// What waits for the unsaved-edits prompt ([`RollUi::ask_leave`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Leave {
+    Open(String),
+    StartScan,
+    ScanMore,
+    Close,
+}
+
+/// The prompt's buttons.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Answer {
+    Save,
+    Discard,
+    Cancel,
 }
 
 /// The orientation in words, relative to the roll's standard one `base` (`Orient::standard`:
@@ -670,6 +695,8 @@ impl RollUi {
             script: Vec::new(),
             export_cancel: Arc::new(AtomicBool::new(false)),
             exporting: false,
+            dirty: false,
+            leave: None,
         };
         let g = win.global::<RollState>();
         g.set_tiles(ModelRc::from(ui.tiles.clone()));
@@ -680,8 +707,13 @@ impl RollUi {
     }
 
     /// Starts opening `dir` (replaces the roll on show; the previous roll's threads stop).
+    /// `dir`: a roll folder or a packed roll (`.fx35`). Unsaved edits of the roll shown are
+    /// dropped: ask first ([`Self::ask_leave`]).
     pub fn open(&mut self, dir: &str) {
-        self.open_with(dir, false);
+        self.dirty = false;
+        self.leave = None;
+        self.publish_dirty();
+        self.open_with(dir, false, None);
     }
 
     /// The folder of the roll shown, if one is open.
@@ -689,8 +721,9 @@ impl RollUi {
         self.loaded.as_ref().map(|l| l.dir.clone())
     }
 
-    /// Opens `dir`; `reframe`: find the boxes again with the saved picture format (open_roll).
-    fn open_with(&mut self, dir: &str, reframe: bool) {
+    /// Opens `dir`; `reframe`: find the boxes again with the saved picture format (open_roll);
+    /// `edits`: the roll's edits in memory instead of its edits.txt (reopen with unsaved edits).
+    fn open_with(&mut self, dir: &str, reframe: bool, edits: Option<Edits>) {
         let dir = PathBuf::from(dir.trim());
         self.epoch += 1;
         self.export_cancel.store(true, Ordering::Relaxed);
@@ -714,7 +747,7 @@ impl RollUi {
         }
         let (epoch, tx, done, total) = (self.epoch, self.tx.clone(), self.done.clone(), self.total.clone());
         std::thread::spawn(move || {
-            if let Err(err) = open_roll(&dir, epoch, &tx, &done, &total, reframe) {
+            if let Err(err) = open_roll(&dir, epoch, &tx, &done, &total, reframe, edits) {
                 let _ = tx.send(Msg::OpenFailed { epoch, err });
             }
         });
@@ -765,6 +798,10 @@ impl RollUi {
                     }
                 }
                 "select" => self.select(Some(num(1) as usize)),
+                // The Save button.
+                "save" => {
+                    let _ = self.save();
+                }
                 "drag" => {
                     self.press(x(num(1)), 40.0);
                     self.drag_to(x(num(2)), 40.0);
@@ -1195,7 +1232,7 @@ impl RollUi {
         l.ir_on = on;
         l.view = None;
         let all: Vec<usize> = (0..l.entries.len()).collect();
-        self.save();
+        self.mark_dirty();
         self.touched(&all);
         self.refresh_all();
     }
@@ -1450,7 +1487,7 @@ impl RollUi {
         }
         if l.film != choice {
             l.film = choice;
-            self.save();
+            self.mark_dirty();
             self.geometry_changed();
             if let Some(l) = self.loaded.as_mut() {
                 l.bal_due = Some(Instant::now());
@@ -1459,9 +1496,10 @@ impl RollUi {
         self.publish_flags();
     }
 
-    fn save(&mut self) {
-        let Some(l) = &self.loaded else { return };
-        let e = Edits {
+    /// The roll's edits as they stand (what Save writes to edits.txt).
+    fn current_edits(&self) -> Option<Edits> {
+        let l = self.loaded.as_ref()?;
+        Some(Edits {
             roll_orient: l.roll_orient,
             boxes: l.entries.iter().map(|e| e.bx).collect(),
             film: l.film,
@@ -1470,11 +1508,88 @@ impl RollUi {
             order: l.order,
             format: l.format,
             even_light: l.even_light,
-        };
-        self.status = match roll::write_edits(&l.dir, &e) {
+        })
+    }
+
+    /// An edit was made: kept in memory until Save (docs/design/session.md §11.13). Every edit
+    /// goes through here, so an undo history can hook in at this one place later.
+    fn mark_dirty(&mut self) {
+        if self.loaded.is_none() {
+            return;
+        }
+        self.dirty = true;
+        self.publish_dirty();
+    }
+
+    fn publish_dirty(&self) {
+        if let Some(w) = self.win.upgrade() {
+            w.global::<RollState>().set_dirty(self.dirty);
+        }
+    }
+
+    /// Unsaved edits on the roll shown.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty && self.loaded.is_some()
+    }
+
+    /// Save: writes edits.txt (a roll folder: the file replaced; a packed roll: append-update of
+    /// the archive).
+    pub fn save(&mut self) -> Result<(), String> {
+        let Some(e) = self.current_edits() else { return Ok(()) };
+        let dir = self.loaded.as_ref().map(|l| l.dir.clone()).unwrap_or_default();
+        let r = roll::write_edits(&dir, &e).map_err(|err| err.to_string());
+        self.status = match &r {
             Ok(()) => "Changes saved.".into(),
             Err(err) => format!("Changes not saved: {err}"),
         };
+        if r.is_ok() {
+            self.dirty = false;
+            self.publish_dirty();
+        }
+        r
+    }
+
+    /// The unsaved edits are dropped (the caller leaves the roll).
+    pub fn discard(&mut self) {
+        self.dirty = false;
+        self.publish_dirty();
+    }
+
+    /// Before leaving the roll: `true` = go ahead now; `false` = there are unsaved edits, the
+    /// Save / Discard / Cancel prompt is shown and `leave` waits for the answer
+    /// ([`Self::take_leave`]).
+    pub fn ask_leave(&mut self, leave: Leave) -> bool {
+        if !self.is_dirty() {
+            return true;
+        }
+        let what = match &leave {
+            Leave::Open(_) => "Open another roll",
+            Leave::StartScan => "Start a new scan (it opens when it ends)",
+            Leave::ScanMore => "Scan more strips into this roll",
+            Leave::Close => "Close the window",
+        };
+        self.leave = Some(leave);
+        if let Some(w) = self.win.upgrade() {
+            w.global::<RollState>()
+                .set_leave_prompt(format!("This roll has changes that are not saved (frames, adjustments, order, orientation or film).\n\n{what}: save the changes first?").into());
+        }
+        false
+    }
+
+    /// The answer to the prompt: the action to carry out (`None` after Cancel or a failed Save).
+    pub fn take_leave(&mut self, answer: Answer) -> Option<Leave> {
+        if let Some(w) = self.win.upgrade() {
+            w.global::<RollState>().set_leave_prompt("".into());
+        }
+        let leave = self.leave.take()?;
+        match answer {
+            Answer::Save => self.save().ok().map(|()| leave),
+            Answer::Discard => {
+                self.discard();
+                Some(leave)
+            }
+            Answer::Cancel => None,
+        }
     }
 
     /// Film order, keeping the selection on the same box.
@@ -1679,7 +1794,7 @@ impl RollUi {
             win.global::<RollState>().set_view_ready(false);
         }
         self.geometry_changed();
-        self.save();
+        self.mark_dirty();
         self.refresh_all();
     }
 
@@ -1692,7 +1807,7 @@ impl RollUi {
     fn finish_edit_idx(&mut self, idx: Vec<usize>) {
         self.geometry_changed();
         self.touched(&idx);
-        self.save();
+        self.mark_dirty();
         self.refresh_all();
     }
 
@@ -1710,7 +1825,7 @@ impl RollUi {
         }
         self.geometry_changed();
         self.queue_view();
-        self.save();
+        self.mark_dirty();
         self.refresh_all();
     }
 
@@ -1734,7 +1849,7 @@ impl RollUi {
         };
         self.sync_tiles();
         self.touched(&all);
-        self.save();
+        self.mark_dirty();
         self.refresh_all();
     }
 
@@ -1784,7 +1899,7 @@ impl RollUi {
         self.geometry_changed();
         self.sync_tiles();
         self.queue_view();
-        self.save();
+        self.mark_dirty();
         self.refresh_all();
     }
 
@@ -1883,7 +1998,7 @@ impl RollUi {
         }
         self.geometry_changed();
         self.queue_view();
-        self.save();
+        self.mark_dirty();
         self.refresh_all();
     }
 
@@ -1902,7 +2017,7 @@ impl RollUi {
         l.selected = sel.and_then(|u| l.entries.iter().position(|e| e.uid == u));
         l.order = Order::Manual;
         self.status = "Frames moved; the order is now your own.".into();
-        self.save();
+        self.mark_dirty();
         self.refresh_all();
     }
 
@@ -1919,7 +2034,7 @@ impl RollUi {
             }
         }
         Self::film_sort(l);
-        self.save();
+        self.mark_dirty();
         self.refresh_all();
     }
 
@@ -1928,7 +2043,7 @@ impl RollUi {
         let Some(l) = self.loaded.as_mut() else { return };
         l.order = Order::Film;
         Self::film_sort(l);
-        self.save();
+        self.mark_dirty();
         self.refresh_all();
     }
 
@@ -1961,13 +2076,16 @@ impl RollUi {
     }
 
     /// Saves the edits and opens the roll again on the same frame.
+    /// The edits travel in memory (not saved): the roll stays unsaved after it opens again.
     fn reopen(&mut self, reframe: bool) {
-        self.save();
+        let edits = self.current_edits();
         let Some(l) = self.loaded.as_ref() else { return };
         let dir = l.dir.to_string_lossy().into_owned();
         self.pending_select = l.selected;
         self.pending_full = l.zoom_full;
-        self.open_with(&dir, reframe);
+        self.open_with(&dir, reframe, edits);
+        self.dirty = true;
+        self.publish_dirty();
     }
 
     // ---- export ----
@@ -2249,7 +2367,7 @@ impl RollUi {
         self.loaded = Some(l);
         if let Some(win) = self.win.upgrade() {
             let g = win.global::<RollState>();
-            g.set_export_dest(self.loaded.as_ref().map_or_else(String::new, |l| l.dir.join("export").to_string_lossy().into_owned()).into());
+            g.set_export_dest(self.loaded.as_ref().map_or_else(String::new, |l| pakon_fx35::pack::beside(&l.dir, "export").to_string_lossy().into_owned()).into());
             g.set_export_text("".into());
         }
         self.queue_view();
@@ -2511,7 +2629,7 @@ impl RollUi {
         }
         self.queue_view();
         if done {
-            self.save();
+            self.mark_dirty();
             self.publish_adjust();
             self.refresh_all();
         }
@@ -2564,7 +2682,7 @@ impl RollUi {
             }
             self.status = format!("Adjustments pasted to {} frames.", idx.len());
             self.queue_view();
-            self.save();
+            self.mark_dirty();
             self.publish_adjust();
             self.refresh_all();
             return;
@@ -2675,6 +2793,14 @@ fn hist_path(bins: &[u32; HIST_BINS]) -> String {
 
 /// Wires the Roll screen into the window. Returns the shared state and the timer that drains the
 /// result queue (keep both alive).
+/// Opens `path` (a picked roll file or folder), after the unsaved-edits prompt if needed.
+fn open_asking(u: &Rc<RefCell<RollUi>>, path: String) {
+    let mut r = u.borrow_mut();
+    if r.ask_leave(Leave::Open(path.clone())) {
+        r.open(&path);
+    }
+}
+
 pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
     let ui = Rc::new(RefCell::new(RollUi::new(win)));
     let g = win.global::<RollState>();
@@ -2687,7 +2813,14 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
             });
         }};
     }
-    hook!(on_open, |r, p| r.open(&p));
+    hook!(on_open, |r, p| {
+        if r.ask_leave(Leave::Open(p.to_string())) {
+            r.open(&p)
+        }
+    });
+    hook!(on_save, |r| {
+        let _ = r.save();
+    });
     {
         // Open roll...: the system folder picker, asynchronously so the event pumps keep running
         // (a scan's events must never back up behind a modal dialog).
@@ -2700,13 +2833,39 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
                 .map(|w| w.global::<RollState>().get_path().to_string())
                 .filter(|p| !p.trim().is_empty())
                 .and_then(|p| Path::new(p.trim()).parent().map(Path::to_path_buf));
+            // A packed roll (.fx35): the file picker with its filter.
             let picked = async move {
-                let mut d = rfd::AsyncFileDialog::new().set_title("Open a scanned roll");
+                let mut d = rfd::AsyncFileDialog::new().set_title("Open a scanned roll").add_filter("Scanned roll (.fx35)", &[pakon_fx35::pack::EXT]);
+                if let Some(s) = start.filter(|s| s.is_dir()) {
+                    d = d.set_directory(s);
+                }
+                if let Some(f) = d.pick_file().await {
+                    open_asking(&u, f.path().to_string_lossy().into_owned());
+                }
+            };
+            if let Err(e) = slint::spawn_local(picked) {
+                eprintln!("[roll] file picker: {e}");
+            }
+        });
+    }
+    {
+        // A roll folder (scans before packed rolls, the CLI's output): the folder picker.
+        let u = ui.clone();
+        let g2 = win.as_weak();
+        g.on_browse_folder(move || {
+            let u = u.clone();
+            let start = g2
+                .upgrade()
+                .map(|w| w.global::<RollState>().get_path().to_string())
+                .filter(|p| !p.trim().is_empty())
+                .and_then(|p| Path::new(p.trim()).parent().map(Path::to_path_buf));
+            let picked = async move {
+                let mut d = rfd::AsyncFileDialog::new().set_title("Open a scanned roll folder");
                 if let Some(s) = start.filter(|s| s.is_dir()) {
                     d = d.set_directory(s);
                 }
                 if let Some(f) = d.pick_folder().await {
-                    u.borrow_mut().open(&f.path().to_string_lossy());
+                    open_asking(&u, f.path().to_string_lossy().into_owned());
                 }
             };
             if let Err(e) = slint::spawn_local(picked) {

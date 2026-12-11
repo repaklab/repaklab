@@ -20,3 +20,7 @@ sha2.workspace = true
 nusb = { workspace = true, optional = true }
 # Local wall-clock time of the activity log (job::activity); already in the GUI's tree.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Packed rolls (.fx35, pack.rs): the raw planes as seekable zstd frames (C libzstd), CRC-32 of
+# the zip entries.
+zstd = { version = "0.13", default-features = false }
+crc32fast = "1.4"

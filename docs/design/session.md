@@ -1575,6 +1575,84 @@ EEPROM read, the init, the guide step, the lamp-ready wait and the corrections (
   Activity panel (Scan screen) and `activity.txt` in each roll folder (written by the job, so the CLI writes it too).
 - Auto-export (GUI, `autoexport.rs`): a finished roll is exported on a background thread with the Roll screen's
   export code: JPEG 95 into `<roll>/export`, Kodak colour when available, IR dust removal when the roll has IR.
+  (Since §11.13: a packed roll exports into `<stem>_export` beside the `.fx35`; batch rolls are `roll_NN.fx35`.)
+
+### 11.13 Packed rolls (`.fx35`, 2026-12-11)
+
+One file per roll instead of a folder (GUI default; CLI `scan --out X.fx35`). Roll folders stay fully supported and
+open everywhere; the hidden CLI command `pack <folder> <out.fx35>` converts one (`pack::pack_folder`). Code:
+`crates/pakon-fx35/src/pack.rs` (+ `pack/zip.rs`, `pack/seekable.rs`, `pack/scan.rs`).
+
+**Container.** A ZIP archive (PKWARE APPNOTE 6.3), so any zip tool opens it after renaming to `.zip`:
+- every entry is *stored* (method 0, no zip-level compression), CRC-32 set, general-purpose flag bit 11 (UTF-8
+  names), names with `/` separators, no directory entries, no data descriptors, no encryption;
+- local header: version needed 4.5, 32-bit sizes `0xFFFFFFFF` and a ZIP64 extra field (id `0x0001`, 16 bytes:
+  uncompressed size, compressed size, both u64), as Python's `zipfile` writes large members; CRC and sizes are
+  patched into the local header when an entry is complete;
+- central directory: real 32-bit values where they fit, else `0xFFFFFFFF` and the value in the ZIP64 extra field
+  (order: uncompressed size, compressed size, local header offset);
+- always a ZIP64 end-of-central-directory record and locator, then the classic end record (with real values
+  where they fit, entry counts capped at `0xFFFF`), no comment.
+
+**Layout inside** = the folder layout: an uncut roll has its files at the root; a cut-strips roll has `roll.txt`,
+`scan.txt`, `activity.txt` at the root and `strip_NN/...` per strip (§11.11). `edits.txt` lives inside too.
+`strip.png` is not stored (derived; nothing reads it). Other sub-folders of a roll folder (e.g. `frames/`) are not
+packed. The raw planes are `strip.raw.zst` and `strip-ir.raw.zst` instead of `strip.raw` / `strip-ir.raw`.
+
+**Planes: zstd seekable format** (facebook/zstd `contrib/seekable_format`): independent zstd frames (level 3) of
+256 whole lines each (Base 16 visible: 256 × 12 000 B = 3 MB raw per frame; the last frame partial), then one
+skippable frame, magic `0x184D2A5E`, size = 8 × frames + 9, holding per frame its compressed size (u32 LE) and
+decompressed size (u32 LE), no checksums, then the footer: frame count (u32 LE), descriptor byte `0`, seekable
+magic `0x8F92EAB1` (u32 LE). `zstd -d strip.raw.zst` (plain decoder: it skips the skippable frame) gives back
+`strip.raw` byte for byte; the bytes are never transformed. Readers map a byte range to frames through the seek
+table and decompress only those (`pack::seekable::SeekReader`: positional, `&self`, thread-safe, 6 decoded frames
+cached).
+
+**Virtual paths.** A file inside a packed roll is addressed as the archive path joined with the entry path
+(`D:/scans/2026-12-11_1815.fx35/strip_01/scan.txt`). `pack::{read, read_to_string, exists, open_plane,
+write_file}` resolve a path on disk or inside an archive; a plane `X.raw` may be stored as `X.raw` or `X.raw.zst`
+(either place). Every reader of scan files goes through them (`roll::strip_dirs`, `read_mode`, `load_tables`,
+`load_matrix`, `StripFile`, `ir::IrFile`/`IrTables`/`Cleaner`, `dxframes::for_dir`, `session::dx::read_dir`,
+`dxsoft::read_dir`, `edits.txt`, `frames.txt`), so `Roll::open` and `Part.dir` work unchanged on both. Opened
+archives are cached per path and re-read when the file changed.
+
+**Append-update.** Writing an entry into an existing archive (`zip::Writer::append`) writes it where the old
+central directory began, then a new central directory and end records, and cuts the file there. An entry written
+again replaces the old one in the directory; the old bytes stay as dead space. Saving edits = this (`roll::
+write_edits` -> `pack::write_file`).
+
+**Scanning into a packed roll** (`job::ScanFiles::create_for(path.fx35, cut)`, `pack::scan::ScanPack`): no working
+folder, no temp files. The archive is created at the start (never overwritten). The visible plane of the strip
+being read is compressed frame by frame on the scan's thread and streamed straight into its entry; the IR plane
+is compressed into memory and written when the strip ends; the central directory is committed after every strip
+(the file is a valid archive after each strip; crash safety is not a goal: film can be rescanned). The small files
+(scan.txt, tables, negmatrix.txt, dx.txt, dx-raw.csv) follow when the roll ends; the activity log is kept in
+memory and stored as `activity.txt` last. A scan that stored no film removes the file (`discard_if_no_film`:
+only when it holds no plane). Memory peak: the IR plane of one strip compressed (an uncut Base 16 + IR roll:
+~0.5 GB raw IR, ~0.42 GB compressed at the measured 84 %) plus one frame buffer per plane (~4 MB); the visible
+plane never sits in memory. Compression cost: ~500-650 MB/s on one core (measured with `pack`), so a 3 MB frame
+takes ~5 ms against the ~0.64 s its 256 lines take to arrive at Base 16; it runs inline in the line sink.
+
+**Scan more** into a packed cut-strips roll (`ScanFiles::more_into`, chosen by the worker when the target is an
+existing `.fx35`): the new strips are appended as the next `strip_NN`, `roll.txt`, `scan.txt` (with a `scan more:`
+line) and `activity.txt` are continued, and the saved `edits.txt` is set aside as `edits-before-more.txt`, as
+`roll::append_strips` does for folders (new strips can move roll lines: strips are joined in DX order). A scan
+more that stored nothing leaves the roll unchanged. Folder rolls keep the folder path (`<roll>_more`, then
+`append_strips`).
+
+**Outputs beside a packed roll** (`pack::beside`): exports `<parent>/<stem>_export/` (GUI, auto-export), CLI
+`frames` `<stem>_frames/` (a strip inside: `<stem>_frames/strip_NN/`), CLI `ir` `<stem>_ir/`. Folder rolls keep
+`<dir>/export`, `<dir>/frames`.
+
+**Edits (GUI).** Edits are no longer written on every change: they are kept in memory, the Roll section's title
+says "unsaved" and its Save button stores them (folder: `edits.txt` replaced; packed: append-update). Opening
+another roll, Start scan, Scan more, the automatic opening of a finished scan and closing the window ask Save /
+Discard / Cancel when there are unsaved edits. A picture-format or even-light change reopens the roll with the
+edits in memory (not written). Every edit goes through one place (`RollUi::mark_dirty`) for a later undo.
+
+Measured (release, warm file cache): `2026-12-10_2245` (uncut Base 8 + IR) planes 1 163 736 000 B -> 1 005 352 996 B
+(86.4 %; visible 87.2 %, IR 84.0 %) in 1.8 s; `2026-12-11_1815` (cut, Base 16 + IR, 10 strips) 2 002 864 000 B ->
+1 702 014 509 B (85.0 %) in 4.0 s. `unzip -t` and Python's `zipfile.testzip()` report no errors.
 
 ## 12. Rendering colour negatives: TLB, Kodak's Ansel, ours
 

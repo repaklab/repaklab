@@ -16,13 +16,12 @@
 //! different result, as in the original.
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::colour::correct14;
 use crate::ice;
-use crate::roll::{FrameBox, RollError, StripFile, read_exact_at, x14};
+use crate::roll::{FrameBox, RollError, StripFile, x14};
 use crate::session::scan::Tables;
 
 /// The IR plane of every stored line, `px` u16 LE per line (as received).
@@ -47,7 +46,7 @@ pub struct IrTables {
 impl IrTables {
     /// `dark_ir.u16` and `bright_ir.u32` of a scan directory; `px` entries each.
     pub fn load(dir: &Path, px: usize) -> Result<IrTables, RollError> {
-        let read = |n: &str| std::fs::read(dir.join(n)).map_err(|e| io(format!("reading {}", dir.join(n).display()), e));
+        let read = |n: &str| crate::pack::read(&dir.join(n)).map_err(|e| io(format!("reading {}", dir.join(n).display()), e));
         let dark: Vec<u16> = read(DARK_IR_FILE)?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
         let bright: Vec<u32> = read(BRIGHT_IR_FILE)?
             .chunks_exact(4)
@@ -62,16 +61,18 @@ impl IrTables {
 
 /// `strip-ir.raw` of a scan directory.
 pub struct IrFile {
-    f: File,
+    f: crate::pack::Plane,
     pub lines: usize,
     pub px: usize,
 }
 
 impl IrFile {
+    /// `dir` may be a folder or a strip inside a packed roll (`strip-ir.raw` or its seekable
+    /// `.zst`, [`crate::pack::open_plane`]).
     pub fn open(dir: &Path, px: usize) -> Result<IrFile, RollError> {
         let p = dir.join(IR_FILE);
-        let f = File::open(&p).map_err(|e| io(format!("opening {} (a scan with the IR lane writes it)", p.display()), e))?;
-        let len = f.metadata().map_err(|e| io(format!("reading {}", p.display()), e))?.len();
+        let f = crate::pack::open_plane(&p).map_err(|e| io(format!("opening {} (a scan with the IR lane writes it)", p.display()), e))?;
+        let len = f.len();
         Ok(IrFile {
             f,
             lines: (len / (px * 2) as u64) as usize,
@@ -83,7 +84,7 @@ impl IrFile {
     /// line-major. Positional reads (no shared cursor), so several threads may use one file.
     pub fn corrected14(&self, t: &IrTables, first: usize, count: usize) -> Result<Vec<u16>, RollError> {
         let mut b = vec![0u8; count * self.px * 2];
-        read_exact_at(&self.f, &mut b, (first * self.px * 2) as u64).map_err(|e| io(format!("reading {IR_FILE}"), e))?;
+        self.f.read_at(&mut b, (first * self.px * 2) as u64).map_err(|e| io(format!("reading {IR_FILE}"), e))?;
         Ok(b.chunks_exact(2)
             .enumerate()
             .map(|(i, x)| {
@@ -295,7 +296,7 @@ impl Cleaner {
         let px = roll.fmt.pixels;
         let mut parts = Vec::new();
         for p in &roll.parts {
-            if p.dir.join(IR_FILE).exists() {
+            if crate::pack::exists(&p.dir.join(IR_FILE)) {
                 parts.push(IrPart { offset: p.offset, lines: p.reg_lines, irf: IrFile::open(&p.dir, px)?, it: IrTables::load(&p.dir, px)? });
             }
         }

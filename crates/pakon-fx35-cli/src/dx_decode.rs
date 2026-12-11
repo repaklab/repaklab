@@ -11,12 +11,14 @@ use pakon_fx35::session::dxraw;
 /// `levels`: c0,d1,c2,d3 overriding the scan's (for the chip's reader); `list`: print every
 /// code of our decode.
 pub fn run(path: &Path, levels: Option<&str>, list: bool) -> Result<()> {
-    let (csv, dir) = if path.is_dir() {
+    // A scan folder, a packed roll (.fx35) or a strip folder inside one, or a CSV file.
+    let scan_dir = path.is_dir() || pakon_fx35::pack::split(path).is_some_and(|(_, inner)| !inner.ends_with(".csv"));
+    let (csv, dir) = if scan_dir {
         (path.join(dxraw::FILE), Some(path))
     } else {
         (path.to_path_buf(), path.parent())
     };
-    let text = std::fs::read_to_string(&csv).with_context(|| format!("reading {}", csv.display()))?;
+    let text = pakon_fx35::pack::read_to_string(&csv).with_context(|| format!("reading {}", csv.display()))?;
     let rows = dxsoft::parse_csv(&text).map_err(|e| anyhow::anyhow!("{}: {e}", csv.display()))?;
     if rows.is_empty() {
         bail!("{}: no samples", csv.display());
@@ -28,7 +30,7 @@ pub fn run(path: &Path, levels: Option<&str>, list: bool) -> Result<()> {
             Some(a)
         }
         None => dir
-            .and_then(|d| std::fs::read_to_string(d.join("scan.txt")).ok())
+            .and_then(|d| pakon_fx35::pack::read_to_string(&d.join("scan.txt")).ok())
             .and_then(|t| dxsoft::levels_from_scan_txt(&t)),
     };
     let both = dxsoft::Both::run(&rows, levels);

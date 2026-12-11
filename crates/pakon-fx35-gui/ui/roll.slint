@@ -193,8 +193,18 @@ export global RollState {
     callback scan-more();
     // The empty Roll screen's "Scan a roll": to the Scan screen.
     callback go-scan();
-    // Open roll...: the system folder picker (Rust side).
+    // Open roll...: the system file picker for a packed roll (.fx35); Open folder...: the folder
+    // picker for a roll folder (Rust side).
     callback browse();
+    callback browse-folder();
+    // The roll's edits (boxes, adjustments, order, orientation, film) are kept until Save.
+    in property <bool> dirty;
+    callback save();
+    // Non-empty: unsaved edits and the user asked to leave the roll; the prompt's text.
+    in property <string> leave-prompt;
+    callback leave-save();
+    callback leave-discard();
+    callback leave-cancel();
     callback toggle-add();
     callback remove();
     callback rotate(bool);
@@ -827,11 +837,25 @@ export component FilmReel inherits Canvas {
 
 // Left panel while reviewing: which roll, what it holds.
 export component RollSection inherits Section {
-    title: "Roll";
+    // A dot after the title: unsaved edits.
+    title: RollState.dirty ? "Roll \u{2022} unsaved" : "Roll";
+    HorizontalLayout {
+        spacing: Theme.space-2;
+        Button {
+            text: "Open roll...";
+            kind: ButtonKind.primary;
+            clicked => { RollState.browse(); }
+        }
+        Button {
+            text: "Open folder...";
+            clicked => { RollState.browse-folder(); }
+        }
+    }
     Button {
-        text: "Open roll...";
-        kind: ButtonKind.primary;
-        clicked => { RollState.browse(); }
+        text: RollState.dirty ? "Save changes" : "Saved";
+        kind: RollState.dirty ? ButtonKind.primary : ButtonKind.secondary;
+        enabled: RollState.dirty && RollState.has-roll;
+        clicked => { RollState.save(); }
     }
     if RollState.path != "": Label {
         text: RollState.path;

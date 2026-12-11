@@ -87,11 +87,12 @@ fn scan_and_compare(src: &SimSource, out: &Path, want_lines: usize) {
     let lb = scan::LINE_BYTES;
     let all = std::fs::read(src.scan_dir.join("strip.raw")).unwrap();
     let want = &all[src.first_line * lb..(src.first_line + want_lines) * lb];
-    let got = std::fs::read(out.join("strip.raw")).unwrap();
+    // A folder's strip.raw, or a packed roll's strip.raw.zst decompressed.
+    let got = crate::pack::read(&out.join("strip.raw")).unwrap();
     assert!(got == want, "strip.raw differs from the served range ({} bytes)", got.len());
     // The job layer ran its whole sequence: tables, scan.txt and the calibration events.
     assert!(events.iter().any(|e| matches!(e, Event::ScanStarted(_))));
-    assert!(out.join("scan.txt").exists() && out.join("dark_g.u16").exists());
+    assert!(crate::pack::exists(&out.join("scan.txt")) && crate::pack::exists(&out.join("dark_g.u16")));
     // Everything the host sent was allow-listed (the simulator refuses anything else), and the
     // LEDs ended off.
     assert!(sim.sent().len() > 100);
@@ -114,6 +115,13 @@ fn scan_of_a_stored_fixture_equals_the_served_range() {
         lines: Some(200),
     };
     scan_and_compare(&src, &out, 200);
+    // The same scan into a packed roll: strip.raw.zst gives the served range back, the roll
+    // opens, and there is no strip.png and no working folder.
+    let packed = out.join("roll.fx35");
+    scan_and_compare(&src, &packed, 200);
+    let a = crate::pack::archive(&packed).unwrap();
+    assert!(a.entry("strip.raw.zst").is_some() && a.entry("strip.png").is_none() && a.entry("activity.txt").is_some());
+    assert_eq!(crate::roll::Roll::open(&packed, &Default::default()).unwrap().parts.len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&out);
 }
@@ -124,8 +132,18 @@ fn scan_of_a_stored_fixture_equals_the_served_range() {
 type CutRun = (PathBuf, job::ScanDone, Vec<(usize, usize)>, Vec<Vec<u8>>);
 
 fn cut_strips_run(name: &str, fed: usize, done_after: Option<usize>) -> Option<CutRun> {
+    cut_strips_into(name, fed, done_after, None)
+}
+
+/// [`cut_strips_run`] into the packed roll `packed` (a new one, or scan more into it when it
+/// exists).
+fn cut_strips_into(name: &str, fed: usize, done_after: Option<usize>, packed: Option<&Path>) -> Option<CutRun> {
     let ee = eeprom_dir()?;
-    let (dir, out) = (scratch(name), scratch(&format!("{name}-out")));
+    let (dir, out) = (scratch(name), packed.map_or_else(|| scratch(&format!("{name}-out")), Path::to_path_buf));
+    let files = match packed {
+        Some(p) if p.exists() => ScanFiles::more_into(p).unwrap(),
+        _ => ScanFiles::create_for(&out, true).unwrap(),
+    };
     fixture(&dir, 300);
     let sim = Sim::open(&SimSource {
         scan_dir: dir.clone(),
@@ -150,7 +168,7 @@ fn cut_strips_run(name: &str, fed: usize, done_after: Option<usize>) -> Option<C
     let mut strips = Vec::new();
     let r = job::scan_to_dir_strips(
         &mut c,
-        ScanFiles::create_for(&out, true).unwrap(),
+        files,
         &ScanOpts { mode: sim.mode(), limits },
         false,
         &stop,
@@ -167,8 +185,12 @@ fn cut_strips_run(name: &str, fed: usize, done_after: Option<usize>) -> Option<C
     .unwrap();
     let all = std::fs::read(dir.join("strip.raw")).unwrap();
     let lb = scan::LINE_BYTES;
+    // This scan's strips: the last `r.strips` of roll.txt (scan more numbers on).
+    let list = crate::pack::read_to_string(&out.join(crate::roll::ROLL_FILE)).unwrap();
+    let names: Vec<&str> = list.lines().collect();
     for k in 1..=r.strips {
-        let got = std::fs::read(out.join(crate::roll::strip_dir_name(k)).join("strip.raw")).unwrap();
+        let name = names[names.len() - r.strips + k - 1];
+        let got = crate::pack::read(&out.join(name).join("strip.raw")).unwrap();
         let want = &all[40 * lb..240 * lb];
         let first_diff = got.chunks(lb).zip(want.chunks(lb)).position(|(a, b)| a != b);
         assert!(
@@ -217,6 +239,37 @@ fn cut_strips_two_strips_then_the_wait_ends_the_roll() {
     assert_eq!(roll.parts.len(), 2);
     assert_eq!((roll.parts[1].offset, roll.reg_lines), (roll.parts[0].reg_lines, 2 * roll.parts[0].reg_lines));
     let _ = std::fs::remove_dir_all(&out);
+}
+
+/// Cut strips into a packed roll, then scan more into the same file: strip_01/02, then strip_03
+/// appended, roll.txt and scan.txt continued, saved edits set aside, one directory entry per
+/// name, and the roll opens with three parts.
+#[test]
+fn cut_strips_into_a_packed_roll_and_scan_more() {
+    let base = scratch("packed-cut");
+    std::fs::create_dir_all(&base).unwrap();
+    let p = base.join("roll.fx35");
+    let Some((_, r, _, _)) = cut_strips_into("pcut", 2, None, Some(&p)) else {
+        eprintln!("skipped: EEPROM backup not in work/eeprom-backup");
+        return;
+    };
+    assert_eq!(r.strips, 2);
+    assert_eq!(crate::pack::read_to_string(&p.join("roll.txt")).unwrap(), "strip_01\nstrip_02\n");
+    crate::pack::write_file(&p.join("edits.txt"), b"format auto\n").unwrap();
+    let (_, r, _, _) = cut_strips_into("pmore", 1, None, Some(&p)).unwrap();
+    assert_eq!(r.strips, 1);
+    assert_eq!(crate::pack::read_to_string(&p.join("roll.txt")).unwrap(), "strip_01\nstrip_02\nstrip_03\n");
+    assert!(crate::pack::read_to_string(&p.join("scan.txt")).unwrap().contains("scan more: strip_03"));
+    let a = crate::pack::archive(&p).unwrap();
+    assert!(a.entry("edits.txt").is_none() && a.entry("edits-before-more.txt").is_some());
+    let mut names: Vec<&str> = a.entries().iter().map(|e| e.name.as_str()).collect();
+    let n = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), n, "one directory entry per name");
+    assert!(names.contains(&"strip_03/strip.raw.zst") && !names.iter().any(|n| n.ends_with("strip.png")));
+    assert_eq!(crate::roll::Roll::open(&p, &Default::default()).unwrap().parts.len(), 3);
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// Done pressed after the first strip ends the roll there (no second motor start).

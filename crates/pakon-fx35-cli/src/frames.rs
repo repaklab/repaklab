@@ -257,7 +257,8 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     drop(samples);
     let lut8 = sc::display_lut8();
 
-    let out = o.out.map(Path::to_path_buf).unwrap_or_else(|| dir.join("frames"));
+    // A packed roll (.fx35): beside it, `<stem>_frames`.
+    let out = o.out.map(Path::to_path_buf).unwrap_or_else(|| pakon_fx35::pack::beside(dir, "frames"));
     std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
     let mut txt = String::new();
     txt.push_str(&format!(

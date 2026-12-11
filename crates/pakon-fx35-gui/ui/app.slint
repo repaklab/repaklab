@@ -694,6 +694,28 @@ export component AppWindow inherits Window {
         }
     }
     // An early scan end (or a failed advance): stays until dismissed, not only in the status line.
+    // Unsaved roll edits and the user is leaving the roll (open another, scan, close).
+    if RollState.leave-prompt != "" && root.modal-text == "": Dialog {
+        title: "Unsaved changes";
+        close => { RollState.leave-cancel(); }
+        Label { text: RollState.leave-prompt; }
+        DialogFooter {
+            Button {
+                text: "Cancel";
+                kind: ButtonKind.quiet;
+                clicked => { RollState.leave-cancel(); }
+            }
+            Button {
+                text: "Discard";
+                clicked => { RollState.leave-discard(); }
+            }
+            Button {
+                text: "Save";
+                kind: ButtonKind.primary;
+                clicked => { RollState.leave-save(); }
+            }
+        }
+    }
     if root.notice-text != "" && root.modal-text == "": Dialog {
         title: "Scan ended early";
         close => { root.dismiss-notice(); }

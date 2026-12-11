@@ -12,7 +12,6 @@
 //! are not in it (a code read from the scan, or one saved by an earlier version) are named from
 //! Kodak's bundled product-code table.
 
-use pakon_fx35::ecn2::Stock;
 use pakon_fx35::session::dx::ProdTable;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,19 +59,6 @@ pub fn filter(films: &[Film], query: &str) -> Vec<usize> {
     (0..films.len())
         .filter(|&i| {
             let t = films[i].title.to_lowercase();
-            words.iter().all(|w| t.contains(w))
-        })
-        .collect()
-}
-
-/// The ECN-2 stocks (the film list of an ECN-2 roll, `pakon_fx35::ecn2`; no DX codes) whose
-/// title contains every word of `query`, in list order.
-pub fn ecn2_filter(query: &str) -> Vec<Stock> {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    Stock::ALL
-        .into_iter()
-        .filter(|s| {
-            let t = s.title().to_lowercase();
             words.iter().all(|w| t.contains(w))
         })
         .collect()
@@ -131,9 +117,5 @@ mod tests {
         assert_eq!(describe(&t, 95, 14).unwrap(), "Kodak Portra 160 (ISO 160)");
         assert!(describe(&t, 96, 1).unwrap().contains("KODAK GOLD 400 GEN 9"));
         assert!(describe(&t, 0, 0).is_none());
-        // ECN-2 stocks by name or balance.
-        assert_eq!(ecn2_filter("500t"), vec![Stock::V500T]);
-        assert_eq!(ecn2_filter("tungsten"), vec![Stock::V200T, Stock::V500T]);
-        assert_eq!(ecn2_filter("").len(), 4);
     }
 }

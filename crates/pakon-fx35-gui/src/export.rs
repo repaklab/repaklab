@@ -17,7 +17,7 @@ use pakon_fx35::render::{FrameStats, Image12, Kodak, RollBalance, ScpLut};
 use pakon_fx35::ir::{Cleaner, Patch};
 use pakon_fx35::roll::{FilmChoice, FrameBox, Orient, Rgb8, Roll, export as wr};
 use pakon_fx35::dxsoft;
-use pakon_fx35::session::dx::{self, ProdTable};
+use pakon_fx35::session::dx::ProdTable;
 
 use crate::films::{self, Film};
 
@@ -128,7 +128,7 @@ impl Bal {
 
 /// Kodak's rendering for one opened roll.
 pub struct Kd {
-    kodak: Kodak,
+    kodak: Arc<Kodak>,
     base: [i64; 3],
     /// The film code the scan read (scan.toml [dx]) and what it said.
     scan_dx: Option<(i16, i16)>,
@@ -136,9 +136,6 @@ pub struct Kd {
     /// The bundled film table (for the picker) and its list.
     pub table: ProdTable,
     pub films: Vec<Film>,
-    /// An ECN-2 roll (`FilmType::Ecn2`): the picker lists the ECN-2 stocks, and without a film
-    /// code the film step runs as for other colour negative film (docs/design/ecn2.md §4).
-    pub ecn2: bool,
     stats: Mutex<HashMap<Geom, Arc<FrameStats>>>,
 }
 
@@ -150,12 +147,11 @@ impl Kd {
             return None;
         }
         let base = render.display.as_ref()?.base.map(|v| v as i64);
-        let ecn2 = ColourPath::of(roll.mode.film) == ColourPath::Ecn2;
-        Some(Kodak::bundled().and_then(|kodak| {
+        Some(Kodak::shared().and_then(|kodak| {
             let (scan_dx, scan_note) = roll_film_code(roll);
             let table = ProdTable::bundled()?;
             let films = films::list();
-            Ok(Kd { kodak, base, scan_dx, scan_note, table, films, ecn2, stats: Mutex::new(HashMap::new()) })
+            Ok(Kd { kodak, base, scan_dx, scan_note, table, films, stats: Mutex::new(HashMap::new()) })
         }))
     }
 
@@ -170,7 +166,7 @@ impl Kd {
     }
 
     /// The film's name and ISO for the exported files' metadata: the user's choice, or the code
-    /// the scan read; `None` for unknown, other or ECN-2 film (no code to name).
+    /// the scan read; `None` for unknown or other film (no code to name).
     pub fn film_meta(&self, c: FilmChoice) -> Option<(String, u32)> {
         let (p, g) = match c {
             FilmChoice::Code(p, g) => (p, g),
@@ -183,12 +179,7 @@ impl Kd {
     /// The code Kodak's roll correction gets for the user's choice, and a line saying why.
     pub fn resolve(&self, c: FilmChoice) -> (Option<(i16, i16)>, String) {
         match c {
-            // ECN-2 film carries no DX edge code: the film step runs as for other film.
-            FilmChoice::FromScan if self.ecn2 && self.scan_dx.is_none() => {
-                (Some((0, 0)), format!("{}; ECN-2 film: Kodak's film step runs as for other colour negative film", self.scan_note))
-            }
             FilmChoice::FromScan => (self.scan_dx, self.scan_note.clone()),
-            FilmChoice::Ecn2(s) => (Some((0, 0)), format!("film chosen by the user: {}", s.title())),
             FilmChoice::Unknown => (None, "film chosen: unknown (no film code)".into()),
             // Kodak's correction checks only that a code is present (render::analyse_roll).
             FilmChoice::Other => (Some((0, 0)), "film chosen: other colour negative film".into()),
@@ -295,7 +286,7 @@ impl Kd {
 fn roll_film_code(roll: &Roll) -> (Option<(i16, i16)>, String) {
     let mut first = None;
     for p in &roll.parts {
-        let (code, note) = film_code(&p.dir);
+        let (code, note) = dxsoft::scan_film_code(&p.dir);
         if code.is_some() {
             let note = if roll.parts.len() > 1 { format!("{note}, strip {}", p.dir.file_name().unwrap_or_default().to_string_lossy()) } else { note };
             return (code, note);
@@ -303,39 +294,6 @@ fn roll_film_code(roll: &Roll) -> (Option<(i16, i16)>, String) {
         first.get_or_insert(note);
     }
     (None, first.unwrap_or_else(|| "no film code read".into()))
-}
-
-/// The film code the scan read (scan.toml [dx], the scanner's own reader), as the CLI's `frames`
-/// takes it; when that has none with enough agreeing readings, our decoder's
-/// (`pakon_fx35::dxsoft` on dx-raw.csv, if the scan recorded it). The note says which.
-fn film_code(dir: &Path) -> (Option<(i16, i16)>, String) {
-    let chip = match dx::read_dir(dir) {
-        Ok(Some(r)) => match r.vote.filter(|v| v.votes >= dx::MIN_VOTES) {
-            Some(v) => {
-                return (
-                    Some((v.product as i16, v.generation as i16)),
-                    format!("film code {}-{} from {} (the scanner's reader)", v.product, v.generation, pakon_fx35::meta::SCAN_FILE),
-                );
-            }
-            None => "no film code with enough agreeing readings".to_string(),
-        },
-        Ok(None) => "no film code read".to_string(),
-        Err(e) => format!("film code unreadable: {e}"),
-    };
-    match dxsoft::film_code(dir) {
-        Ok(Some(v)) => (
-            Some((v.product as i16, v.generation as i16)),
-            format!(
-                "film code {}-{} from our decoder ({}, {} agreeing); the scanner's reader: {chip}",
-                v.product,
-                v.generation,
-                pakon_fx35::session::dxraw::FILE,
-                v.votes
-            ),
-        ),
-        Ok(None) => (None, chip),
-        Err(e) => (None, format!("{chip}; our decoder: {e}")),
-    }
 }
 
 // ---- export ------------------------------------------------------------------------------

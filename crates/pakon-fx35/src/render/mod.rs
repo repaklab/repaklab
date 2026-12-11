@@ -199,6 +199,13 @@ impl Kodak {
         Kodak::from_source(&data::Source::embedded())
     }
 
+    /// [`Kodak::bundled`], parsed once per process and shared (the data is immutable): what the
+    /// GUI uses at every roll open and export.
+    pub fn shared() -> Result<std::sync::Arc<Kodak>> {
+        static SHARED: std::sync::OnceLock<Result<std::sync::Arc<Kodak>>> = std::sync::OnceLock::new();
+        SHARED.get_or_init(|| Kodak::bundled().map(std::sync::Arc::new)).clone()
+    }
+
     /// Loads from any data source.
     pub fn from_source(src: &data::Source) -> Result<Kodak> {
         let icc = icc::Chain::load(src)?;

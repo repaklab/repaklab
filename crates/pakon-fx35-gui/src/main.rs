@@ -104,8 +104,7 @@ const BASE4_FILM: &str = "Base 4 always scans in infrared, which works with colo
 const IR_FILM: &str = "Infrared dust and scratch removal works with colour negative film only.";
 
 /// The scan mode and IR flag for the Scan screen's choices (resolution 0 Base 16, 1 Base 8,
-/// 2 Base 4; film 0 colour C-41, 1 slide, 2 B&W, 3 colour ECN-2: the stored numbers; the
-/// screen shows them in the order C-41, ECN-2, Slide, B&W), or why it is refused. IR is colour negative only
+/// 2 Base 4; film 0 colour C-41, 1 slide, 2 B&W), or why it is refused. IR is colour negative only
 /// at every resolution (`mode::IR_FILM_REFUSED`), Base 4 always scans with it (session.md
 /// §11.9a/b); the library checks the same again before sending anything.
 fn scan_choice(res: i32, film: i32, bw_c41: bool, ir: bool) -> Result<(Mode, bool), &'static str> {
@@ -117,7 +116,6 @@ fn scan_choice(res: i32, film: i32, bw_c41: bool, ir: bool) -> Result<(Mode, boo
     let film = match film {
         0 => FilmType::Negative,
         1 => FilmType::Positive,
-        3 => FilmType::Ecn2,
         _ if bw_c41 => FilmType::BwC41,
         _ => FilmType::Bw,
     };
@@ -263,7 +261,6 @@ fn refresh(win: &AppWindow, app: &App) {
         (None, false) => String::new(),
     };
     win.set_model_text(model.into());
-    win.set_firmware_text(st.firmware.clone().into());
     win.set_connected(st.connected);
     win.set_can_load(st.can_load_firmware());
     win.set_can_connect(st.can_connect());
@@ -336,7 +333,6 @@ fn refresh_settings_checks(win: &AppWindow, s: &Settings) {
 
 fn settings_from_window(win: &AppWindow) -> Settings {
     Settings {
-        kodak_install: win.get_kodak_install().to_string(),
         firmware: win.get_firmware_file().to_string(),
         output_root: win.get_output_root().to_string(),
         film: win.get_film_index(),
@@ -559,7 +555,6 @@ fn main() {
             std::process::exit(1);
         }
     };
-    win.set_kodak_install(loaded.kodak_install.clone().into());
     win.set_firmware_file(loaded.firmware.clone().into());
     win.set_output_root(loaded.output_root.clone().into());
     win.set_film_index(loaded.film);
@@ -1109,9 +1104,5 @@ mod scan_choice_tests {
         assert_eq!(scan_choice(1, 2, true, true), Err(IR_FILM));
         // Without IR other films scan as before.
         assert_eq!(scan_choice(1, 2, true, false), Ok((Mode { res: Resolution::Base8, film: FilmType::BwC41 }, false)));
-        // ECN-2 scans as colour negative: IR and Base 4 allowed.
-        let ecn2 = |res: Resolution, ir: bool| Ok((Mode { res, film: FilmType::Ecn2 }, ir));
-        assert_eq!(scan_choice(0, 3, false, true), ecn2(Resolution::Base16, true));
-        assert_eq!(scan_choice(2, 3, false, false), ecn2(Resolution::Base4, true));
     }
 }

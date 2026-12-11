@@ -41,9 +41,8 @@ export global RollState {
     in-out property <float> sheet-cell: 204;
     in property <int> marked-count;
     in property <int> selected-index: -1;
-    // Frame order: 0 film order, 1 reversed, 2 the user's own; in words.
+    // Frame order: 0 film order, 1 reversed, 2 the user's own.
     in property <int> order-mode;
-    in property <string> order-note;
     // Picture format choice (0 auto, 1 full, 2 half, 3 XPan) and the even-light step.
     in property <int> format-current;
     in property <bool> even-light: true;
@@ -73,8 +72,6 @@ export global RollState {
     in property <image> view-image;
     in property <bool> view-ready;
     in property <string> view-note;
-    in property <bool> add-mode;
-    in property <bool> zoom-full;
     // Full-resolution pixels per pixel of view-image (2 for the half-size view, 1 at full size).
     in property <float> view-scale: 2;
     // Zoom of the frame view: 0 = fit, 1 = 200 %, on a log scale between (FrameZoom); the
@@ -203,12 +200,10 @@ export global RollState {
     callback leave-save();
     callback leave-discard();
     callback leave-cancel();
-    callback toggle-add();
     callback remove();
     callback rotate(bool);
     callback mirror();
     callback reset-auto();
-    callback toggle-zoom();
     callback select-frame(int);
     callback set-include(int, bool);
     callback press(float, float);
@@ -286,8 +281,7 @@ component StripBand inherits Canvas {
                 reject
             }
             TouchArea {
-                mouse-cursor: RollState.add-mode || RollState.cursor == 6 ? MouseCursor.crosshair
-                    : RollState.cursor == 1 ? MouseCursor.move
+                mouse-cursor: RollState.cursor == 1 ? MouseCursor.move
                     : RollState.cursor == 2 ? MouseCursor.ew-resize
                     : RollState.cursor == 3 ? MouseCursor.ns-resize
                     : RollState.cursor == 4 ? MouseCursor.nwse-resize

@@ -572,7 +572,7 @@ impl Runner {
                     // it (`ScanFiles::more_into`); anything else is created new, never reused.
                     let more = opts.limits.strips.is_some() && crate::pack::is_pack_path(&dir) && dir.is_file();
                     let files = if more { ScanFiles::more_into(&dir)? } else { ScanFiles::create_for(&dir, opts.limits.strips.is_some())? };
-                    let r = job::scan_to_dir_strips(c, files, &opts, true, stop, &done, ev);
+                    let r = job::scan_to_dir_ctl(c, files, &opts, job::ScanCtl { live: true, stop, done: &done }, ev);
                     // Ended cleanly (e.g. stopped) before any film line was stored: no empty folder
                     // left. A failed scan keeps its folder: its scan.toml says what went wrong.
                     // (The files are closed by now; a folder holding data is never touched.)

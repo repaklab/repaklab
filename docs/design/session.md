@@ -1054,8 +1054,7 @@ after the acknowledge the first 0x90 byte 3 reads 0x00 instead of 0x30.
 
 ## 11. Stage 7: film scan (`scan`, v1)
 
-`pakon-fx35 scan --out <dir> [--res 16|8] [--film neg|pos|bw|bw-c41|ecn2] [--max-seconds N] [--dry-run]` (`ecn2`, ours:
-motion-picture colour negative, scanned exactly as `neg`; docs/design/ecn2.md), module
+`pakon-fx35 scan --out <dir> [--res 16|8] [--film neg|pos|bw|bw-c41] [--max-seconds N] [--dry-run]`, module
 `session/scan.rs`. Version 1 covered one case: colour negative, Base 16 (2000 px across the frame), one strip, F-135
 Plus (the scan was captured only on that model; another model stops after the init). §11.1-§11.8 describe that case;
 §11.9 the other resolutions and film colours (phase A of the modes task). Everything sent is either in the run-5 capture of the original's scans
@@ -1696,8 +1695,7 @@ plus the new log appended). Saved edits are set aside as `edits-before-more.toml
 
 **edits.toml** (`Edits::to_toml` / `from_toml`): `format = "pakon-fx35 edits"`, `version = 1`, `roll_orient =
 { quarter_turns, mirror }`, `order` (film / reversed / manual), `picture_format` (auto / full / half / xpan),
-`even_light`, `ir_clean`, `film` (scan / unknown / other / code with `film_code = [product, generation]` / ecn2 with
-`film_stock`), `roll_adjust = { ... }`, then one `[[box]]` per box in the order shown: `lines = [first, last]`,
+`even_light`, `ir_clean`, `film` (scan / unknown / other / code with `film_code = [product, generation]`), `roll_adjust = { ... }`, then one `[[box]]` per box in the order shown: `lines = [first, last]`,
 `pixels = [first, last]`, `origin` (auto / user), `include`, `orient = { ... }` (absent: the roll's), `adjust = {
 ... }` (absent: the roll's; `{}`: its own, neutral). An adjust table holds the non-zero controls by their
 `adjust::CONTROLS` keys and the non-identity curves as `curve_rgb = [[x, y], ...]` (0..255).

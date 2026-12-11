@@ -25,7 +25,6 @@ export component AppWindow inherits Window {
     // 0 neutral, 1 busy, 2 ready, 3 needs attention, 4 problem (state.rs State::kind)
     in property <int> state-kind;
     in property <string> model-text;
-    in property <string> firmware-text;
     in property <bool> connected;
     in property <bool> can-load;
     in property <bool> can-connect;
@@ -94,7 +93,6 @@ export component AppWindow inherits Window {
     in property <bool> has-dx-barcode;
     in property <string> dx-barcode-text;
     // settings
-    in-out property <string> kodak-install;
     in-out property <string> firmware-file;
     in-out property <string> output-root;
     in property <string> firmware-check;
@@ -251,7 +249,7 @@ export component AppWindow inherits Window {
                         help: root.film-index == 1 ? "Slides are shown with plain colour; Kodak's slide colour is not available yet."
                             : root.film-index == 2 ? "Tick C-41 for chromogenic black-and-white film (developed like colour film)."
                             : "";
-                        // film-index: 0 C-41, 1 slide, 2 B&W (3 ECN-2 is parked: not offered).
+                        // film-index: 0 C-41, 1 slide, 2 B&W.
                         Segmented {
                             items: ["C-41", "Slide", "B&W"];
                             current: root.film-index;

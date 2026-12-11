@@ -531,16 +531,6 @@ impl AppState {
         }
     }
 
-    /// Calibrate at a mode's resolution (milestone 9 UI).
-    #[allow(dead_code)]
-    pub fn calibrate(&mut self, mode: Mode) -> Option<Command> {
-        if !self.can_scan() {
-            return None;
-        }
-        self.begin(JobKind::Calibrate, "Calibrating...");
-        Some(Command::Calibrate(mode))
-    }
-
     /// The Stop button. `true`: the caller must call `Worker::stop()` (token only, never blocks).
     pub fn stop(&mut self) -> bool {
         if !self.can_stop() {

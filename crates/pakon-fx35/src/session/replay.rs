@@ -355,16 +355,12 @@ fn scan_fake_device_film_and_marker_loss() {
             unit,
             scan::Limits::default(),
             cal,
-            |_| {},
-            |_| {},
-            |_| {},
-            || false,
-            |l: &[u16]| {
+            scan::lines_only(|l: &[u16]| {
                 assert_eq!(l.len(), scan::LINE_SAMPLES);
                 assert_eq!(l[0] & 1, 1);
                 kept += 1;
                 Ok(())
-            },
+            }),
         )
         .unwrap();
         match lose_at {
@@ -435,11 +431,11 @@ fn scan_fake_device_modes() {
             bytes: stream(px),
             pos: 0,
         };
-        let out = scan::scan_with(&mut s, &mut d, unit, scan::Limits::default(), cal, |_| {}, |_| {}, |_| {}, || false, |l: &[u16]| {
+        let out = scan::scan_with(&mut s, &mut d, unit, scan::Limits::default(), cal, scan::lines_only(|l: &[u16]| {
             assert_eq!(l.len(), px * CHANNELS);
             dev.push(l);
             Ok(())
-        })
+        }))
         .unwrap();
         assert_eq!(out.end, scan::End::FilmEnd);
         assert_eq!(out.status.film, scan::Film::Ended { start: 20, end: 120 });
@@ -558,11 +554,11 @@ fn scan_replays_run5_scan1() {
         scan::STAGGER,
         2,
     );
-    let out = scan::scan_with(&mut s, &mut d, unit, limits, cal, |_| {}, |_| {}, |_| {}, || false, |l: &[u16]| {
+    let out = scan::scan_with(&mut s, &mut d, unit, limits, cal, scan::lines_only(|l: &[u16]| {
         kept += 1;
         dev.push(l);
         Ok(())
-    })
+    }))
     .unwrap();
     // The quick-look positive: (kept − 16 registered lines) / 2 wide, 1000 high, not flat.
     let img = dev.finish();
@@ -690,11 +686,11 @@ fn scan_base4_ir_replays_run6_scan1() {
         ..Default::default()
     };
     let mut kept = 0;
-    let out = scan::scan_with(&mut s, &mut d, unit, limits, cal, |_| {}, |_| {}, |_| {}, || false, |l: &[u16]| {
+    let out = scan::scan_with(&mut s, &mut d, unit, limits, cal, scan::lines_only(|l: &[u16]| {
         assert_eq!(l.len(), 4000);
         kept += 1;
         Ok(())
-    })
+    }))
     .unwrap();
     assert_eq!(out.on_times, Some([224, 289, 243]));
     assert_eq!(out.speed, 0x4B19);

@@ -272,10 +272,6 @@ impl Sim {
     pub fn mode(&self) -> Mode {
         self.lock().sensor.mode
     }
-    /// Lines of the stored strip served as film.
-    pub fn strip_lines(&self) -> usize {
-        self.lock().strip.count
-    }
     /// Every packet accepted so far, in order (EP1 OUT bytes).
     pub fn sent(&self) -> Vec<Vec<u8>> {
         self.lock().sent.clone()

@@ -52,7 +52,7 @@ pub struct Scanner {
 pub struct ModeT {
     /// Base 16 / 8 / 4.
     pub resolution: u32,
-    /// `neg`, `ecn2`, `pos`, `bw`, `bw-c41` (as `scan --film`).
+    /// `neg`, `pos`, `bw`, `bw-c41` (as `scan --film`).
     pub film: String,
     /// The IR lane was scanned (strip-ir.raw).
     pub ir: bool,

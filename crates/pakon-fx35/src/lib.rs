@@ -4,10 +4,10 @@
 //! seen from the original software, and nothing writes the scanner's flash or EEPROM.
 
 pub mod adjust;
+pub mod bytes;
 pub mod colour;
 pub mod dxframes;
 pub mod dxsoft;
-pub mod ecn2;
 pub mod eeprom;
 pub mod firmware;
 pub mod flat;

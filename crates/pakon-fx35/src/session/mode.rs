@@ -22,9 +22,6 @@ pub enum Resolution {
 
 /// Why Base 4 without IR is refused (run 6 shows Base 4 only with the IR lane).
 pub const BASE4_REFUSED: &str = "Base 4 without Scratch Removal (IR) is not supported: the only Base-4 capture of the original (run 6, PSI) scans with the IR lane; the visible-only binned mode (reg 6 0x753, reg 0 0x62/0x63, period 450, motor 0x6277, 3000-sample lines) was never captured. Use `--res 4 --ir`";
-/// Kept for callers of the Base-4-only era; IR is accepted at every resolution since
-/// 2026-12-09 (user decision), so nothing returns it any more.
-pub const IR_REFUSED: &str = "Scratch Removal (IR) is not available for this mode";
 /// Why IR is refused for films other than colour negative (at any resolution).
 pub const IR_FILM_REFUSED: &str = "Scratch Removal (IR) is supported for colour negative only: positive film's second 0x82 (which IR duty TLB passes there is not traced) and the B&W / B&W C41 IR light configs (IR density .08) have no capture and are not checked on hardware";
 /// Why Base 4 is refused for films other than colour negative.
@@ -120,53 +117,40 @@ impl Resolution {
     }
 }
 
-/// Film colour (tlx `FILM_COLOR`: negative 1, positive 2, B&W 4, B&W C41 8), plus our
-/// [`FilmType::Ecn2`].
+/// Film colour (tlx `FILM_COLOR`: negative 1, positive 2, B&W 4, B&W C41 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilmType {
     Negative,
     Positive,
     Bw,
     BwC41,
-    /// Motion-picture colour negative (ECN-2 process, e.g. Kodak Vision3), ours: the original
-    /// software has no such film (docs/design/ecn2.md §1). It scans exactly as colour negative
-    /// (same light config, duties, thresholds, IR; §2) and differs only in the plain rendering's
-    /// roll balance (`colour::Path::Ecn2`) and in the roll's film list.
-    Ecn2,
 }
 
 impl FilmType {
-    pub const ALL: [FilmType; 5] = [
-        FilmType::Negative,
-        FilmType::Positive,
-        FilmType::Bw,
-        FilmType::BwC41,
-        FilmType::Ecn2,
-    ];
+    pub const ALL: [FilmType; 4] = [FilmType::Negative, FilmType::Positive, FilmType::Bw, FilmType::BwC41];
 
-    /// TLB's `FILM_COLOR` value (ECN-2: colour negative's, as it scans).
+    /// TLB's `FILM_COLOR` value.
     pub fn code(self) -> u8 {
         match self {
-            FilmType::Negative | FilmType::Ecn2 => 1,
+            FilmType::Negative => 1,
             FilmType::Positive => 2,
             FilmType::Bw => 4,
             FilmType::BwC41 => 8,
         }
     }
 
-    /// Colour negative film of either process (C-41 or ECN-2): the same scan in every respect.
+    /// Colour negative film (C-41).
     pub fn colour_negative(self) -> bool {
-        matches!(self, FilmType::Negative | FilmType::Ecn2)
+        self == FilmType::Negative
     }
 
-    /// The CLI spelling: `neg`, `pos`, `bw`, `bw-c41`, `ecn2`.
+    /// The CLI spelling: `neg`, `pos`, `bw`, `bw-c41`.
     pub fn arg(self) -> &'static str {
         match self {
             FilmType::Negative => "neg",
             FilmType::Positive => "pos",
             FilmType::Bw => "bw",
             FilmType::BwC41 => "bw-c41",
-            FilmType::Ecn2 => "ecn2",
         }
     }
 
@@ -176,7 +160,6 @@ impl FilmType {
             FilmType::Positive => "positive (slide)",
             FilmType::Bw => "B&W",
             FilmType::BwC41 => "B&W C41",
-            FilmType::Ecn2 => "colour negative ECN-2",
         }
     }
 
@@ -189,7 +172,7 @@ impl FilmType {
     /// colour negative, 1002dd5b): its corrections, thresholds and densities.
     pub fn light_config(self) -> &'static str {
         match self {
-            FilmType::Negative | FilmType::Positive | FilmType::Ecn2 => "ColNeg",
+            FilmType::Negative | FilmType::Positive => "ColNeg",
             FilmType::Bw => "BnW",
             FilmType::BwC41 => "BnW_C41",
         }
@@ -197,11 +180,9 @@ impl FilmType {
 
     /// Film densities R, G, B of the light config (`sub_10020230`): open-gate duty caps are
     /// 10^−D, film duties open-gate × 10^D. (D_Ir, 0 / .08 / .08, belongs to the IR lane.)
-    /// ECN-2 takes colour negative's: its base is within the margins measured on C-41 bases
-    /// (docs/design/ecn2.md §2).
     pub fn density(self) -> [f64; 3] {
         match self {
-            FilmType::Negative | FilmType::Positive | FilmType::Ecn2 => [0.144, 0.4, 0.715],
+            FilmType::Negative | FilmType::Positive => [0.144, 0.4, 0.715],
             FilmType::Bw => [0.0, 0.03, 0.0],
             FilmType::BwC41 => [0.1, 0.25, 0.25],
         }
@@ -260,7 +241,7 @@ impl Mode {
     }
 
     /// [`Mode::supported`] with the IR request: IR (any resolution) only with colour negative,
-    /// C-41 or ECN-2 ([`IR_FILM_REFUSED`]); Base 4 needs IR ([`BASE4_REFUSED`]).
+    /// ([`IR_FILM_REFUSED`]); Base 4 needs IR ([`BASE4_REFUSED`]).
     pub fn supported_ir(self, ir: bool) -> Result<(), &'static str> {
         self.supported()?;
         self.res.check_ir(ir)?;
@@ -299,10 +280,5 @@ mod tests {
         assert!(b16(FilmType::Bw).supported_ir(true).is_err() && b16(FilmType::Bw).supported_ir(false).is_ok());
         let b4 = |film| Mode { res: Resolution::Base4, film }.supported();
         assert!(b4(FilmType::Negative).is_ok() && b4(FilmType::Positive).is_err());
-        // ECN-2 scans as colour negative in every respect.
-        let (n, e) = (FilmType::Negative, FilmType::Ecn2);
-        assert_eq!((e.density(), e.thresholds(), e.light_config(), e.code()), (n.density(), n.thresholds(), n.light_config(), n.code()));
-        assert_eq!((e.framing(), e.open_gate_at_scan()), (n.framing(), n.open_gate_at_scan()));
-        assert!(b4(e).is_ok() && b16(e).supported_ir(true).is_ok());
     }
 }

@@ -228,9 +228,6 @@ pub enum FilmChoice {
     Other,
     /// A product / generation code from the film list, chosen by the user.
     Code(u8, u8),
-    /// An ECN-2 stock from the film list of an ECN-2 roll (`crate::ecn2`, ours). It has no DX
-    /// code; Kodak's roll correction runs its film step as for [`FilmChoice::Other`].
-    Ecn2(crate::ecn2::Stock),
 }
 
 /// The order the frames of a roll are shown, exported and (where names are positional) named in
@@ -403,9 +400,7 @@ impl Edits {
             FilmChoice::FromScan => t.push_str("film = \"scan\"\n"),
             FilmChoice::Unknown => t.push_str("film = \"unknown\"\n"),
             FilmChoice::Other => t.push_str("film = \"other\"\n"),
-            FilmChoice::Code(p, g) => t.push_str(&format!("film = \"code\"\nfilm_code = [{p}, {g}]  # DX product, generation\n")),
-            FilmChoice::Ecn2(s) => t.push_str(&format!("film = \"ecn2\"\nfilm_stock = {}\n", crate::meta::toml_str(s.arg()))),
-        }
+            FilmChoice::Code(p, g) => t.push_str(&format!("film = \"code\"\nfilm_code = [{p}, {g}]  # DX product, generation\n")),        }
         t.push_str(&format!("roll_adjust = {}\n", adjust_toml(&self.roll_adjust)));
         for b in &self.boxes {
             t.push_str(&format!(
@@ -458,9 +453,7 @@ impl Edits {
                 let c = t.get("film_code").and_then(toml::Value::as_array).ok_or("film_code missing")?;
                 let n = |i: usize, max: i64| c.get(i).and_then(toml::Value::as_integer).filter(|x| (0..=max).contains(x)).ok_or("film_code: [product 0..127, generation 0..15]");
                 FilmChoice::Code(n(0, 127)? as u8, n(1, 15)? as u8)
-            }
-            Some("ecn2") => FilmChoice::Ecn2(s("film_stock").and_then(crate::ecn2::Stock::parse).ok_or("film_stock: not a known ECN-2 stock")?),
-            Some(x) => return Err(format!("film {x:?}")),
+            }            Some(x) => return Err(format!("film {x:?}")),
         };
         if let Some(a) = t.get("roll_adjust") {
             e.roll_adjust = adjust_from(a.as_table().ok_or("roll_adjust: not a table")?).map_err(|x| format!("roll_adjust: {x}"))?;
@@ -666,18 +659,18 @@ mod tests {
         assert_eq!(back.adjust_of(1), e.roll_adjust);
 
         // edits.toml: every field round-trips (per-box adjust with curve and grading, a box's own
-        // neutral adjust, orientation, film code / ECN-2 stock, order, format, even light, IR).
+        // neutral adjust, orientation, film code, order, format, even light, IR).
         e.boxes[1].adjust = Some(Adjust::NONE);
         e.order = Order::Manual;
         e.format = Choice::parse("half").unwrap();
         e.even_light = false;
         e.ir_clean = false;
-        for film in [FilmChoice::Code(35, 3), FilmChoice::Ecn2(crate::ecn2::Stock::V500T), FilmChoice::Unknown, FilmChoice::Other, FilmChoice::FromScan] {
+        for film in [FilmChoice::Code(35, 3), FilmChoice::Unknown, FilmChoice::Other, FilmChoice::FromScan] {
             e.film = film;
             let t = e.to_toml();
             assert_eq!(Edits::from_toml(&t).unwrap(), e, "{t}");
         }
-        assert!(Edits::from_toml(&format!("format = \"{FORMAT}\"\nfilm = \"ecn2\"\nfilm_stock = \"400x\"\n")).is_err());
+        assert!(Edits::from_toml(&format!("format = \"{FORMAT}\"\nfilm = \"ecn2\"\n")).is_err());
         std::fs::remove_dir_all(&dir).ok();
 
         // 2 x 1 image, pixels a b: quarter turn clockwise puts a above b; mirror swaps them.

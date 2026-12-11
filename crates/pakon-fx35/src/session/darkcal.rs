@@ -28,9 +28,8 @@ use super::{Channel, Decode, Model, Packet, Request, Step, WRITE, run_with};
 /// FPGA reg 4 (first CCD pixel) during the calibration: `bCalibrateLEDs` passes offset 6 to
 /// `bDrvPutCcdFpgaSettings`, whose minimum is 6 ("uiCcdPixelOffset < uiCalibrationOffset",
 /// 1002c3c0; 3 when binned).
+/// (The stage-3 window of `bDrvInitCcd` sets reg 4 to 0x3E.)
 pub const CAL_FIRST_PIXEL: u16 = 6;
-/// FPGA reg 4 of the stage-3 window (`bDrvInitCcd`).
-pub const SCAN_FIRST_PIXEL: u16 = 0x3E;
 
 // The calibration configuration is the one the original software used in the run-4 capture
 // (docs/re/capture-xp.md §8): the `DpiBase8_35` entry of `CiConfigScan` (sub_10011a60 with

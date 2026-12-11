@@ -10,14 +10,11 @@ use pakon_fx35::ihex::Image;
 /// What the user sets. Empty string = not set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// The user's own copy of the original driver. No longer used (our own firmware and the
-    /// bundled colour data replace it); kept so an existing settings file round-trips.
-    pub kodak_install: String,
     /// A firmware file to load instead of our own (optional override).
     pub firmware: String,
     /// Where scan folders go.
     pub output_root: String,
-    /// The Scan screen's film choice (0 colour C-41, 1 slide, 2 B&W, 3 colour ECN-2) and the
+    /// The Scan screen's film choice (0 colour C-41, 1 slide, 2 B&W) and the
     /// B&W-as-colour flag.
     pub film: i32,
     pub bw_c41: bool,
@@ -52,7 +49,6 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            kodak_install: String::new(),
             firmware: String::new(),
             output_root: String::new(),
             film: 0,
@@ -105,10 +101,8 @@ impl Settings {
             // A value that is not one of the offered choices keeps the default.
             let choice = |max: i32| v.parse::<i32>().ok().filter(|n| (0..=max).contains(n));
             match k {
-                "kodak_install" => s.kodak_install = v.clone(),
                 "firmware" => s.firmware = v.clone(),
                 "output_root" => s.output_root = v.clone(),
-                // ECN-2 (3) is parked: a stored 3 opens as C-41.
                 "film" => s.film = choice(2).unwrap_or(0),
                 "res" => s.res = choice(2).unwrap_or(0),
                 "bw_c41" => s.bw_c41 = v == "1",
@@ -148,8 +142,7 @@ impl Settings {
         let q = |s: &str| toml::Value::String(s.to_string()).to_string();
         format!(
             "# pakon-fx35 GUI settings (Settings dialog, Scan screen choices, window place).\n\
-             kodak_install = {}\nfirmware = {}\noutput_root = {}\nfilm = {}  # 0 colour C-41, 1 slide, 2 B&W\nbw_c41 = {}\nres = {}  # 0 Base 16, 1 Base 8, 2 Base 4\ndx_raw = {}\nir_clean = {}\ncut_strips = {}\nhot_start = {}\nbatch = {}\nauto_export = {}\ndebug_log = {}\nsheet_cell = {}\n",
-            q(&self.kodak_install),
+             firmware = {}\noutput_root = {}\nfilm = {}  # 0 colour C-41, 1 slide, 2 B&W\nbw_c41 = {}\nres = {}  # 0 Base 16, 1 Base 8, 2 Base 4\ndx_raw = {}\nir_clean = {}\ncut_strips = {}\nhot_start = {}\nbatch = {}\nauto_export = {}\ndebug_log = {}\nsheet_cell = {}\n",
             q(&self.firmware),
             q(&self.output_root),
             self.film,
@@ -181,9 +174,7 @@ impl Settings {
     /// Write `dir/settings.toml` (as `.part`, then renamed).
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         fs::create_dir_all(dir)?;
-        let part = dir.join(format!("{FILE}.part"));
-        fs::write(&part, self.to_toml())?;
-        fs::rename(&part, dir.join(FILE))
+        pakon_fx35::pack::write_file(&dir.join(FILE), self.to_toml().as_bytes())
     }
 
     /// A firmware file to load instead of our own embedded firmware, if one is set.
@@ -238,7 +229,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pakon-gui-settings-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let s = Settings {
-            kodak_install: "C:\\Kodak copy".into(),
             firmware: String::new(),
             output_root: "D:\\scans".into(),
             film: 2,
@@ -270,7 +260,7 @@ mod tests {
         // missing keys too; only an explicit false turns raw DX / IR off.
         let g = Settings::parse_toml("film = 9\nres = \"x\"\nbw_c41 = \"maybe\"\ndx_raw = \"yes\"\nir_clean = \"on\"");
         assert_eq!((g.film, g.res, g.bw_c41, g.dx_raw, g.ir_clean), (0, 0, false, true, true));
-        assert_eq!(Settings::parse_toml("film = 3").film, 0); // ECN-2 is parked
+        assert_eq!(Settings::parse_toml("film = 3").film, 0);
         let o = Settings::parse_toml("dx_raw = false\nir_clean = false");
         assert!(!o.dx_raw && !o.ir_clean && Settings::parse_toml("").ir_clean);
         // Unknown keys are ignored; a file that is not TOML gives the defaults.
@@ -279,10 +269,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Our own firmware unless a file is set; a Kodak install alone no longer selects Pakon7.
+    /// Our own firmware unless a file is set.
     #[test]
     fn own_firmware_unless_a_file_is_set() {
-        let s = Settings { kodak_install: "C:\\Kodak copy".into(), ..Default::default() };
+        let s = Settings::default();
         assert_eq!(s.firmware_path(), None);
         assert!(s.firmware_check().contains("own firmware"));
         let s = Settings { firmware: " x.hex ".into(), ..s };

@@ -74,11 +74,21 @@ struct Ctx {
     ir_err: Option<String>,
     /// The DX index list (docs/re/dx-framing.md); `None` when the scan read no DX codes.
     dx: Option<Vec<pakon_fx35::dxframes::Entry>>,
-    /// The roll was read backward: shown and exported in film order (reversed).
-    backward: bool,
     /// The last view's image before the adjustments, keyed by (entry, box epoch, balance
     /// generation, scale, IR): one entry, so slider moves re-run only the adjustments.
     prepared: Mutex<Option<(PrepKey, Arc<Prep>)>>,
+}
+
+impl Ctx {
+    /// The roll was read backward: shown and exported in film order (reversed).
+    fn backward(&self) -> bool {
+        self.roll.dirs.backward
+    }
+
+    /// The roll's standard orientation (turned 180 degrees for a roll read backward).
+    fn standard(&self) -> Orient {
+        Orient::standard(self.backward())
+    }
 }
 
 type PrepKey = (u64, u64, u64, usize, bool);
@@ -385,7 +395,6 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
     // backward opens turned 180 degrees from the forward standard (Orient::standard); a saved
     // roll orientation is kept as it is.
     let dx = roll.dx_list();
-    let backward = roll.dirs.backward;
     let (edits, note) = match saved {
         Some(mut e) if reframe => {
             e.boxes = carry_over(&auto, &e.boxes);
@@ -396,7 +405,7 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
         Some(e) => (e, "Frame boxes: edited by you".to_string()),
         None => (
             Edits {
-                roll_orient: Orient::standard(backward),
+                roll_orient: Orient::standard(roll.dirs.backward),
                 boxes: auto.clone(),
                 ..Edits::default()
             },
@@ -423,7 +432,7 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
             (None, Some(e.to_string()))
         }
     };
-    let ctx = Arc::new(Ctx { roll, render: a.render, kd, kd_err, ir, ir_err, dx, backward, prepared: Mutex::new(None) });
+    let ctx = Arc::new(Ctx { roll, render: a.render, kd, kd_err, ir, ir_err, dx, prepared: Mutex::new(None) });
     let (cols, rows, bin) = (ov.cols, ov.rows, ov.bin);
     eprintln!("[roll] strip read in {:.1} s", t0.elapsed().as_secs_f32());
     let send = |m: Msg| tx.send(m).map_err(|_| "window closed".to_string());
@@ -442,7 +451,7 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
     // roll read backward is drawn mirrored (film order left to right, boxes::Axis), each tile
     // made from the columns counted from the strip's end.
     let lut = display_lut8();
-    let mirror = ctx.backward;
+    let mirror = ctx.backward();
     for col0 in (0..cols).step_by(TILE_COLS) {
         let n = TILE_COLS.min(cols - col0);
         let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(n as u32, rows as u32);
@@ -528,7 +537,6 @@ struct Loaded {
     selected: Option<usize>,
     view: Option<(u64, Level, Image)>,
     zoom_full: bool,
-    add_mode: bool,
     drag: Option<Drag>,
     seq: u64,
     /// The user's choice of rendering (Kodak when available).
@@ -803,16 +811,12 @@ impl RollUi {
                     self.drag_to(x(num(2)), 40.0);
                     self.release();
                 }
-                // sdrag:U0:U1 / sadd:U: as drag / add, at overview positions as drawn (strip-line
-                // units from the overview's left edge; differs from drag/add on mirrored rolls).
+                // sdrag:U0:U1: as drag, at overview positions as drawn (strip-line units from
+                // the overview's left edge; differs from drag on mirrored rolls).
                 "sdrag" => {
                     self.press(num(1) / bin * OV_SCALE, 40.0);
                     self.drag_to(num(2) / bin * OV_SCALE, 40.0);
                     self.release();
-                }
-                "sadd" => {
-                    self.toggle_add();
-                    self.press(num(1) / bin * OV_SCALE, 40.0);
                 }
                 "nudge" => self.nudge(num(1) as i32, num(2) as i32, p.get(3) == Some(&"resize")),
                 "rotate" => self.orient_change(|o| o.rotated(p.get(1) == Some(&"cw"))),
@@ -823,10 +827,6 @@ impl RollUi {
                     }
                 }
                 "remove" => self.remove(),
-                "add" => {
-                    self.toggle_add();
-                    self.press(x(num(1)), 40.0);
-                }
                 "include" => self.set_include(num(1) as usize, num(2) != 0.0),
                 "reset" => self.reset_auto(),
                 "ir" => self.set_ir(num(1) != 0.0),
@@ -877,11 +877,6 @@ impl RollUi {
                     }
                     s => match s.strip_prefix("filter=") {
                         Some(q) => self.film_filter(q),
-                        // film:ecn2=500t
-                        None if s.starts_with("ecn2=") => match pakon_fx35::ecn2::Stock::parse(&s[5..]) {
-                            Some(k) => self.set_film(FilmChoice::Ecn2(k)),
-                            None => eprintln!("[roll] bad film action {s:?}"),
-                        },
                         None => match s.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
                             Some((a, b)) => self.set_film(FilmChoice::Code(a, b)),
                             None => eprintln!("[roll] bad film action {s:?}"),
@@ -961,8 +956,6 @@ impl RollUi {
         let l = self.loaded.as_ref();
         g.set_has_roll(l.is_some());
         g.set_has_selection(l.is_some_and(|l| l.selected.is_some()));
-        g.set_add_mode(l.is_some_and(|l| l.add_mode));
-        g.set_zoom_full(l.is_some_and(|l| l.zoom_full));
         g.set_kodak_available(l.is_some_and(|l| l.ctx.kd.is_some()));
         g.set_kodak_on(l.is_some_and(Self::want_kodak));
         g.set_kodak_note(l.map_or_else(String::new, Self::kodak_note).into());
@@ -1010,7 +1003,7 @@ impl RollUi {
                     l.entries.iter().filter(|e| e.bx.include).count(),
                     l.formats,
                     l.note,
-                    orient_text(l.roll_orient, Orient::standard(l.ctx.backward)),
+                    orient_text(l.roll_orient, l.ctx.standard()),
                 )
                 .into(),
             );
@@ -1034,15 +1027,6 @@ impl RollUi {
                 Order::Reversed => 1,
                 Order::Manual => 2,
             });
-            g.set_order_note(
-                match l.order {
-                    Order::Film if l.ctx.dx.is_some() => "Film order (by the film's frame numbers)",
-                    Order::Film => "Film order (as scanned)",
-                    Order::Reversed => "Reversed film order",
-                    Order::Manual => "Your order",
-                }
-                .into(),
-            );
             g.set_marked_count(l.marked.len() as i32);
             g.set_selected_index(l.selected.map_or(-1, |i| i as i32));
         } else {
@@ -1286,7 +1270,7 @@ impl RollUi {
             Self::film_of(l, i).map(|f| format!(" (film {f})")).unwrap_or_default(),
             size.width * k,
             size.height * k,
-            orient_text(Self::orient_of(l, i), l.ctx.roll.dirs.default_orient(&l.entries[i].bx, Orient::standard(l.ctx.backward))),
+            orient_text(Self::orient_of(l, i), l.ctx.roll.dirs.default_orient(&l.entries[i].bx, l.ctx.standard())),
             if Self::want_ir(l) { ", dust removed (IR)" } else { "" }
         ) + if l.before && level != Level::Thumb && !Self::adjust_of(l, i).is_none() {
             "  \u{b7}  before adjustments"
@@ -1403,14 +1387,9 @@ impl RollUi {
         let unknown = "Unknown (no film code)".to_string();
         let other = "Other colour negative film".to_string();
         let mut items = vec![scan.clone(), unknown.clone(), other.clone()];
-        // An ECN-2 roll lists the ECN-2 stocks instead of the C-41 films.
-        let (shown, stocks) = if kd.ecn2 {
-            (Vec::new(), crate::films::ecn2_filter(&l.film_query))
-        } else {
-            (crate::films::filter(&kd.films, &l.film_query), Vec::new())
-        };
+        // Rows 0-2 are fixed; the films matching the filter follow.
+        let shown = crate::films::filter(&kd.films, &l.film_query);
         items.extend(shown.iter().map(|&i| kd.films[i].title.clone()));
-        items.extend(stocks.iter().map(|s| s.title()));
         let (text, cur) = match l.film {
             FilmChoice::FromScan => (scan, 0),
             FilmChoice::Unknown => (unknown, 1),
@@ -1419,19 +1398,15 @@ impl RollUi {
                 let row = shown.iter().position(|&i| (kd.films[i].product, kd.films[i].generation) == (p, g));
                 (name(p, g), row.map_or(-1, |r| r as i32 + 3))
             }
-            FilmChoice::Ecn2(s) => (s.title(), stocks.iter().position(|&k| k == s).map_or(-1, |r| r as i32 + 3)),
         };
         let has_code = match l.film {
-            FilmChoice::FromScan => kd.scan_code().is_some() || kd.ecn2,
+            FilmChoice::FromScan => kd.scan_code().is_some(),
             FilmChoice::Unknown => false,
-            FilmChoice::Other | FilmChoice::Code(..) | FilmChoice::Ecn2(_) => true,
+            FilmChoice::Other | FilmChoice::Code(..) => true,
         };
         let note = if has_code {
             match l.film {
-                FilmChoice::Code(..) | FilmChoice::Other | FilmChoice::Ecn2(_) => "Kodak's roll correction runs its film step for the film you chose.",
-                FilmChoice::FromScan if kd.ecn2 && kd.scan_code().is_none() => {
-                    "ECN-2 film has no film code; Kodak's roll correction runs its film step as for other colour negative film. Choose the stock to name it."
-                }
+                FilmChoice::Code(..) | FilmChoice::Other => "Kodak's roll correction runs its film step for the film you chose.",
                 _ => "Kodak's roll correction uses the film code the scan read.",
             }
         } else {
@@ -1459,10 +1434,6 @@ impl RollUi {
             0 => FilmChoice::FromScan,
             1 => FilmChoice::Unknown,
             2 => FilmChoice::Other,
-            n if kd.ecn2 => match crate::films::ecn2_filter(&l.film_query).get(n - 3) {
-                Some(&s) => FilmChoice::Ecn2(s),
-                None => return,
-            },
             n => {
                 let shown = crate::films::filter(&kd.films, &l.film_query);
                 match shown.get(n - 3) {
@@ -1608,20 +1579,6 @@ impl RollUi {
         l.selected = sel.and_then(|u| l.entries.iter().position(|e| e.uid == u));
     }
 
-    /// Where a new box goes in a manual order: next to its neighbour along the strip (after the
-    /// box before it, or in front of the box after it), else at the end.
-    fn manual_slot(l: &Loaded, b: &FrameBox) -> usize {
-        let key = |x: &FrameBox| (x.first_line, x.first_px);
-        let prev = (0..l.entries.len()).filter(|&i| key(&l.entries[i].bx) < key(b)).max_by_key(|&i| key(&l.entries[i].bx));
-        let next = (0..l.entries.len()).filter(|&i| key(&l.entries[i].bx) > key(b)).min_by_key(|&i| key(&l.entries[i].bx));
-        match (prev, next) {
-            (Some(p), Some(n)) if n + 1 == p => p,
-            (Some(p), _) => p + 1,
-            (None, Some(n)) => n,
-            (None, None) => l.entries.len(),
-        }
-    }
-
     /// File stem of every entry (display order): `frame_<DX label>`, else `frame_NN` with NN the
     /// place in the shown order, a counter on repeats (export::stems_shown, gui.md §4.8).
     fn stems(l: &Loaded) -> Vec<String> {
@@ -1675,7 +1632,7 @@ impl RollUi {
     fn axis(l: &Loaded) -> boxes::Axis {
         boxes::Axis {
             len: l.cols * l.bin,
-            mirror: l.ctx.backward,
+            mirror: l.ctx.backward(),
             px_len: l.rows * l.bin,
             yflip: l.roll_orient.flips_rows(),
         }
@@ -1692,20 +1649,6 @@ impl RollUi {
         let Some(l) = self.loaded.as_mut() else { return };
         let (line, px) = Self::to_strip(l, x, y);
         let tol = GRAB_PX * l.bin as f64 / OV_SCALE as f64;
-        if l.add_mode {
-            l.add_mode = false;
-            let lim = Self::limits(l);
-            let b = boxes::new_box(line.max(0.0) as usize, l.ctx.roll.fmt.length, lim);
-            let uid = self.next_uid;
-            self.next_uid += 1;
-            let at = if l.order == Order::Manual { Self::manual_slot(l, &b) } else { l.entries.len() };
-            l.entries.insert(at, Entry::new(uid, b));
-            l.selected = Some(at);
-            l.marked = vec![uid];
-            self.resort();
-            self.finish_edit(true);
-            return;
-        }
         let bxs: Vec<FrameBox> = l.entries.iter().map(|e| e.bx).collect();
         match boxes::hit(&bxs, line, px, tol, tol) {
             Some((i, grab)) => {
@@ -1730,12 +1673,12 @@ impl RollUi {
         // Grabs are in strip terms; the cursor shows them as drawn (left/right swap when mirrored).
         let ax = Self::axis(l);
         let c = match &l.drag {
-            Some(d) => boxes::cursor_for(Some(ax.shown(d.grab)), false),
+            Some(d) => boxes::cursor_for(Some(ax.shown(d.grab))),
             None => {
                 let (line, px) = Self::to_strip(l, x, y);
                 let tol = GRAB_PX * l.bin as f64 / OV_SCALE as f64;
                 let bxs: Vec<FrameBox> = l.entries.iter().map(|e| e.bx).collect();
-                boxes::cursor_for(boxes::hit(&bxs, line, px, tol, tol).map(|h| ax.shown(h.1)), l.add_mode)
+                boxes::cursor_for(boxes::hit(&bxs, line, px, tol, tol).map(|h| ax.shown(h.1)))
             }
         };
         if let Some(w) = self.win.upgrade() {
@@ -1794,24 +1737,11 @@ impl RollUi {
         self.refresh_all();
     }
 
-    /// After a box was added: save, thumbnail the selected box.
-    fn finish_edit(&mut self, _added: bool) {
-        let sel = self.loaded.as_ref().and_then(|l| l.selected);
-        self.finish_edit_idx(sel.into_iter().collect());
-    }
-
     fn finish_edit_idx(&mut self, idx: Vec<usize>) {
         self.geometry_changed();
         self.touched(&idx);
         self.mark_dirty();
         self.refresh_all();
-    }
-
-    fn toggle_add(&mut self) {
-        if let Some(l) = self.loaded.as_mut() {
-            l.add_mode = !l.add_mode;
-        }
-        self.publish_flags();
     }
 
     fn set_include(&mut self, i: usize, on: bool) {
@@ -1882,7 +1812,7 @@ impl RollUi {
                 Entry::new(uid, *b)
             })
             .collect();
-        l.roll_orient = Orient::standard(l.ctx.backward);
+        l.roll_orient = l.ctx.standard();
         // The automatic boxes in film order (the auto list is in strip order).
         l.order = Order::Film;
         Self::film_sort(l);
@@ -2315,7 +2245,6 @@ impl RollUi {
             selected: sel,
             view: None,
             zoom_full: std::mem::take(&mut self.pending_full),
-            add_mode: false,
             drag: None,
             seq: 0,
             kodak_on: true,
@@ -2844,15 +2773,10 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
             }
         });
     }
-    hook!(on_toggle_add, |r| r.toggle_add());
     hook!(on_remove, |r| r.remove());
     hook!(on_rotate, |r, cw| r.orient_change(|o| o.rotated(cw)));
     hook!(on_mirror, |r| r.orient_change(|o| o.mirrored()));
     hook!(on_reset_auto, |r| r.reset_auto());
-    hook!(on_toggle_zoom, |r| {
-        let full = !r.loaded.as_ref().is_some_and(|l| l.zoom_full);
-        r.set_zoom(full)
-    });
     // The frame view zoomed in past its fit: render at full resolution (and back at fit).
     hook!(on_request_full, |r, on| {
         if r.loaded.as_ref().is_some_and(|l| l.zoom_full != on) {

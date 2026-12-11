@@ -81,9 +81,8 @@ const fn init_period_of(l: u8) -> u16 {
     }
 }
 
-/// Lamp status bits TLB turns into hardware faults (`bDrvGetHardwareStatusLamp` 1000b890):
-/// bit0 -> 0x4000 (PicL firmware > 3), bit5 -> 0x40, bit6 -> 0x80.
-pub const LAMP_STATUS_FAULTS: u8 = 0x61;
+// Lamp status bits TLB turns into hardware faults (`bDrvGetHardwareStatusLamp` 1000b890, mask
+// 0x61): bit0 -> 0x4000 (PicL firmware > 3), bit5 -> 0x40, bit6 -> 0x80.
 /// Lamp status bit1: the PicL's temperature loop reached its window (set with interrupt flag
 /// 0x02, NL 0x5EC4). TLB's `bLampTemperatureStable` 1002cf10 waits for it.
 pub const LAMP_STATUS_STABLE: u8 = 0x02;

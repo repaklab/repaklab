@@ -143,13 +143,11 @@ fn cut_strips_into(name: &str, fed: usize, done_after: Option<usize>, packed: Op
     };
     let (stop, done) = (StopToken::new(), StopToken::new());
     let mut strips = Vec::new();
-    let r = job::scan_to_dir_strips(
+    let r = job::scan_to_dir_ctl(
         &mut c,
         files,
         &ScanOpts { mode: sim.mode(), limits },
-        false,
-        &stop,
-        &done,
+        job::ScanCtl { live: false, stop: &stop, done: &done },
         &mut |e| {
             if let Event::StripScanned { index, stored, .. } = e {
                 strips.push((index, stored));
@@ -540,12 +538,11 @@ fn dx_raw_sampler_ends_when_the_read_loop_panics() {
     };
     let t = std::time::Instant::now();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        job::scan_to_dir_live(
+        job::scan_to_dir_ctl(
             &mut c,
             ScanFiles::create(&out).unwrap(),
             &opts,
-            true,
-            &StopToken::new(),
+            job::ScanCtl { live: true, stop: &StopToken::new(), done: &StopToken::new() },
             &mut |e| {
                 if matches!(e, job::Event::Lines(_)) {
                     panic!("test: callback fails mid-scan");

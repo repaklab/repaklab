@@ -19,8 +19,7 @@ use super::{Channel, Model, ProbeError, Step, find_picm};
 
 /// Transport speed: the PicM 0x44 clamp maximum, as Kodak's eject and Advance Film use.
 pub const SPEED: u16 = 0x7FFE;
-/// PSI's eject after a scan.
-pub const EJECT_MS: u32 = 500;
+// (PSI's eject after a scan runs 500 ms at this speed.)
 /// TLX's "Advance Film" button (run 5), and the longest run we allow.
 pub const MAX_MS: u32 = 30_000;
 /// Wait step (Kodak's 20 ms).

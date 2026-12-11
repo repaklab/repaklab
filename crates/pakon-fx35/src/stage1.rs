@@ -125,9 +125,6 @@ pub const CODE: &[u8] = &[
     0x02, 0x00, 0x80,   // 0101  LJMP loop                ; out of SJMP range
 ];
 
-/// Largest `wLength` the stage-1 serves (one EP0 packet).
-pub const MAX_TRANSFER: usize = 64;
-
 /// The stage-1 as hex-style records: the reset vector, then [`CODE`] in pieces of at most
 /// [`MAX_RECORD`] bytes, in address order. These are what the loader sends with `0xA0`.
 pub fn records() -> Vec<Record> {

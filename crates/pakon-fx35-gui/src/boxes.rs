@@ -1,5 +1,5 @@
-//! Frame-box editing arithmetic (pure, no UI): which edge a pointer grabs, how a drag, a nudge or
-//! an add changes a box. Coordinates are registered strip lines and pixels, inclusive, as in
+//! Frame-box editing arithmetic (pure, no UI): which edge a pointer grabs, how a drag or a
+//! nudge changes a box. Coordinates are registered strip lines and pixels, inclusive, as in
 //! `pakon_fx35::roll::FrameBox`.
 
 use pakon_fx35::roll::{FrameBox, Origin};
@@ -60,15 +60,10 @@ pub enum Cursor {
     ResizeNwse = 4,
     /// Top-right or bottom-left corner.
     ResizeNesw = 5,
-    /// Add-box mode: a click places a box.
-    Crosshair = 6,
 }
 
 /// The cursor for what [`hit`] found (`None`: no box there).
-pub fn cursor_for(hit: Option<Grab>, add_mode: bool) -> Cursor {
-    if add_mode {
-        return Cursor::Crosshair;
-    }
+pub fn cursor_for(hit: Option<Grab>) -> Cursor {
     let Some(g) = hit else { return Cursor::Default };
     let side = g.left || g.right;
     let end = g.top || g.bottom;
@@ -185,22 +180,6 @@ impl Axis {
     }
 }
 
-/// A new box of the nominal length centred on `centre_line`, over the full pixel width.
-pub fn new_box(centre_line: usize, nominal: usize, lim: Limits) -> FrameBox {
-    let len = nominal.min(lim.lines).max(MIN_LINES);
-    let first = centre_line.saturating_sub(len / 2).min(lim.lines - len);
-    FrameBox {
-        first_line: first,
-        last_line: first + len - 1,
-        first_px: 0,
-        last_px: lim.px - 1,
-        origin: Origin::User,
-        orient: None,
-        include: true,
-        adjust: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn grab_drag_nudge_add() {
+    fn grab_drag_nudge() {
         let lim = Limits { lines: 12_000, px: 2000 };
         let boxes = [bx(100, 3099), bx(3300, 6299)];
         // Near the right edge of box 0, in the middle of box 1, in the gap.
@@ -234,9 +213,6 @@ mod tests {
         // An edge cannot cross the other.
         let r = drag(&boxes[0], Grab { left: true, ..Grab::default() }, 5000, 0, lim);
         assert_eq!((r.first_line, r.last_line), (3099 - MIN_LINES + 1, 3099));
-        // Added box: nominal length, inside the strip.
-        let n = new_box(11_990, 3000, lim);
-        assert_eq!((n.first_line, n.last_line, n.origin), (9000, 11_999, Origin::User));
     }
 
     /// A backward roll's overview is drawn mirrored: display positions map back to the same
@@ -282,9 +258,6 @@ mod tests {
         assert_eq!((r.first_line, r.last_line, r.last_px), (3231, 6231, 1999));
         let rf = fwd.nudge(&boxes[1], 1, 0, true, lim);
         assert_eq!((rf.first_line, rf.last_line), (3232, 6232));
-        // Add box at a display position: centred on the strip line drawn there.
-        let a = new_box(rev.flip(1500.0) as usize, 3000, lim);
-        assert_eq!((a.first_line, a.last_line), (12_696 - 1500 - 1500, 12_696 - 1500 + 1499));
     }
 
     /// The overview follows the roll orientation: upside down (yflip) for a forward roll in the
@@ -330,7 +303,7 @@ mod tests {
     #[test]
     fn cursor_matches_the_hit_test() {
         let boxes = [bx(100, 3099)];
-        let at = |l: f64, p: f64| cursor_for(hit(&boxes, l, p, 20.0, 20.0).map(|h| h.1), false);
+        let at = |l: f64, p: f64| cursor_for(hit(&boxes, l, p, 20.0, 20.0).map(|h| h.1));
         assert_eq!(at(100.0, 1000.0), Cursor::ResizeEw);
         assert_eq!(at(3100.0, 1000.0), Cursor::ResizeEw);
         assert_eq!(at(1500.0, 0.0), Cursor::ResizeNs);
@@ -341,7 +314,6 @@ mod tests {
         assert_eq!(at(100.0, 2000.0), Cursor::ResizeNesw);
         assert_eq!(at(1500.0, 1000.0), Cursor::Move);
         assert_eq!(at(5000.0, 1000.0), Cursor::Default);
-        assert_eq!(cursor_for(None, true), Cursor::Crosshair);
         // A corner drag really moves both edges it shows.
         let g = hit(&boxes, 3100.0, 0.0, 20.0, 20.0).unwrap().1;
         let d = drag(&boxes[0], g, 50, 30, Limits { lines: 12_000, px: 2000 });

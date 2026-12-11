@@ -950,37 +950,35 @@ pub fn scan_to_dir(
     stop: &StopToken,
     ev: &mut dyn FnMut(Event),
 ) -> Result<ScanDone, JobError> {
-    scan_to_dir_live(c, files, opts, false, stop, ev)
+    let done = StopToken::new();
+    scan_to_dir_ctl(c, files, opts, ScanCtl { live: false, stop, done: &done }, ev)
 }
 
-/// [`scan_to_dir`], and with `live` also an [`Event::Lines`] block per 64 stored lines (the
-/// last one partial) for a live preview. The hand-off is a copy into `ev`, which must not block;
-/// strip.raw is written first and independently of what `ev` does with the blocks.
-pub fn scan_to_dir_live(
-    c: &mut Connected,
-    files: ScanFiles,
-    opts: &ScanOpts,
-    live: bool,
-    stop: &StopToken,
-    ev: &mut dyn FnMut(Event),
-) -> Result<ScanDone, JobError> {
-    scan_to_dir_strips(c, files, opts, live, stop, &StopToken::new(), ev)
+/// How a scan job is steered while it runs.
+#[derive(Clone, Copy)]
+pub struct ScanCtl<'a> {
+    /// Also an [`Event::Lines`] block per 64 stored lines (the last one partial) for a live
+    /// preview. The hand-off is a copy into `ev`, which must not block; strip.raw is written
+    /// first and independently of what `ev` does with the blocks.
+    pub live: bool,
+    /// Stops at once (the clean stop path).
+    pub stop: &'a StopToken,
+    /// The cut-strips "Done" (used only with `opts.limits.strips`): ends the roll while the gate
+    /// is empty, or after the strip in the gate (the clean stop path).
+    pub done: &'a StopToken,
 }
 
-/// [`scan_to_dir_live`] with the cut-strips "Done" token (used only with
-/// `opts.limits.strips`; `files` from [`ScanFiles::create_for`] with `cut` set). Each strip
-/// that stored film gets its own folder `strip_NN/` (NN from 01, feed order) holding a complete
+/// [`scan_to_dir`] with the live preview and the cut-strips "Done" token ([`ScanCtl`]). With
+/// `opts.limits.strips` (`files` from [`ScanFiles::create_for`] with `cut` set) each strip that
+/// stored film gets its own folder `strip_NN/` (NN from 01, feed order) holding a complete
 /// single-strip scan (strip.raw, strip-ir.raw, scan.toml, strip.png, tables, negmatrix.txt,
 /// dx-raw.csv); the roll folder gets scan.toml (mode and one [[strip]] per strip) and
-/// roll.toml (the strip folders in feed order). `done` ends the roll while the gate is empty,
-/// or after the strip in the gate; `stop` stops at once (the clean stop path either way).
-pub fn scan_to_dir_strips(
+/// roll.toml (the strip folders in feed order).
+pub fn scan_to_dir_ctl(
     c: &mut Connected,
     files: ScanFiles,
     opts: &ScanOpts,
-    live: bool,
-    stop: &StopToken,
-    done: &StopToken,
+    ctl: ScanCtl,
     ev: &mut dyn FnMut(Event),
 ) -> Result<ScanDone, JobError> {
     // The roll's activity log (activity.txt): every event in plain words, as the GUI shows it.
@@ -997,7 +995,7 @@ pub fn scan_to_dir_strips(
         ev(e)
     };
     let ev: &mut dyn FnMut(Event) = &mut ev;
-    let r = scan_to_dir_hot(c, files, opts, live, stop, done, ev);
+    let r = scan_to_dir_hot(c, files, opts, ctl, ev);
     if let Err(e) = &r {
         ev(Event::Warning(format!("scan failed: {e}")));
     }
@@ -1021,7 +1019,7 @@ pub fn scan_to_dir_strips(
     }
 }
 
-/// [`scan_to_dir_strips`] without the log: hot start from the warm state when it matches the
+/// [`scan_to_dir_ctl`] without the log: hot start from the warm state when it matches the
 /// mode (same resolution, film colour and IR lane, corrections younger than
 /// [`CORRECTION_INTERVAL`]), else the warm state (if any) is ended first and the full run
 /// follows; afterwards the warm state the roll left ([`scan::Limits::keep_warm`]) is kept.
@@ -1029,18 +1027,13 @@ fn scan_to_dir_hot(
     c: &mut Connected,
     files: ScanFiles,
     opts: &ScanOpts,
-    live: bool,
-    stop: &StopToken,
-    done: &StopToken,
+    ctl: ScanCtl,
     ev: &mut dyn FnMut(Event),
 ) -> Result<ScanDone, JobError> {
     let unit = unit_of(c, ev)?;
     let ir = opts.mode.res.with_ir(opts.limits.ir);
-    let fits = c.warm.as_ref().is_some_and(|w| {
-        w.mode == opts.mode && w.ir == ir && w.corrected.elapsed() < CORRECTION_INTERVAL
-    });
-    let (from, corrected) = if fits {
-        let w = c.warm.take().expect("checked");
+    let fits = |w: &mut Warm| w.mode == opts.mode && w.ir == ir && w.corrected.elapsed() < CORRECTION_INTERVAL;
+    let (from, corrected) = if let Some(w) = c.warm.take_if(fits) {
         ev(Event::Warm(WarmChange::HotStart {
             age: w.corrected.elapsed(),
         }));
@@ -1060,22 +1053,11 @@ fn scan_to_dir_hot(
     let mut kept = None;
     let r = match &mut c.backend {
         Backend::Usb { ch, link } => match link.data() {
-            Ok(mut data) => scan_core_live(ch, &mut data, from, opts.limits, files, live, stop, done, &mut kept, ev),
+            Ok(mut data) => scan_core_live(ch, &mut data, from, opts.limits, files, ctl, &mut kept, ev),
             Err(e) => Err(e.into()),
         },
         #[cfg(feature = "sim")]
-        Backend::Sim(s) => scan_core_live(
-            &mut s.channel(),
-            &mut s.data(),
-            from,
-            opts.limits,
-            files,
-            live,
-            stop,
-            done,
-            &mut kept,
-            ev,
-        ),
+        Backend::Sim(s) => scan_core_live(&mut s.channel(), &mut s.data(), from, opts.limits, files, ctl, &mut kept, ev),
     };
     if let Some(cal) = kept {
         // The roll left the LEDs lit: from here the warm state is bounded by `poll_warm`.
@@ -1128,16 +1110,23 @@ enum ScanFrom {
         unit: scan::Unit,
         mode: Mode,
     },
-    /// Hot start: the warm state's corrections, LEDs lit (no init, no corrections).
+    /// Hot start: the warm state's corrections, LEDs lit (no init, no corrections); the tests'
+    /// given calibration results.
     Warm {
         unit: scan::Unit,
         cal: Box<ledcal::Outcome>,
     },
-    #[cfg(test)]
-    With {
-        unit: scan::Unit,
-        cal: Box<ledcal::Outcome>,
-    },
+}
+
+impl ScanFrom {
+    /// The unit, the scan's mode and its resolution entry (`None`: the unit has no valid entry
+    /// for the mode; the scan then refuses it before sending anything).
+    fn mode(&self, limits: &scan::Limits) -> (scan::Unit, Mode, Option<darkcal::Entry>) {
+        match self {
+            ScanFrom::Run { unit, mode } => (*unit, *mode, unit.entry_at_ir(mode.res, mode.res.with_ir(limits.ir)).ok()),
+            ScanFrom::Warm { unit, cal } => (*unit, Mode { res: cal.dark.entry.res, film: cal.film_type }, Some(cal.dark.entry)),
+        }
+    }
 }
 
 fn scan_err<E, D>(e: scan::ScanError<E, D>) -> JobError
@@ -1167,7 +1156,52 @@ where
     C::Error: Send + Sync,
     D::Error: Send + Sync,
 {
-    scan_core_live(ch, data, from, limits, files, false, stop, &StopToken::new(), &mut None, ev)
+    let done = StopToken::new();
+    scan_core_live(ch, data, from, limits, files, ScanCtl { live: false, stop, done: &done }, &mut None, ev)
+}
+
+/// Live preview hand-off: a copy of every stored line into a block of [`LINES_PER_BLOCK`],
+/// sent as [`Event::Lines`].
+#[derive(Default)]
+struct LiveBlocks {
+    /// Index of the next block's first line.
+    first: usize,
+    /// Samples so far.
+    data: Vec<u16>,
+    /// Samples per line.
+    per_line: usize,
+}
+
+impl LiveBlocks {
+    /// Adds a line; returns a full block.
+    fn push(&mut self, line: &[u16]) -> Option<LineBlock> {
+        self.per_line = line.len();
+        self.data.extend_from_slice(line);
+        (self.data.len() >= LINES_PER_BLOCK * line.len()).then(|| self.take()).flatten()
+    }
+
+    /// The block so far, if any (the last one is partial).
+    fn take(&mut self) -> Option<LineBlock> {
+        if self.data.is_empty() {
+            return None;
+        }
+        let first = self.first;
+        let data: Arc<[u16]> = std::mem::take(&mut self.data).into();
+        self.first = first + data.len() / self.per_line;
+        Some(LineBlock { first, data })
+    }
+}
+
+/// The output files must match the roll kind: cut strips (`Limits::strips`) or one strip.
+fn check_roll_kind(files: &ScanFiles, limits: &scan::Limits) -> Result<(), JobError> {
+    let cut_files = if files.pack.is_some() { files.cut } else { files.raw.is_none() };
+    if cut_files != limits.strips.is_some() {
+        return Err(JobError::Refused(
+            "the output files do not match the roll kind (ScanFiles::create_for with `cut` = Limits::strips.is_some())"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The raw files being written: the uncut roll's strip.raw, or the current cut strip's.
@@ -1182,6 +1216,9 @@ struct Writers {
     open: usize,
     /// A packed roll: the planes go into the archive instead of `raw` / `ir`.
     pack: Option<Arc<Mutex<ScanPack>>>,
+    /// The current line's bytes (reused from line to line).
+    buf: Vec<u8>,
+    ir_buf: Vec<u8>,
 }
 
 fn pack_err(p: &Path) -> impl FnOnce(std::io::Error) -> JobError + '_ {
@@ -1223,7 +1260,7 @@ impl Writers {
         };
         let d = roll.join(roll::strip_dir_name(self.strip));
         std::fs::create_dir(&d).map_err(file_err(format!("creating {} (existing folders are never reused)", d.display())))?;
-        self.raw = Some(BufWriter::with_capacity(1 << 20, create_new(&d, "strip.raw")?));
+        self.raw = Some(BufWriter::with_capacity(RAW_BUF, create_new(&d, "strip.raw")?));
         self.dir = d;
         self.open = self.strip;
         Ok(())
@@ -1232,8 +1269,44 @@ impl Writers {
     fn close(mut self) -> Result<(), JobError> {
         self.flush()
     }
+
+    /// One stored line, each plane byte for byte as received: `rgb` to strip.raw (cut strips:
+    /// the strip's folder and strip.raw at its first line), `ir` to strip-ir.raw ([`IR_FILE`],
+    /// created at the first line); packed, both compressed into the archive.
+    fn write_line(&mut self, rgb: &[u16], ir: Option<&[u16]>) -> Result<(), String> {
+        if self.strip != self.open {
+            self.next_strip().map_err(|e| e.to_string())?;
+        }
+        self.buf.clear();
+        crate::bytes::extend_le(&mut self.buf, rgb);
+        self.ir_buf.clear();
+        if let Some(ir) = ir {
+            crate::bytes::extend_le(&mut self.ir_buf, ir);
+        }
+        let irb = ir.map(|_| self.ir_buf.as_slice());
+        if let Some(p) = &self.pack {
+            return lock(p).line(&self.buf, irb).map_err(|e| e.to_string());
+        }
+        self.raw.as_mut().ok_or("no strip.raw open")?.write_all(&self.buf).map_err(|e| e.to_string())?;
+        if let Some(b) = irb {
+            if self.ir.is_none() {
+                let f = create_new(&self.dir, IR_FILE).map_err(|e| e.to_string())?;
+                self.ir = Some(BufWriter::with_capacity(IR_BUF, f));
+            }
+            if let Some(w) = self.ir.as_mut() {
+                w.write_all(b).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
 }
 
+/// Write buffers of strip.raw and strip-ir.raw.
+const RAW_BUF: usize = 1 << 20;
+const IR_BUF: usize = 1 << 18;
+
+/// The scan from `from` with the files written as the lines come (see [`scan_to_dir_ctl`]);
+/// `kept` receives the corrections when the roll left the LEDs lit.
 #[allow(clippy::too_many_arguments)]
 fn scan_core_live<C: Channel + Send, D: DataChannel>(
     ch: &mut C,
@@ -1241,9 +1314,7 @@ fn scan_core_live<C: Channel + Send, D: DataChannel>(
     from: ScanFrom,
     limits: scan::Limits,
     files: ScanFiles,
-    live: bool,
-    stop: &StopToken,
-    done: &StopToken,
+    ctl: ScanCtl,
     kept: &mut Option<Box<ledcal::Outcome>>,
     ev: &mut dyn FnMut(Event),
 ) -> Result<ScanDone, JobError>
@@ -1251,55 +1322,28 @@ where
     C::Error: Send + Sync,
     D::Error: Send + Sync,
 {
+    check_roll_kind(&files, &limits)?;
     let ScanFiles {
         dir,
         raw: raw_file,
         meta: meta_file,
         png: png_file,
         pack,
-        cut,
+        ..
     } = files;
-    let cut_files = if pack.is_some() { cut } else { raw_file.is_none() };
-    if cut_files != limits.strips.is_some() {
-        return Err(JobError::Refused(
-            "the output files do not match the roll kind (ScanFiles::create_for with `cut` = Limits::strips.is_some())"
-                .into(),
-        ));
-    }
-    let (unit, mode, entry) = match &from {
-        ScanFrom::Run { unit, mode } => (
-            *unit,
-            *mode,
-            unit.entry_at_ir(mode.res, mode.res.with_ir(limits.ir)).ok(),
-        ),
-        ScanFrom::Warm { unit, cal } => (
-            *unit,
-            Mode {
-                res: cal.dark.entry.res,
-                film: cal.film_type,
-            },
-            Some(cal.dark.entry),
-        ),
-        #[cfg(test)]
-        ScanFrom::With { unit, cal } => (
-            *unit,
-            Mode {
-                res: cal.dark.entry.res,
-                film: cal.film_type,
-            },
-            Some(cal.dark.entry),
-        ),
-    };
+    let (unit, mode, entry) = from.mode(&limits);
     let ev = RefCell::new(ev);
     let emit = |e: Event| (ev.borrow_mut())(e);
     // strip.raw of the uncut roll, or of the current cut strip (opened at its first line).
     let writers = RefCell::new(Writers {
-        raw: raw_file.map(|f| BufWriter::with_capacity(1 << 20, f)),
+        raw: raw_file.map(|f| BufWriter::with_capacity(RAW_BUF, f)),
         ir: None,
         dir: dir.clone(),
         strip: 0,
         open: 0,
         pack: pack.clone(),
+        buf: Vec::new(),
+        ir_buf: Vec::new(),
     });
     let t0 = Instant::now();
     let report = |s: &Step| emit(Event::Step(s.clone()));
@@ -1337,85 +1381,34 @@ where
             end: end.clone(),
         }),
     };
-    let stop_fn = || stop.is_requested();
-    let done_fn = || done.is_requested();
-    // Live preview hand-off: a copy of every stored line into a block of LINES_PER_BLOCK, sent
-    // through `emit` (which never blocks); strip.raw is written first and does not depend on it.
-    // (index of the next block's first line, samples so far, samples per line)
-    let live_block = RefCell::new((0usize, Vec::<u16>::new(), 0usize));
-    let flush_block = || {
-        let mut b = live_block.borrow_mut();
-        if !b.1.is_empty() {
-            let first = b.0;
-            let data: Arc<[u16]> = std::mem::take(&mut b.1).into();
-            b.0 = first + data.len() / b.2;
-            emit(Event::Lines(LineBlock { first, data }));
-        }
-    };
-    // With IR (Base 4, run 6) a line is P × 3 interleaved R, G, B samples, then the IR plane of
-    // P samples: strip.raw takes the first part and strip-ir.raw ([`IR_FILE`], created at the
-    // first line) the IR plane, each byte for byte as received; line j of both together is the
-    // EP6 line j.
+    // Live preview: a copy of every stored line, sent through `emit` (which never blocks);
+    // strip.raw is written first and does not depend on it.
+    let live = RefCell::new(LiveBlocks::default());
+    // With IR a line is P × 3 interleaved R, G, B samples, then the IR plane of P samples:
+    // strip.raw takes the first part and strip-ir.raw the IR plane; line j of both together is
+    // the EP6 line j.
     let rgb_len = entry.filter(|e| e.ir).map(|e| e.p as usize * 3);
     let sink = |line: &[u16]| {
-        let (line, ir) = match rgb_len {
+        let (rgb, ir) = match rgb_len {
             Some(n) if line.len() > n => (&line[..n], Some(&line[n..])),
             _ => (line, None),
         };
-        let mut w = writers.borrow_mut();
-        // Cut strips: the strip's folder and strip.raw at its first stored line.
-        if w.strip != w.open {
-            w.next_strip().map_err(|e| e.to_string())?;
-        }
-        let b: Vec<u8> = line.iter().flat_map(|s| s.to_le_bytes()).collect();
-        if let Some(p) = &w.pack {
-            // Packed: compressed frame by frame into the archive (IR into memory).
-            let irb: Option<Vec<u8>> = ir.map(|ir| ir.iter().flat_map(|s| s.to_le_bytes()).collect());
-            lock(p).line(&b, irb.as_deref()).map_err(|e| e.to_string())?;
-        } else {
-        w.raw
-            .as_mut()
-            .ok_or("no strip.raw open")?
-            .write_all(&b)
-            .map_err(|e| e.to_string())?;
-        if let Some(ir) = ir {
-            if w.ir.is_none() {
-                let f = create_new(&w.dir, IR_FILE).map_err(|e| e.to_string())?;
-                w.ir = Some(BufWriter::with_capacity(1 << 18, f));
-            }
-            let b: Vec<u8> = ir.iter().flat_map(|s| s.to_le_bytes()).collect();
-            if let Some(w) = w.ir.as_mut() {
-                w.write_all(&b).map_err(|e| e.to_string())?;
-            }
-        }
-        }
-        drop(w);
-        if live {
-            let full = {
-                let mut lb = live_block.borrow_mut();
-                lb.2 = line.len();
-                lb.1.extend_from_slice(line);
-                lb.1.len() >= LINES_PER_BLOCK * line.len()
-            };
-            if full {
-                flush_block();
-            }
+        writers.borrow_mut().write_line(rgb, ir)?;
+        if ctl.live
+            && let Some(b) = live.borrow_mut().push(rgb)
+        {
+            emit(Event::Lines(b));
         }
         Ok(())
     };
+    let hooks = scan::Hooks::new(report, on_tick, progress, || ctl.stop.is_requested(), || ctl.done.is_requested(), sink);
     let result = match from {
-        ScanFrom::Run { unit, mode } => scan::run_strips(
-            ch, data, unit, mode, limits, report, on_tick, progress, stop_fn, done_fn, sink,
-        ),
-        ScanFrom::Warm { unit, cal } => scan::scan_with_strips(
-            ch, data, unit, limits, *cal, report, on_tick, progress, stop_fn, done_fn, sink,
-        ),
-        #[cfg(test)]
-        ScanFrom::With { unit, cal } => scan::scan_with_strips(
-            ch, data, unit, limits, *cal, report, on_tick, progress, stop_fn, done_fn, sink,
-        ),
+        ScanFrom::Run { unit, mode } => scan::run(ch, data, unit, mode, limits, hooks),
+        ScanFrom::Warm { unit, cal } => scan::scan_with(ch, data, unit, limits, *cal, hooks),
     };
-    flush_block();
+    if let Some(b) = live.borrow_mut().take() {
+        emit(Event::Lines(b));
+    }
     // The LEDs were left lit: hand the corrections back before anything else can fail, so the
     // caller always bounds (or ends) the warm state.
     if let Ok(o) = &result
@@ -1426,62 +1419,10 @@ where
     writers.into_inner().close()?;
     let o = result.map_err(scan_err)?;
     let emit_ref: &dyn Fn(Event) = &emit;
-    if limits.strips.is_none() {
-        let (frameable, dx_soft) = match &pack {
-            Some(p) => write_outputs(&Out::Pack(p, String::new()), None, None, &o, t0, emit_ref)?,
-            None => {
-                if meta_file.is_none() || png_file.is_none() {
-                    return Err(JobError::File {
-                        what: "uncut roll without scan.toml / strip.png".into(),
-                        source: "ScanFiles::create_for(dir, false) creates them".into(),
-                    });
-                }
-                write_outputs(&Out::Dir(dir.clone()), meta_file, png_file, &o, t0, emit_ref)?
-            }
-        };
-        return Ok(ScanDone {
-            dir,
-            model: o.model,
-            end: o.end.clone(),
-            status: o.status.clone(),
-            frameable,
-            dx_soft,
-            strips: 0,
-        });
-    }
-    let (mut frameable, mut dx_soft) = (false, None);
-    let names: Vec<String> = (1..=o.strips.len())
-        .map(|k| match &pack {
-            Some(p) => lock(p).strip_name(k),
-            None => roll::strip_dir_name(k),
-        })
-        .collect();
-    for (k, name) in names.iter().enumerate() {
-        let Some(so) = o.strip(k) else { break };
-        let (f, d) = match &pack {
-            Some(p) => write_outputs(&Out::Pack(p, name.clone()), None, None, &so, t0, emit_ref)?,
-            None => {
-                let sdir = dir.join(name);
-                let (meta, png) = (create_new(&sdir, crate::meta::SCAN_FILE)?, create_new(&sdir, "strip.png")?);
-                write_outputs(&Out::Dir(sdir), Some(meta), Some(png), &so, t0, emit_ref)?
-            }
-        };
-        frameable |= f;
-        if dx_soft.is_none() {
-            dx_soft = d;
-        }
-    }
-    let meta = write_roll_files(&o, &names, emit_ref);
-    match (&pack, meta_file) {
-        (Some(p), _) => lock(p).set_roll(names, meta),
-        (None, Some(mut f)) => {
-            create_new(&dir, roll::ROLL_FILE)?
-                .write_all(roll::roll_list_toml(&names).as_bytes())
-                .map_err(file_err(format!("writing {}", roll::ROLL_FILE)))?;
-            f.write_all(meta.to_toml().as_bytes()).map_err(file_err(format!("writing {}", crate::meta::SCAN_FILE)))?;
-        }
-        (None, None) => return Err(JobError::File { what: "cut-strips roll without scan.toml".into(), source: "ScanFiles::create_for creates it".into() }),
-    }
+    let (frameable, dx_soft) = match limits.strips {
+        None => write_uncut_outputs(&dir, pack.as_ref(), meta_file, png_file, &o, t0, emit_ref)?,
+        Some(_) => write_strip_outputs(&dir, pack.as_ref(), meta_file, &o, t0, emit_ref)?,
+    };
     Ok(ScanDone {
         dir,
         model: o.model,
@@ -1489,8 +1430,76 @@ where
         status: o.status.clone(),
         frameable,
         dx_soft,
-        strips: o.strips.len(),
+        strips: if limits.strips.is_some() { o.strips.len() } else { 0 },
     })
+}
+
+/// The uncut roll's files after the scan ([`write_outputs`] for the one strip). Returns
+/// (frameable, our DX decode).
+fn write_uncut_outputs(
+    dir: &Path,
+    pack: Option<&Arc<Mutex<ScanPack>>>,
+    meta_file: Option<File>,
+    png_file: Option<File>,
+    o: &scan::Outcome,
+    t0: Instant,
+    emit: &dyn Fn(Event),
+) -> Result<(bool, Option<crate::dxsoft::Decoding>), JobError> {
+    match pack {
+        Some(p) => write_outputs(&Out::Pack(p, String::new()), None, None, o, t0, emit),
+        None if meta_file.is_none() || png_file.is_none() => Err(JobError::File {
+            what: "uncut roll without scan.toml / strip.png".into(),
+            source: "ScanFiles::create_for(dir, false) creates them".into(),
+        }),
+        None => write_outputs(&Out::Dir(dir.to_path_buf()), meta_file, png_file, o, t0, emit),
+    }
+}
+
+/// The cut-strips roll's files after the scan: each strip's own files ([`write_outputs`] in
+/// `strip_NN`), then the roll's scan.toml and roll.toml. Returns (frameable: any strip is,
+/// the first strip's DX decode).
+fn write_strip_outputs(
+    dir: &Path,
+    pack: Option<&Arc<Mutex<ScanPack>>>,
+    meta_file: Option<File>,
+    o: &scan::Outcome,
+    t0: Instant,
+    emit: &dyn Fn(Event),
+) -> Result<(bool, Option<crate::dxsoft::Decoding>), JobError> {
+    let (mut frameable, mut dx_soft) = (false, None);
+    let names: Vec<String> = (1..=o.strips.len())
+        .map(|k| match pack {
+            Some(p) => lock(p).strip_name(k),
+            None => roll::strip_dir_name(k),
+        })
+        .collect();
+    for (k, name) in names.iter().enumerate() {
+        let Some(so) = o.strip(k) else { break };
+        let (f, d) = match pack {
+            Some(p) => write_outputs(&Out::Pack(p, name.clone()), None, None, &so, t0, emit)?,
+            None => {
+                let sdir = dir.join(name);
+                let (meta, png) = (create_new(&sdir, crate::meta::SCAN_FILE)?, create_new(&sdir, "strip.png")?);
+                write_outputs(&Out::Dir(sdir), Some(meta), Some(png), &so, t0, emit)?
+            }
+        };
+        frameable |= f;
+        if dx_soft.is_none() {
+            dx_soft = d;
+        }
+    }
+    let meta = write_roll_files(o, &names, emit);
+    match (pack, meta_file) {
+        (Some(p), _) => lock(p).set_roll(names, meta),
+        (None, Some(mut f)) => {
+            create_new(dir, roll::ROLL_FILE)?
+                .write_all(roll::roll_list_toml(&names).as_bytes())
+                .map_err(file_err(format!("writing {}", roll::ROLL_FILE)))?;
+            f.write_all(meta.to_toml().as_bytes()).map_err(file_err(format!("writing {}", crate::meta::SCAN_FILE)))?;
+        }
+        (None, None) => return Err(JobError::File { what: "cut-strips roll without scan.toml".into(), source: "ScanFiles::create_for creates it".into() }),
+    }
+    Ok((frameable, dx_soft))
 }
 
 /// The files of one scanned strip in `dir` beside its strip.raw (and strip-ir.raw): scan.toml

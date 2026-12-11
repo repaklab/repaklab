@@ -419,9 +419,9 @@ context. The list below is the original scope; its content is kept, its placemen
    warning/fault bands from `init` limits, LEDs on/off (0x83 bit 4), guide sensors, lines, film state, markers ok,
    elapsed, transfers/timeouts, last `Condition`s.
 3. **Roll** screen (opens after a scan, or File > Open roll for any scan directory, no device needed): strip
-   overview with boxes (drag to move, handles to resize, Add box at a click, Delete), frame list with thumbnails and
+   overview with boxes (drag to move, handles to resize, Delete), frame list with thumbnails and
    include checkboxes, frame view with plain / Kodak-style toggle, rotate left/right, mirror, "apply to all".
-   Calibration summary of the roll (from scan.txt).
+   Calibration summary of the roll (from scan.toml).
 4. **Export** dialog: formats (TIFF 16-bit, JPEG quality, PNG), which rendering for 8-bit files, frames (all
    included / selected), target folder (default `<roll>/export`).
 5. **Settings**: Kodak install path (checked with `render::Kodak::load`, shows what was found or why not), firmware
@@ -470,7 +470,7 @@ order = "film"                        film | reversed | manual (§4.8)
 picture_format = "auto"               auto | full | half | xpan (frame-geometry.md §1)
 even_light = true                     (frame-geometry.md §3)
 ir_clean = true                       (§7.7)
-film = "scan"                         scan | unknown | other | code (+ film_code = [P, G]) | ecn2 (+ film_stock)
+film = "scan"                         scan | unknown | other | code (+ film_code = [P, G])
 roll_adjust = { brightness = 2, red = -1 }                (§7.8; {} = none)
 
 [[box]]
@@ -507,8 +507,7 @@ in film order (reverse strip order), and so does the strip overview above the fr
 mirrored left-right (strip end at the left; `boxes::Axis`, 2026-12-09). Every pointer and key action on
 the overview goes through the same mapping, so a click selects the box drawn there, a drag or an arrow key
 moves the box the way the pointer or the key goes on screen, the edge drawn on the right is the box's first
-line, and Add box centres the new box on the line drawn under the click; the geometry stays in strip
-lines. The overview scrolls to keep the selected box in view (both directions). The order is presentation only:
+line; the geometry stays in strip lines. (The "Add box" button is gone, 2026-12-11.) The overview scrolls to keep the selected box in view (both directions). The order is presentation only:
 entries are sorted by `film_sort`, each entry keeps its own box with its edits, edits.txt stores boxes in the
 displayed order and `read_frames_txt` / the loader sort them back, and the roll balance gets the boxes in
 strip order.
@@ -536,7 +535,7 @@ and edits.txt stays in strip lines and pixels.
 
 ### 4.8 Contact sheet, frame order, picture format (2026-12-10)
 
-**Contact sheet.** The centre view has a switch `Frame | Sheet` in its header (`RollState.view-mode`). The
+**Contact sheet.** The centre view switches between frame and sheet with two icon buttons in its header (`RollState.view-mode`). The
 sheet (`ContactSheet` in ui/roll.slint) shows every frame of the roll as a grid of thumbnails in the order
 shown (the film reel's order, so a backward roll runs in film order), each labelled with its film frame
 number (the DX label, e.g. `17A`) or, without one (`DX_ERROR`, or no DX), `#N` with N its place in the shown
@@ -546,8 +545,8 @@ IR dust removal, the frame's adjustments and orientation; nothing new is rendere
 fill in as the pool makes them. While the sheet is shown it reports the frames on screen
 (`sheet-visible(first, last)`, whole rows) and the pool's waiting thumbnails are re-prioritised: those on
 screen first in sheet order, the rest after (`Pool::prioritise`); nothing is dropped, because the film reel
-needs every thumbnail too, and when the sheet is hidden the plain order returns. Sizes S / M / L (cell width
-136 / 204 / 300 px; the 1/8 thumbnails are 375 px wide at Base 16, 281 at Base 8).
+needs every thumbnail too, and when the sheet is hidden the plain order returns. Cell size: a slider, 100 to
+480 px (`settings::SHEET_CELL_RANGE`, saved as `sheet_cell`; the 1/8 thumbnails are 375 px wide at Base 16, 281 at Base 8).
 Pointer: click selects a frame (the frame view's selection: one selection for reel, strip, sheet and view);
 Ctrl+click adds or removes a frame from the *marked* frames, Shift+click marks the range from the last plain
 click (Ctrl+Shift adds the range); double-click opens the frame in the frame view. Keys (the sheet has focus
@@ -691,7 +690,7 @@ The fixed set; screens use nothing else (plus layouts, and `Image` elements insi
   until hovered: top-bar links, low-weight actions), `danger` (red fill: Stop, Lamp off, the stop-failed
   confirmation); compact height, `large` for a panel's main action; disabled state; keyboard focus ring (Tab),
   Space/Enter activate; accessible role button. `IconButton` (square, one glyph: dialog close).
-- `Segmented` (one of a few choices: Scan / Roll, This frame / Whole roll, Fit / 100 %, film, resolution).
+- `Segmented` (one of a few choices: Scan / Roll, This frame / Whole roll, film, resolution).
 - `Toolbar` (slim horizontal bar), `StatusChip` (scanner state: tone dot + plain label; the problem tone fills red).
 - `Section` (side-panel section: header with chevron, title and an optional badge such as "Coming later";
   collapsible, `collapsible: false` for the Scan section with Stop), `SidePanel` (fixed-width scrollable column of
@@ -718,8 +717,7 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
 - **Context**, chosen from the app state, not a docking system: `context = scan` while a scan or calibration runs
   (Stop reachable), else the user's choice in the top bar (`screen` 0 = scan, 1 or 2 = roll).
 - **Scan context**: left = Scanner (name, manual Start scanner / Connect / Disconnect, shown only when possible),
-  Scan settings (film: C-41 / Slide / B&W with a "C-41" tick under B&W; ECN-2 is parked since 2026-12-11 by user
-  decision: the library and CLI keep it, docs/design/ecn2.md, the GUI does not offer it; resolution: Base 16 / Base 8 / Base 4, and
+  Scan settings (film: C-41 / Slide / B&W with a "C-41" tick under B&W; resolution: Base 16 / Base 8 / Base 4, and
   "Infrared dust and scratch removal", §7.7); main = live view (the newest 2.5 frame pitches of the strip, empty state with the phase text
   before the film); right = Scan (Start scan, large red Stop, not collapsible, the five steps Warming up /
   Calibrating / Waiting for film / Scanning / Finishing, a progress line), Scanner status (lamp state and
@@ -792,9 +790,8 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
 - Facts kept from that work: TMR1 counts one per scan line from the scan's 0x91 (last reply 16417 vs 16415 lines
   read, run 2026-12-07_2323); the DX sensors sat 261 lines upstream of the CCD in that run (guide-covered record
   at 3199, film start 3460).
-- Scan settings: check box "Record raw DX sensor data (experimental)" (`Check`, off by default, saved as
-  `dx_raw` in settings.txt like film/resolution; disabled while a scan runs) sets `scan::Limits::dx_raw`; a
-  small caption names dx-raw.csv when it is on.
+- Settings > Advanced: check box "Record raw DX sensor data" (on by default, saved as `dx_raw` in
+  settings.toml) sets `scan::Limits::dx_raw`.
 - Simulator: `Sim::replay_dx` (opt-in, the GUI's `--simulate` calls it) serves the stored dx.txt replies, bytes
   unchanged, once the served lines reach them, raising FX2 STATUS bit 7 and PicL flag 0x20 so the session drains
   them as on hardware.
@@ -808,14 +805,14 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
   (96-1)"; only the table's own labels, "Product N" where it has none; the lowest generation of a speed stands for
   the others). Kodak's roll correction only tests that a code is present; the product/generation value does not
   change the result, the choice matters as present / absent (checked in `render/sba.rs` `pass_refs`).
-- Saved per roll as one `film` line in `edits.txt` (`film unknown` or `film P G`; no line = from scan), read by
-  `roll::Edits::film` (`FilmChoice`). Changing it saves and makes the roll balance again in the background;
+- Saved per roll as the `film` key of `edits.toml` (`scan` / `unknown` / `other` / `code` with `film_code`),
+  read by `roll::Edits::film` (`FilmChoice`). Changing it saves and makes the roll balance again in the background;
   export uses the same choice (and says so in export.txt).
 
 ### 7.7 Infrared dust and scratch removal (2026-12-09)
 
 - Scan settings: resolution "Base 16 / Base 8 / Base 4", then a check box "Infrared dust and scratch removal"
-  (saved as `ir_clean` in settings.txt, off by default). Base 4 always scans the IR lane: the box shows ticked and
+  (saved as `ir_clean` in settings.toml, on by default). Base 4 always scans the IR lane: the box shows ticked and
   fixed there. At Base 8 / 16 it sets `scan::Limits::ir`; for Slide / B&W it shows unticked and disabled (the
   saved choice is kept for colour). `main.rs` `scan_choice` refuses Base 4 or IR with other films than colour
   negative before anything is sent (the reason shows under Start scan; the library checks `Mode::supported_ir`

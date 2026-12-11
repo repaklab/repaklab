@@ -842,6 +842,40 @@ pub fn film_code(dir: &Path) -> Result<Option<Vote>, String> {
     Ok(read_dir(dir)?.and_then(|b| b.ours.vote).filter(|v| v.votes >= dx::MIN_VOTES))
 }
 
+/// The film code of one scan folder (product, generation) and a line saying where it came
+/// from: the scanner's own reader (scan.toml [dx]) when at least [`dx::MIN_VOTES`] valid codes
+/// agree; otherwise our decoder's on the raw sensor trace ([`film_code`], dx-raw.csv, if the
+/// scan recorded it). The one rule the CLI's `frames` and the GUI's export share.
+pub fn scan_film_code(dir: &Path) -> (Option<(i16, i16)>, String) {
+    let chip = match dx::read_dir(dir) {
+        Ok(Some(r)) => match r.vote.filter(|v| v.votes >= dx::MIN_VOTES) {
+            Some(v) => {
+                return (
+                    Some((v.product as i16, v.generation as i16)),
+                    format!("film code {}-{} from {} (the scanner's reader)", v.product, v.generation, crate::meta::SCAN_FILE),
+                );
+            }
+            None => "no film code with enough agreeing readings".to_string(),
+        },
+        Ok(None) => "no film code read".to_string(),
+        Err(e) => format!("film code unreadable: {e}"),
+    };
+    match film_code(dir) {
+        Ok(Some(v)) => (
+            Some((v.product as i16, v.generation as i16)),
+            format!(
+                "film code {}-{} from our decoder ({}, {} agreeing); the scanner's reader: {chip}",
+                v.product,
+                v.generation,
+                crate::session::dxraw::FILE,
+                v.votes
+            ),
+        ),
+        Ok(None) => (None, chip),
+        Err(e) => (None, format!("{chip}; our decoder: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

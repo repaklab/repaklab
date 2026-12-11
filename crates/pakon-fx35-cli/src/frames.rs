@@ -53,54 +53,12 @@ pub struct Opts<'a> {
     pub no_flatten: bool,
 }
 
-/// The film's DX code as the scan read it (scan.toml [dx]): the voted product and generation, if at
-/// least [`dx::MIN_VOTES`] valid codes agree; else our decoder's on the scan's raw sensor
-/// trace (`dxsoft`, dx-raw.csv), under the same rule.
+/// The film's DX code as the scan read it (`dxsoft::scan_film_code`: the scanner's reader, else
+/// our decoder on dx-raw.csv), with the line saying where it came from.
 fn dx_from_scan(dir: &Path) -> Option<(i16, i16)> {
-    let chip = dx_from_chip(dir);
-    if chip.is_some() {
-        return chip;
-    }
-    match pakon_fx35::dxsoft::film_code(dir) {
-        Ok(Some(v)) => {
-            println!(
-                "DX code {}-{} from our decoder on {} ({} agreeing codes)",
-                v.product,
-                v.generation,
-                pakon_fx35::session::dxraw::FILE,
-                v.votes
-            );
-            Some((v.product as i16, v.generation as i16))
-        }
-        Ok(None) => None,
-        Err(e) => {
-            eprintln!("{e}; rendering without DX");
-            None
-        }
-    }
-}
-
-/// The chip's reading (scan.toml [dx]).
-fn dx_from_chip(dir: &Path) -> Option<(i16, i16)> {
-    use pakon_fx35::session::dx;
-    const FROM: &str = "scan.toml [dx]";
-    match dx::read_dir(dir) {
-        Ok(Some(r)) => match r.vote.filter(|v| v.votes >= dx::MIN_VOTES) {
-            Some(v) => {
-                println!("DX code {}-{} from {FROM} ({} agreeing codes)", v.product, v.generation, v.votes);
-                Some((v.product as i16, v.generation as i16))
-            }
-            None => {
-                println!("{FROM}: no film code with {} agreeing valid codes", dx::MIN_VOTES);
-                None
-            }
-        },
-        Ok(None) => None,
-        Err(e) => {
-            eprintln!("{e}; rendering without DX");
-            None
-        }
-    }
+    let (code, note) = pakon_fx35::dxsoft::scan_film_code(dir);
+    println!("{note}");
+    code
 }
 
 /// TLB's 12-bit output of frame `f` (film travel along the width, as the TIFFs).
@@ -281,9 +239,6 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
             sc::GAMMA
         )),
     }
-    if let (Some(disp), ColourPath::Ecn2) = (&render.display, path) {
-        txt.push_str(&format!("ECN-2 roll balance (ours): channel spans {:?}, gains {:?}\n", disp.spans, disp.gain));
-    }
     txt.push_str(&format!(
         "threshold {:?}, edge skip {} framing lines, {} picture runs; {} frames\n",
         r.threshold,
@@ -402,12 +357,9 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
             bail!("--kodak-roll {first}-{last}: the scan has frames 1-{}", stats.len());
         }
         let scp_lut = if o.kodak_scplut { render::ScpLut::Built } else { render::ScpLut::Identity };
-        // --kodak-dx wins; else the film code the scan read (scan.toml [dx]), if enough codes agree; an
-        // ECN-2 roll without one runs the film step as other colour negative film (ecn2.md §4).
-        let dx_code = o
-            .kodak_dx
-            .or_else(|| dx_from_scan(dir))
-            .or((path == ColourPath::Ecn2).then_some((0, 0)));
+        // --kodak-dx wins; else the film code the scan read (scan.toml [dx]), if enough codes
+        // agree, else our decoder's.
+        let dx_code = o.kodak_dx.or_else(|| dx_from_scan(dir));
         let roll = kd.analyse_roll(&stats[first - 1..last], base, scp_lut, dx_code);
         let fos = |p: &render::sba::Pass| match (&p.fos, &p.fos_error) {
             (Some(r), _) => format!("{r:?}"),

@@ -144,7 +144,7 @@ fn stop_mid_scan_takes_the_stop_path() {
     let dir = scratch("mid-scan");
     let files = ScanFiles::create(&dir).unwrap();
     let stop = StopToken::new();
-    let from = ScanFrom::With {
+    let from = ScanFrom::Warm {
         unit: scan::EXAMPLE_UNIT,
         cal: Box::new(rp::calibrated([0.98, 0.96, 0.87])),
     };
@@ -191,7 +191,7 @@ fn stop_mid_scan_with_the_dx_sampler_takes_the_stop_path() {
         let dir = scratch(if dx_raw { "mid-scan-dxraw" } else { "mid-scan-plain" });
         let files = ScanFiles::create(&dir).unwrap();
         let stop = StopToken::new();
-        let from = ScanFrom::With {
+        let from = ScanFrom::Warm {
             unit: scan::EXAMPLE_UNIT,
             cal: Box::new(rp::calibrated([0.98, 0.96, 0.87])),
         };
@@ -295,7 +295,7 @@ fn scan_event_stream() {
     let dir = scratch("events");
     let files = ScanFiles::create(&dir).unwrap();
     let events = Rc::new(RefCell::new(Vec::new()));
-    let from = ScanFrom::With {
+    let from = ScanFrom::Warm {
         unit: scan::EXAMPLE_UNIT,
         cal: Box::new(rp::calibrated([0.98, 0.96, 0.87])),
     };

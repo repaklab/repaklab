@@ -74,11 +74,6 @@ impl ScanPack {
         self.w.path()
     }
 
-    /// Scan more: whether this appends to an existing roll.
-    pub fn is_more(&self) -> bool {
-        self.more
-    }
-
     /// Folder name of this scan's strip `k` (from 1).
     pub fn strip_name(&self, k: usize) -> String {
         strip_dir_name(self.base + k)
@@ -141,11 +136,6 @@ impl ScanPack {
     pub fn add(&mut self, prefix: &str, name: &str, data: &[u8]) -> io::Result<()> {
         let n = if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
         self.w.add(&n, data)
-    }
-
-    /// Whether this scan wrote any plane (stored film).
-    pub fn wrote_film(&self) -> bool {
-        self.raw_bytes > 0 || self.vis.is_some()
     }
 
     /// The roll's own files ([`Self::set_roll`]: roll.toml, scan.toml; `activity` the job's

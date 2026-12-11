@@ -1324,104 +1324,105 @@ pub fn tables_of(cal: &ledcal::Outcome) -> Result<(Tables, [f64; CHANNELS]), Str
 /// start to film end are handed to `sink` (P × 3 raw samples each, marker bit included: 6000
 /// at Base 16, 4500 at Base 8). `stop` is checked per pass and per transfer. An unsupported
 /// mode (Base 4) is refused before anything is sent.
-#[allow(clippy::too_many_arguments)]
-pub fn run<C: Channel + Send, D: DataChannel>(
+pub fn run<C, D, R, T, P, S, N, K>(
     ch: &mut C,
     data: &mut D,
     unit: Unit,
     mode: Mode,
     limits: Limits,
-    report: impl FnMut(&Step),
-    on_tick: impl FnMut(&Tick),
-    progress: impl FnMut(Progress),
-    stop: impl FnMut() -> bool,
-    sink: impl FnMut(&[u16]) -> Result<(), String>,
-) -> Result<Outcome, ScanError<C::Error, D::Error>> {
-    run_strips(ch, data, unit, mode, limits, report, on_tick, progress, stop, || false, sink)
-}
-
-/// [`run`] with the cut-strips "Done" signal `done` (used only with [`Limits::strips`]): checked
-/// while the gate is empty, it ends the roll; during a strip it ends the roll after that strip.
-#[allow(clippy::too_many_arguments)]
-pub fn run_strips<C: Channel + Send, D: DataChannel>(
-    ch: &mut C,
-    data: &mut D,
-    unit: Unit,
-    mode: Mode,
-    limits: Limits,
-    mut report: impl FnMut(&Step),
-    mut on_tick: impl FnMut(&Tick),
-    mut progress: impl FnMut(Progress),
-    mut stop: impl FnMut() -> bool,
-    mut done: impl FnMut() -> bool,
-    mut sink: impl FnMut(&[u16]) -> Result<(), String>,
-) -> Result<Outcome, ScanError<C::Error, D::Error>> {
+    mut h: Hooks<R, T, P, S, N, K>,
+) -> Result<Outcome, ScanError<C::Error, D::Error>>
+where
+    C: Channel + Send,
+    D: DataChannel,
+    R: FnMut(&Step),
+    T: FnMut(&Tick),
+    P: FnMut(Progress),
+    S: FnMut() -> bool,
+    N: FnMut() -> bool,
+    K: FnMut(&[u16]) -> Result<(), String>,
+{
     let ir = mode.res.with_ir(limits.ir);
     mode.supported_ir(ir).map_err(|e| ScanError::Mode(e.into()))?;
     let entry = unit.entry_at_ir(mode.res, ir).map_err(ScanError::Mode)?;
-    let model = init::run(ch, &mut report).map_err(ScanError::Init)?;
+    let model = init::run(ch, &mut h.report).map_err(ScanError::Init)?;
     if model != Model::Plus {
         return Err(ScanError::Model(model));
     }
     let mut cal = ledcal::Outcome::new(model, entry).with_film(mode.film);
     cal.dx_word = dx_word_ir(mode.res, ir);
     let mut started = false;
-    let main = ledcal::calibrate(
-        ch,
-        data,
-        &mut report,
-        &mut on_tick,
-        &mut |p| progress(Progress::Cal(p)),
-        &mut stop,
-        &mut started,
-        &mut cal,
-    );
-    finish(
-        ch, data, unit, limits, cal, main, started, &mut report, &mut on_tick, &mut progress,
-        &mut stop, &mut done, &mut sink,
-    )
+    let main = {
+        let Hooks { report, on_tick, progress, stop, .. } = &mut h;
+        ledcal::calibrate(ch, data, report, on_tick, &mut |p| progress(Progress::Cal(p)), stop, &mut started, &mut cal)
+    };
+    finish(ch, data, unit, limits, cal, (main, started), &mut h)
 }
 
 /// The scan from calibration results already in the scanner (the corrections' AFE offsets,
 /// gains and LED currents in place, `cal.lamp` as the LEDs are): end of the corrections, the
 /// scan, the stop path, tick and probe. The mode is `cal`'s (its entry's resolution and its
-/// film colour). Used by [`run`]; the replay and fake-device tests call it directly with given
-/// calibration results.
-#[allow(clippy::too_many_arguments)]
-pub fn scan_with<C: Channel + Send, D: DataChannel>(
+/// film colour). Used for a hot start; the replay and fake-device tests call it directly with
+/// given calibration results.
+pub fn scan_with<C, D, R, T, P, S, N, K>(
     ch: &mut C,
     data: &mut D,
     unit: Unit,
     limits: Limits,
     cal: ledcal::Outcome,
-    report: impl FnMut(&Step),
-    on_tick: impl FnMut(&Tick),
-    progress: impl FnMut(Progress),
-    stop: impl FnMut() -> bool,
-    sink: impl FnMut(&[u16]) -> Result<(), String>,
-) -> Result<Outcome, ScanError<C::Error, D::Error>> {
-    scan_with_strips(ch, data, unit, limits, cal, report, on_tick, progress, stop, || false, sink)
+    mut h: Hooks<R, T, P, S, N, K>,
+) -> Result<Outcome, ScanError<C::Error, D::Error>>
+where
+    C: Channel + Send,
+    D: DataChannel,
+    R: FnMut(&Step),
+    T: FnMut(&Tick),
+    P: FnMut(Progress),
+    S: FnMut() -> bool,
+    N: FnMut() -> bool,
+    K: FnMut(&[u16]) -> Result<(), String>,
+{
+    finish(ch, data, unit, limits, cal, (Ok(()), false), &mut h)
 }
 
-/// [`scan_with`] with the cut-strips "Done" signal (see [`run_strips`]).
-#[allow(clippy::too_many_arguments)]
-pub fn scan_with_strips<C: Channel + Send, D: DataChannel>(
-    ch: &mut C,
-    data: &mut D,
-    unit: Unit,
-    limits: Limits,
-    cal: ledcal::Outcome,
-    mut report: impl FnMut(&Step),
-    mut on_tick: impl FnMut(&Tick),
-    mut progress: impl FnMut(Progress),
-    mut stop: impl FnMut() -> bool,
-    mut done: impl FnMut() -> bool,
-    mut sink: impl FnMut(&[u16]) -> Result<(), String>,
-) -> Result<Outcome, ScanError<C::Error, D::Error>> {
-    finish(
-        ch, data, unit, limits, cal, Ok(()), false, &mut report, &mut on_tick, &mut progress,
-        &mut stop, &mut done, &mut sink,
-    )
+/// What a scan reports to and asks of its caller: `report` every packet step, `on_tick` every
+/// poll tick, `progress` the calibration phases and scan events, `stop` (checked per pass and per
+/// transfer) the user's Stop, `done` the cut-strips "Done" (used only with [`Limits::strips`]:
+/// checked while the gate is empty it ends the roll, during a strip it ends the roll after that
+/// strip), `sink` every stored line.
+pub struct Hooks<R, T, P, S, N, K> {
+    pub report: R,
+    pub on_tick: T,
+    pub progress: P,
+    pub stop: S,
+    pub done: N,
+    pub sink: K,
+}
+
+impl<R, T, P, S, N, K> Hooks<R, T, P, S, N, K>
+where
+    R: FnMut(&Step),
+    T: FnMut(&Tick),
+    P: FnMut(Progress),
+    S: FnMut() -> bool,
+    N: FnMut() -> bool,
+    K: FnMut(&[u16]) -> Result<(), String>,
+{
+    /// The hooks in the order of the fields (the bounds give the closures their argument types).
+    pub fn new(report: R, on_tick: T, progress: P, stop: S, done: N, sink: K) -> Self {
+        Hooks { report, on_tick, progress, stop, done, sink }
+    }
+}
+
+/// [`Hooks`] that only take the lines.
+#[cfg(test)]
+pub type LinesOnly<K> = Hooks<fn(&Step), fn(&Tick), fn(Progress), fn() -> bool, fn() -> bool, K>;
+
+/// Hooks that only take the lines (no reports, never stop, no "Done"): the replay and
+/// fake-device tests.
+#[cfg(test)]
+pub fn lines_only<K: FnMut(&[u16]) -> Result<(), String>>(sink: K) -> LinesOnly<K> {
+    Hooks { report: |_| {}, on_tick: |_| {}, progress: |_| {}, stop: || false, done: || false, sink }
 }
 
 fn new_status() -> Status {
@@ -1436,22 +1437,28 @@ fn new_status() -> Status {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish<C: Channel + Send, D: DataChannel>(
+/// The common tail of [`run`] and [`scan_with`]: `(main, started)` is the corrections' result
+/// and whether EP6 transfers were queued.
+fn finish<C, D, R, T, P, S, N, K>(
     ch: &mut C,
     data: &mut D,
     unit: Unit,
     limits: Limits,
     mut cal: ledcal::Outcome,
-    main: Result<(), BodyErr<C, D>>,
-    started: bool,
-    report: &mut impl FnMut(&Step),
-    on_tick: &mut impl FnMut(&Tick),
-    progress: &mut impl FnMut(Progress),
-    stop: &mut impl FnMut() -> bool,
-    done: &mut impl FnMut() -> bool,
-    sink: &mut impl FnMut(&[u16]) -> Result<(), String>,
-) -> Result<Outcome, ScanError<C::Error, D::Error>> {
+    (main, started): (Result<(), BodyErr<C, D>>, bool),
+    h: &mut Hooks<R, T, P, S, N, K>,
+) -> Result<Outcome, ScanError<C::Error, D::Error>>
+where
+    C: Channel + Send,
+    D: DataChannel,
+    R: FnMut(&Step),
+    T: FnMut(&Tick),
+    P: FnMut(Progress),
+    S: FnMut() -> bool,
+    N: FnMut() -> bool,
+    K: FnMut(&[u16]) -> Result<(), String>,
+{
+    let Hooks { report, on_tick, progress, stop, done, sink } = h;
     let model = cal.model();
     let entry = cal.dark.entry;
     let mode = Mode {
@@ -2078,11 +2085,11 @@ mod tests {
         let mut s = scanner();
         let mut d = Stream { bytes, pos: 0 };
         let mut kept = 0;
-        let out = scan_with(&mut s, &mut d, unit, Limits::default(), cal, |_| {}, |_| {}, |_| {}, || false, |l: &[u16]| {
+        let out = scan_with(&mut s, &mut d, unit, Limits::default(), cal, lines_only(|l: &[u16]| {
             assert_eq!((l.len(), l[7999]), (8000, 30000));
             kept += 1;
             Ok(())
-        })
+        }))
         .unwrap();
         assert_eq!((out.end.clone(), kept, out.speed), (End::FilmEnd, 50, 0x1283));
         let w = writes(&s);

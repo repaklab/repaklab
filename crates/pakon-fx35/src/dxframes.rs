@@ -270,13 +270,17 @@ pub fn assign(frames: &[(usize, usize)], list: &[Entry]) -> Vec<Option<i32>> {
     out
 }
 
-/// Frame numbers of a scan directory: reads `scan.toml` (film start, IR, DX replies). `None`
+/// Frame numbers of a strip of a packed roll: reads `scan.toml` (film start, IR, DX replies). `None`
 /// when the scan has no DX reading or no film start.
 pub fn for_dir(dir: &Path, fmt: &Format, lines: usize, frames: &[(usize, usize)]) -> Option<Numbers> {
-    let scan = crate::meta::ScanMeta::read_dir(dir).ok()?;
+    for_meta(&crate::meta::ScanMeta::read_dir(dir).ok()?, fmt, lines, frames)
+}
+
+/// [`for_dir`] of an already parsed scan.toml.
+pub fn for_meta(scan: &crate::meta::ScanMeta, fmt: &Format, lines: usize, frames: &[(usize, usize)]) -> Option<Numbers> {
     let start = scan.film_start()?;
     let ir = scan.ir();
-    let reading = dx::read_dir(dir).ok()??;
+    let reading = dx::read_meta(scan).ok()??;
     let g = Geometry::new(fmt, ir, start);
     let list = index_list(&reading.codes, &g, lines);
     if list.is_empty() {

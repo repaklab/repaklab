@@ -6,7 +6,7 @@
 //! shows them.)
 //!
 //! Everything here is display only: built from copies of the replies, never written to
-//! strip.raw, strip.png, the frames or an export.
+//! the roll, the frames or an export.
 //!
 //! Where the barcode drawing comes from (inferred unless marked; report
 //! work/reports/gui-live-dx.txt):

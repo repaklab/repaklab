@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use super::{Channel, Packet, dxdiag};
 
-/// Output file in the scan folder.
+/// Output file of each strip in the packed roll.
 pub const FILE: &str = "dx-raw.csv";
 /// Its header. `ms` (since the read loop started, 0.1 ms) and `ch0..ch3` are the columns of
 /// `dx-diag --watch --run-film` (`ms,ch0,ch1,ch2,ch3`); `line` / `stored` are the scan's lines

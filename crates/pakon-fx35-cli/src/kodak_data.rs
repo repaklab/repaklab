@@ -12,11 +12,7 @@ use anyhow::{Context, Result, bail};
 use pakon_fx35::render::Kodak;
 use pakon_fx35::render::data::{Source, TABLES_FILE};
 use pakon_fx35::session::dx::{self, ProdTable};
-use sha2::{Digest, Sha256};
-
-fn hex(b: &[u8]) -> String {
-    Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
-}
+use pakon_fx35::eeprom::sha256_hex as hex;
 
 pub fn kodak_data(install: &Path, out: &Path) -> Result<()> {
     let src = Source::dir(install).map_err(anyhow::Error::msg)?;

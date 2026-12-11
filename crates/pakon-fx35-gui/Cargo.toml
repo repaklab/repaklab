@@ -15,7 +15,7 @@ name = "pakon-fx35-gui"
 path = "src/main.rs"
 
 [features]
-# Development only: the hidden `--simulate <scan dir>` option (the library's simulated scanner,
+# Development only: the hidden `--simulate <roll.fx35>` option (the library's simulated scanner,
 # no USB access). Off by default.
 sim = ["pakon-fx35/sim"]
 
@@ -33,7 +33,7 @@ slint = { version = "1.19", default-features = false, features = [
 rfd = "0.15"
 # JPEG export (pure Rust; PNG and TIFF come from the library's writers).
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
-# Local date and time for new scan folder names (already in the tree through Slint).
+# Local date and time for new roll file names (already in the tree through Slint).
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # settings.toml (settings.rs).

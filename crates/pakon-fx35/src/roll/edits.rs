@@ -9,7 +9,7 @@ use super::RollError;
 use crate::adjust::Adjust;
 use crate::frames::{Choice, Framing};
 
-/// File name of the user's boxes and orientation in the roll folder.
+/// File name of the user's boxes and orientation in the packed roll (at its root).
 pub const EDITS_FILE: &str = "edits.toml";
 const FORMAT: &str = "pakon-fx35 edits";
 

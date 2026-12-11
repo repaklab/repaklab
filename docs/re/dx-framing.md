@@ -57,8 +57,8 @@ one per line read, two per stored line on IR scans (each line is read twice) [V:
 at Base 16, 3206 at Base 16 + IR, 1603 at Base 4 + IR]. So, in stored strip lines:
 
     line = pos / k + (top pair ? 26975 u : 0) − film_start − (forward ? 16042 u : 6617 u) + (forward ? +h : −h)
-    u = pixels / 47 400 lines; k = 2 on IR scans, else 1; film_start = scan.txt `start:` (read line of
-    stored line 0); h = pitch / 2 (one code spacing), added 2026-12-10, below
+    u = pixels / 47 400 lines; k = 2 on IR scans, else 1; film_start = scan.toml `[scan] film_start_line`
+    (read line of stored line 0; scan.txt `start:` before 2026-12-11); h = pitch / 2 (one code spacing), added 2026-12-10, below
 
 **Calibration against the film edge (2026-12-10) [V film, one roll].** Without the `±h` term every frame was
 named one half frame too high in film order. Ground truth: on the barcode-down Portra 160 roll scanned
@@ -130,9 +130,9 @@ Base 8 scans read DX since 2026-12-09 (DX started at every resolution); the 2026
 ## 5. What we built
 
 - Library `dxframes.rs`: `label`, `Geometry` (§3), `index_list` (§2, simplified: one forward repair pass
-  from the first code instead of from the most regular pair), `assign` (§4 both passes), `for_dir`.
-- CLI `frames`: frames.txt gains `film` (Kodak's label or `DX_ERROR`), `file` (the file stem) and `scan`
-  (scan-order index) columns and a line saying where the numbers came from; rows are in film order (§6).
+  from the first code instead of from the most regular pair), `assign` (§4 both passes), `for_dir` / `for_meta` (a strip's scan.toml).
+- CLI `frames`: frames.toml has per frame `film` (Kodak's label or `DX_ERROR`), `file` (the file stem) and `scan`
+  (scan-order index) and a notes line saying where the numbers came from; frames are in film order (§6).
 - GUI roll screen: thumbnails and the frame view show "film 17A"; labels are recomputed from the current
   boxes, so a moved or added box is named the TLB way.
 
@@ -153,10 +153,10 @@ Base 8 scans read DX since 2026-12-09 (DX started at every resolution); the 2026
   a backward read, §2; pictures stay in strip order [C, quick search]). When the index list's values fall
   along the strip (`dxframes::descending`: a roll read backward, barcode down or fed tail first) the GUI
   shows the frames (thumbnails, frame view, next/previous) and exports them in reverse strip order, i.e.
-  ascending film numbers; frames.txt lists rows in that order with the scan index kept. Without DX:
+  ascending film numbers; frames.toml lists the frames in that order with the scan index kept. Without DX:
   strip order. Presentation only: strip.raw is untouched, the roll balance still sees the frames in strip
-  order, and every per-frame edit lives in its box (keyed by geometry), so edits.txt may list the boxes in
-  either order and `read_frames_txt` sorts boxes back to strip order. The GUI's strip overview is drawn
+  order, and every per-frame edit lives in its box (keyed by geometry), so edits.toml may list the boxes in
+  either order and the loader (`roll::read_frames`, `read_edits`) sorts boxes back to strip order. The GUI's strip overview is drawn
   mirrored on such a roll (film order left to right; corrected 2026-12-09, it was in strip order), with
   its box edits mapped back to strip lines (docs/design/gui.md §4.7).
 - **Orientation of a backward roll (user decision 2026-12-10)** [V on the barcode-down roll of 2026-12-10]:

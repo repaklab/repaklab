@@ -1,5 +1,5 @@
 //! `frames`: find the frames of a scanned strip and export each one (offline: reads only the
-//! scan directory). Framing rules: `pakon_fx35::frames` (after the original's post-scan framing).
+//! packed roll). Framing rules: `pakon_fx35::frames` (after the original's post-scan framing).
 //! The scan's resolution and film colour come from its scan.toml [mode]. The file work (strip reader,
 //! tables, matrix, TIFF/PNG writers) is `pakon_fx35::roll`; this file orders it and prints.
 

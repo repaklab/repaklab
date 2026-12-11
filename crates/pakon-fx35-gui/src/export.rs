@@ -16,7 +16,6 @@ use pakon_fx35::colour::{Path as ColourPath, Render};
 use pakon_fx35::render::{FrameStats, Image12, Kodak, RollBalance, ScpLut};
 use pakon_fx35::ir::{Cleaner, Patch};
 use pakon_fx35::roll::{FilmChoice, FrameBox, Orient, Rgb8, Roll, export as wr};
-use pakon_fx35::dxsoft;
 use pakon_fx35::session::dx::ProdTable;
 
 use crate::films::{self, Film};
@@ -281,12 +280,13 @@ impl Kd {
     }
 }
 
-/// The roll's film code: [`film_code`] of each strip in turn (an uncut roll has one, a
-/// cut-strips roll one per strip), the first strip that has one; otherwise the first strip's note.
+/// The roll's film code: each strip's ([`pakon_fx35::roll::Part::film_code`]) in turn (an
+/// uncut roll has one, a cut-strips roll one per strip), the first strip that has one;
+/// otherwise the first strip's note.
 fn roll_film_code(roll: &Roll) -> (Option<(i16, i16)>, String) {
     let mut first = None;
     for p in &roll.parts {
-        let (code, note) = dxsoft::scan_film_code(&p.dir);
+        let (code, note) = p.film_code();
         if code.is_some() {
             let note = if roll.parts.len() > 1 { format!("{note}, strip {}", p.dir.file_name().unwrap_or_default().to_string_lossy()) } else { note };
             return (code, note);

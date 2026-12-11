@@ -1909,7 +1909,7 @@ mod tests {
         );
         let t = |w: [u16; 6]| {
             let mut v = vec![2, 15, 0x40, 12, 0x82];
-            v.extend(w.iter().flat_map(|x| x.to_le_bytes()));
+            crate::bytes::extend_le(&mut v, &w);
             v
         };
         assert!(!bad(&t([673, 0, 673, 0, 673, 675])));

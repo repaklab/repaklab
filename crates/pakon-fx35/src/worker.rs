@@ -245,6 +245,7 @@ impl EventRx {
         }
     }
     /// How many live line blocks were dropped because the queue was full.
+    #[cfg(test)]
     pub fn dropped_line_blocks(&self) -> usize {
         self.0.dropped.load(Ordering::Relaxed)
     }

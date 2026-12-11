@@ -3417,7 +3417,6 @@ dependencies = [
  "clap",
  "ctrlc",
  "pakon-fx35",
- "sha2",
 ]
 
 [[package]]

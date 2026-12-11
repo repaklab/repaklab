@@ -1499,8 +1499,7 @@ impl RollUi {
         self.dirty && self.loaded.is_some()
     }
 
-    /// Save: writes edits.toml (a roll folder: the file replaced; a packed roll: append-update of
-    /// the archive).
+    /// Save: writes edits.toml into the packed roll (an append-update of the archive).
     pub fn save(&mut self) -> Result<(), String> {
         let Some(e) = self.current_edits() else { return Ok(()) };
         let dir = self.loaded.as_ref().map(|l| l.dir.clone()).unwrap_or_default();

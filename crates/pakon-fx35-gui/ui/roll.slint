@@ -831,7 +831,7 @@ export component FilmReel inherits Canvas {
 export component RollSection inherits Section {
     // A dot after the title: unsaved edits.
     title: RollState.dirty ? "Roll \u{2022} unsaved" : "Roll";
-    // Rolls are packed files (.fx35); older roll folders still open with `--roll <folder>`.
+    // Rolls are packed files (.fx35); roll folders are no longer opened.
     Button {
         text: "Open roll...";
         kind: ButtonKind.primary;

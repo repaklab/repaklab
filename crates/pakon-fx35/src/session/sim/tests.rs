@@ -290,7 +290,7 @@ fn cut_strips_done_after_a_strip_ends_the_roll() {
 /// with `keep_warm`. The first runs the full init and corrections and leaves the LEDs lit with
 /// the motor stopped; the second starts hot: no 0x80 enable (the LEDs stayed on), no 0x81
 /// current write, no AFE gain write, one motor start closed by a motor stop, a fraction of the
-/// first roll's packets, and its strip.raw is the served range. Both folders get activity.txt.
+/// first roll's packets, and its strip.raw is the served range. Both rolls get activity.txt.
 #[test]
 fn hot_start_second_roll_skips_the_corrections() {
     let Some(ee) = eeprom_dir() else {

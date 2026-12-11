@@ -454,7 +454,7 @@ fn parse_args() -> Result<Args, String> {
             "--close-after" => {
                 a.close_after = Some(it.next().and_then(|s| s.parse().ok()).ok_or("--close-after needs seconds")?)
             }
-            "--simulate" => a.simulate = Some(it.next().ok_or("--simulate needs a scan directory")?.into()),
+            "--simulate" => a.simulate = Some(it.next().ok_or("--simulate needs a packed roll (.fx35)")?.into()),
             "--sim-eeprom" => a.eeprom_dir = it.next().ok_or("--sim-eeprom needs a directory")?.into(),
             // Hidden, for screenshots: open a dialog at start.
             "--show" => {
@@ -581,7 +581,7 @@ fn main() {
             win.window().set_maximized(true);
         }
     }
-    // The Roll screen works offline on any scan folder; no device is involved.
+    // The Roll screen works offline on any packed roll; no device is involved.
     let (roll_ui, _roll_timer) = roll_view::install(&win);
     if let Some(dir) = &args.roll {
         win.set_screen(1);

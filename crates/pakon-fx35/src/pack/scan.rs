@@ -141,8 +141,8 @@ impl ScanPack {
     /// The roll's own files ([`Self::set_roll`]: roll.toml, scan.toml; `activity` the job's
     /// activity log) and the commit. Scan more appends to the roll's roll.toml, scan.toml and
     /// activity.txt and sets its frame edits aside as `edits-before-more.toml`
-    /// (the new strips can move roll lines: strips are joined in DX order), as
-    /// [`crate::roll::append_strips`] does for folders. A scan more that stored no strip changes
+    /// (the new strips can move roll lines: strips are joined in DX order). A scan more that
+    /// stored no strip changes
     /// nothing in the roll but its activity log.
     pub fn finish(mut self, activity: &str) -> io::Result<()> {
         self.end_planes()?;

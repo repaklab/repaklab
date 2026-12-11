@@ -1,12 +1,12 @@
-//! A scan directory opened for viewing: the mode, tables and matrix, one analysis pass (framing,
-//! display fit, a decimated overview of the strip) and frame images at a chosen decimation.
-//! Nothing here holds the strip in memory: `strip.raw` is read in chunks, positionally.
+//! A packed roll opened for viewing: the mode, tables and matrix, one analysis pass (framing,
+//! display fit, a decimated overview of the strips) and frame images at a chosen decimation.
+//! Nothing here holds a strip in memory: its plane is read in chunks, positionally.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::edits::{Directions, FrameBox, Orient};
-use super::{RollError, SAMPLE_LINE_STEP, StripFile, load_matrix, load_tables, read_mode, x14};
+use super::{RollError, SAMPLE_LINE_STEP, StripFile, load_matrix, load_tables, mode_of, read_meta, x14};
 use crate::adjust::Adjust;
 use crate::colour::{NegMatrix, Path as ColourPath, Render};
 use crate::frames::{self as fr, Format, Framing, Statistic};
@@ -14,7 +14,7 @@ use crate::ir::Patch;
 use crate::session::mode::Mode;
 use crate::session::scan::{Tables, correct, display_lut8};
 
-/// Where to look when the scan directory itself keeps no tables / matrix (see
+/// Where to look when the roll itself keeps no tables / matrix (see
 /// [`load_tables`] / [`load_matrix`]).
 #[derive(Default, Clone)]
 pub struct OpenOpts {
@@ -27,7 +27,7 @@ pub struct OpenOpts {
     pub no_flatten: bool,
 }
 
-/// A scan directory opened for offline work.
+/// A packed roll opened for offline work.
 pub struct Roll {
     pub dir: PathBuf,
     pub mode: Mode,
@@ -45,14 +45,12 @@ pub struct Roll {
     pub format: fr::Choice,
     pub matrix: NegMatrix,
     pub matrix_src: String,
-    pub strip: StripFile,
     /// Registered lines (the strip's lines less the colour stagger at its end). A cut-strips
     /// roll: all strips' registered lines, joined in film order ([`Roll::parts`]).
     pub reg_lines: usize,
-    /// The strips in join order (one for an uncut roll, whose part is `strip` itself): film order
-    /// by their DX numbers ([`strip_order`]), else feed order. Line numbers of the roll (frame
-    /// boxes, the overview) run through the parts one after another; a frame box lies inside one
-    /// part.
+    /// The strips in join order (one for an uncut roll): film order by their DX numbers
+    /// ([`strip_order`]), else feed order. Line numbers of the roll (frame boxes, the overview)
+    /// run through the parts one after another; a frame box lies inside one part.
     pub parts: Vec<Part>,
     /// Which way the roll and each strip were read (from the DX numbers).
     pub dirs: Directions,
@@ -62,11 +60,29 @@ pub struct Roll {
 pub struct Part {
     pub dir: PathBuf,
     pub strip: StripFile,
+    /// The strip's scan.toml, parsed once when the roll is opened (`None`: unreadable; only
+    /// possible for a strip other than the first fed, which then has no DX numbers).
+    pub meta: Option<crate::meta::ScanMeta>,
     /// The roll line of this strip's registered line 0.
     pub offset: usize,
     /// Registered lines of the strip used by the roll (a cut strip: rounded down to whole
     /// framing lines, so the overview columns of the strips join without a gap).
     pub reg_lines: usize,
+}
+
+impl Part {
+    /// The strip's DX frame numbers in its own line numbering ([`crate::dxframes::for_meta`]).
+    pub fn dx_numbers(&self, fmt: &Format) -> Option<crate::dxframes::Numbers> {
+        crate::dxframes::for_meta(self.meta.as_ref()?, fmt, self.reg_lines, &[])
+    }
+
+    /// The strip's film code and where it came from ([`crate::dxsoft::scan_film_code`]).
+    pub fn film_code(&self) -> (Option<(i16, i16)>, String) {
+        match &self.meta {
+            Some(m) => crate::dxsoft::scan_film_code_meta(&self.dir, m),
+            None => crate::dxsoft::scan_film_code(&self.dir),
+        }
+    }
 }
 
 /// The strip decimated for display: one column per framing line (`bin` strip lines), one row per
@@ -97,16 +113,18 @@ pub struct Rgb8 {
 }
 
 impl Roll {
-    /// Open a scan folder: an uncut roll (strip.raw in `dir`) or a cut-strips roll (`dir`'s
-    /// roll.toml, [`super::strip_dirs`]: the strips joined in feed order, or by their DX frame
-    /// numbers when every strip has some ([`strip_order`]); the mode, tables and matrix of the
-    /// first strip fed, which all strips of one scan share).
-    /// `top` may also be a packed roll (`.fx35`, [`crate::pack`]): its parts' `dir` are then
-    /// virtual paths inside the archive.
+    /// Open a packed roll (`.fx35`, [`crate::pack`]; the parts' `dir` are virtual paths inside
+    /// the archive): an uncut roll (strip.raw at the archive's root) or a cut-strips roll (its
+    /// roll.toml, [`super::strip_dirs`]: the strips joined in film order by their DX frame
+    /// numbers, [`strip_order`], else feed order; the mode, tables and matrix of the first strip
+    /// fed, which all strips of one scan share).
     pub fn open(top: &Path, o: &OpenOpts) -> Result<Roll, RollError> {
         let dirs = super::strip_dirs(top)?;
         let dir = dirs[0].as_path();
-        let (mode, mode_src) = read_mode(dir)?;
+        // Each strip's scan.toml is parsed once, here: the first strip fed must have one (the
+        // roll's mode); another strip without a readable one only has no DX numbers.
+        let first_meta = read_meta(dir)?;
+        let (mode, mode_src) = mode_of(dir, &first_meta)?;
         let fmt = mode.res.format();
         let path = ColourPath::of(mode.film);
         let (matrix, matrix_src) = match load_matrix(dir, o.eeprom.as_deref()) {
@@ -115,10 +133,11 @@ impl Roll {
             Err(e) => return Err(e),
         };
         let stagger = fmt.decimation;
-        let strip = StripFile::open(dir, fmt.pixels, stagger)?;
         let mut parts = Vec::new();
         let mut reg_lines = 0;
+        let mut first_meta = Some(first_meta);
         for d in &dirs {
+            let meta = first_meta.take().or_else(|| crate::meta::ScanMeta::read_dir(d).ok());
             let s = StripFile::open(d, fmt.pixels, stagger)?;
             if s.lines <= 2 * stagger + fmt.decimation {
                 if dirs.len() > 1 {
@@ -133,6 +152,7 @@ impl Roll {
             parts.push(Part {
                 dir: d.clone(),
                 strip: s,
+                meta,
                 offset: reg_lines,
                 reg_lines: r,
             });
@@ -146,7 +166,7 @@ impl Roll {
         let keys: Vec<Option<(i32, bool)>> = parts
             .iter()
             .map(|p| {
-                let l = crate::dxframes::for_dir(&p.dir, &fmt, p.reg_lines, &[])?.list;
+                let l = p.dx_numbers(&fmt)?.list;
                 let mut v: Vec<i32> = l.iter().map(|e| e.value).collect();
                 v.sort_unstable();
                 (!v.is_empty()).then(|| (v[v.len() / 2], crate::dxframes::descending(&l)))
@@ -169,8 +189,9 @@ impl Roll {
         }
         let (tables, tables_src) = match load_tables(dir, o.tables.as_deref(), fmt.pixels)? {
             Some(t) => t,
+            // The first strip fed: its film-base levels stand in for missing tables.
             None => (
-                fr::base_tables(&strip.base_levels()?),
+                fr::base_tables(&StripFile::open(dir, fmt.pixels, stagger)?.base_levels()?),
                 "no tables kept: gains from each pixel's film base".into(),
             ),
         };
@@ -191,23 +212,19 @@ impl Roll {
             format: o.format,
             matrix,
             matrix_src,
-            strip,
             reg_lines,
             parts,
             dirs,
         })
     }
 
-    /// The roll's DX index list (`crate::dxframes`): each strip's own list from its folder
-    /// (its scan.toml), moved to the roll's line numbers and joined in feed order; `None` when
-    /// no strip has one. The numbers are the film's own, so they carry across the strips.
+    /// The roll's DX index list (`crate::dxframes`): each strip's own list from its scan.toml,
+    /// moved to the roll's line numbers and joined in join order; `None` when no strip has one.
+    /// The numbers are the film's own, so they carry across the strips.
     pub fn dx_list(&self) -> Option<Vec<crate::dxframes::Entry>> {
-        if self.parts.len() == 1 {
-            return crate::dxframes::for_dir(&self.parts[0].dir, &self.fmt, self.reg_lines, &[]).map(|n| n.list);
-        }
         let mut all = Vec::new();
         for p in &self.parts {
-            if let Some(n) = crate::dxframes::for_dir(&p.dir, &self.fmt, p.reg_lines, &[]) {
+            if let Some(n) = p.dx_numbers(&self.fmt) {
                 all.extend(n.list.into_iter().map(|mut e| {
                     e.line += p.offset as i64;
                     e
@@ -230,9 +247,6 @@ impl Roll {
     /// own (as TLB frames each strip buffer), the frames and runs moved to the roll's line
     /// numbers, one display fit over all strips, the overviews joined.
     pub fn analyse(&self, progress: Option<&AtomicUsize>) -> Result<Analysis, RollError> {
-        if self.parts.len() == 1 {
-            return self.analyse_part(&self.strip, self.reg_lines, progress);
-        }
         let bin = self.fmt.decimation;
         let mut joined: Option<Analysis> = None;
         let mut samples_all: Vec<[u16; 3]> = Vec::new();
@@ -261,10 +275,6 @@ impl Roll {
         let mut j = joined.ok_or_else(|| RollError::Bad("no strips".into()))?;
         j.render = Render::fit(ColourPath::of(self.mode.film), self.matrix, &samples_all);
         Ok(j)
-    }
-
-    fn analyse_part(&self, strip: &StripFile, reg_lines: usize, progress: Option<&AtomicUsize>) -> Result<Analysis, RollError> {
-        self.scan_part(strip, reg_lines, progress).map(|(a, _)| a)
     }
 
     /// [`Self::analyse`] of one strip, with its display-fit samples.
@@ -438,31 +448,20 @@ impl Roll {
         }
         let t = &self.tables;
         let mut line = vec![[0u16; 3]; b.pixels()];
-        if self.parts.len() > 1 {
-            // A cut strip: the box's lines read from its strip; a patch is in roll lines
-            // (`ir::Cleaner` cleans each box on its own strip's IR plane).
-            let p = self
-                .part_of(b.first_line, b.last_line)
-                .ok_or_else(|| RollError::Bad("frame box spans two cut strips".into()))?;
-            let off = p.offset;
-            return p.strip.registered_step(b.first_line - off, b.last_line - off, step.max(1), |j, raw| {
-                for (k, v) in line.iter_mut().enumerate() {
-                    *v = x14(t, raw, b.first_px + k);
-                }
-                if let Some(p) = patch {
-                    p.apply(j + off, b.first_px, &mut line);
-                }
-                f(j + off - b.first_line, &line);
-            });
-        }
-        self.strip.registered_step(b.first_line, b.last_line, step.max(1), |j, raw| {
+        // The box's lines read from its strip; a patch is in roll lines (`ir::Cleaner` cleans
+        // each box on its own strip's IR plane).
+        let p = self
+            .part_of(b.first_line, b.last_line)
+            .ok_or_else(|| RollError::Bad("frame box spans two cut strips".into()))?;
+        let off = p.offset;
+        p.strip.registered_step(b.first_line - off, b.last_line - off, step.max(1), |j, raw| {
             for (k, v) in line.iter_mut().enumerate() {
                 *v = x14(t, raw, b.first_px + k);
             }
             if let Some(p) = patch {
-                p.apply(j, b.first_px, &mut line);
+                p.apply(j + off, b.first_px, &mut line);
             }
-            f(j - b.first_line, &line);
+            f(j + off - b.first_line, &line);
         })
     }
 }

@@ -554,7 +554,7 @@ export component AppWindow inherits Window {
                         clicked => { root.copy-log(); }
                     }
                     Label {
-                        text: "Each roll's folder also gets this log as activity.txt.";
+                        text: "Each roll also gets this log as activity.txt.";
                         secondary: true;
                         small: true;
                     }
@@ -615,7 +615,7 @@ export component AppWindow inherits Window {
         close => { root.overlay = 0; }
         FormField {
             label: "Save scans in";
-            help: "Each scan gets its own new folder here; nothing is overwritten.";
+            help: "Each scan gets its own new roll file here; nothing is overwritten.";
             TextField {
                 text <=> root.output-root;
                 edited => { root.settings-edited(); }
@@ -638,7 +638,7 @@ export component AppWindow inherits Window {
                 toggled => { root.scan-settings-changed(); }
             }
             Label {
-                text: "Saves the film-edge sensor readings to dx-raw.csv in each scan folder, so film codes the scanner misses can still be decoded. Saved at once.";
+                text: "Saves the film-edge sensor readings to dx-raw.csv in each roll, so film codes the scanner misses can still be decoded. Saved at once.";
                 secondary: true;
                 small: true;
             }
@@ -648,7 +648,7 @@ export component AppWindow inherits Window {
                 toggled => { root.scan-settings-changed(); }
             }
             Label {
-                text: "Shows the scanner's activity log on the Scan screen. Each roll's folder gets it as activity.txt either way. Saved at once.";
+                text: "Shows the scanner's activity log on the Scan screen. Each roll gets it as activity.txt either way. Saved at once.";
                 secondary: true;
                 small: true;
             }

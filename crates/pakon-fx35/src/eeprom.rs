@@ -62,16 +62,10 @@ pub const COPIES: [Copy; 4] = [
     },
 ];
 
-/// Reflected CRC-32 (init 0xFFFFFFFF, final inversion).
+/// Reflected CRC-32 (IEEE: init 0xFFFFFFFF, polynomial 0xEDB88320, final inversion), the
+/// sections' check; the same CRC as zip's ([`crate::pack::zip`]), so one implementation.
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
-        }
-    }
-    !crc
+    crc32fast::hash(data)
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {

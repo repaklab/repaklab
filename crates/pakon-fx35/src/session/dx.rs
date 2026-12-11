@@ -243,10 +243,15 @@ pub const MIN_VOTES: usize = 2;
 /// (no scan.toml, or DX not read).
 pub fn read_dir(dir: &Path) -> Result<Option<Reading>, String> {
     match crate::meta::ScanMeta::read_dir(dir) {
-        Ok(m) => m.dx_replies().transpose().map(|r| r.map(|r| read(&r))),
+        Ok(m) => read_meta(&m),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// [`read_dir`] of an already parsed scan.toml.
+pub fn read_meta(m: &crate::meta::ScanMeta) -> Result<Option<Reading>, String> {
+    m.dx_replies().transpose().map(|r| r.map(|r| read(&r)))
 }
 
 /// The bundle name of the film table.

@@ -501,7 +501,7 @@ optically (capture-scan.md §9.1: D 0.144 / 0.4 / 0.715 × 3500 × diagonal ≈ 
 So the film base is compensated once, optically, and the constants re-encode it for Ansel;
 the 12-bit output is not yet a viewable positive.
 
-Our `frames` and the scan's `strip.png` reproduce steps 1-2 exactly (with the tables we
+Our `frames` and the GUI's plain rendering reproduce steps 1-2 exactly (with the tables we
 have, without the leak term) and then apply our own display step, described in
 docs/design/session.md §11.8.
 

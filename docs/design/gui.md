@@ -41,7 +41,7 @@ the live preview); the fault latch has no reset for "scanner was power-cycled".
 pakon-fx35 (lib)
   session/*        protocol, unchanged in behaviour (allow-lists, replays)          [no new packets]
   usb              nusb transports + enumerate/open/load, moved from the CLI         feature "usb" (default)
-  roll             offline: scan dir, strip reader, framing, frame images, edits, export   (no USB)
+  roll             offline: packed roll, strip reader, framing, frame images, edits, export (no USB)
   job              synchronous jobs over a Link: connect, load_firmware, scan_to_dir, calibrate,
                    lamp_off, poll; report through Event; cancel through StopToken     feature "usb"
   worker           one thread that owns the Link and runs jobs + idle polling        feature "usb"
@@ -182,9 +182,10 @@ pub fn poll(c: &mut Connected, n: u64) -> Result<DeviceStatus, JobError>;       
 - `connect` = open, EEPROM read (`eeprom::read_all`, read-only A4/A9), `Unit::from_copies`, stage-1 probe and
   stage-2 init. Every later job still runs its own init exactly as today (`scan::run`, `ledcal::run_at`): v1 does
   not restructure any sequence; each job is the CLI's hardware-proven sequence.
-- `scan_to_dir` = today's CLI `scan` body: create files first (`create_new`), `scan::run`, strip.raw through a
-  1 MiB `BufWriter` on the USB thread (as now), scan.txt, tables, negmatrix.txt, strip.png, then (optional) the
-  framing. The only new thing in the sink is the `Lines` hand-off (2.6).
+- `scan_to_dir` = today's CLI `scan` body: create the roll first (never overwritten), `scan::run`, strip.raw
+  streamed on the USB thread, then scan.toml, tables, negmatrix.txt and (optional) the framing. [Updated
+  2026-12-11: everything goes into one packed roll `.fx35`, session.md §11.13; no strip.png any more.] The only
+  new thing in the sink is the `Lines` hand-off (2.6).
 - `calibrate` is optional in the UI (a "Check calibration" action); the scan always runs its own corrections first,
   as the original does (session.md §11.2). "Calibration status" in the UI is the last `CalSummary` (offsets, gains,
   currents, duties, converged, guide thresholds, lamp-ready ticks) with its time.
@@ -247,7 +248,7 @@ dropped and the preview shows a gap; strip.raw is unaffected. `Lines` is not emi
 pub struct Roll { pub dir: PathBuf, pub mode: Mode, pub tables: Tables, pub tables_src: String,
                   pub matrix: NegMatrix, pub lines: usize, strip: StripFile }
 impl Roll {
-    pub fn open(dir: &Path, o: &OpenOpts) -> Result<Roll, RollError>;   // scan.txt, tables, negmatrix
+    pub fn open(dir: &Path, o: &OpenOpts) -> Result<Roll, RollError>;   // scan.toml, tables, negmatrix
     pub fn analyse(&self, every: usize) -> Result<Analysis, RollError>;  // one pass: statistic + samples
     pub fn frame(&self, b: &FrameBox) -> Result<FrameData, RollError>;   // registered, corrected x14
 }
@@ -265,7 +266,9 @@ pub mod export { pub fn tiff16(..); pub fn png8(..); pub fn jpeg8(..); }
 
 `StripFile` uses positional reads (`FileExt::read_at` / `seek_read`), so render threads read concurrently without
 a shared cursor and without memory-mapping a 1.5 GB file. `roll` is what CLI `frames` and the GUI both use; the
-frames output files must stay byte-identical (2.9).
+frames output files must stay byte-identical (2.9). [As built 2026-12-11: `dir` is a packed roll `.fx35` and its
+plane is read through the zstd seek table (`pack::open_plane`); `Roll` holds `parts` (one per strip, an uncut roll
+has one) and no single `strip`.]
 
 Picture formats and even light (2026-12-10, docs/design/frame-geometry.md): `OpenOpts::default()` frames with
 `Choice::Auto` (full, half frame or XPan; `Analysis::kind` / `kinds`) and measures the even-light gains
@@ -280,10 +283,10 @@ and an even-light switch in Settings or the Roll screen, and the format in the f
 - Replay and fake-device tests: `led_cal_replays_the_original`, `led_cal_base16_replays_run5`,
   `scan_replays_run5_scan1`, `scan_fake_device_film_and_marker_loss`, `scan_fake_device_modes`, all unit tests.
 - Packet sequences and their order, the stop path, timeouts and bounds.
-- File formats: strip.raw (u16 LE as received), scan.txt (incl. the `resolution`/`film` lines), tables,
-  negmatrix.txt, frames.txt; `create_new` for scan outputs.
+- File formats: strip.raw (u16 LE as received), scan.toml (incl. `[mode]`), tables, negmatrix.txt, frames.toml;
+  a roll is never overwritten. [Updated 2026-12-11: the .txt metadata became TOML, session.md §11.14.]
 - CLI behaviour: every `--dry-run` output identical before and after the moves (diff), `frames` outputs byte-identical
-  on a stored scan directory.
+  on a stored roll.
 
 ### 2.10 As built: milestone 3 (`job`, 2026-12-06)
 
@@ -291,7 +294,7 @@ Where the code differs from 2.3/2.4, and why (everything else as designed):
 
 - `Event` also carries what the CLI prints, so its output stays the same: `Step` (every transaction), `Tick` (every
   session poll tick), `Eeprom { copy }`, `FirmwareLoading`, `FirmwareStarted { unconfirmed }`, `Note` (one line of a
-  job's summary; for a scan, the scan.txt lines). `Phase` variants carry owned copies of the session's pass reports
+  job's summary; for a scan, the lines kept in scan.toml's `[log]`). `Phase` variants carry owned copies of the session's pass reports
   (`DarkOffset(Pass)`, `Current(CurrentPass)`, `Duty(DutyPass)`, `Guide(Guide)`, `Bump`, `LampReady`,
   `FixedPattern`, `Bright`). Not yet: `Devices`, `Connected`/`Disconnected`, `JobStarted`/`JobFinished`, `Status`,
   `Calibration`, `Lines`, and the phases `Init`/`WaitingForFilm`/`Scanning`/`Stopping` (worker and live-scan
@@ -418,12 +421,12 @@ context. The list below is the original scope; its content is kept, its placemen
    scanning) with pass counts. Live strip view. Status panel: light board / setpoint / mainboard in °C with the
    warning/fault bands from `init` limits, LEDs on/off (0x83 bit 4), guide sensors, lines, film state, markers ok,
    elapsed, transfers/timeouts, last `Condition`s.
-3. **Roll** screen (opens after a scan, or File > Open roll for any scan directory, no device needed): strip
+3. **Roll** screen (opens after a scan, or Open roll for any packed roll `.fx35`, no device needed): strip
    overview with boxes (drag to move, handles to resize, Delete), frame list with thumbnails and
    include checkboxes, frame view with plain / Kodak-style toggle, rotate left/right, mirror, "apply to all".
    Calibration summary of the roll (from scan.toml).
 4. **Export** dialog: formats (TIFF 16-bit, JPEG quality, PNG), which rendering for 8-bit files, frames (all
-   included / selected), target folder (default `<roll>/export`).
+   included / selected), target folder (default `<roll>_export` beside the roll file).
 5. **Settings**: Kodak install path (checked with `render::Kodak::load`, shows what was found or why not), firmware
    file (checked with `firmware::identify`), output root, defaults (mode, formats).
 6. **About** with `AboutSlint` (licence condition, §5.4). **Driver help** (Windows, §5.1).
@@ -448,19 +451,20 @@ read) in the per-user config dir: `%APPDATA%\pakon-fx35\` (Windows),
 `kodak_install`, `output_root`, `mode`, `film`, `export_tiff`, `export_jpeg`, `jpeg_quality`, `export_png`,
 `export_rendering` (`kodak` | `plain`). Nothing Kodak is copied; paths only.
 
-### 4.6 Roll folder
+### 4.6 Roll file
+
+A roll is one packed file (session.md §11.13; roll folders are gone since 2026-12-11):
 
 ```
-<output_root>/<roll name>/          default name YYYY-MM-DD_HHMM, never reused (create_new semantics)
-  strip.raw scan.toml dark_*.u16 bright_*.u32 negmatrix.txt strip.png   as `pakon-fx35 scan`
-  frames/frames.toml (+ the CLI's frame files if made by the CLI)       auto framing, never edited by the GUI
-  edits.toml                                                             user boxes + orientation (below)
-  export/  frame_17A.tif frame_17A.jpg|png export.txt                    export-2/, -3/ if export/ exists
-                                                                         (names below)
-  cache/                                                                 thumbnails, frame stats; deletable
+<output_root>/<roll name>.fx35       default name YYYY-MM-DD_HHMM, _2, _3 ... when taken; never overwritten
+  strip.raw.zst scan.toml dark_*.u16 bright_*.u32 negmatrix.txt dx-raw.csv   as `pakon-fx35 scan` (an uncut roll)
+  (cut strips: roll.toml, scan.toml, activity.txt at the root, one strip_NN/ per strip as above)
+  edits.toml                                                    user boxes + orientation (below), GUI Save
+<output_root>/<roll name>_export/    frame_17A.tif frame_17A.jpg|png export.txt (export-2.txt, ... on a re-export)
+<output_root>/<roll name>_frames/    frames.toml + frame files, only when the CLI's `frames` made them
 ```
 
-`edits.toml` (since 2026-12-11; written as `.part` then renamed; layout in session.md §11.14):
+`edits.toml` (since 2026-12-11; stored into the roll by an append-update of the archive; layout in session.md §11.14):
 
 ```
 format = "pakon-fx35 edits"
@@ -485,7 +489,7 @@ adjust = { contrast = 5, curve_rgb = [[0, 0], [64, 40], [255, 255]] }   absent: 
 The older `edits.txt` format is no longer read (user decision 2026-12-11; session.md §11.14). Missing keys read
 as their defaults (film order, auto format, even light on, IR cleaning on, film from the scan).
 
-If there is no edits.toml, boxes come from the auto framing. "Reset to auto" rewrites it from frames.toml.
+If there is no edits.toml, boxes come from the auto framing. "Reset to auto" goes back to the auto framing.
 
 ### 4.7 Export pipeline
 
@@ -493,7 +497,7 @@ Per included box, on the render pool, in frame order: `Roll::frame` (x14) → pl
 and, if chosen, the Kodak path (needs the roll balance over all included boxes) → orientation → writers:
 TIFF 16-bit RGB = plain display values (as `frames`; Kodak-style output exists only in 8 bits, its ICC step ends
 there); JPEG/PNG 8-bit = Kodak-style (colour negative with an install path) else plain with gamma 1/1.6. Each file
-is written as `.part` and renamed; `export.txt` lists the settings, the rendering per file and the boxes.
+is written as `.part` and renamed; `export.txt` (an export report, not metadata that is read back) lists the settings, the rendering per file and the boxes.
 Dependencies: `png` (compressed PNG) and `jpeg-encoder` (pure Rust), in the library under feature `export`.
 Progress and Cancel in the dialog (cancel between frames).
 
@@ -508,12 +512,12 @@ mirrored left-right (strip end at the left; `boxes::Axis`, 2026-12-09). Every po
 the overview goes through the same mapping, so a click selects the box drawn there, a drag or an arrow key
 moves the box the way the pointer or the key goes on screen, the edge drawn on the right is the box's first
 line; the geometry stays in strip lines. (The "Add box" button is gone, 2026-12-11.) The overview scrolls to keep the selected box in view (both directions). The order is presentation only:
-entries are sorted by `film_sort`, each entry keeps its own box with its edits, edits.txt stores boxes in the
-displayed order and `read_frames_txt` / the loader sort them back, and the roll balance gets the boxes in
+entries are sorted by `film_sort`, each entry keeps its own box with its edits, edits.toml stores boxes in the
+displayed order and the loader sorts them back, and the roll balance gets the boxes in
 strip order.
 
 **Roll orientation and the overview (user decisions 2026-12-10).** A new roll (no `roll_orient` in
-edits.txt) opens in `Orient::standard(backward)`: forward rolls in `Orient::STANDARD` (rows reversed, Kodak's
+edits.toml) opens in `Orient::standard(backward)`: forward rolls in `Orient::STANDARD` (rows reversed, Kodak's
 reading of film fed barcode up), rolls read backward (`dxframes::descending`) in `Orient::STANDARD_BACKWARD`
 = STANDARD turned 180 degrees = mirrored left-right only. A saved `roll_orient` is always used as saved;
 "Reset to auto" goes back to the roll's standard. The orientation words ("standard orientation", "turned
@@ -531,7 +535,7 @@ film order and so differs from the frame view by a left-right mirror. Boxes are 
 `boxes::Axis` (`mirror` along the strip, `yflip` across it, `px_len` = rows x bin): a box's drawn top is its
 last pixel when flipped, the arrow keys and drags act in screen directions (down on screen = towards pixel 0
 when flipped; Ctrl+arrow grows the screen's right/bottom edge), the cursor shape swaps top/bottom as drawn,
-and edits.txt stays in strip lines and pixels.
+and edits.toml stays in strip lines and pixels.
 
 ### 4.8 Contact sheet, frame order, picture format (2026-12-10)
 
@@ -555,12 +559,12 @@ Ctrl+C / Ctrl+V copy and paste adjustments. With several frames marked: the head
 Use for all of them, and Paste (button or Ctrl+V) makes the copied settings each marked frame's own,
 whatever "Apply to" says (one frame marked: Paste works as before).
 
-**Frame order** (`roll::edits::Order`, saved in edits.txt). *Film order* (default): along the strip,
+**Frame order** (`roll::edits::Order`, saved in edits.toml). *Film order* (default): along the strip,
 reversed when the roll was read backward (DX numbers falling). *Reverse order* (sheet header) swaps film
-order and reversed film order (`order reversed`; a roll without DX fed tail first); on an own order it turns
+order and reversed film order (`order = "reversed"`; a roll without DX fed tail first); on an own order it turns
 that order around. *Drag-to-reorder*: dragging marked frames in the sheet (pointer moved 8 px) shows an
 insertion bar and moves them, in their order, in front of the frame at the bar (`edits::move_items`); the
-order becomes the user's own (`order manual`: edits.txt lists the boxes in that order and the loader keeps
+order becomes the user's own (`order = "manual"`: edits.toml lists the boxes in that order and the loader keeps
 it; in film / reversed order the loader sorts as before). *Film order* (header) goes back. A box added in an
 own order goes next to its neighbour along the strip; "Reset frames to automatic" and a format change go
 back to film order. Order is presentation only: each frame's Use, orientation and adjustments live in its
@@ -574,13 +578,14 @@ roll's unlabelled frames (now numbered in film order) and in reversed / own orde
 before, NN was always the scan order.
 
 **Picture format and even light** (Roll section, left panel; docs/design/frame-geometry.md). `Frame format`
-Auto / Full / Half / XPan (`format` line) and `Even light (plain colour)` (`even_light 0` when off; the
-step is the plain rendering's only, never Kodak's) are saved, then the roll is opened again with
+Auto / Full / Half / XPan (`picture_format`) and `Even light (plain colour)` (`even_light = false` when off;
+the step is the plain rendering's only, never Kodak's) are saved with the edits, then the roll is opened again with
 `OpenOpts { format, no_flatten }` (both are decided when a roll is read: the framing statistic and the flat
 profile are not kept). A format change frames the roll again (`open_roll` with `reframe`): the new boxes
 replace the old ones, each taking the Use mark, orientation and adjustments of the old box its centre lies
-in, the order goes back to film order, and edits.txt is written. frames.txt (the original's full-frame
-framing) is used for the automatic boxes only with Auto. The roll info shows the detected format: the main
+in, the order goes back to film order, and the edits are kept in memory until Save (since 2026-12-11; they
+were written at once before). A frames.toml beside the roll (`<stem>_frames/`, the CLI's full-frame framing)
+is used for the automatic boxes only with Auto. The roll info shows the detected format: the main
 one, other formats mixed in with their counts (Auto: full frames with XPan), and "found automatically" or
 "your choice" (`Analysis::kind`, `Analysis::kinds`).
 
@@ -635,7 +640,9 @@ The licence choice is the user's decision; GPL-3.0 would also work but makes the
 ## 6. Phased plan
 
 One agent per milestone; "HW" milestones run in the main session with the user present. Every milestone keeps
-`cargo test` and `cargo clippy --all-targets` clean and §2.9 intact.
+`cargo test` and `cargo clippy --all-targets` clean and §2.9 intact. (The table is the plan as written in
+2026-12; its file names are those of the time: scan folders and `.txt` files became packed rolls and TOML on
+2026-12-11, session.md §11.13-11.14.)
 
 | # | Milestone | Who | Proof |
 |---|---|---|---|
@@ -722,7 +729,7 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
   before the film); right = Scan (Start scan, large red Stop, not collapsible, the five steps Warming up /
   Calibrating / Waiting for film / Scanning / Finishing, a progress line), Scanner status (lamp state and
   temperatures in plain words; during a job from the job's own poll ticks). See §7.5 for milestone 9 as built.
-- **Roll context** (rearranged 2026-12-11 after the user's review): left = Roll (scan folder, Open, summary,
+- **Roll context** (rearranged 2026-12-11 after the user's review): left = Roll (roll file, Open, summary,
   "Scan more strips into this roll" on a cut-strips roll, which switches to the scan view while it runs, frame
   format, even light, Reset frames to automatic), Colour (Kodak / Plain, film, IR dust removal), Frame
   (rotate left / right, flip, apply to this frame or the whole roll; the add / remove box buttons are gone:
@@ -746,8 +753,8 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
 
 ### 7.5 As built: milestone 9 (live scan, 2026-12-07)
 
-- Start scan: mode from the scan settings, folder = "Save scans in" + `YYYY-MM-DD_HHMM` (local time), `_2`, `_3`
-  ... when it exists (an existing folder is never reused; the job's `create_new` still guards every file);
+- Start scan: mode from the scan settings, roll file = "Save scans in" + `YYYY-MM-DD_HHMM.fx35` (local time),
+  `_2`, `_3` ... when it exists (an existing roll is never reused or overwritten; updated 2026-12-11, was a folder);
   `Limits::for_res`. The F-135 (not Plus) cannot start a scan (the library refuses it).
 - Phases come from the job's events: `JobStarted` = warming up, the first `Phase` other than `Guide` = calibrating,
   `ScanStarted` = waiting for film ("Feed the film into the scanner now."), a `ScanProgress` with film =
@@ -773,8 +780,8 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
 ### 7.5.1 Live film code (DX) (2026-12-08)
 
 - Library: every PicL 0x90 reply the scan reads (poll ticks and the drain before the stop path) is reported once,
-  right after it is read, as `scan::Progress::Dx` -> `job::Event::Dx(Vec<u8>)`: exactly dx.txt's replies in
-  dx.txt's order (test `sim::tests::dx_events_are_the_replies_of_dx_txt`). Nothing sent, no timing and no file
+  right after it is read, as `scan::Progress::Dx` -> `job::Event::Dx(Vec<u8>)`: exactly scan.toml's `[dx]` replies in
+  their order (test `sim::tests::dx_events_are_the_replies_of_scan_toml`). Nothing sent, no timing and no file
   changes. The worker forwards them as control events (never coalesced or dropped).
 - GUI (`src/dxlive.rs`): the replies of the current scan are kept and `dx::read` runs again after each; the Scan
   context's right panel has a "Film code (DX)" section (shown from Start scan on, kept after the scan): waiting /
@@ -792,7 +799,7 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
   at 3199, film start 3460).
 - Settings > Advanced: check box "Record raw DX sensor data" (on by default, saved as `dx_raw` in
   settings.toml) sets `scan::Limits::dx_raw`.
-- Simulator: `Sim::replay_dx` (opt-in, the GUI's `--simulate` calls it) serves the stored dx.txt replies, bytes
+- Simulator: `Sim::replay_dx` (opt-in, the GUI's `--simulate` calls it) serves the stored scan.toml `[dx]` replies, bytes
   unchanged, once the served lines reach them, raising FX2 STATUS bit 7 and PicL flag 0x20 so the session drains
   them as on hardware.
 
@@ -800,7 +807,7 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
 
 - This unit cannot read DX codes, and without a film code Kodak's roll correction skips its film step (strong
   casts). The Colour section has a "Film" drop-down (component `Picker`: button, popup with a filter field and a
-  list): "Read from scan" (the voted `dx.txt` code if any; default), "Unknown" (no code), and the products of
+  list): "Read from scan" (the voted code of scan.toml `[dx]`, else our decoder's, if any; default), "Unknown" (no code), and the products of
   the bundled `common-ProdCodeTable.dpi`, one row per product and film speed ("ISO 400 - KODAK GOLD 400 GEN 9
   (96-1)"; only the table's own labels, "Product N" where it has none; the lowest generation of a speed stands for
   the others). Kodak's roll correction only tests that a code is present; the product/generation value does not
@@ -818,7 +825,7 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
   negative before anything is sent (the reason shows under Start scan; the library checks `Mode::supported_ir`
   again). The DX panel knows that Base 8 reads the film code only with IR (`DxLive::start_ir`, `dx_word_ir`).
 - Roll screen, Colour section: when the roll has `strip-ir.raw` (and its `dark_ir`/`bright_ir` tables), a check
-  box "Remove dust and scratches (IR)", per roll, on by default, saved in `edits.txt` as `ir_clean 0` only when
+  box "Remove dust and scratches (IR)", per roll, on by default, saved in `edits.toml` as `ir_clean = false` when
   turned off. Hidden for rolls without IR; a note says so when the IR files are there but unreadable.
 - Cleaning is the library's (`ir::Cleaner`, `ir::Patch`, docs/design/ir-clean.md): per frame box the IR mask and
   fill run once, on the render pool thread that first needs the frame, and only the filled pixels are kept (a few
@@ -895,9 +902,8 @@ says "before adjustments" / "adjusted"), and a note saying whose settings are sh
   the script runs once the roll balance / the selected frame's current view is in).
 
 **Storage** (edits.toml: `roll_adjust = { brightness = 2, red = -1 }` and a box's `adjust = { ... }` /
-`adjust = {}`, keys as below; files without these keys read as none; the older `edits.txt` words below are no
-longer read): `roll_adjust brightness 2 red -1` (only when set) and, on a box line after its orientation,
-`adjust contrast 5 sharpness 30` or `adjust none` (own settings, all neutral). The settings live on
+`adjust = {}` (own settings, all neutral); only the non-zero controls are written, by their
+`adjust::CONTROLS` keys; files without these keys read as none). The settings live on
 the box, so they stay with the physical frame when the display order is reversed (§4.7) or boxes
 are re-sorted. "Reset frames to automatic" makes new boxes (their own settings go; the roll's stay).
 
@@ -971,7 +977,7 @@ everything. The tint is added after the curves, so grading does not change with 
   Blending. Two sliders per zone rather than wheels: exact with the mouse, compact, and the same
   component as every other control (double-click resets, value readout).
 - Live preview as §7.8 (curve drags and slider moves re-render only the shown frame; thumbnails
-  and edits.txt when let go); Before/after, Copy/Paste, This frame / Whole roll, Reset all and
+  and the edits in memory when let go, saved with Save); Before/after, Copy/Paste, This frame / Whole roll, Reset all and
   multi-select paste carry curves and grading because they are part of `Adjust`. A curve change
   in Whole roll mode sets that channel's curve on every frame with its own settings.
 - Before/after fix (2026-12-11): a view rendered for the other side of "Show before adjustments"
@@ -983,11 +989,10 @@ everything. The tint is added after the curves, so grading does not change with 
 - Script actions: `curvech:N`, `curve:N:x/y,x/y,..`, `cpress:FX:FY`, `cdrag:FX:FY`, `crelease`,
   `cdouble:FX:FY`, `creset`, `zone:N`; grading through `adj:shadow_hue:220` etc.
 
-**Storage** (edits.toml: in the adjust table, `curve_rgb = [[0, 0], [64, 40], [192, 210], [255, 255]]`; the
-older `edits.txt`, no longer read, had: `curve_rgb 0/0,64/40,192/210,255/255` (and
-`curve_red` / `curve_green` / `curve_blue`) only for a curve other than the default; grading
+**Storage** (edits.toml, in the adjust table): `curve_rgb = [[0, 0], [64, 40], [192, 210], [255, 255]]`
+(and `curve_red` / `curve_green` / `curve_blue`) only for a curve other than the default; grading
 keys `shadow_hue shadow_sat mid_hue mid_sat high_hue high_sat global_hue global_sat
-grade_balance grade_blend` only when not 0. Old files read as before. A curve whose points all lie
+grade_balance grade_blend` only when not 0. A curve whose points all lie
 on the diagonal (anchors not moved) is stored (the anchors are the user's) but has no effect.
 export.txt's adjustments line lists them the same way.
 
@@ -1000,7 +1005,7 @@ export.txt's adjustments line lists them the same way.
 - One primary button per area; danger is only for actions that turn the lamp off or stop the film, and for
   confirming the stop-failed check.
 - **Wording**: plain words for ordinary users. No register addresses, hex, USB IDs, protocol or file-format
-  terms (FX2, EEPROM, LED currents, 0x83, F135, edits.txt, lines) anywhere in the window; those go to the log
+  terms (FX2, EEPROM, LED currents, 0x83, F135, edits.toml, lines) anywhere in the window; those go to the log
   (stderr). "Scanner program" not "firmware" in settings; "lamp" not "LEDs".
 - **One source of truth for the scanner state**: the top-bar chip (`State::label`, `state.rs`). Nothing else
   restates it (the old "Firmware: ..." line is gone). Labels: Scanner off or not found, Driver needed, Not
@@ -1010,5 +1015,5 @@ export.txt's adjustments line lists them the same way.
   `state_words_are_plain` (state.rs test) checks the labels and readings for technical terms.
 - Activity and results go to the status line; the stop-failed text is the only modal that stays until
   dismissed.
-- Screenshots for review: `pakon-fx35-gui --roll <scan dir> [--roll-select N] [--size WxH] --shot <png> <s>`,
+- Screenshots for review: `pakon-fx35-gui --roll <roll.fx35> [--roll-select N] [--size WxH] --shot <png> <s>`,
   `--show settings|help|about|stop-failed`; check 1100 x 860 (default) and 900 x 560 (minimum).

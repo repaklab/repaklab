@@ -44,7 +44,7 @@ pub struct IrTables {
 }
 
 impl IrTables {
-    /// `dark_ir.u16` and `bright_ir.u32` of a scan directory; `px` entries each.
+    /// `dark_ir.u16` and `bright_ir.u32` of a strip of a packed roll; `px` entries each.
     pub fn load(dir: &Path, px: usize) -> Result<IrTables, RollError> {
         let read = |n: &str| crate::pack::read(&dir.join(n)).map_err(|e| io(format!("reading {}", dir.join(n).display()), e));
         let dark = crate::bytes::u16s_from_le(&read(DARK_IR_FILE)?);
@@ -56,7 +56,7 @@ impl IrTables {
     }
 }
 
-/// `strip-ir.raw` of a scan directory.
+/// `strip-ir.raw` of a strip of a packed roll (stored as `strip-ir.raw.zst`).
 pub struct IrFile {
     f: crate::pack::Plane,
     pub lines: usize,

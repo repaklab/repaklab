@@ -48,9 +48,10 @@ placed without their own picture run (between found frames, towards the ends).
 - **DX labels**: unchanged Kodak rule, the half-frame code nearest the frame centre. The DX code
   marks every 19 mm (`17`, `17A`, `18`, ...), so half frames get one label each (`17`, `17A`); an XPan
   frame gets the label at its centre. [I: follows from the rule; no real half-frame roll checked.]
-- frames.txt: a `format (ours)` line (choice, main format, nominal runs per format) and a `format`
-  column per frame. GUI (2026-12-10, gui.md §4.8): the Roll section's `Frame format` Auto / Full /
-  Half / XPan, saved per roll in edits.txt (`format` line, absent = Auto), opens the roll again with
+- frames.toml (CLI `frames`): a `format (ours)` line in its `notes` (choice, main format, nominal runs
+  per format) and `picture_format` per `[[frame]]`. GUI (2026-12-10, gui.md §4.8): the Roll section's
+  `Frame format` Auto / Full / Half / XPan, saved per roll in edits.toml (`picture_format`, absent =
+  auto), opens the roll again with
   `OpenOpts::format` and frames it again; the roll info shows `Analysis::kind` and the counts of
   other formats in `Analysis::kinds`.
 
@@ -93,8 +94,8 @@ falloff that the open-gate calibration does not see. Cause not known [I: light p
 gate differs from the open gate].
 
 Correction (`flat.rs`, colour negative only, on by default, `--no-flatten` / `OpenOpts::no_flatten`
-off; GUI: the Roll section's `Even light (plain colour)` check, saved per roll as `even_light 0` in
-edits.txt when off, gui.md §4.8):
+off; GUI: the Roll section's `Even light (plain colour)` check, saved per roll as `even_light = false` in
+edits.toml when off, gui.md §4.8):
 - Sample up to 2000 registered lines evenly, corrected with the scan's tables. A line is film base
   when each of 20 bands is at least 0.9 x that band's 99th percentile over the sample, and the 99th
   percentile is at least 1.2 x the band's median line (the base must stand out; our rolls ~1.5).
@@ -108,7 +109,7 @@ edits.txt when off, gui.md §4.8):
   `export::frame12` via `Roll::box_x14`): that path stays Kodak-exact, also outside Kodak's falloff
   exposure band (see the comparison below). The framing statistic and the display fit use the scan's
   own correction too, so the framing is the original's; strip.raw is never changed.
-- frames.txt says whether it ran and the edge levels it removed.
+- frames.toml's `notes` (and the CLI's output) say whether it ran and the edge levels it removed.
 
 A multiplicative correction assumes the falloff scales the picture as it scales the base [I]. Slides
 (unexposed film is black) and strips without visible base get none. Not applied yet: the CLI's

@@ -588,10 +588,7 @@ pub fn accumulate(stream: &[u8], pixels: usize, lines: usize) -> (usize, Vec<u32
 /// `pixels × 3` interleaved R, G, B samples and then a planar IR block of `pixels` samples
 /// (run 6). The sums stay `[plane × pixels + pixel]` (IR = plane 3).
 pub fn accumulate_planes(stream: &[u8], pixels: usize, planes: usize, lines: usize) -> (usize, Vec<u32>) {
-    let samples: Vec<u16> = stream
-        .chunks_exact(2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
-        .collect();
+    let samples = crate::bytes::u16s_from_le(stream);
     let len = pixels * planes;
     let rgb = pixels * CHANNELS;
     let mut sums = vec![0u32; len];
@@ -1301,10 +1298,7 @@ mod tests {
             ]
         );
         // An IR line: R, G, B interleaved, then the IR plane; sums per plane.
-        let line: Vec<u8> = [1u16, 2, 3, 11, 12, 13, 7, 8]
-            .iter()
-            .flat_map(|s| s.to_le_bytes())
-            .collect();
+        let line = crate::bytes::u16s_to_le(&[1, 2, 3, 11, 12, 13, 7, 8]);
         assert_eq!(accumulate_planes(&line, 2, 4, 1), (1, vec![1, 11, 2, 12, 3, 13, 7, 8]));
         // Base 16's window is reg 4 and reg 5 only (run 5).
         let w: Vec<String> = b16.window(Model::Plus).iter().map(|r| hex(r.packet.bytes())).collect();

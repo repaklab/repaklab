@@ -120,7 +120,7 @@ impl Entry {
         Entry { tag, ty: 2, n: data.len() as u32, data }
     }
     fn shorts(tag: u16, v: &[u16]) -> Entry {
-        Entry { tag, ty: 3, n: v.len() as u32, data: v.iter().flat_map(|x| x.to_le_bytes()).collect() }
+        Entry { tag, ty: 3, n: v.len() as u32, data: crate::bytes::u16s_to_le(v) }
     }
     fn long(tag: u16, v: u32) -> Entry {
         Entry { tag, ty: 4, n: 1, data: v.to_le_bytes().to_vec() }
@@ -216,11 +216,7 @@ pub fn tiff16(path: &Path, w: usize, h: usize, rgb: &[u16], px: usize, meta: &Im
     ]);
     let (hdr, _) = tiff_structure(ifd0, exif);
     o.write_all(&hdr)?;
-    let mut b = Vec::with_capacity(rgb.len() * 2);
-    for v in rgb {
-        b.extend(v.to_le_bytes());
-    }
-    o.write_all(&b)?;
+    o.write_all(&crate::bytes::u16s_to_le(rgb))?;
     o.flush()?;
     Ok(())
 }

@@ -128,6 +128,8 @@ impl fmt::Display for Packet {
     }
 }
 
+/// Bytes as `"09 9C 02 ..."` (upper-case hex, space separated): packets in logs, DX replies in
+/// scan.toml ([`crate::meta::parse_hex_bytes`] reads them back).
 pub fn hex(b: &[u8]) -> String {
     b.iter()
         .map(|x| format!("{x:02X}"))

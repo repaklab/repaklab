@@ -217,10 +217,7 @@ pub struct Line {
 /// samples until one has its LSB set (start of line), take `pixels × 3` samples, continue right
 /// after them. Stops after `max_lines`, or when no further start bit or not enough data is left.
 pub fn parse_lines(stream: &[u8], pixels: usize, max_lines: usize) -> Vec<Line> {
-    let samples: Vec<u16> = stream
-        .chunks_exact(2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
-        .collect();
+    let samples = crate::bytes::u16s_from_le(stream);
     let len = pixels * CHANNELS;
     let mut lines = Vec::new();
     let mut pos = 0;
@@ -670,7 +667,7 @@ mod tests {
                 }
             }
         }
-        s.iter().flat_map(|v| v.to_le_bytes()).collect()
+        crate::bytes::u16s_to_le(&s)
     }
 
     fn allow_listed(p: &[u8]) -> bool {

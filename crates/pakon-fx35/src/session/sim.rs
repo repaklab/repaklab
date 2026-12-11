@@ -283,6 +283,7 @@ impl Sim {
         self.lock().hw.current
     }
     /// The LED enable (PicL 0x80) and the motor (PicM 0xA0 .. 0xA2) as last written.
+    #[cfg(test)]
     pub fn lamp_and_motor(&self) -> (bool, bool) {
         let s = self.lock();
         (s.hw.enabled, s.hw.motor)
@@ -333,6 +334,7 @@ impl Sim {
     /// file; its folder created if missing), for tests and development: flat tables (dark 288,
     /// light 60000), `n` film lines whose samples count the line number, and a scan.toml with the
     /// [mode] and [corrections] [`Sim::open`] reads.
+    #[cfg(test)]
     pub fn write_flat_scan(path: &std::path::Path, n: usize) -> std::io::Result<()> {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;

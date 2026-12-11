@@ -2074,7 +2074,7 @@ mod tests {
             let mut l = vec![g; 8000];
             l[0] |= 1;
             l[6000..].fill(30000);
-            l.iter().flat_map(|s| s.to_le_bytes()).collect()
+            crate::bytes::u16s_to_le(&l)
         };
         let mut bytes = Vec::new();
         for (n, g) in [(20, 65000u16), (50, 30000), (20, 65000)] {

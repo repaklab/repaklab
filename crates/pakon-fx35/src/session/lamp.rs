@@ -452,6 +452,7 @@ pub struct Condition {
 /// TLB's lamp checks (`bDrvGetHardwareStatusLamp` 1000b890) with the limits stage 2 sent:
 /// the status bits and the temperature bands, ungated (see [`band_gated`] for when TLB
 /// applies the bands).
+#[cfg(test)]
 pub fn assess(r: &LampReading) -> Vec<Condition> {
     let mut v = assess_status(r);
     v.extend(assess_band(r));

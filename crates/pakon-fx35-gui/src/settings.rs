@@ -12,7 +12,7 @@ use pakon_fx35::ihex::Image;
 pub struct Settings {
     /// A firmware file to load instead of our own (optional override).
     pub firmware: String,
-    /// Where scan folders go.
+    /// Where new rolls (`.fx35` files) go.
     pub output_root: String,
     /// The Scan screen's film choice (0 colour C-41, 1 slide, 2 B&W) and the
     /// B&W-as-colour flag.

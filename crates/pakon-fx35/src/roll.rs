@@ -1,11 +1,11 @@
-//! Offline work on a scan directory (no USB): the strip reader, the scan's mode, correction
-//! tables and colour matrix as `scan` saves them, and the per-pixel film-base levels used when a
-//! scan kept no tables. The CLI's `frames` and the GUI both build on this; [`export`] holds the
-//! image writers.
+//! Offline work on a packed roll (a `.fx35` file, [`crate::pack`]; no USB): the strip reader,
+//! the scan's mode, correction tables and colour matrix as `scan` saves them, and the per-pixel
+//! film-base levels used when a scan kept no tables. The CLI's `frames` and the GUI both build
+//! on this; [`export`] holds the image writers.
 //!
 //! The strip reader ([`StripFile`]) reads at explicit offsets, so several threads can read one
-//! file at once without a shared cursor, and nothing is memory-mapped. `strip.raw` is only ever
-//! opened for reading.
+//! plane at once without a shared cursor, and nothing is memory-mapped. A roll is only ever
+//! opened for reading here.
 
 pub mod analysis;
 pub mod edits;
@@ -28,7 +28,8 @@ use crate::session::scan::Tables;
 /// The colour-negative matrix as `scan` saves it next to strip.raw.
 pub const NEG_MATRIX_FILE: &str = "negmatrix.txt";
 
-/// A cut-strips roll folder's list of its strip folders in feed order (`strips = [...]`).
+/// A cut-strips roll's list of its strip folders inside the archive, in feed order
+/// (`strips = [...]`).
 pub const ROLL_FILE: &str = "roll.toml";
 const ROLL_FORMAT: &str = "pakon-fx35 roll";
 
@@ -68,7 +69,7 @@ pub fn read_roll_list(dir: &Path) -> Result<Option<Vec<String>>, RollError> {
     }
 }
 
-/// Folder of cut strip `index` (from 1) in a roll folder: `strip_01`, `strip_02`, ...
+/// Folder of cut strip `index` (from 1) inside a packed roll: `strip_01`, `strip_02`, ...
 pub fn strip_dir_name(index: usize) -> String {
     format!("strip_{index:02}")
 }
@@ -110,7 +111,7 @@ const CHUNK: usize = 1024;
 /// Every this many strip lines go into the base-level histograms.
 const SAMPLE_EVERY: usize = 8;
 
-/// A failure reading a scan directory.
+/// A failure reading a packed roll.
 #[derive(Debug, Error)]
 pub enum RollError {
     #[error("{what}: {source}")]
@@ -129,19 +130,28 @@ impl RollError {
     }
 }
 
-/// The scan's mode from `dir/scan.toml` [mode], with a note saying where it came from. A folder
-/// without scan.toml, or a scan.toml without [mode], is an error.
-pub fn read_mode(dir: &Path) -> Result<(Mode, String), RollError> {
+/// The strip's `scan.toml`, parsed. `dir` must be a packed roll or a strip inside one; a strip
+/// without scan.toml is an error.
+pub fn read_meta(dir: &Path) -> Result<crate::meta::ScanMeta, RollError> {
     if pack::split(dir).is_none() {
         return Err(RollError::Bad(format!("{}: not a packed roll (a .{} file) or a strip inside one", dir.display(), pack::EXT)));
     }
-    let p = dir.join(crate::meta::SCAN_FILE);
-    let s = crate::meta::ScanMeta::read_dir(dir).map_err(|e| match e.kind() {
+    crate::meta::ScanMeta::read_dir(dir).map_err(|e| match e.kind() {
         std::io::ErrorKind::InvalidData => RollError::Bad(e.to_string()),
-        _ => RollError::io(format!("reading {}", p.display()), e),
-    })?;
+        _ => RollError::io(format!("reading {}", dir.join(crate::meta::SCAN_FILE).display()), e),
+    })
+}
+
+/// The scan's mode from a strip's parsed scan.toml [mode] ([`read_meta`]), with a note saying
+/// where it came from. A scan.toml without [mode] is an error.
+pub fn mode_of(dir: &Path, s: &crate::meta::ScanMeta) -> Result<(Mode, String), RollError> {
     let m = s.mode().map_err(|e| RollError::Bad(format!("{}: {e}", dir.display())))?;
-    Ok((m, format!("mode from {}", p.display())))
+    Ok((m, format!("mode from {}", dir.join(crate::meta::SCAN_FILE).display())))
+}
+
+/// The scan's mode from `dir/scan.toml` [mode] ([`read_meta`] then [`mode_of`]).
+pub fn read_mode(dir: &Path) -> Result<(Mode, String), RollError> {
+    mode_of(dir, &read_meta(dir)?)
 }
 
 /// The scan's correction tables if it kept them (`dark_r.u16`, `bright_r.u32`, ...), else those
@@ -270,7 +280,7 @@ pub(crate) fn read_exact_at(f: &File, buf: &mut [u8], at: u64) -> std::io::Resul
     Ok(())
 }
 
-/// `strip.raw` of a scan directory, read by line number (positional reads: `&self`, usable from
+/// `strip.raw` of a strip of a packed roll (stored as `strip.raw.zst`), read by line number (positional reads: `&self`, usable from
 /// several threads). A line is `px` pixels × R,G,B as u16 LE, as received; bit 0 is the
 /// start-of-line marker and is cleared by the readers here.
 pub struct StripFile {

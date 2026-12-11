@@ -1,4 +1,4 @@
-//! Our metadata files as TOML (user decision 2026-12-11): a scan folder's `scan.toml` (what the
+//! Our metadata files as TOML (user decision 2026-12-11): a strip's `scan.toml` (what the
 //! scan was, how it was set up, what it read, and its log), and small helpers the other TOML
 //! files share (`edits.toml`, `roll.toml`, `frames.toml`). docs/design/session.md §11.12.
 
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::session::mode::{FilmType, Mode, Resolution};
 
-/// The scan file of a scan folder.
+/// The scan file of a strip (and of a cut-strips roll's root) inside a packed roll.
 pub const SCAN_FILE: &str = "scan.toml";
 /// `format` of a scan.toml.
 pub const SCAN_FORMAT: &str = "pakon-fx35 scan";
@@ -24,12 +24,7 @@ pub fn toml_str(s: &str) -> String {
     toml::Value::String(s.to_string()).to_string()
 }
 
-/// Bytes as `"09 9C 02 ..."` (upper-case hex, space separated).
-pub fn hex_bytes(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" ")
-}
-
-/// Inverse of [`hex_bytes`].
+/// Inverse of [`crate::session::hex`] (`"09 9C 02 ..."`, hex bytes separated by spaces).
 pub fn parse_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
     s.split_whitespace().map(|x| u8::from_str_radix(x, 16).map_err(|e| format!("{x:?}: {e}"))).collect()
 }
@@ -145,15 +140,14 @@ pub struct ScanT {
     pub total_seconds: f64,
 }
 
-/// The files the scan wrote beside strip.raw.
+/// The files the scan wrote beside strip.raw. (An older `strip_png` key is ignored: no
+/// quick-look picture is written since 2026-12-11.)
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Files {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tables: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neg_matrix: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strip_png: Option<String>,
 }
 
 /// The IR lane.
@@ -219,7 +213,7 @@ pub struct DxRawT {
     pub soft_votes: Option<u32>,
 }
 
-/// A cut-strips roll (the roll folder's own scan.toml).
+/// A cut-strips roll (the roll's own scan.toml at the archive's root).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RollT {
     /// Strips in this file's [[strip]] tables; the folders are listed in roll.toml.
@@ -331,7 +325,7 @@ fn join_number_arrays(t: &str) -> String {
     out
 }
 
-/// A scan folder's metadata: its scan.toml.
+/// A strip's metadata: its scan.toml.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScanMeta {
     pub doc: ScanDoc,
@@ -440,7 +434,7 @@ mod tests {
         let mut d = ScanDoc::new();
         d.mode = Some(ModeT::of(mode, false));
         d.scan = Some(ScanT { film_start_line: Some(42), end: "FilmEnd".into(), ..ScanT::default() });
-        d.dx = Some(DxT { started: true, replies: vec![hex_bytes(&[9, 0x9C, 2])], ..DxT::default() });
+        d.dx = Some(DxT { started: true, replies: vec![crate::session::hex(&[9, 0x9C, 2])], ..DxT::default() });
         d.log.lines = txt.lines().map(str::to_string).collect();
         d.corrections = Some(Corrections { gains: vec![13, 13, 13], open_gate_duties: vec![0.5, 0.4, 0.15], ..Corrections::default() });
         let back = ScanDoc::from_toml(&d.to_toml()).unwrap();

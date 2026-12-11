@@ -1016,7 +1016,7 @@ pub fn next_roll_dir(batch: &Path) -> Result<PathBuf, JobError> {
     Ok(batch.join(format!("{BATCH_ROLL_PREFIX}{:02}.{}", max + 1, pack::EXT)))
 }
 
-/// Prefix of the roll folders of a batch ([`next_roll_dir`]).
+/// Prefix of the packed rolls of a batch ([`next_roll_dir`]).
 pub const BATCH_ROLL_PREFIX: &str = "roll_";
 
 /// Where the scan starts: the full run, or (tests) calibration results already in place.
@@ -1546,7 +1546,7 @@ fn write_outputs(
         let r = crate::session::dx::read(&o.dx_replies);
         doc.dx = Some(m::DxT {
             started: true,
-            replies: o.dx_replies.iter().map(|d| m::hex_bytes(d)).collect(),
+            replies: o.dx_replies.iter().map(|d| crate::session::hex(d)).collect(),
             codes: r.codes.len() as u32,
             valid: r.codes.iter().filter(|c| c.valid).count() as u32,
             product: r.vote.map(|v| v.product),
@@ -1598,9 +1598,9 @@ fn write_outputs(
     Ok((lines_stored > 2 * stagger + 8 && o.tables.usable(), dx_soft))
 }
 
-/// Cut strips: the roll folder's own scan.toml ([mode], so the roll's mode reads back from it,
-/// and one [[strip]] per strip), returned; the caller writes it and roll.toml (`names`, the
-/// strip folders in feed order).
+/// Cut strips: the roll's own scan.toml at the archive's root ([mode], so the roll's mode reads
+/// back from it, and one [[strip]] per strip), returned; the caller writes it and roll.toml
+/// (`names`, the strip folders inside the archive in feed order).
 fn write_roll_files(o: &scan::Outcome, names: &[String], emit: &dyn Fn(Event)) -> crate::meta::ScanDoc {
     use crate::meta as m;
     let mut doc = m::ScanDoc {

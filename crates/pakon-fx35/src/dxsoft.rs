@@ -784,7 +784,7 @@ pub fn search(rows: &[Sample], base: &Params) -> Decoding {
     })
 }
 
-// ---- scan folders --------------------------------------------------------------------------
+// ---- stored strips -------------------------------------------------------------------------
 
 /// The levels the PicL ran with after the guide step (applied levels, else the EEPROM's).
 pub fn levels_from_guide(g: &dxdiag::Guide) -> [u8; 4] {
@@ -825,6 +825,11 @@ impl Both {
 /// Decode `dir/dx-raw.csv` with the levels of `dir/scan.toml` ([guide] dx_levels); `None`
 /// without a trace.
 pub fn read_dir(dir: &Path) -> Result<Option<Both>, String> {
+    read_with(dir, crate::meta::ScanMeta::read_dir(dir).ok().and_then(|m| m.dx_levels()))
+}
+
+/// Decode `dir/dx-raw.csv` with `levels`; `None` without a trace.
+fn read_with(dir: &Path, levels: Option<[u8; 4]>) -> Result<Option<Both>, String> {
     let p = dir.join(crate::session::dxraw::FILE);
     let text = match crate::pack::read_to_string(&p) {
         Ok(t) => t,
@@ -832,22 +837,29 @@ pub fn read_dir(dir: &Path) -> Result<Option<Both>, String> {
         Err(e) => return Err(format!("{}: {e}", p.display())),
     };
     let rows = parse_csv(&text).map_err(|e| format!("{}: {e}", p.display()))?;
-    let levels = crate::meta::ScanMeta::read_dir(dir).ok().and_then(|m| m.dx_levels());
     Ok(Some(Both::run(&rows, levels)))
 }
 
-/// The roll's film code from our decoder (`dx-raw.csv`), if it has at least
-/// [`dx::MIN_VOTES`] agreeing valid codes.
-pub fn film_code(dir: &Path) -> Result<Option<Vote>, String> {
-    Ok(read_dir(dir)?.and_then(|b| b.ours.vote).filter(|v| v.votes >= dx::MIN_VOTES))
+/// The film code of one strip (product, generation) and a line saying where it came from: the
+/// scanner's own reader (scan.toml [dx]) when at least [`dx::MIN_VOTES`] valid codes agree;
+/// otherwise our decoder's on the raw sensor trace (dx-raw.csv, if the scan recorded it, with
+/// at least [`dx::MIN_VOTES`] agreeing valid codes). The one rule the CLI's `frames` and the
+/// GUI's export share.
+pub fn scan_film_code(dir: &Path) -> (Option<(i16, i16)>, String) {
+    match crate::meta::ScanMeta::read_dir(dir) {
+        Ok(m) => scan_film_code_meta(dir, &m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => film_code_from(dir, Ok(None), None),
+        Err(e) => film_code_from(dir, Err(e.to_string()), None),
+    }
 }
 
-/// The film code of one scan folder (product, generation) and a line saying where it came
-/// from: the scanner's own reader (scan.toml [dx]) when at least [`dx::MIN_VOTES`] valid codes
-/// agree; otherwise our decoder's on the raw sensor trace ([`film_code`], dx-raw.csv, if the
-/// scan recorded it). The one rule the CLI's `frames` and the GUI's export share.
-pub fn scan_film_code(dir: &Path) -> (Option<(i16, i16)>, String) {
-    let chip = match dx::read_dir(dir) {
+/// [`scan_film_code`] of a strip whose scan.toml is already parsed.
+pub fn scan_film_code_meta(dir: &Path, m: &crate::meta::ScanMeta) -> (Option<(i16, i16)>, String) {
+    film_code_from(dir, dx::read_meta(m), m.dx_levels())
+}
+
+fn film_code_from(dir: &Path, chip: Result<Option<dx::Reading>, String>, levels: Option<[u8; 4]>) -> (Option<(i16, i16)>, String) {
+    let chip = match chip {
         Ok(Some(r)) => match r.vote.filter(|v| v.votes >= dx::MIN_VOTES) {
             Some(v) => {
                 return (
@@ -860,7 +872,8 @@ pub fn scan_film_code(dir: &Path) -> (Option<(i16, i16)>, String) {
         Ok(None) => "no film code read".to_string(),
         Err(e) => format!("film code unreadable: {e}"),
     };
-    match film_code(dir) {
+    let ours = read_with(dir, levels).map(|b| b.and_then(|b| b.ours.vote).filter(|v| v.votes >= dx::MIN_VOTES));
+    match ours {
         Ok(Some(v)) => (
             Some((v.product as i16, v.generation as i16)),
             format!(

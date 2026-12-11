@@ -1146,22 +1146,20 @@ adds the currents/on-times zeroing (§7.9) and leaves out 0x92.
 
 ### 11.6 Output
 
-`strip.raw` (u16 LE as received, marker bit included, lines × 2000 px × R, G, B, from film start), `scan.toml`
-(EEPROM values, window, period, corrections, on-times, speed, end reason, line counts, timings; §11.14) and `strip.png`: a
-quick-look positive, film travel left to right, half resolution (quarter above 40 000 lines, eighth above 100 000):
-per sample TLB's 14-bit correction (no black-level leak term), registration with G from line j + 8 and B from line
-j + 16 (TLB's Base-16 stagger, capture-scan.md §9.3), bin × bin averaging of the corrected values, then the colour
-path of §11.8 (TLB's LUT and NegMatrix, our display step), gamma 1/1.6, 8 bits. The PNG is written uncompressed (no
-image dependency).
+A scan writes one packed roll, a `.fx35` file (§11.13): the raw image plane `strip.raw` (u16 LE as received, marker
+bit included, lines × 2000 px × R, G, B, from film start) stored as the zstd entry `strip.raw.zst`, and `scan.toml`
+(EEPROM values, window, period, corrections, on-times, speed, end reason, line counts, timings; §11.14). No
+quick-look picture is made any more (the `strip.png` of earlier versions is gone, 2026-12-11); the GUI and `frames`
+render from the roll.
 
-The scan also keeps its correction tables (`dark_r/g/b.u16`, `bright_r/g/b.u32`, 2000 LE values each, as `led-cal`)
-and the unit's NegMatrix (`negmatrix.txt`: three rows of ten values that read back to the same f32), and then runs
-the framing below on the files it has just written (a framing failure does not fail the scan).
+The roll also keeps the scan's correction tables (`dark_r/g/b.u16`, `bright_r/g/b.u32`, 2000 LE values each, as
+`led-cal`) and the unit's NegMatrix (`negmatrix.txt`: three rows of ten values that read back to the same f32), and
+the scan then runs the framing below on the roll it has just written (a framing failure does not fail the scan).
 
-### 11.6a Frames (`frames <scan dir>`, offline)
+### 11.6a Frames (`frames <roll.fx35>`, offline)
 
 `crates/pakon-fx35/src/frames.rs` implements TLB's post-scan framing (rules: `docs/re/capture-scan.md` §10); the
-CLI side (`crates/pakon-fx35-cli/src/frames.rs`) only reads and writes files, so it runs on any scan directory
+CLI side (`crates/pakon-fx35-cli/src/frames.rs`) only reads the roll and writes files, so it runs on any packed roll
 without a scanner.
 
 `pakon-fx35 frames <dir> [--tables <led-cal dir>] [--eeprom <eeprom-backup dir>] [--out <dir>] [--kodak12]`.
@@ -1176,8 +1174,8 @@ without a scanner.
 3. `frames::find`: peak threshold, tuned for nominal-length runs, nice pictures, frames between them, extrapolation
    to both ends, blind placement if nothing is found. Every frame is TLB's fixed rectangle: 3000 lines from the
    found start, all 2000 pixels.
-4. Output `frames/` (or `--out`): `frame_NN.tif` (16-bit RGB, 3000 × 2000, film travel along the width as in
-   `strip.png`; the display value of §11.8, linear in density, one mapping for the whole roll; with `--kodak12`
+4. Output `<stem>_frames/` beside the roll (or `--out`): `frame_NN.tif` (16-bit RGB, 3000 × 2000, film travel
+   along the width; the display value of §11.8, linear in density, one mapping for the whole roll; with `--kodak12`
    TLB's 12-bit output × 16 instead), `frame_NN.png` (8-bit, 1/4 size, gamma 1/1.6) and `frames.toml` (tables and
    matrix source, the display step's film base and span, threshold, skip, run count, and per frame first and last
    line, first and last pixel, how it was found). Lines are registered lines counted from the first stored line of
@@ -1196,7 +1194,7 @@ without a scanner.
 
 ### 11.8 Colour: TLB's part and ours (`crates/pakon-fx35/src/colour.rs`)
 
-`strip.raw` is never altered: it holds exactly what the scanner delivered. The positive in `strip.png` and in
+`strip.raw` is never altered: it holds exactly what the scanner delivered. The positive in the GUI and in
 `frames` follows TLB's own colour-negative path (docs/re/scanner-control.md §9.5) as far as it is decoded, then one
 small display step of ours. No correction that TLB does not make is added; a hardware problem shows in the output
 as it is (e.g. the red-LED line-to-line flicker of capture-scan.md §5.5, which turned out to be a 12 V supply on a
@@ -1422,7 +1420,7 @@ CLI `--dx-raw`; GUI check box "Record raw DX sensor data (experimental)"). Code:
 - Errors: a failed 0x93 transfer ends sampling (kept as "sampling ended early: ..." in the scan log), never the scan;
   a panicking sampler likewise. Busy (soft) PIC replies are counted and skipped. The sampler also stops by
   itself at `max_seconds` + 60 s (bounded loop).
-- Output: `dx-raw.csv` in the scan folder, `ms,line,stored,ch0,ch1,ch2,ch3` (ms since the read loop started, 0.1 ms;
+- Output: `dx-raw.csv` beside the strip's scan.toml in the packed roll, `ms,line,stored,ch0,ch1,ch2,ch3` (ms since the read loop started, 0.1 ms;
   scan lines read and film lines stored when the reading came back; the four channels as read, nothing
   corrected), and a scan log line `dx-raw: ... N samples, interval mean / max, K busy replies skipped`. The `ms`
   and `ch0..ch3` columns match `dx-diag --watch N --run-film --out` (`ms,ch0,ch1,ch2,ch3`); `dx-diag --watch`
@@ -1448,7 +1446,7 @@ CLI `--dx-raw`; GUI check box "Record raw DX sensor data (experimental)"). Code:
   real captures' rare 45 ms gaps) turns 6 of 76 top codes invalid (parity), none on the bottom. No resampling
   change was needed for the real captures.
 - Output: one scan log line `dx-soft: <ours>; chip's reader on the same trace: <faithful>; decoded from
-  dx-raw.csv` and `ScanDone::dx_soft`; no file. `dx-decode <scan dir|csv>` repeats it offline. The film code for
+  dx-raw.csv` and `ScanDone::dx_soft`; no file. `dx-decode <roll.fx35|strip inside one|csv>` repeats it offline. The film code for
   Kodak's colour (GUI export, CLI `frames`) is the chip's vote (scan.toml [dx], >= `dx::MIN_VOTES`), else ours under the
   same rule, and the note says which.
 
@@ -1499,7 +1497,10 @@ CLI `--dx-raw`; GUI check box "Record raw DX sensor data (experimental)"). Code:
   holding a complete single-strip scan exactly as an uncut roll's root (strip.raw.zst / strip-ir.raw.zst as
   received, scan.toml with the DX replies, tables, negmatrix.txt, dx-raw.csv). Reason: every per-strip tool
   (`frames`, `dx-decode`, IR, the simulator) works on a strip unchanged, and a strip's raw data is never mixed with
-  another's. A roll with strip.raw at its root is an uncut roll, read as a roll of one strip (`roll::strip_dirs`).
+  another's. A roll with strip.raw at its root is an uncut roll, read as a roll of one strip (`roll::strip_dirs`)
+  through the same per-part code as cut strips (no one-strip shortcuts since 2026-12-11; same framing, display fit
+  and DX list on scan5 and rolls/2026-12-10_2245). Each strip's scan.toml is parsed once when the roll opens
+  (`roll::Part::meta`) and serves its DX numbers, its film code and the strip order.
 - Joined roll (`roll::Roll`): `parts` sorted by their DX frame numbers (`roll::strip_order`, 2026-12-11), whatever
   order and way round the strips were fed: ascending, descending when most strips with numbers were read backward,
   so the joined roll reads as one uncut roll fed that way; a strip without numbers stays behind the strip fed before
@@ -1511,7 +1512,7 @@ CLI `--dx-raw`; GUI check box "Record raw DX sensor data (experimental)"). Code:
   registered lines rounded down to whole framing lines so the overview columns join; each strip framed on its own
   (as TLB frames each strip buffer), frames moved to roll lines; one display fit over all strips; a frame box
   spanning two strips is refused; DX lists per strip moved and joined (`Roll::dx_list`); the film code from the
-  first strip folder that has one (GUI `export::roll_film_code`); IR cleaning per strip (`ir::Cleaner` holds one
+  first strip that has one (`Part::film_code`, GUI `export::roll_film_code`); IR cleaning per strip (`ir::Cleaner` holds one
   IR plane per strip and cleans a box on its own strip).
 
 - Scan more (2026-12-11, GUI "Scan more strips into this roll"): a cut-strips scan in the roll's own mode (and IR
@@ -1542,7 +1543,7 @@ CLI `--dx-raw`; GUI check box "Record raw DX sensor data (experimental)"). Code:
   (`iLampSaverSec` is TLC's; the TLB wrapper returns 0) [C]. After its corrections TLB holds the LEDs lit with the
   motor stopped until the scan starts (run 5: 12.5 s) [V], and up to 300 s in `bLampTemperatureStable` [C].
 
-**Measured (scan.txt, total run − data):** Base 16 18.5-21.3 s, Base 8 + IR 24.4-26.8 s per roll go to the
+**Measured (the scans' metadata, then scan.txt; total run − data):** Base 16 18.5-21.3 s, Base 8 + IR 24.4-26.8 s per roll go to the
 EEPROM read, the init, the guide step, the lamp-ready wait and the corrections (Kodak's own corrections took
 21.7 s in run 5). Relighting from dark costs `bDrvLampOn`'s settle (≈ 4.3-4.8 s on this unit).
 
@@ -1619,7 +1620,9 @@ ancestor named `*.fx35`, no file access); `pack::{exists, open_plane, write_file
 in `work/captures/dx-raw/`, which are not rolls). A plane `X.raw` is stored as `X.raw.zst` (tests may store plain
 `X.raw`). Every reader of scan files goes through them (`roll::strip_dirs`, `read_mode`, `load_tables`,
 `load_matrix`, `StripFile`, `ir::IrFile`/`IrTables`/`Cleaner`, `dxframes::for_dir`, `session::dx::read_dir`,
-`dxsoft::read_dir`, `meta::ScanMeta::read_dir`, edits), with `Part.dir` a virtual path. Opened archives are cached
+`dxsoft::read_dir`, `meta::ScanMeta::read_dir`, edits), with `Part.dir` a virtual path (`Roll::open` parses each
+strip's scan.toml once into `Part.meta`; `dxframes::for_meta`, `dx::read_meta` and `dxsoft::scan_film_code_meta`
+take the parsed file). Opened archives are cached
 per path and re-read when the file changed.
 
 **Append-update.** Writing an entry into an existing archive (`zip::Writer::append`) writes it where the old
@@ -1641,7 +1644,7 @@ takes ~5 ms against the ~0.64 s its 256 lines take to arrive at Base 16; it runs
 
 **Scan more** into a packed cut-strips roll (`ScanFiles::more_into`, chosen by the worker when the target is an
 existing `.fx35`): the new strips are appended as the next `strip_NN`, `roll.toml`, `scan.toml` (with a `scan more:`
-line) and `activity.txt` are continued, and the saved `edits.toml` is set aside as `edits-before-more.toml`, as
+line) and `activity.txt` are continued, and the saved `edits.toml` is set aside as `edits-before-more.toml`
 (new strips can move roll lines: strips are joined in DX order). A scan more that stored nothing leaves the roll
 unchanged; a new roll that stored nothing is removed (`job::discard_if_no_film`: only a file holding no plane).
 
@@ -1684,7 +1687,8 @@ one-off converter removed).
 detect_film; `[corrections]` offsets, gains, currents, open_gate_duties, film_duties, converged (failed);
 `[scan]` on_times (open_gate_on_times), motor_speed, stagger_g_lines / stagger_b_lines, end, lines_read,
 lines_stored, strip_raw_bytes, film_start_line / film_end_line (read lines), threshold_white / threshold_film,
-data_seconds, transfers, timeouts, markers_ok, total_seconds; `[files]` tables, neg_matrix, strip_png; `[ir]` file,
+data_seconds, transfers, timeouts, markers_ok, total_seconds; `[files]` tables, neg_matrix (an older `strip_png`
+key is ignored); `[ir]` file,
 current, density, open_gate_duty, film_duty, scan_on_time, max, tables; `[guide]` eeprom (PicL data EEPROM 2..9),
 applied, dx_levels (c0, d1, c2, d3: what the chip's DX reader ran with); `[dx]` started, replies (the raw 0x90 reply
 data bytes as hex strings, in read order), codes, valid, product / generation / votes;

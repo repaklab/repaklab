@@ -888,6 +888,17 @@ fn print_request(prefix: &str, r: &session::Request) {
     println!("      {:<26} from {}", "", r.source);
 }
 
+/// [`print_request`] of a write, with the STATUS polls that follow it on a PIC.
+fn print_write(prefix: &str, r: &session::Request) {
+    print_request(prefix, r);
+    if r.packet.addr() != session::FX2 {
+        println!(
+            "      {:<26} then STATUS polls until bit0 clears",
+            format!("03 01 {:02X} (repeated)", r.packet.addr())
+        );
+    }
+}
+
 fn init(dry_run: bool) -> Result<()> {
     use session::init::{self as init, Planned};
     if dry_run {
@@ -980,13 +991,7 @@ fn lamp_cmd_dry_run(check_on: Option<[u32; 3]>) {
         let m = usize::from(model != session::Model::Plus);
         let mut i = 0;
         let mut item = |r: &session::Request| {
-            print_request(&i.to_string(), r);
-            if r.packet.addr() != session::FX2 {
-                println!(
-                    "      {:<26} then STATUS polls until bit0 clears",
-                    format!("03 01 {:02X} (repeated)", r.packet.addr())
-                );
-            }
+            print_write(&i.to_string(), r);
             i += 1;
         };
         if let Some(currents) = check_on {
@@ -1359,15 +1364,7 @@ fn lamp_test(seconds: u64, dry_run: bool) -> Result<()> {
                     Planned::Init(m) => println!(
                         "  {i:2}  the stage-2 init for {m} (see `pakon-fx35 init --dry-run`), including its probe"
                     ),
-                    Planned::Write(r) => {
-                        print_request(&i.to_string(), r);
-                        if r.packet.addr() != session::FX2 {
-                            println!(
-                                "      {:<26} then STATUS polls until bit0 clears",
-                                format!("03 01 {:02X} (repeated)", r.packet.addr())
-                            );
-                        }
-                    }
+                    Planned::Write(r) => print_write(&i.to_string(), r),
                     Planned::OffCheck(r) => print_off_check(&i.to_string(), r),
                     Planned::Loop(n) => {
                         println!(
@@ -1524,15 +1521,7 @@ fn dark_read(lines: usize, out: Option<&Path>, dry_run: bool) -> Result<()> {
                     Planned::Init(m) => println!(
                         "  {i:2}  the stage-2 init for {m} (see `pakon-fx35 init --dry-run`), including its probe"
                     ),
-                    Planned::Write(r) => {
-                        print_request(&i.to_string(), r);
-                        if r.packet.addr() != session::FX2 {
-                            println!(
-                                "      {:<26} then STATUS polls until bit0 clears",
-                                format!("03 01 {:02X} (repeated)", r.packet.addr())
-                            );
-                        }
-                    }
+                    Planned::Write(r) => print_write(&i.to_string(), r),
                     Planned::StartData => println!(
                         "  {i:2}  {:<26} queue {} bulk IN transfers of {:#x} bytes (TLB: the ring ReadFile, bCalibrateStartDataFlow 1001fe10)",
                         format!("EP {:#04x} IN", cap::EP_DATA),
@@ -1662,15 +1651,6 @@ fn dark_read(lines: usize, out: Option<&Path>, dry_run: bool) -> Result<()> {
 fn dark_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
     use session::capture as cap;
     use session::darkcal::{self as dc, Planned, Progress};
-    let print_write = |i: &str, r: &session::Request| {
-        print_request(i, r);
-        if r.packet.addr() != session::FX2 {
-            println!(
-                "      {:<26} then STATUS polls until bit0 clears",
-                format!("03 01 {:02X} (repeated)", r.packet.addr())
-            );
-        }
-    };
     let read_text = |lines: usize| {
         format!(
             "ResetFifos (FX2 0x84, PicL 0x8A, as above; TLB: bGetScanLines → bCalibrateFlush 1001d0d0), drop {} transfers, keep {} lines + 1 spare = {} bytes (at most {} transfers, {} timeouts of {} ms; a poll tick every {} transfers and after each timeout, stop on a fault)",
@@ -1907,7 +1887,7 @@ fn dark_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         f[0].write_all(offsets.as_bytes())
             .context("writing offsets.txt")?;
         for c in 0..cap::CHANNELS {
-            let b: Vec<u8> = o.dark[c].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let b = pakon_fx35::bytes::u16s_to_le(&o.dark[c]);
             f[1 + c]
                 .write_all(&b)
                 .with_context(|| format!("writing {}", NAMES[1 + c]))?;
@@ -1933,15 +1913,6 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
     use session::darkcal as dc;
     use session::ledcal::{self as lc, Planned};
     const RGB: [&str; 3] = ["R", "G", "B"];
-    let print_write = |i: &str, r: &session::Request| {
-        print_request(i, r);
-        if r.packet.addr() != session::FX2 {
-            println!(
-                "      {:<26} then STATUS polls until bit0 clears",
-                format!("03 01 {:02X} (repeated)", r.packet.addr())
-            );
-        }
-    };
     let read_text = |lines: usize| {
         format!(
             "ResetFifos (FX2 0x84, PicL 0x8A), drop {} transfers, keep {} lines + 1 = {} bytes (at most {} transfers; a poll tick every {} transfers, stop on a fault)",
@@ -2303,14 +2274,11 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         f[0].write_all(light.as_bytes())
             .context("writing light.txt")?;
         for c in 0..3 {
-            let b: Vec<u8> = o.bright[c].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let b = pakon_fx35::bytes::u32s_to_le(&o.bright[c]);
             f[1 + c]
                 .write_all(&b)
                 .with_context(|| format!("writing {}", NAMES[1 + c]))?;
-            let d: Vec<u8> = o.dark.dark[c]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect();
+            let d = pakon_fx35::bytes::u16s_to_le(&o.dark.dark[c]);
             f[4 + c]
                 .write_all(&d)
                 .with_context(|| format!("writing {}", NAMES[4 + c]))?;
@@ -2366,15 +2334,6 @@ fn scan(
         }
     };
     let positive_note = job::POSITIVE_NOTE;
-    let print_write = |i: &str, r: &session::Request| {
-        print_request(i, r);
-        if r.packet.addr() != session::FX2 {
-            println!(
-                "      {:<26} then STATUS polls until bit0 clears",
-                format!("03 01 {:02X} (repeated)", r.packet.addr())
-            );
-        }
-    };
     let max_seconds = max_seconds.clamp(1, sc::MAX_SECONDS);
     if dry_run {
         // Example values: this unit's EEPROM backup (Offsets 41 / 82 / 81, MotorSpeed 25207 /
@@ -2718,7 +2677,7 @@ fn stop_done_flags() -> Result<(job::StopToken, job::StopToken)> {
 }
 
 /// After a scan: the film's DX code (product, generation, ISO, label) and the frame codes read,
-/// from the scan directory's DX replies (scan.toml [dx]). ISO and label come from Kodak's common-ProdCodeTable.dpi
+/// from the roll's DX replies (scan.toml [dx]). ISO and label come from Kodak's common-ProdCodeTable.dpi
 /// (bundled; `--kodak-install` reads the user's copy instead).
 fn print_dx(dir: &Path, install: Option<&Path>) {
     use session::dx;

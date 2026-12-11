@@ -43,9 +43,8 @@ pub fn run(dir: &Path, cancel: &AtomicBool, mut line: impl FnMut(String)) -> Res
     let opts = OpenOpts { format, no_flatten: !even_light, ..OpenOpts::default() };
     let roll = Roll::open(dir, &opts).map_err(|e| e.to_string())?;
     let a = roll.analyse(None).map_err(|e| e.to_string())?;
-    let backward = roll.dx_list().as_deref().is_some_and(pakon_fx35::dxframes::descending);
     let edits = saved.unwrap_or_else(|| Edits {
-        roll_orient: Orient::standard(backward),
+        roll_orient: Orient::standard(roll.dirs.backward),
         boxes: Edits::from_framing(&a.framing).boxes,
         ..Edits::default()
     });
@@ -54,7 +53,7 @@ pub fn run(dir: &Path, cancel: &AtomicBool, mut line: impl FnMut(String)) -> Res
         .iter()
         .enumerate()
         .filter(|(_, b)| b.include)
-        .map(|(i, b)| (i, *b, edits.orient_of(i)))
+        .map(|(i, b)| (i, *b, edits.orient_of(i, &roll.dirs)))
         .collect();
     if frames.is_empty() {
         return Err("no frame found".into());

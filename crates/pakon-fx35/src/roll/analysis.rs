@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::edits::{FrameBox, Orient};
+use super::edits::{Directions, FrameBox, Orient};
 use super::{RollError, SAMPLE_LINE_STEP, StripFile, load_matrix, load_tables, read_mode, x14};
 use crate::adjust::Adjust;
 use crate::colour::{NegMatrix, Path as ColourPath, Render};
@@ -47,12 +47,15 @@ pub struct Roll {
     pub matrix_src: String,
     pub strip: StripFile,
     /// Registered lines (the strip's lines less the colour stagger at its end). A cut-strips
-    /// roll: all strips' registered lines, joined in feed order ([`Roll::parts`]).
+    /// roll: all strips' registered lines, joined in film order ([`Roll::parts`]).
     pub reg_lines: usize,
-    /// The strips in feed order (one for an uncut roll, whose part is `strip` itself). Line
-    /// numbers of the roll (frame boxes, the overview) run through the parts one after another;
-    /// a frame box lies inside one part.
+    /// The strips in join order (one for an uncut roll, whose part is `strip` itself): film order
+    /// by their DX numbers ([`strip_order`]), else feed order. Line numbers of the roll (frame
+    /// boxes, the overview) run through the parts one after another; a frame box lies inside one
+    /// part.
     pub parts: Vec<Part>,
+    /// Which way the roll and each strip were read (from the DX numbers).
+    pub dirs: Directions,
 }
 
 /// One strip of a roll in the roll's line numbering.
@@ -136,26 +139,31 @@ impl Roll {
         if parts.is_empty() {
             return Err(RollError::Bad(format!("{}: every strip is too short", top.display())));
         }
-        // Cut strips fed out of film order: joined so the roll reads as one uncut roll would.
-        if parts.len() > 1 {
-            let keys: Vec<Option<(i32, bool)>> = parts
-                .iter()
-                .map(|p| {
-                    let l = crate::dxframes::for_dir(&p.dir, &fmt, p.reg_lines, &[])?.list;
-                    let mut v: Vec<i32> = l.iter().map(|e| e.value).collect();
-                    v.sort_unstable();
-                    (!v.is_empty()).then(|| (v[v.len() / 2], crate::dxframes::descending(&l)))
-                })
-                .collect();
-            if let Some(order) = strip_order(&keys) {
-                let mut old: Vec<Option<Part>> = parts.into_iter().map(Some).collect();
-                parts = order.into_iter().filter_map(|i| old[i].take()).collect();
-                let mut at = 0;
-                for p in &mut parts {
-                    p.offset = at;
-                    at += p.reg_lines;
-                }
+        // Each strip's DX numbers: (median value, read backward). Cut strips are joined in film
+        // order, whatever order and way round they were fed.
+        let keys: Vec<Option<(i32, bool)>> = parts
+            .iter()
+            .map(|p| {
+                let l = crate::dxframes::for_dir(&p.dir, &fmt, p.reg_lines, &[])?.list;
+                let mut v: Vec<i32> = l.iter().map(|e| e.value).collect();
+                v.sort_unstable();
+                (!v.is_empty()).then(|| (v[v.len() / 2], crate::dxframes::descending(&l)))
+            })
+            .collect();
+        let (order, backward) = strip_order(&keys);
+        let against: Vec<bool> = keys.iter().map(|k| k.is_some_and(|k| k.1 != backward)).collect();
+        let mut old: Vec<Option<Part>> = parts.into_iter().map(Some).collect();
+        let mut dirs = Directions { backward, against: Vec::new() };
+        let mut parts = Vec::new();
+        let mut at = 0;
+        for i in order {
+            let Some(mut p) = old[i].take() else { continue };
+            p.offset = at;
+            at += p.reg_lines;
+            if against[i] {
+                dirs.against.push((p.offset, at));
             }
+            parts.push(p);
         }
         let (tables, tables_src) = match load_tables(dir, o.tables.as_deref(), fmt.pixels)? {
             Some(t) => t,
@@ -184,6 +192,7 @@ impl Roll {
             strip,
             reg_lines,
             parts,
+            dirs,
         })
     }
 
@@ -462,21 +471,30 @@ struct Chunk {
     cells: Vec<u16>,
 }
 
-/// The order to join cut strips in (ours), from each strip's DX frame numbers in feed order:
-/// `(median half-frame value, read backward)`, `None` for a strip without DX. When every strip
-/// has numbers, the strips are sorted by them, ascending, or descending when most strips were read
-/// backward, so the joined roll reads as one uncut roll fed the same way (and the roll's film
-/// order, orientation and overview follow from it as for an uncut roll). `None` keeps the feed
-/// order (a strip without numbers cannot be placed, or the order is already right).
-pub fn strip_order(keys: &[Option<(i32, bool)>]) -> Option<Vec<usize>> {
-    let k: Vec<(i32, bool)> = keys.iter().copied().collect::<Option<_>>()?;
-    let backward = 2 * k.iter().filter(|x| x.1).count() > k.len();
-    let mut order: Vec<usize> = (0..k.len()).collect();
-    order.sort_by_key(|&i| k[i].0);
-    if backward {
-        order.reverse();
-    }
-    (order.iter().enumerate().any(|(n, &i)| n != i)).then_some(order)
+/// The order to join a roll's strips in (ours), from each strip's DX frame numbers in feed
+/// order: `(median half-frame value, read backward)`, `None` for a strip without DX. Returns
+/// the feed indices in join order and whether the roll counts as read backward (most strips with
+/// numbers were). Strips are sorted by their numbers, ascending, or descending for a backward
+/// roll, so the joined roll reads as one uncut roll fed that way; a strip without numbers stays
+/// behind the strip fed before it (the first strip fed: in front of the first with numbers).
+/// Without any numbers the feed order stays.
+pub fn strip_order(keys: &[Option<(i32, bool)>]) -> (Vec<usize>, bool) {
+    let with: Vec<(i32, bool)> = keys.iter().flatten().copied().collect();
+    let backward = 2 * with.iter().filter(|x| x.1).count() > with.len();
+    let first = with.first().map_or(0, |k| k.0);
+    let mut last = None;
+    let sk: Vec<i32> = keys
+        .iter()
+        .map(|k| {
+            if let Some(k) = k {
+                last = Some(k.0);
+            }
+            last.unwrap_or(first)
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_by_key(|&i| (if backward { -sk[i] } else { sk[i] }, i));
+    (order, backward)
 }
 
 #[cfg(test)]
@@ -484,19 +502,21 @@ mod tests {
     use super::*;
     use crate::roll::edits::read_frames_txt;
 
-    /// Cut strips: joined by their DX numbers whatever the feed order, as one roll fed the way most
-    /// strips went; feed order kept when a strip has no numbers.
+    /// Cut strips: joined by their DX numbers whatever the feed order and direction, as one roll
+    /// fed the way most strips went; a strip without numbers stays behind the one fed before it.
     #[test]
     fn cut_strips_join_in_film_order() {
         // Backward strips fed in film order (2026-12-11_1815): the last strip goes first.
         let back = [Some((2, true)), Some((10, true)), Some((18, true))];
-        assert_eq!(strip_order(&back), Some(vec![2, 1, 0]));
-        // Forward strips fed in reverse: sorted ascending.
-        let fwd = [Some((18, false)), Some((2, false)), Some((10, false))];
-        assert_eq!(strip_order(&fwd), Some(vec![1, 2, 0]));
-        // Already in order, or a strip without DX: kept as fed.
-        assert_eq!(strip_order(&[Some((2, false)), Some((10, false))]), None);
-        assert_eq!(strip_order(&[Some((18, false)), None]), None);
+        assert_eq!(strip_order(&back), (vec![2, 1, 0], true));
+        // Mixed directions, fed out of order: sorted, the roll forward (2 of 3).
+        let mixed = [Some((18, false)), Some((2, true)), Some((10, false))];
+        assert_eq!(strip_order(&mixed), (vec![1, 2, 0], false));
+        // Strips without DX: behind the strip fed before them; the first fed in front.
+        let gaps = [None, Some((18, false)), None, Some((2, false))];
+        assert_eq!(strip_order(&gaps), (vec![3, 0, 1, 2], false));
+        // No DX at all: feed order.
+        assert_eq!(strip_order(&[None, None]), (vec![0, 1], false));
     }
 
     /// The first real cut-strips roll (10 strips, each read backward, fed in film order; skipped
@@ -513,11 +533,14 @@ mod tests {
         let a = roll.analyse(None).unwrap();
         let spans: Vec<(usize, usize)> = a.framing.frames.iter().map(|f| (f.first_line, f.last_line)).collect();
         let n = crate::dxframes::naming(roll.dx_list().as_deref(), &spans);
-        let shown: Vec<String> = n.order.iter().map(|&i| n.labels[i].clone().unwrap_or_default()).collect();
+        let boxes = crate::roll::edits::Edits::from_framing(&a.framing).boxes;
+        let order = crate::roll::edits::Order::Film.apply(&boxes, &roll.dirs);
+        let shown: Vec<String> = order.iter().map(|&i| n.labels[i].clone().unwrap_or_default()).collect();
         assert_eq!(shown[..6], ["XX", "XXA", "XA", "00A", "0A", "1A"]);
         assert_eq!(shown.last().map(String::as_str), Some("34A"));
+        assert_eq!(roll.dirs, Directions { backward: true, against: vec![] });
         let cl = crate::ir::Cleaner::open(&roll).unwrap().expect("IR planes");
-        let b = crate::roll::edits::Edits::from_framing(&a.framing).boxes[n.order[5]];
+        let b = boxes[order[5]];
         assert!(cl.patch(&roll, &b).unwrap().masked > 0);
     }
 

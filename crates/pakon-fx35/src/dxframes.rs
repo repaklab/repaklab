@@ -455,12 +455,12 @@ mod tests {
         let boxes = parse_frames_txt("01 0 2999 0 1999 P\n02 3200 6199 0 1999 P\n03 6400 9399 0 1999 P\n04 9600 12599 0 1999 P\n");
         let labels = vec![None; 4];
         // Reversed: the strip's last frame is shown first and exported as frame_01.
-        let shown = Order::Reversed.apply(&boxes, false);
+        let shown = Order::Reversed.apply(&boxes, &Default::default());
         assert_eq!(shown, [3, 2, 1, 0]);
         assert_eq!(stems_shown(&labels, &shown), ["frame_04", "frame_03", "frame_02", "frame_01"]);
         // Manual: the boxes list is the shown order; the export names follow it.
         let manual = move_items(boxes.clone(), &[2], 0);
-        let shown = Order::Manual.apply(&manual, false);
+        let shown = Order::Manual.apply(&manual, &Default::default());
         let mut scan: Vec<usize> = (0..4).collect();
         scan.sort_by_key(|&i| manual[i].first_line);
         // Labels by scan index; the box at 6400 is shown first.

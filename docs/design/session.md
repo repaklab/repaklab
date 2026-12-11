@@ -1501,11 +1501,14 @@ CLI `--dx-raw`; GUI check box "Record raw DX sensor data (experimental)"). Code:
   dx.txt, dx-raw.csv). Reason: every per-folder tool (`frames`, `dx-decode`, IR, the simulator) works on a strip
   unchanged, and a strip's raw data is never mixed with another's. A folder with strip.raw is an uncut roll
   (`roll::strip_dirs`), so every older scan loads as before.
-- Joined roll (`roll::Roll`): `parts` in feed order, or, when every strip has DX frame numbers, sorted by them
-  (`roll::strip_order`, 2026-12-11): ascending, descending when most strips were read backward, so the joined roll
-  reads as one uncut roll fed that way and film order, orientation and overview follow as for an uncut roll (the
-  first real roll, 2026-12-11_1815: ten strips each read backward, fed in film order, had opened strip 10 first).
-  A strip read against the majority direction keeps its frames in scan order (not handled yet). Each cut strip's
+- Joined roll (`roll::Roll`): `parts` sorted by their DX frame numbers (`roll::strip_order`, 2026-12-11), whatever
+  order and way round the strips were fed: ascending, descending when most strips with numbers were read backward,
+  so the joined roll reads as one uncut roll fed that way; a strip without numbers stays behind the strip fed before
+  it; with no numbers at all, feed order (the first real roll, 2026-12-11_1815: ten strips each read backward, fed
+  in film order, had opened strip 10 first). `Roll::dirs` (`roll::Directions`): the roll's direction and the line
+  ranges of strips read against it; `Order::apply` runs their frames the other way and their default orientation
+  is the roll's turned 180 degrees (`Directions::default_orient`). The overview still shows such a strip as
+  scanned (its frames upside down and running backward there). Each cut strip's
   registered lines rounded down to whole framing lines so the overview columns join; each strip framed on its own
   (as TLB frames each strip buffer), frames moved to roll lines; one display fit over all strips; a frame box
   spanning two strips is refused; DX lists per strip moved and joined (`Roll::dx_list`); the film code from the

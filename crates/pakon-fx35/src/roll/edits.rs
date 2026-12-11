@@ -49,6 +49,12 @@ impl Orient {
         if backward { Orient::STANDARD_BACKWARD } else { Orient::STANDARD }
     }
 
+    /// This orientation turned 180 degrees (a strip fed the other way round; a half turn commutes
+    /// with every turn and mirror, so it can be applied before or after the user's changes).
+    pub fn half_turned(self) -> Orient {
+        self.rotated(true).rotated(true)
+    }
+
     /// The vertical part of this orientation, as the roll's strip overview can show it (the strip
     /// stays horizontal there): true when the turned frame has the strip's pixel 0 at the bottom.
     /// Exact for half turns (0 / 2 quarter turns); a quarter-turned roll takes the orientation
@@ -193,17 +199,48 @@ pub enum Order {
 }
 
 impl Order {
-    /// Indices into `boxes` in the order they are shown (`backward`: the roll was read backward).
-    pub fn apply(self, boxes: &[FrameBox], backward: bool) -> Vec<usize> {
+    /// Indices into `boxes` in the order they are shown (`dirs`: which way the roll and each of
+    /// its strips were read).
+    pub fn apply(self, boxes: &[FrameBox], dirs: &Directions) -> Vec<usize> {
         let mut v: Vec<usize> = (0..boxes.len()).collect();
         if self == Order::Manual {
             return v;
         }
         v.sort_by_key(|&i| (boxes[i].first_line, boxes[i].first_px));
-        if backward != (self == Order::Reversed) {
+        // A strip read against the roll's direction: its frames run the other way.
+        for &(a, z) in &dirs.against {
+            let inside = |i: &usize| (a..z).contains(&boxes[*i].first_line);
+            if let (Some(s), Some(e)) = (v.iter().position(inside), v.iter().rposition(inside)) {
+                v[s..=e].reverse();
+            }
+        }
+        if dirs.backward != (self == Order::Reversed) {
             v.reverse();
         }
         v
+    }
+}
+
+/// Which way a roll was read (ours): `backward` for the roll as a whole (an uncut roll: its DX
+/// numbers fall along the strip; cut strips: most strips with DX numbers were read so), and the
+/// roll-line ranges `[start, end)` of cut strips read the other way. Those strips' frames are
+/// shown in film order and turned 180 degrees from the roll's orientation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Directions {
+    pub backward: bool,
+    pub against: Vec<(usize, usize)>,
+}
+
+impl Directions {
+    /// Box `b` lies on a strip read against the roll's direction.
+    pub fn is_against(&self, b: &FrameBox) -> bool {
+        self.against.iter().any(|&(a, z)| (a..z).contains(&b.first_line))
+    }
+
+    /// The orientation of box `b` when it has none of its own: the roll's, turned 180 degrees on
+    /// a strip read against the roll's direction.
+    pub fn default_orient(&self, b: &FrameBox, roll: Orient) -> Orient {
+        if self.is_against(b) { roll.half_turned() } else { roll }
     }
 }
 
@@ -278,9 +315,10 @@ impl Edits {
         }
     }
 
-    /// The orientation box `i` is shown and exported with.
-    pub fn orient_of(&self, i: usize) -> Orient {
-        self.boxes[i].orient.unwrap_or(self.roll_orient)
+    /// The orientation box `i` is shown and exported with (`dirs`: the roll's directions).
+    pub fn orient_of(&self, i: usize, dirs: &Directions) -> Orient {
+        let b = &self.boxes[i];
+        b.orient.unwrap_or_else(|| dirs.default_orient(b, self.roll_orient))
     }
 
     /// The adjustments box `i` is shown and exported with.
@@ -607,10 +645,20 @@ mod tests {
         let e = Edits::from_text(&old).unwrap();
         assert_eq!((e.order, e.format, e.even_light), (Order::Film, Choice::Auto, true));
         // Film order sorts along the strip (the file's order does not count), reversed when backward.
-        assert_eq!(e.order.apply(&e.boxes, false), [1, 0]);
-        assert_eq!(e.order.apply(&e.boxes, true), [0, 1]);
-        assert_eq!(Order::Reversed.apply(&e.boxes, false), [0, 1]);
-        assert_eq!(Order::Manual.apply(&e.boxes, false), [0, 1]);
+        let (fwd, back) = (Directions::default(), Directions { backward: true, against: vec![] });
+        assert_eq!(e.order.apply(&e.boxes, &fwd), [1, 0]);
+        assert_eq!(e.order.apply(&e.boxes, &back), [0, 1]);
+        assert_eq!(Order::Reversed.apply(&e.boxes, &fwd), [0, 1]);
+        assert_eq!(Order::Manual.apply(&e.boxes, &fwd), [0, 1]);
+        // Cut strips: a strip read against the roll (lines 6000..12000) runs the other way and
+        // its frames are turned 180 degrees.
+        let mixed: Vec<FrameBox> = [0, 3000, 6000, 9000, 12000].into_iter().map(bx).collect();
+        let d = Directions { backward: false, against: vec![(6000, 12000)] };
+        assert_eq!(Order::Film.apply(&mixed, &d), [0, 1, 3, 2, 4]);
+        let d = Directions { backward: true, against: vec![(6000, 12000)] };
+        assert_eq!(Order::Film.apply(&mixed, &d), [4, 2, 3, 1, 0]);
+        assert_eq!(d.default_orient(&mixed[2], Orient::STANDARD_BACKWARD), Orient::STANDARD);
+        assert_eq!(d.default_orient(&mixed[0], Orient::STANDARD_BACKWARD), Orient::STANDARD_BACKWARD);
         // Defaults write no new lines, so a file stays as older versions wrote it.
         let t = e.to_text();
         assert!(!t.contains("order") && !t.contains("format") && !t.contains("even_light"), "{t}");
@@ -634,7 +682,7 @@ mod tests {
         for b in &before {
             assert_eq!(back.boxes.iter().find(|x| x.same_geometry(b)), Some(b), "box keeps its edits");
         }
-        assert_eq!(Order::Manual.apply(&back.boxes, true), [0, 1, 2, 3, 4]);
+        assert_eq!(Order::Manual.apply(&back.boxes, &Directions { backward: true, against: vec![] }), [0, 1, 2, 3, 4]);
         // Moving to the end, and in front of a moved item (lands before the next unmoved one).
         assert_eq!(move_items(vec!['a', 'b', 'c', 'd'], &[0], 4), ['b', 'c', 'd', 'a']);
         assert_eq!(move_items(vec!['a', 'b', 'c', 'd'], &[1, 2], 2), ['a', 'b', 'c', 'd']);

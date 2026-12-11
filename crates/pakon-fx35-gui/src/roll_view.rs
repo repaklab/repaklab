@@ -381,7 +381,7 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
     // backward opens turned 180 degrees from the forward standard (Orient::standard); a saved
     // roll orientation is kept as it is.
     let dx = roll.dx_list();
-    let backward = dx.as_deref().is_some_and(pakon_fx35::dxframes::descending);
+    let backward = roll.dirs.backward;
     let (edits, note) = match saved {
         Some(mut e) if reframe => {
             e.boxes = carry_over(&auto, &e.boxes);
@@ -1085,8 +1085,11 @@ impl RollUi {
         self.publish_flags();
     }
 
+    /// The orientation entry `i` is shown and exported with: its own, else the roll's (turned
+    /// 180 degrees on a cut strip read against the roll's direction).
     fn orient_of(l: &Loaded, i: usize) -> Orient {
-        l.entries[i].bx.orient.unwrap_or(l.roll_orient)
+        let b = &l.entries[i].bx;
+        b.orient.unwrap_or_else(|| l.ctx.roll.dirs.default_orient(b, l.roll_orient))
     }
 
     /// Kodak's rendering is chosen and possible for this roll.
@@ -1231,7 +1234,7 @@ impl RollUi {
             Self::film_of(l, i).map(|f| format!(" (film {f})")).unwrap_or_default(),
             size.width * k,
             size.height * k,
-            orient_text(Self::orient_of(l, i), Orient::standard(l.ctx.backward)),
+            orient_text(Self::orient_of(l, i), l.ctx.roll.dirs.default_orient(&l.entries[i].bx, Orient::standard(l.ctx.backward))),
             if Self::want_ir(l) { ", dust removed (IR)" } else { "" }
         ) + if l.before && level != Level::Thumb && !Self::adjust_of(l, i).is_none() {
             "  \u{b7}  before adjustments"
@@ -1459,17 +1462,15 @@ impl RollUi {
         Self::film_sort(l);
     }
 
-    /// Entries in film order: along the strip, reversed when the roll was read backward (DX
-    /// numbers falling along the strip). Presentation only: each entry keeps its own box and
-    /// edits; the selection stays on the same box.
     /// Entries in the roll's order (`Order::apply`): film order is along the strip, reversed when
-    /// the roll was read backward (DX numbers falling along the strip); Reversed the opposite;
+    /// the roll was read backward (DX numbers falling along the strip), and on a cut strip read
+    /// against the roll the other way round (`Roll::dirs`); Reversed the opposite;
     /// Manual keeps the entries as the user arranged them. Presentation only: each entry keeps its
     /// own box and edits; the selection stays on the same box.
     fn film_sort(l: &mut Loaded) {
         let sel = l.selected.map(|i| l.entries[i].uid);
         let boxes: Vec<FrameBox> = l.entries.iter().map(|e| e.bx).collect();
-        let idx = l.order.apply(&boxes, l.ctx.backward);
+        let idx = l.order.apply(&boxes, &l.ctx.roll.dirs);
         let mut old: Vec<Option<Entry>> = std::mem::take(&mut l.entries).into_iter().map(Some).collect();
         l.entries = idx.into_iter().filter_map(|i| old[i].take()).collect();
         l.selected = sel.and_then(|u| l.entries.iter().position(|e| e.uid == u));

@@ -1102,13 +1102,6 @@ impl RollUi {
 
     /// One line for the Rendering section.
     fn kodak_note(l: &Loaded) -> String {
-        // A nearly opaque colour negative (ECN-2 with its remjet backing on) comes first.
-        if let Some(d) = l.ctx.render.display.as_ref()
-            && l.ctx.render.path.colour_negative()
-            && pakon_fx35::ecn2::remjet_suspect(d.base_x14)
-        {
-            return pakon_fx35::ecn2::REMJET_NOTE.into();
-        }
         if l.ctx.kd.is_none() {
             return match &l.ctx.kd_err {
                 Some(e) => format!("Kodak colour is not available: {e}"),

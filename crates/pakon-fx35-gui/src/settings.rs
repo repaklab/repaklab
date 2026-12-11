@@ -73,7 +73,8 @@ impl Settings {
                 "kodak_install" => s.kodak_install = v.clone(),
                 "firmware" => s.firmware = v.clone(),
                 "output_root" => s.output_root = v.clone(),
-                "film" => s.film = choice(3).unwrap_or(0),
+                // ECN-2 (3) is parked: a stored 3 opens as C-41.
+                "film" => s.film = choice(2).unwrap_or(0),
                 "res" => s.res = choice(2).unwrap_or(0),
                 "bw_c41" => s.bw_c41 = v == "1",
                 // "1" / "0"; anything else keeps the default (on).
@@ -195,7 +196,7 @@ mod tests {
         // missing keys too; only an explicit 0 turns raw DX / IR off.
         let g = Settings::parse("film = 9\nres = x\nbw_c41 = maybe\ndx_raw = yes\nir_clean = on");
         assert_eq!((g.film, g.res, g.bw_c41, g.dx_raw, g.ir_clean), (0, 0, false, true, true));
-        assert_eq!(Settings::parse("film = 3").film, 3); // ECN-2
+        assert_eq!(Settings::parse("film = 3").film, 0); // ECN-2 is parked
         let o = Settings::parse("dx_raw = 0\nir_clean = 0");
         assert!(!o.dx_raw && !o.ir_clean && Settings::parse("").ir_clean);
         assert!(!dir.join("settings.txt.part").exists());

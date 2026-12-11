@@ -97,7 +97,7 @@ fn mode_from_window(win: &AppWindow) -> Result<(Mode, bool), &'static str> {
 }
 
 /// Refused with Base 4 and other films than colour negative (Base 4 always scans IR).
-const BASE4_FILM: &str = "Base 4 always scans in infrared, which works with colour negative film only. Choose C-41 or ECN-2, or Base 8 or Base 16.";
+const BASE4_FILM: &str = "Base 4 always scans in infrared, which works with colour negative film only. Choose C-41, or Base 8 or Base 16.";
 /// Refused: IR asked for with other films than colour negative.
 const IR_FILM: &str = "Infrared dust and scratch removal works with colour negative film only.";
 

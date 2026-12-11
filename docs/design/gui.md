@@ -709,9 +709,8 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
 - **Context**, chosen from the app state, not a docking system: `context = scan` while a scan or calibration runs
   (Stop reachable), else the user's choice in the top bar (`screen` 0 = scan, 1 or 2 = roll).
 - **Scan context**: left = Scanner (name, manual Start scanner / Connect / Disconnect, shown only when possible),
-  Scan settings (film: C-41 / ECN-2 / Slide / B&W with a "C-41" tick under B&W; ECN-2 is motion-picture colour
-  negative, scanned as C-41, docs/design/ecn2.md; on an ECN-2 roll the Roll screen's film list holds the Vision3
-  stocks; resolution: Base 16 / Base 8 / Base 4, and
+  Scan settings (film: C-41 / Slide / B&W with a "C-41" tick under B&W; ECN-2 is parked since 2026-12-11 by user
+  decision: the library and CLI keep it, docs/design/ecn2.md, the GUI does not offer it; resolution: Base 16 / Base 8 / Base 4, and
   "Infrared dust and scratch removal", §7.7); main = live view (the newest 2.5 frame pitches of the strip, empty state with the phase text
   before the film); right = Scan (Start scan, large red Stop, not collapsible, the five steps Warming up /
   Calibrating / Waiting for film / Scanning / Finishing, a progress line), Scanner status (lamp state and

@@ -75,6 +75,14 @@ export global RollState {
     in property <string> view-note;
     in property <bool> add-mode;
     in property <bool> zoom-full;
+    // Full-resolution pixels per pixel of view-image (2 for the half-size view, 1 at full size).
+    in property <float> view-scale: 2;
+    // Zoom of the frame view: 0 = fit, 1 = 200 %, on a log scale between (FrameZoom); the
+    // shown scale (screen pixels per full-resolution pixel) for the percentage label.
+    in-out property <float> zoom-pos: 0;
+    in-out property <float> zoom-eff: 1;
+    // Zoomed past fit: ask for the full-resolution render (true), or the half-size one again.
+    callback request-full(bool);
     in property <bool> has-roll;
     in property <bool> has-selection;
     in-out property <bool> this-only;
@@ -484,6 +492,89 @@ component ContactSheet inherits Canvas {
     }
 }
 
+// The selected frame, zoomable from fit to 200 % (RollState.zoom-pos, log scale): the mouse wheel
+// zooms about the pointer, dragging pans a picture larger than the view, a click while picking a
+// neutral spot picks it. Percentages are of the full-resolution frame (RollState.view-scale).
+component FrameZoom inherits Rectangle {
+    clip: true;
+    // The frame in full-resolution pixels.
+    property <float> fw: RollState.view-image.width * RollState.view-scale;
+    property <float> fh: RollState.view-image.height * RollState.view-scale;
+    // Screen pixels per full-resolution pixel: at fit, at most (200 %, or fit if larger), shown.
+    property <float> fit: min(root.width / 1px / max(1, root.fw), root.height / 1px / max(1, root.fh));
+    property <float> top: max(root.fit, 2.0);
+    property <float> eff: root.top > root.fit * 1.0001 ? root.fit * pow(root.top / root.fit, max(0, min(1, RollState.zoom-pos))) : root.fit;
+    property <length> dw: root.fw * root.eff * 1px;
+    property <length> dh: root.fh * root.eff * 1px;
+    // Pan: the full-resolution point at the view's centre (so the slider zooms about the centre);
+    // the picture stays inside the view when larger, centred when smaller. A new frame starts
+    // centred.
+    property <float> cx: root.fw / 2;
+    property <float> cy: root.fh / 2;
+    changed fw => { root.cx = root.fw / 2; }
+    changed fh => { root.cy = root.fh / 2; }
+    property <length> x0: root.dw <= root.width ? (root.width - root.dw) / 2 : max(root.width - root.dw, min(0px, root.width / 2 - root.cx * root.eff * 1px));
+    property <length> y0: root.dh <= root.height ? (root.height - root.dh) / 2 : max(root.height - root.dh, min(0px, root.height / 2 - root.cy * root.eff * 1px));
+    property <bool> zoomed: RollState.zoom-pos > 0.0001 && root.top > root.fit * 1.0001;
+    init => {
+        RollState.zoom-eff = root.eff;
+        RollState.request-full(root.zoomed);
+    }
+    changed eff => { RollState.zoom-eff = root.eff; }
+    changed zoomed => { RollState.request-full(root.zoomed); }
+
+    Image {
+        x: root.x0;
+        y: root.y0;
+        width: root.dw;
+        height: root.dh;
+        source: RollState.view-image;
+        image-fit: fill;
+        image-rendering: smooth;
+    }
+    TouchArea {
+        // The centre point when the press began (the shown one, after any clamping).
+        property <float> sx;
+        property <float> sy;
+        property <bool> dragged;
+        mouse-cursor: RollState.adj-picking ? MouseCursor.crosshair
+            : (root.dw > root.width || root.dh > root.height) ? (self.pressed ? MouseCursor.grabbing : MouseCursor.grab)
+            : MouseCursor.default;
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                self.sx = (root.width / 2 - root.x0) / 1px / root.eff;
+                self.sy = (root.height / 2 - root.y0) / 1px / root.eff;
+                self.dragged = false;
+            } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
+                if (!self.dragged && RollState.adj-picking) {
+                    RollState.pick-neutral-at((self.mouse-x - root.x0) / max(1px, root.dw), (self.mouse-y - root.y0) / max(1px, root.dh));
+                }
+            }
+        }
+        moved => {
+            if (abs(self.mouse-x - self.pressed-x) > 3px || abs(self.mouse-y - self.pressed-y) > 3px) {
+                self.dragged = true;
+            }
+            root.cx = self.sx - (self.mouse-x - self.pressed-x) / 1px / root.eff;
+            root.cy = self.sy - (self.mouse-y - self.pressed-y) / 1px / root.eff;
+        }
+        scroll-event(e) => {
+            if (root.top <= root.fit * 1.0001 || e.delta-y == 0) {
+                return reject;
+            }
+            let e0 = root.eff;
+            let e1 = max(root.fit, min(root.top, e0 * (e.delta-y > 0 ? 1.2 : 1 / 1.2)));
+            // The full-resolution point under the pointer stays under it.
+            let fx = (self.mouse-x - root.x0) / 1px / e0;
+            let fy = (self.mouse-y - root.y0) / 1px / e0;
+            root.cx = fx - (self.mouse-x - root.width / 2) / 1px / e1;
+            root.cy = fy - (self.mouse-y - root.height / 2) / 1px / e1;
+            RollState.zoom-pos = e1 <= root.fit * 1.0001 ? 0 : log(e1 / root.fit, root.top / root.fit);
+            accept
+        }
+    }
+}
+
 // The centre of the window while reviewing a roll: a slim header (Frame | Sheet, then the frame
 // name, strip toggle and zoom, or the sheet's controls), the strip band, then the selected frame as
 // large as it fits or the contact sheet.
@@ -562,13 +653,27 @@ export component MainFrameView inherits VerticalLayout {
             text: "Show strip";
             checked <=> RollState.show-strip;
         }
-        if RollState.view-mode == 0: Segmented {
-            items: ["Fit", "100 %"];
-            current: RollState.zoom-full ? 1 : 0;
+        if RollState.view-mode == 0: Button {
+            text: "Fit";
+            kind: RollState.zoom-pos <= 0 ? ButtonKind.secondary : ButtonKind.quiet;
             enabled: RollState.has-selection;
-            selected(i) => {
-                if ((i == 1) != RollState.zoom-full) { RollState.toggle-zoom(); }
-            }
+            clicked => { RollState.zoom-pos = 0; }
+        }
+        if RollState.view-mode == 0: Slider {
+            width: 140px;
+            minimum: 0;
+            maximum: 1;
+            default-value: 0;
+            fill: false;
+            enabled: RollState.has-selection;
+            value <=> RollState.zoom-pos;
+        }
+        if RollState.view-mode == 0: Label {
+            text: round(RollState.zoom-eff * 100) + " %";
+            secondary: true;
+            small: true;
+            min-width: 40px;
+            wrap: TextWrap.no-wrap;
         }
     }
     if RollState.show-strip && RollState.has-roll: StripBand { }
@@ -596,40 +701,11 @@ export component MainFrameView inherits VerticalLayout {
             title: "No frame selected";
             note: "Click a frame in the film reel below or on the strip.";
         }
-        if RollState.view-ready && RollState.has-selection && !RollState.zoom-full: Image {
+        if RollState.view-ready && RollState.has-selection: FrameZoom {
             x: Theme.space-2;
             y: Theme.space-2;
             width: parent.width - 2 * Theme.space-2;
             height: parent.height - 2 * Theme.space-2;
-            source: RollState.view-image;
-            image-fit: contain;
-            // Neutral picker: the image drawn inside this element (contain), point as fractions.
-            if RollState.adj-picking: TouchArea {
-                property <length> iw: RollState.view-image.width * 1px;
-                property <length> ih: RollState.view-image.height * 1px;
-                property <float> s: min(self.width / max(1px, iw), self.height / max(1px, ih));
-                mouse-cursor: crosshair;
-                clicked => {
-                    RollState.pick-neutral-at((self.mouse-x - (self.width - iw * s) / 2) / max(1px, iw * s), (self.mouse-y - (self.height - ih * s) / 2) / max(1px, ih * s));
-                }
-            }
-        }
-        if RollState.view-ready && RollState.has-selection && RollState.zoom-full: ScrollView {
-            content-width: RollState.view-image.width * 1px;
-            content-height: RollState.view-image.height * 1px;
-            Image {
-                x: 0;
-                y: 0;
-                width: RollState.view-image.width * 1px;
-                height: RollState.view-image.height * 1px;
-                source: RollState.view-image;
-                if RollState.adj-picking: TouchArea {
-                    mouse-cursor: crosshair;
-                    clicked => {
-                        RollState.pick-neutral-at(self.mouse-x / max(1px, self.width), self.mouse-y / max(1px, self.height));
-                    }
-                }
-            }
         }
     }
 }

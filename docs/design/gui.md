@@ -721,7 +721,10 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
   (rotate left / right, flip, apply to this frame or the whole roll; the add / remove box buttons are gone:
   framing is automatic, boxes still drag and resize on the strip); main = header (Frame | Sheet; the frame's
   name and size, or the sheet's Order Film / Reversed (/ Custom after a drag), "N selected: Use all / Skip all"
-  only with several marked, a Size slider for the thumbnails; Show strip, Fit / 100 %), the strip band, the
+  only with several marked, a Size slider for the thumbnails; Show strip, and for the frame a Fit button, a zoom
+  slider from fit to 200 % on a log scale with the percentage of the full-resolution frame; the mouse wheel zooms
+  about the pointer, dragging pans; past fit the full-resolution render is asked for, the half-size one shown
+  scaled until it arrives: `FrameZoom` in roll.slint), the strip band, the
   selected frame or the contact sheet; right = Export (a button opening the export dialog, with the running
   export's progress below it), Adjustments. The selected frame has a 3 px accent ring and an accent label tag
   in the reel, the sheet and the strip. The Scan context's Activity log shows only with Settings > Advanced

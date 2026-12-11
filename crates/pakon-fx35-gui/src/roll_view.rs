@@ -877,6 +877,12 @@ impl RollUi {
                         w.global::<RollState>().set_view_mode(i32::from(p.get(1) == Some(&"sheet")));
                     }
                 }
+                // zoom:<0..1>, the frame view's zoom slider (0 fit, 1 = 200 %).
+                "zoom" => {
+                    if let Some(w) = self.win.upgrade() {
+                        w.global::<RollState>().set_zoom_pos(num(1));
+                    }
+                }
                 "size" => {
                     if let Some(w) = self.win.upgrade() {
                         // size:0..2 (small, medium, large) or a cell width in px.
@@ -1260,6 +1266,8 @@ impl RollUi {
         if let Some(win) = self.win.upgrade() {
             let g = win.global::<RollState>();
             g.set_view_image(img);
+            // Full-resolution pixels per image pixel, so the zoom shows true percentages.
+            g.set_view_scale(k as f32);
             g.set_view_ready(true);
             g.set_view_note(note.into());
         }
@@ -2714,6 +2722,12 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
     hook!(on_toggle_zoom, |r| {
         let full = !r.loaded.as_ref().is_some_and(|l| l.zoom_full);
         r.set_zoom(full)
+    });
+    // The frame view zoomed in past its fit: render at full resolution (and back at fit).
+    hook!(on_request_full, |r, on| {
+        if r.loaded.as_ref().is_some_and(|l| l.zoom_full != on) {
+            r.set_zoom(on)
+        }
     });
     hook!(on_select_frame, |r, i| r.select(usize::try_from(i).ok()));
     hook!(on_set_include, |r, i, on| r.set_include(i as usize, on));

@@ -73,6 +73,8 @@ export component AppWindow inherits Window {
     in property <bool> can-done;
     in-out property <int> res-index: 0;
     in property <bool> can-scan;
+    // "Scan more": the last scan was a cut-strips roll that more strips can be added to.
+    in property <bool> can-scan-more;
     in property <string> scan-note;
     in property <int> scan-phase: -1;
     in property <string> progress-text;
@@ -116,6 +118,7 @@ export component AppWindow inherits Window {
     callback stop();
     callback done-roll();
     callback start-scan();
+    callback scan-more();
     callback scan-settings-changed();
     callback settings-edited();
     callback settings-save();
@@ -435,6 +438,10 @@ export component AppWindow inherits Window {
                         large: true;
                         enabled: root.can-scan;
                         clicked => { root.start-scan(); }
+                    }
+                    if root.can-scan-more: Button {
+                        text: "Scan more strips into this roll";
+                        clicked => { root.scan-more(); }
                     }
                     if root.warm-text != "": MessageLine {
                         text: root.warm-text;

@@ -205,6 +205,10 @@ pub struct AppState {
     pub batch_dir: Option<PathBuf>,
     /// A finished roll for the automatic export (taken by the window).
     finished_roll: Option<PathBuf>,
+    /// "Scan more": the cut-strips roll the running scan's strips are added to when it ends.
+    pub more_into: Option<PathBuf>,
+    /// The roll open on the Roll screen (set by the window).
+    pub roll_open: Option<PathBuf>,
 }
 
 /// Activity lines kept in the panel.
@@ -244,6 +248,8 @@ impl Default for AppState {
             act: Default::default(),
             batch_dir: None,
             finished_roll: None,
+            more_into: None,
+            roll_open: None,
         }
     }
 }
@@ -412,11 +418,22 @@ impl AppState {
         self.notice = None;
     }
 
+    /// The cut-strips roll "Scan more" would add to: the roll open on the Roll screen, else the
+    /// last scan's folder, when it is a cut-strips roll.
+    pub fn more_target(&self) -> Option<&Path> {
+        let cut = |d: &&Path| d.join(pakon_fx35::roll::ROLL_FILE).exists();
+        if self.scanning {
+            return None;
+        }
+        self.roll_open.as_deref().filter(cut).or_else(|| self.scan_dir.as_deref().filter(cut))
+    }
+
     /// Start scan: into `dir` (a new folder, see [`new_scan_dir`]).
     pub fn scan(&mut self, dir: PathBuf, opts: job::ScanOpts) -> Option<Command> {
         if !self.can_scan() {
             return None;
         }
+        self.more_into = None;
         self.begin(JobKind::Scan, "Starting the scan...");
         self.scan_phase = Some(ScanPhase::WarmingUp);
         self.scan_mode = Some(opts.mode);
@@ -798,16 +815,39 @@ impl AppState {
             }
             JobDone::Scanned(d) => {
                 self.dx.soft(d.dx_soft.as_ref());
-                let folder = d.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let mut dir = d.dir.clone();
+                // Scan more: the new strips join the roll they were scanned for.
+                if let Some(target) = self.more_into.take() {
+                    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    if d.strips == 0 {
+                        let _ = std::fs::remove_dir_all(&d.dir);
+                        self.scan_dir = Some(target);
+                        self.message = format!("No more film was scanned; the roll {name} is unchanged.");
+                        return;
+                    }
+                    match pakon_fx35::roll::append_strips(&target, &d.dir) {
+                        Ok(added) => {
+                            self.log_line(&format!("added {} to {}", added.join(", "), target.display()));
+                            dir = target.clone();
+                            self.scan_dir = Some(target);
+                        }
+                        Err(e) => {
+                            self.message = format!("The new strips could not be added to the roll {name}: {e}. They are saved in {}.", d.dir.display());
+                            self.notice = Some(self.message.clone());
+                            return;
+                        }
+                    }
+                }
+                let folder = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let head = match (was_stopping, end_words(&d.end)) {
                     (true, _) => "Scan stopped by the user; lamp off, film stopped".to_string(),
                     (false, None) => "Scan finished".to_string(),
                     (false, Some(w)) => format!("Scan ended: {w}"),
                 };
-                self.log_line(&format!("saved in {}", d.dir.display()));
+                self.log_line(&format!("saved in {}", dir.display()));
                 self.message = if d.frameable {
-                    self.open_roll = Some(d.dir.clone());
-                    self.finished_roll = Some(d.dir.clone());
+                    self.open_roll = Some(dir.clone());
+                    self.finished_roll = Some(dir.clone());
                     format!("{head}. Saved in the folder {folder}.")
                 } else if d.status.stored == 0 {
                     format!("{head}. No film was scanned (folder {folder}).")
@@ -833,6 +873,10 @@ impl AppState {
 
     fn on_error(&mut self, kind: JobKind, e: &JobError) {
         self.message = e.to_string();
+        // A failed "Scan more" leaves its strips in their own folder; the roll stays as it was.
+        if kind == JobKind::Scan {
+            self.more_into = None;
+        }
         // The session's text names packets and registers: it goes to the log; the window says
         // what happened in plain words (the stop path's own failure is the modal below).
         if matches!(kind, JobKind::Scan | JobKind::Calibrate) && matches!(e, JobError::Failed(_) | JobError::File { .. }) {

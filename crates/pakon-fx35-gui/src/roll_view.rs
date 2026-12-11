@@ -684,6 +684,11 @@ impl RollUi {
         self.open_with(dir, false);
     }
 
+    /// The folder of the roll shown, if one is open.
+    pub fn loaded_dir(&self) -> Option<PathBuf> {
+        self.loaded.as_ref().map(|l| l.dir.clone())
+    }
+
     /// Opens `dir`; `reframe`: find the boxes again with the saved picture format (open_roll).
     fn open_with(&mut self, dir: &str, reframe: bool) {
         let dir = PathBuf::from(dir.trim());

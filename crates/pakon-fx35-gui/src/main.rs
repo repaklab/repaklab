@@ -170,6 +170,50 @@ fn start_scan(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
         },
     };
     a.state.log_line(&format!("roll folder: {}", dir.display()));
+    launch_scan(win, a, worker, dir, opts);
+}
+
+/// Scan more: cut strips into a new folder beside the last cut-strips roll, in that roll's mode;
+/// when the scan ends their strips join the roll (`state::AppState::more_into`).
+fn start_scan_more(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
+    let Some(target) = a.state.more_target().map(std::path::Path::to_path_buf) else {
+        a.state.message = "Scan more adds strips to the last cut-strips roll; there is none.".into();
+        return;
+    };
+    let mode = match pakon_fx35::roll::read_mode(&target) {
+        Ok((m, _)) => m,
+        Err(e) => {
+            a.state.message = format!("The roll's scan settings could not be read: {e}");
+            return;
+        }
+    };
+    let ir = pakon_fx35::roll::strip_dirs(&target)
+        .ok()
+        .and_then(|d| d.first().map(|s| s.join(pakon_fx35::ir::IR_FILE).exists()))
+        .unwrap_or(false);
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let Some(dir) = target.parent().and_then(|p| state::new_scan_dir(p, &format!("{name}_more"))) else {
+        a.state.message = format!("No free folder beside {}.", target.display());
+        return;
+    };
+    let opts = job::ScanOpts {
+        mode,
+        limits: scan::Limits {
+            dx_raw: win.get_dx_raw(),
+            ir,
+            strips: Some(scan::Strips::default()),
+            keep_warm: win.get_hot_start(),
+            ..scan::Limits::for_res(mode.res)
+        },
+    };
+    a.state.log_line(&format!("scan more: strips for {}", target.display()));
+    if launch_scan(win, a, worker, dir, opts) {
+        a.state.more_into = Some(target);
+    }
+}
+
+/// Starts the scan job into `dir` with the live feed; false when the state refuses it.
+fn launch_scan(win: &AppWindow, a: &mut App, worker: &SharedWorker, dir: PathBuf, opts: job::ScanOpts) -> bool {
     if let Some(c) = a.state.scan(dir, opts) {
         if let Some(old) = a.live.take() {
             old.close();
@@ -182,7 +226,9 @@ fn start_scan(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
         win.set_has_live(false);
         a.dx_drawn = None;
         send(worker, c);
+        return true;
     }
+    false
 }
 
 type Shared = Rc<RefCell<App>>;
@@ -221,6 +267,7 @@ fn refresh(win: &AppWindow, app: &App) {
     let mode_ok = mode_err.is_none();
     // The library scans the F-135 Plus only (it would refuse the F-135 before sending anything).
     win.set_can_scan(st.can_scan() && mode_ok && st.model != Some(pakon_fx35::session::Model::F135));
+    win.set_can_scan_more(st.can_scan() && st.model != Some(pakon_fx35::session::Model::F135) && st.more_target().is_some());
     win.set_scan_phase(st.scan_phase.map_or(-1, |p| p.index()));
     win.set_progress_text(st.progress_text().into());
     let dx = st.dx.view();
@@ -647,6 +694,15 @@ fn main() {
         });
     }
     {
+        let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
+        win.on_scan_more(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            start_scan_more(&win, &mut a, &worker);
+            refresh(&win, &a);
+        });
+    }
+    {
         let (app, weak) = (app.clone(), win.as_weak());
         win.on_scan_settings_changed(move || {
             let Some(win) = weak.upgrade() else { return };
@@ -844,6 +900,12 @@ fn main() {
                 eprintln!("[live] scan ended; preview blocks dropped by the live view: {dropped}");
                 win.set_screen(1);
                 roll_ui.borrow_mut().open(&dir.to_string_lossy());
+                changed = true;
+            }
+            // The roll on the Roll screen ("Scan more" can add to it).
+            let open = roll_ui.borrow().loaded_dir();
+            if open != a.state.roll_open {
+                a.state.roll_open = open;
                 changed = true;
             }
             // Hidden development aids, simulator only (parse_args refuses them otherwise).

@@ -1515,6 +1515,13 @@ CLI `--dx-raw`; GUI check box "Record raw DX sensor data (experimental)"). Code:
   first strip folder that has one (GUI `export::roll_film_code`); IR cleaning per strip (`ir::Cleaner` holds one
   IR plane per strip and cleans a box on its own strip).
 
+- Scan more (2026-12-11, GUI "Scan more strips into this roll"): a cut-strips scan in the roll's own mode (and IR
+  as its first strip) into a new folder `<roll>_more` beside it; when it ends `roll::append_strips` moves its strips
+  in as the roll's next `strip_NN`, adds them to roll.txt, continues scan.txt and activity.txt, sets edits.txt
+  aside as `edits-before-more.txt` (the new strips move the roll lines) and removes the folder. The target is the
+  roll open on the Roll screen, else the last scan, when it is a cut-strips roll. A strip wait that runs out
+  (`scan::STRIP_WAIT`, 2 min) ends the roll as before; Scan more continues it.
+
 ### 11.12 Hot start between rolls, batches, activity log (2026-12-10)
 
 **Kodak (static reading of TLB, no capture of the interval expiring).**

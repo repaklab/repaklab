@@ -58,6 +58,60 @@ pub fn strip_dirs(dir: &Path) -> Result<Vec<std::path::PathBuf>, RollError> {
     Ok(v)
 }
 
+/// "Scan more" (ours): moves the strips of the cut-strips scan `more` into the cut-strips roll
+/// `roll` as its next strips (`strip_NN` numbered on from the roll's highest), adds them to the
+/// roll's [`ROLL_FILE`], appends `more`'s scan.txt and activity.txt to the roll's, and removes
+/// the then empty `more` folder. The roll's frame edits (edits.txt, in roll lines that the new
+/// strips move) are kept aside as `edits-before-more.txt`. Both folders must be on one volume
+/// (`more` is made beside `roll`). Returns the new strips' folder names.
+pub fn append_strips(roll: &Path, more: &Path) -> Result<Vec<String>, RollError> {
+    let io = |what: String| move |e: std::io::Error| RollError::io(what, e);
+    let list = roll.join(ROLL_FILE);
+    let mut names = std::fs::read_to_string(&list).map_err(io(format!("{}: not a cut-strips roll", roll.display())))?;
+    let src = strip_dirs(more)?;
+    if more.join("strip.raw").exists() {
+        return Err(RollError::Bad(format!("{}: not a cut-strips scan", more.display())));
+    }
+    let mut next = (1..).find(|&k| !roll.join(strip_dir_name(k)).exists() && !names.lines().any(|l| l.trim() == strip_dir_name(k))).unwrap_or(1);
+    let mut added = Vec::new();
+    for s in &src {
+        while roll.join(strip_dir_name(next)).exists() {
+            next += 1;
+        }
+        let name = strip_dir_name(next);
+        std::fs::rename(s, roll.join(&name)).map_err(io(format!("moving {} into {}", s.display(), roll.display())))?;
+        if !names.is_empty() && !names.ends_with('\n') {
+            names.push('\n');
+        }
+        names.push_str(&name);
+        names.push('\n');
+        // Written after each move, so the roll lists every strip it holds even if a later move fails.
+        std::fs::write(&list, &names).map_err(io(format!("writing {}", list.display())))?;
+        added.push(name);
+        next += 1;
+    }
+    for (file, head) in [("scan.txt", format!("scan more: {} from {}", added.join(", "), more.display())), ("activity.txt", String::new())] {
+        if let Ok(t) = std::fs::read_to_string(more.join(file)) {
+            let mut old = std::fs::read_to_string(roll.join(file)).unwrap_or_default();
+            if !old.is_empty() && !old.ends_with('\n') {
+                old.push('\n');
+            }
+            if !head.is_empty() {
+                old.push_str(&head);
+                old.push('\n');
+            }
+            old.push_str(&t);
+            std::fs::write(roll.join(file), old).map_err(io(format!("writing {}", roll.join(file).display())))?;
+        }
+    }
+    let edits = roll.join("edits.txt");
+    if edits.exists() {
+        std::fs::rename(&edits, roll.join("edits-before-more.txt")).map_err(io(format!("moving {}", edits.display())))?;
+    }
+    std::fs::remove_dir_all(more).map_err(io(format!("removing {}", more.display())))?;
+    Ok(added)
+}
+
 /// Lines per read in [`StripFile::registered`].
 const CHUNK: usize = 1024;
 /// Every this many strip lines go into the base-level histograms.
@@ -369,6 +423,34 @@ pub const SAMPLE_LINE_STEP: usize = SAMPLE_EVERY;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Scan more: the new strips go in as the roll's next strip folders, listed in roll.txt,
+    /// with scan.txt continued, edits set aside and the temporary folder gone.
+    #[test]
+    fn scan_more_appends_strips() {
+        let base = std::env::temp_dir().join(format!("pakon-more-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (roll, more) = (base.join("roll"), base.join("roll_more"));
+        for (d, n) in [(&roll, 2), (&more, 2)] {
+            let mut list = String::new();
+            for k in 1..=n {
+                std::fs::create_dir_all(d.join(strip_dir_name(k))).unwrap();
+                std::fs::write(d.join(strip_dir_name(k)).join("strip.raw"), [k as u8]).unwrap();
+                list.push_str(&format!("{}\n", strip_dir_name(k)));
+            }
+            std::fs::write(d.join(ROLL_FILE), list).unwrap();
+            std::fs::write(d.join("scan.txt"), format!("{}\n", d.display())).unwrap();
+        }
+        std::fs::write(roll.join("edits.txt"), "x").unwrap();
+        assert_eq!(append_strips(&roll, &more).unwrap(), ["strip_03", "strip_04"]);
+        let dirs: Vec<_> = strip_dirs(&roll).unwrap().iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(dirs, ["strip_01", "strip_02", "strip_03", "strip_04"]);
+        assert_eq!(std::fs::read(roll.join("strip_04").join("strip.raw")).unwrap(), [2]);
+        assert!(std::fs::read_to_string(roll.join("scan.txt")).unwrap().contains("scan more: strip_03, strip_04"));
+        assert!(!roll.join("edits.txt").exists() && roll.join("edits-before-more.txt").exists());
+        assert!(!more.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn strip_file_registers_channels_with_stagger() {

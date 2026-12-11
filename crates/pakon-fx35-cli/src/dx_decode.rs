@@ -1,4 +1,4 @@
-//! `dx-decode`: our own DX decoder (`pakon_fx35::dxsoft`) on a scan folder's dx-raw.csv or
+//! `dx-decode`: our own DX decoder (`pakon_fx35::dxsoft`) on a packed roll's dx-raw.csv or
 //! any trace CSV, offline (no USB), compared with the chip's reading in scan.toml [dx] when present.
 
 use std::path::Path;
@@ -11,7 +11,8 @@ use pakon_fx35::session::dxraw;
 /// `levels`: c0,d1,c2,d3 overriding the scan's (for the chip's reader); `list`: print every
 /// code of our decode.
 pub fn run(path: &Path, levels: Option<&str>, list: bool) -> Result<()> {
-    // A scan folder, a packed roll (.fx35) or a strip folder inside one, or a CSV file.
+    // A packed roll (.fx35) or a strip inside one, a DX trace folder (work/captures/dx-raw), or
+    // a CSV file.
     let scan_dir = path.is_dir() || pakon_fx35::pack::split(path).is_some_and(|(_, inner)| !inner.ends_with(".csv"));
     let (csv, dir) = if scan_dir {
         (path.join(dxraw::FILE), Some(path))
@@ -104,7 +105,7 @@ pub fn run(path: &Path, levels: Option<&str>, list: bool) -> Result<()> {
                 }
             );
         }
-        None => println!("chip (scan DX):  none in this folder"),
+        None => println!("chip (scan DX):  none in this scan"),
     }
     Ok(())
 }

@@ -28,11 +28,19 @@ impl<D: DataChannel> DataChannel for Watch<D> {
     }
 }
 
-/// A fresh scratch directory for one test's scan files.
+/// A packed roll's path in a fresh scratch folder for one test's scan.
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("pakon-job-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
+    pack::scratch(&format!("job-{name}")).join("roll.fx35")
+}
+
+/// Removes a test roll's scratch folder.
+fn cleanup(roll: &Path) {
+    let _ = std::fs::remove_dir_all(roll.parent().unwrap());
+}
+
+/// Bytes of a stored plane of the roll.
+fn plane_len(roll: &Path, name: &str) -> usize {
+    pack::open_plane(&roll.join(name)).unwrap().len() as usize
 }
 
 /// Base-16 scan lines (2000 px R, G, B; marker = bit 0 of the first sample): lines 0-19 open
@@ -125,7 +133,7 @@ fn stop_mid_corrections_takes_the_stop_path() {
     assert!(w[at[3]..].iter().all(|h| !h.starts_with("02 04 40 01 80 01")));
     assert!(events.iter().any(|e| matches!(e, Event::Phase(Phase::DarkOffset(_)))));
     assert!(!events.iter().any(|e| matches!(e, Event::ScanStarted(_))));
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup(&dir);
 }
 
 /// (b) Stop requested at the first data-flow progress report: the scan ends `UserStop`, the
@@ -172,9 +180,8 @@ fn stop_mid_scan_takes_the_stop_path() {
     assert_eq!(rp::writes(&e), w[at[0]..led]);
     let stored = done.status.stored;
     assert!(stored > 0 && stored < 100, "stored {stored}");
-    let raw = std::fs::metadata(dir.join("strip.raw")).unwrap().len() as usize;
-    assert_eq!(raw, stored * scan::LINE_BYTES);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(plane_len(&dir, "strip.raw"), stored * scan::LINE_BYTES);
+    cleanup(&dir);
 }
 
 /// (b2) The same stop with the raw DX sampler running: the same writes in the same order as
@@ -208,8 +215,8 @@ fn stop_mid_scan_with_the_dx_sampler_takes_the_stop_path() {
         })
         .unwrap();
         assert_eq!(done.end, scan::End::UserStop);
-        let csv = std::fs::read_to_string(dir.join(crate::session::dxraw::FILE)).ok();
-        let _ = std::fs::remove_dir_all(&dir);
+        let csv = pack::read_to_string(&dir.join(crate::session::dxraw::FILE)).ok();
+        cleanup(&dir);
         (s.sent, csv)
     };
     let (plain, none) = run(false);
@@ -343,42 +350,24 @@ fn scan_event_stream() {
     // The film start the DX labels use equals the one the log line names.
     let start = meta.film_start().expect("film start");
     assert!(notes.contains(&format!("start: {start}")), "{notes}");
-    let raw = std::fs::metadata(dir.join("strip.raw")).unwrap().len() as usize;
-    assert_eq!(raw, 100 * scan::LINE_BYTES);
-    assert!(std::fs::metadata(dir.join("strip.png")).unwrap().len() > 0);
-    // Existing files are never overwritten: a second scan into the same directory is refused.
+    assert_eq!(plane_len(&dir, "strip.raw"), 100 * scan::LINE_BYTES);
+    assert!(!pack::exists(&dir.join("strip.png")), "strip.png is never stored");
+    // Existing files are never overwritten: a second scan to the same roll is refused, and a
+    // roll is only ever a .fx35 file.
     assert!(matches!(ScanFiles::create(&dir), Err(JobError::File { .. })));
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(matches!(ScanFiles::create(dir.parent().unwrap()), Err(JobError::Refused(_))));
+    cleanup(&dir);
 }
 
+/// A packed roll is removed while it holds no plane, kept once it holds one.
 #[test]
-fn a_scan_folder_without_film_is_removed_but_never_one_with_data_or_foreign_files() {
-    let base = std::env::temp_dir().join(format!("pakon-discard-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    // What a stop before film leaves: the three empty files.
-    let empty = base.join("a");
-    drop(ScanFiles::create(&empty).unwrap());
-    assert!(discard_if_no_film(&empty).unwrap());
-    assert!(!empty.exists());
-    // Film data in strip.raw: kept.
-    let data = base.join("b");
-    drop(ScanFiles::create(&data).unwrap());
-    std::fs::write(data.join("strip.raw"), [1u8; 12]).unwrap();
-    assert!(!discard_if_no_film(&data).unwrap());
-    assert!(data.join("strip.raw").exists());
-    // A file the app did not create: kept, nothing deleted.
-    let foreign = base.join("c");
-    drop(ScanFiles::create(&foreign).unwrap());
-    std::fs::write(foreign.join("notes.txt"), "mine").unwrap();
-    assert!(!discard_if_no_film(&foreign).unwrap());
-    assert!(foreign.join("strip.png").exists() && foreign.join("notes.txt").exists());
-    // A packed roll: removed while it holds no plane, kept once it holds one.
-    let packed = base.join("d.fx35");
+fn a_roll_without_film_is_removed_but_never_one_with_data() {
+    let packed = scratch("discard");
     drop(ScanFiles::create(&packed).unwrap());
     assert!(discard_if_no_film(&packed).unwrap() && !packed.exists());
     let mut w = pack::zip::Writer::create(&packed).unwrap();
     w.add("strip.raw.zst", b"x").unwrap();
     w.commit().unwrap();
     assert!(!discard_if_no_film(&packed).unwrap() && packed.exists());
-    let _ = std::fs::remove_dir_all(&base);
+    cleanup(&packed);
 }

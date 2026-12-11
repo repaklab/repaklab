@@ -841,7 +841,7 @@ mod tests {
     fn real_rolls_and_recombined_strips() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/captures");
         for name in ["rolls/2026-12-08_2225", "rolls/2026-12-08_2234", "rolls/2026-12-10_2245", "scan5", "hw6-b16"] {
-            let dir = root.join(name);
+            let dir = root.join(format!("{name}.fx35"));
             let Ok(roll) = crate::roll::Roll::open(&dir, &Default::default()) else {
                 eprintln!("{name}: skipped");
                 continue;

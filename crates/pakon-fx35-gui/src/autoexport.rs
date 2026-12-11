@@ -36,7 +36,7 @@ pub fn spawn(dir: PathBuf, tx: Sender<Msg>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The export of one roll folder (see the module text).
+/// The export of one packed roll (see the module text).
 pub fn run(dir: &Path, cancel: &AtomicBool, mut line: impl FnMut(String)) -> Result<ExportResult, String> {
     let saved = roll::read_edits(dir).map_err(|e| e.to_string())?;
     let (format, even_light) = saved.as_ref().map_or((Choice::Auto, true), |e| (e.format, e.even_light));
@@ -64,7 +64,7 @@ pub fn run(dir: &Path, cancel: &AtomicBool, mut line: impl FnMut(String)) -> Res
     let ir: Option<Cleaner> = Cleaner::open(&roll).ok().flatten();
     let job = ExportJob {
         names: Vec::new(),
-        // A roll folder: <dir>/export; a packed roll: <stem>_export beside it.
+        // <stem>_export beside the roll file.
         dir: pakon_fx35::pack::beside(dir, "export"),
         tiff: false,
         jpeg: true,

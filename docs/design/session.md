@@ -1494,12 +1494,12 @@ CLI `--dx-raw`; GUI check box "Record raw DX sensor data (experimental)"). Code:
 - Done (`run_strips`/`scan_with_strips` `done`, `job::scan_to_dir_strips`, `Worker::done`, CLI Enter, GUI "Done —
   finish roll"): with the gate empty it ends the read (`End::Done`) and the stop path runs; during a strip it takes
   effect after that strip's own stop path. Stop / Ctrl-C stop at once as before.
-- Files: the roll folder holds scan.toml (mode, one `[[strip]]` per strip) and `roll.toml` (strip folders in feed
-  order; §11.14); each strip that stored film gets `strip_NN/` (01, 02, ...) holding a complete single-strip scan
-  exactly as an uncut roll's folder (strip.raw / strip-ir.raw as received, scan.toml with the DX replies,
-  strip.png, tables, negmatrix.txt, dx-raw.csv). Reason: every per-folder tool (`frames`, `dx-decode`, IR, the
-  simulator) works on a strip unchanged, and a strip's raw data is never mixed with another's. A folder with
-  strip.raw is an uncut roll (`roll::strip_dirs`).
+- Files (inside the packed roll, §11.13): the archive's root holds scan.toml (mode, one `[[strip]]` per strip) and
+  `roll.toml` (strip folders in feed order; §11.14); each strip that stored film gets `strip_NN/` (01, 02, ...)
+  holding a complete single-strip scan exactly as an uncut roll's root (strip.raw.zst / strip-ir.raw.zst as
+  received, scan.toml with the DX replies, tables, negmatrix.txt, dx-raw.csv). Reason: every per-strip tool
+  (`frames`, `dx-decode`, IR, the simulator) works on a strip unchanged, and a strip's raw data is never mixed with
+  another's. A roll with strip.raw at its root is an uncut roll, read as a roll of one strip (`roll::strip_dirs`).
 - Joined roll (`roll::Roll`): `parts` sorted by their DX frame numbers (`roll::strip_order`, 2026-12-11), whatever
   order and way round the strips were fed: ascending, descending when most strips with numbers were read backward,
   so the joined roll reads as one uncut roll fed that way; a strip without numbers stays behind the strip fed before
@@ -1515,12 +1515,12 @@ CLI `--dx-raw`; GUI check box "Record raw DX sensor data (experimental)"). Code:
   IR plane per strip and cleans a box on its own strip).
 
 - Scan more (2026-12-11, GUI "Scan more strips into this roll"): a cut-strips scan in the roll's own mode (and IR
-  as its first strip) into a new folder `<roll>_more` beside it; when it ends `roll::append_strips` moves its strips
-  in as the roll's next `strip_NN`, adds them to roll.toml, continues scan.toml and activity.txt, sets edits.toml aside as
-  `edits-before-more.toml` (the new strips move the roll lines) and
-  removes the folder. The target is the
-  roll open on the Roll screen, else the last scan, when it is a cut-strips roll. A strip wait that runs out
-  (`scan::STRIP_WAIT`, 2 min) ends the roll as before; Scan more continues it.
+  as its first strip) straight into the roll's file (`ScanFiles::more_into`, §11.13): its strips become the roll's
+  next `strip_NN`, roll.toml, scan.toml and activity.txt are continued, edits.toml is set aside as
+  `edits-before-more.toml` (the new strips move the roll lines). The target is the roll open on the Roll screen,
+  else the last scan, when it is a cut-strips roll. A strip wait that runs out (`scan::STRIP_WAIT`, 2 min) ends the
+  roll as before; Scan more continues it. [corrected 2026-12-11: the folder path (`<roll>_more`, then
+  `roll::append_strips`) is gone with folder rolls.]
 
 ### 11.12 Hot start between rolls, batches, activity log (2026-12-10)
 
@@ -1565,23 +1565,27 @@ EEPROM read, the init, the guide step, the lamp-ready wait and the corrections (
   (no 0x80, no 0x81, no settle: nothing changed), front LED ready, then the scan bracket of §11.3 (forced pass,
   ResetFifos, 0x82, motor speed + run, LED, EP6, acquire on, DX start). Nothing TLB does not send; the only
   difference from TLB is the LEDs held lit (≤ 5 min) instead of the relight + settle.
-- Batch (GUI): rolls go to `<Save scans in>/<YYYY-MM-DD_HHMM>_batch/roll_01`, `roll_02`, … (`job::next_roll_dir`:
-  one above the highest `roll_NN`, so a roll that stored no film and was removed leaves no gap). Each roll folder
-  is a complete scan folder (uncut or cut strips) and opens on the Roll screen as before. The next roll starts
+- Batch (GUI): rolls go to `<Save scans in>/<YYYY-MM-DD_HHMM>_batch/roll_01.fx35`, `roll_02.fx35`, …
+  (`job::next_roll_dir`: one above the highest `roll_NN`, so a roll that stored no film and was removed leaves no
+  gap). Each is a complete packed roll (uncut or cut strips) and opens on the Roll screen. The next roll starts
   with one click ("Scan next roll (warm)"); it is not started by itself when film is fed: the only film detection
   is the image rule while the motor runs, and running the transport (and holding the lamp) open-ended waiting for
   someone to feed is not something to do unattended (Kodak bounds that wait at 60 s).
 - Activity log (`job::activity`): every job event that matters in plain words with the local time; the GUI's
-  Activity panel (Scan screen) and `activity.txt` in each roll folder (written by the job, so the CLI writes it too).
+  Activity panel (Scan screen) and `activity.txt` in each packed roll (kept in memory by the job and stored when it
+  ends, so the CLI writes it too).
 - Auto-export (GUI, `autoexport.rs`): a finished roll is exported on a background thread with the Roll screen's
-  export code: JPEG 95 into `<roll>/export`, Kodak colour when available, IR dust removal when the roll has IR.
-  (Since §11.13: a packed roll exports into `<stem>_export` beside the `.fx35`; batch rolls are `roll_NN.fx35`.)
+  export code: JPEG 95 into `<stem>_export` beside the `.fx35`, Kodak colour when available, IR dust removal when
+  the roll has IR.
 
 ### 11.13 Packed rolls (`.fx35`, 2026-12-11)
 
-One file per roll instead of a folder (GUI default; CLI `scan --out X.fx35`). Roll folders stay fully supported and
-open everywhere; the hidden CLI command `pack <folder> <out.fx35>` converts one (`pack::pack_folder`). Code:
-`crates/pakon-fx35/src/pack.rs` (+ `pack/zip.rs`, `pack/seekable.rs`, `pack/scan.rs`).
+One file per roll (GUI; CLI `scan --out X.fx35`). User decision 2026-12-11: the format is final and the only one;
+folder rolls are gone (no folder writer, no folder reader, no converter: every stored roll, e.g.
+`work/captures/scan5.fx35`, `rolls/2026-12-11_1815.fx35`, was packed once and checked byte for byte). Anything but a
+`.fx35` file is refused where a roll is opened (`roll::strip_dirs`, `roll::read_mode`) or written
+(`job::ScanFiles::create_for`). Code: `crates/pakon-fx35/src/pack.rs` (+ `pack/zip.rs`, `pack/seekable.rs`,
+`pack/scan.rs`).
 
 **Container.** A ZIP archive (PKWARE APPNOTE 6.3), so any zip tool opens it after renaming to `.zip`:
 - every entry is *stored* (method 0, no zip-level compression), CRC-32 set, general-purpose flag bit 11 (UTF-8
@@ -1594,11 +1598,10 @@ open everywhere; the hidden CLI command `pack <folder> <out.fx35>` converts one 
 - always a ZIP64 end-of-central-directory record and locator, then the classic end record (with real values
   where they fit, entry counts capped at `0xFFFF`), no comment.
 
-**Layout inside** = the folder layout: an uncut roll has its files at the root; a cut-strips roll has `roll.toml`,
-`scan.toml`, `activity.txt` at the root and `strip_NN/...` per strip (§11.11). `edits.toml` lives inside too.
-The hidden CLI `pack <folder> <out.fx35>` keeps a folder's files as they are.
-`strip.png` is not stored (derived; nothing reads it). Other sub-folders of a roll folder (e.g. `frames/`) are not
-packed. The raw planes are `strip.raw.zst` and `strip-ir.raw.zst` instead of `strip.raw` / `strip-ir.raw`.
+**Layout inside**: an uncut roll has its files at the root (a roll of one strip); a cut-strips roll has
+`roll.toml`, `scan.toml`, `activity.txt` at the root and `strip_NN/...` per strip (§11.11). `edits.toml` lives
+inside too. No `strip.png` (no quick-look picture is made any more). The raw planes are `strip.raw.zst` and
+`strip-ir.raw.zst`; readers address them as `strip.raw` / `strip-ir.raw`.
 
 **Planes: zstd seekable format** (facebook/zstd `contrib/seekable_format`): independent zstd frames (level 3) of
 256 whole lines each (Base 16 visible: 256 × 12 000 B = 3 MB raw per frame; the last frame partial), then one
@@ -1610,12 +1613,14 @@ table and decompress only those (`pack::seekable::SeekReader`: positional, `&sel
 cached).
 
 **Virtual paths.** A file inside a packed roll is addressed as the archive path joined with the entry path
-(`D:/scans/2026-12-11_1815.fx35/strip_01/scan.toml`). `pack::{read, read_to_string, exists, open_plane,
-write_file}` resolve a path on disk or inside an archive; a plane `X.raw` may be stored as `X.raw` or `X.raw.zst`
-(either place). Every reader of scan files goes through them (`roll::strip_dirs`, `read_mode`, `load_tables`,
+(`D:/scans/2026-12-11_1815.fx35/strip_01/scan.toml`). `pack::split` resolves one by its text alone (the first
+ancestor named `*.fx35`, no file access); `pack::{exists, open_plane, write_file}` work only inside an archive;
+`pack::read` / `read_to_string` also read a plain file on disk (a `frames.toml` beside a roll, the DX sensor traces
+in `work/captures/dx-raw/`, which are not rolls). A plane `X.raw` is stored as `X.raw.zst` (tests may store plain
+`X.raw`). Every reader of scan files goes through them (`roll::strip_dirs`, `read_mode`, `load_tables`,
 `load_matrix`, `StripFile`, `ir::IrFile`/`IrTables`/`Cleaner`, `dxframes::for_dir`, `session::dx::read_dir`,
-`dxsoft::read_dir`, `meta::ScanMeta::read_dir`, edits, frames), so `Roll::open` and `Part.dir` work unchanged on both. Opened
-archives are cached per path and re-read when the file changed.
+`dxsoft::read_dir`, `meta::ScanMeta::read_dir`, edits), with `Part.dir` a virtual path. Opened archives are cached
+per path and re-read when the file changed.
 
 **Append-update.** Writing an entry into an existing archive (`zip::Writer::append`) writes it where the old
 central directory began, then a new central directory and end records, and cuts the file there. An entry written
@@ -1637,16 +1642,18 @@ takes ~5 ms against the ~0.64 s its 256 lines take to arrive at Base 16; it runs
 **Scan more** into a packed cut-strips roll (`ScanFiles::more_into`, chosen by the worker when the target is an
 existing `.fx35`): the new strips are appended as the next `strip_NN`, `roll.toml`, `scan.toml` (with a `scan more:`
 line) and `activity.txt` are continued, and the saved `edits.toml` is set aside as `edits-before-more.toml`, as
-`roll::append_strips` does for folders (new strips can move roll lines: strips are joined in DX order). A scan
-more that stored nothing leaves the roll unchanged. Folder rolls keep the folder path (`<roll>_more`, then
-`append_strips`).
+(new strips can move roll lines: strips are joined in DX order). A scan more that stored nothing leaves the roll
+unchanged; a new roll that stored nothing is removed (`job::discard_if_no_film`: only a file holding no plane).
 
 **Outputs beside a packed roll** (`pack::beside`): exports `<parent>/<stem>_export/` (GUI, auto-export), CLI
-`frames` `<stem>_frames/` (a strip inside: `<stem>_frames/strip_NN/`), CLI `ir` `<stem>_ir/`. Folder rolls keep
-`<dir>/export`, `<dir>/frames`.
+`frames` `<stem>_frames/` (a strip inside: `<stem>_frames/strip_NN/`; `roll::read_frames` reads frames.toml there),
+CLI `ir` `<stem>_ir/`.
+
+**Simulator** (`--simulate <roll.fx35>`, feature `sim`): `Sim::open` serves the first strip of a packed roll
+(`pack::open_plane`, positional reads); `Sim::write_flat_scan` writes its test fixture as a packed roll.
 
 **Edits (GUI).** Edits are no longer written on every change: they are kept in memory, the Roll section's title
-says "unsaved" and its Save button stores them (folder: `edits.toml` replaced; packed: append-update; §11.14). Opening
+says "unsaved" and its Save button stores them (append-update into the roll; §11.14). Opening
 another roll, Start scan, Scan more, the automatic opening of a finished scan and closing the window ask Save /
 Discard / Cancel when there are unsaved edits. A picture-format or even-light change reopens the roll with the
 edits in memory (not written). Every edit goes through one place (`RollUi::mark_dirty`) for a later undo.
@@ -1665,10 +1672,10 @@ one-off converter removed).
 
 | File | Written by | Read by |
 |---|---|---|
-| `scan.toml` | `job::write_outputs` (each strip folder / uncut roll), `job::write_roll_files` (cut roll's own) | `meta::ScanMeta::read_dir` (mode, IR, film start, DX levels, corrections, DX replies) |
-| `roll.toml` | job (folder), `ScanPack::finish` (packed), `roll::append_strips` | `roll::read_roll_list` / `strip_dirs` |
+| `scan.toml` | `job::write_outputs` (each strip / uncut roll), `job::write_roll_files` (cut roll's own) | `meta::ScanMeta::read_dir` (mode, IR, film start, DX levels, corrections, DX replies) |
+| `roll.toml` | `ScanPack::finish` (new roll and scan more) | `roll::read_roll_list` / `strip_dirs` |
 | `edits.toml` | `roll::write_edits` (GUI Save) | `roll::read_edits` |
-| `frames.toml` | CLI `frames` | `roll::read_frames` |
+| `frames.toml` | CLI `frames` (in `<stem>_frames/` beside the roll) | `roll::read_frames` / `read_frames_in` |
 | `settings.toml` (GUI) | GUI `Settings::save` | `Settings::load` |
 
 **scan.toml** (`meta::ScanDoc`): `format = "pakon-fx35 scan"`, `version = 1`, then tables: `[scanner]` model;
@@ -1689,7 +1696,7 @@ corrections: `None`), except `[mode]`: a scan.toml without it is an error (`Scan
 never a default mode.
 
 **roll.toml**: `format = "pakon-fx35 roll"`, `version = 1`, `strips = ["strip_01", ...]` in feed order. Scan more
-(folder: `append_strips`; packed: `ScanPack::finish`) writes the whole list into roll.toml and the merged roll-level
+(`ScanPack::finish`) writes the whole list into roll.toml and the merged roll-level
 scan.toml (`meta::merge_more`: the old file's tables kept, the new `[[strip]]` tables and a `scan more: ...` line
 plus the new log appended). Saved edits are set aside as `edits-before-more.toml`.
 

@@ -65,7 +65,16 @@ struct App {
     exports: usize,
     /// Save the window's place at close (off for hidden screenshot and sized runs).
     remember_window: bool,
+    /// The roll on the Roll screen is a cut-strips roll (set where `state.roll_open` changes, so
+    /// `refresh` reads no file).
+    roll_is_cut: bool,
+    /// The batch line's "next:" roll name, for (batch folder, can scan, scan target): looked up
+    /// again only when one of them changes (`refresh` runs every tick).
+    batch_next: RefCell<Option<BatchNext>>,
 }
+
+/// (batch folder, can scan, scan target, next roll's name).
+type BatchNext = (PathBuf, bool, Option<PathBuf>, String);
 
 /// The DX drawing (display only, never stored): the latest code as a barcode, made again only
 /// when the replies changed.
@@ -131,7 +140,7 @@ fn scan_choice(res: i32, film: i32, bw_c41: bool, ir: bool) -> Result<(Mode, boo
     Ok((mode, ir))
 }
 
-/// Start scan: a new folder under "Save scans in", the live feed, the worker command.
+/// Start scan: a new roll file under "Save scans in", the live feed, the worker command.
 fn start_scan(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
     let (mode, ir) = match mode_from_window(win) {
         Ok(m) => m,
@@ -156,25 +165,31 @@ fn start_scan(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
         state::new_scan_file(&root, &stamp)
     };
     let Some(dir) = dir else {
-        a.state.message = format!("No free folder name for {stamp} in {}.", root.display());
+        a.state.message = format!("No free file name for {stamp} in {}.", root.display());
         return;
     };
-    let opts = job::ScanOpts {
+    let opts = scan_opts(win, mode, ir, win.get_cut_strips());
+    a.state.log_line(&format!("roll: {}", dir.display()));
+    launch_scan(win, a, worker, dir, opts);
+}
+
+/// The scan's options from the window's settings: raw DX, hot start, and the given mode, IR
+/// lane and cut strips.
+fn scan_opts(win: &AppWindow, mode: Mode, ir: bool, cut: bool) -> job::ScanOpts {
+    job::ScanOpts {
         mode,
         limits: scan::Limits {
             dx_raw: win.get_dx_raw(),
             ir,
-            strips: win.get_cut_strips().then(scan::Strips::default),
+            strips: cut.then(scan::Strips::default),
             keep_warm: win.get_hot_start(),
             ..scan::Limits::for_res(mode.res)
         },
-    };
-    a.state.log_line(&format!("roll folder: {}", dir.display()));
-    launch_scan(win, a, worker, dir, opts);
+    }
 }
 
-/// Scan more: cut strips into a new folder beside the last cut-strips roll, in that roll's mode;
-/// when the scan ends their strips join the roll (`state::AppState::more_into`).
+/// Scan more: cut strips straight into the last cut-strips roll's file (the worker opens it with
+/// `ScanFiles::more_into`), in that roll's mode (`state::AppState::more_into`).
 fn start_scan_more(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
     let Some(target) = a.state.more_target().map(std::path::Path::to_path_buf) else {
         a.state.message = "Scan more adds strips to the last cut-strips roll; there is none.".into();
@@ -191,30 +206,9 @@ fn start_scan_more(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
         .ok()
         .and_then(|d| d.first().map(|s| pakon_fx35::pack::exists(&s.join(pakon_fx35::ir::IR_FILE))))
         .unwrap_or(false);
-    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    // A packed roll: the new strips go straight into it (the worker opens it with
-    // `ScanFiles::more_into`); a roll folder: a folder beside it, joined afterwards.
-    let dir = if pakon_fx35::pack::is_pack_path(&target) {
-        Some(target.clone())
-    } else {
-        target.parent().and_then(|p| state::new_scan_dir(p, &format!("{name}_more")))
-    };
-    let Some(dir) = dir else {
-        a.state.message = format!("No free folder beside {}.", target.display());
-        return;
-    };
-    let opts = job::ScanOpts {
-        mode,
-        limits: scan::Limits {
-            dx_raw: win.get_dx_raw(),
-            ir,
-            strips: Some(scan::Strips::default()),
-            keep_warm: win.get_hot_start(),
-            ..scan::Limits::for_res(mode.res)
-        },
-    };
+    let opts = scan_opts(win, mode, ir, true);
     a.state.log_line(&format!("scan more: strips for {}", target.display()));
-    if launch_scan(win, a, worker, dir, opts) {
+    if launch_scan(win, a, worker, target.clone(), opts) {
         a.state.more_into = Some(target);
     }
 }
@@ -275,7 +269,7 @@ fn refresh(win: &AppWindow, app: &App) {
     win.set_can_scan(st.can_scan() && mode_ok && st.model != Some(pakon_fx35::session::Model::F135));
     {
         let rs = win.global::<RollState>();
-        let cut = st.roll_open.as_deref().is_some_and(pakon_fx35::roll::is_cut_roll);
+        let cut = app.roll_is_cut;
         rs.set_is_cut_roll(cut);
         rs.set_can_scan_more(cut && st.can_scan() && st.model != Some(pakon_fx35::session::Model::F135));
     }
@@ -304,15 +298,16 @@ fn refresh(win: &AppWindow, app: &App) {
     win.set_activity_log(st.log_text().into());
     win.set_warm_text(st.warm_text().into());
     win.set_batch_text(match &st.batch_dir {
-        Some(b) => format!(
-            "Batch folder: {} \u{b7} next: {}",
-            b.display(),
-            job::next_roll_dir(b)
-                .ok()
-                .and_then(|p| p.with_extension(pakon_fx35::pack::EXT).file_name().map(|n| n.to_string_lossy().into_owned()))
-                .unwrap_or_default()
-        )
-        .into(),
+        Some(b) => {
+            let mut cache = app.batch_next.borrow_mut();
+            let fresh = cache.as_ref().is_some_and(|(d, s, t, _)| d == b && *s == st.can_scan() && *t == st.scan_dir);
+            if !fresh {
+                let next = job::next_roll_dir(b).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+                *cache = Some((b.clone(), st.can_scan(), st.scan_dir.clone(), next));
+            }
+            let next = cache.as_ref().map_or("", |c| c.3.as_str());
+            format!("Batch folder: {} \u{b7} next: {next}", b.display()).into()
+        }
         None => "".into(),
     });
     win.set_exports_running(app.exports as i32);
@@ -374,7 +369,7 @@ struct Args {
     simulate: Option<PathBuf>,
     eeprom_dir: PathBuf,
     show: i32,
-    /// Hidden: open this scan folder on the Roll screen at start (screenshots, development).
+    /// Hidden: open this packed roll on the Roll screen at start (screenshots, development).
     roll: Option<PathBuf>,
     roll_select: Option<usize>,
     roll_full: bool,
@@ -417,7 +412,7 @@ fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--roll" => a.roll = Some(it.next().ok_or("--roll needs a roll folder or a packed roll (.fx35)")?.into()),
+            "--roll" => a.roll = Some(it.next().ok_or("--roll needs a packed roll (.fx35)")?.into()),
             "--roll-select" => {
                 a.roll_select = Some(it.next().and_then(|s| s.parse().ok()).ok_or("--roll-select needs a 0-based frame number")?)
             }
@@ -633,6 +628,8 @@ fn main() {
             s
         },
         remember_window: args.size.is_none() && args.shots.is_empty(),
+        roll_is_cut: false,
+        batch_next: RefCell::new(None),
         settings: loaded,
         cfg_dir,
         settings_note: String::new(),
@@ -1027,6 +1024,7 @@ fn main() {
             // The roll on the Roll screen ("Scan more" can add to it).
             let open = roll_ui.borrow().loaded_dir();
             if open != a.state.roll_open {
+                a.roll_is_cut = open.as_deref().is_some_and(pakon_fx35::roll::is_cut_roll);
                 a.state.roll_open = open;
                 changed = true;
             }

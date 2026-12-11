@@ -34,8 +34,6 @@
 //! timing, EP6 throughput (lines come as fast as they are read), guide sensors seeing film.
 
 use std::collections::{HashSet, VecDeque};
-use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -74,7 +72,8 @@ fn err<T>(s: impl Into<String>) -> Result<T, SimError> {
 /// What the simulated scanner holds: a stored scan and a stored EEPROM backup.
 #[derive(Debug, Clone)]
 pub struct SimSource {
-    /// A scan directory (`strip.raw`, `scan.toml`, `dark_*.u16`, `bright_*.u32`).
+    /// A packed roll (`.fx35`); its first strip (`strip.raw`, `scan.toml`, `dark_*.u16`,
+    /// `bright_*.u32`) is the stored scan.
     pub scan_dir: PathBuf,
     /// A backup directory (`sectionA-primary.bin`, ...) as `eeprom-backup` writes it.
     pub eeprom_dir: PathBuf,
@@ -135,7 +134,9 @@ struct Hw {
 }
 
 struct Strip {
-    file: BufReader<File>,
+    plane: crate::pack::Plane,
+    /// Plane offset of the next line served.
+    at: u64,
     first: usize,
     count: usize,
 }
@@ -184,13 +185,13 @@ impl Sim {
     /// Open the stored scan and the EEPROM backup. Fails if the scan lacks a `scan.toml` with
     /// [mode] and [corrections], its correction tables or `strip.raw`.
     pub fn open(src: &SimSource) -> Result<Sim, SimError> {
-        let meta = crate::meta::ScanMeta::read_dir(&src.scan_dir)
-            .map_err(|e| SimError(format!("{}: no scan.toml: {e}", src.scan_dir.display())))?;
+        let dir = roll::strip_dirs(&src.scan_dir).map_err(|e| SimError(e.to_string()))?.remove(0);
+        let meta = crate::meta::ScanMeta::read_dir(&dir).map_err(|e| SimError(format!("{}: no scan.toml: {e}", dir.display())))?;
         let mode = meta.mode().map_err(SimError)?;
         let p = mode.res.pixels();
-        let (tables, _) = roll::load_tables(&src.scan_dir, None, p)
+        let (tables, _) = roll::load_tables(&dir, None, p)
             .map_err(|e| SimError(e.to_string()))?
-            .ok_or_else(|| SimError(format!("{}: no correction tables", src.scan_dir.display())))?;
+            .ok_or_else(|| SimError(format!("{}: no correction tables", dir.display())))?;
         let (gains, currents, duties) = meta
             .corrections()
             .ok_or_else(|| SimError("the scan file has no corrections (gains, currents, open-gate duties)".into()))?;
@@ -210,9 +211,9 @@ impl Sim {
             k[c] = max / at_ref;
         }
         let line_bytes = p * CHANNELS * 2;
-        let strip_path = src.scan_dir.join("strip.raw");
-        let f = File::open(&strip_path).map_err(|e| SimError(format!("{}: {e}", strip_path.display())))?;
-        let total = f.metadata().map_err(|e| SimError(e.to_string()))?.len() as usize / line_bytes;
+        let strip_path = dir.join("strip.raw");
+        let plane = crate::pack::open_plane(&strip_path).map_err(|e| SimError(format!("{}: {e}", strip_path.display())))?;
+        let total = plane.len() as usize / line_bytes;
         if src.first_line >= total {
             return err(format!("strip.raw has {total} lines, first line {} is past the end", src.first_line));
         }
@@ -241,7 +242,8 @@ impl Sim {
                 ..Hw::default()
             },
             strip: Strip {
-                file: BufReader::new(f),
+                plane,
+                at: 0,
                 first: src.first_line,
                 count,
             },
@@ -258,7 +260,7 @@ impl Sim {
             sent: Vec::new(),
             unplugged: false,
             pace: SimPace::default(),
-            scan_dir: src.scan_dir.clone(),
+            scan_dir: dir,
             dx: VecDeque::new(),
             dx_last: Vec::new(),
         };
@@ -327,25 +329,31 @@ impl Sim {
         Ok(st.dx.len())
     }
 
-    /// A hand-made stored Base-16 colour-negative scan in `dir` for tests and development:
-    /// flat tables (dark 288, light 60000), `n` film lines whose samples count the line number,
-    /// and a scan.toml with the [mode] and [corrections] [`Sim::open`] reads.
-    pub fn write_flat_scan(dir: &std::path::Path, n: usize) -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        let px = 2000;
-        for c in ["r", "g", "b"] {
-            std::fs::write(dir.join(format!("dark_{c}.u16")), 288u16.to_le_bytes().repeat(px))?;
-            let bright = (64000.0f64 * 65536.0 / 60000.0) as u32;
-            std::fs::write(dir.join(format!("bright_{c}.u32")), bright.to_le_bytes().repeat(px))?;
+    /// A hand-made stored Base-16 colour-negative scan, the packed roll `path` (a new `.fx35`
+    /// file; its folder created if missing), for tests and development: flat tables (dark 288,
+    /// light 60000), `n` film lines whose samples count the line number, and a scan.toml with the
+    /// [mode] and [corrections] [`Sim::open`] reads.
+    pub fn write_flat_scan(path: &std::path::Path, n: usize) -> std::io::Result<()> {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
         }
-        let mut raw = Vec::with_capacity(n * px * CHANNELS * 2);
+        let mut p = crate::pack::scan::ScanPack::create(path)?;
+        let px = 2000;
+        let mut line = Vec::with_capacity(px * CHANNELS * 2);
         for j in 0..n {
+            line.clear();
             for s in 0..px * CHANNELS {
                 let x = (20000 + 2 * (j % 100) as u16 + 2 * (s % 3) as u16) & !1;
-                raw.extend((if s == 0 { x | 1 } else { x }).to_le_bytes());
+                line.extend((if s == 0 { x | 1 } else { x }).to_le_bytes());
             }
+            p.line(&line, None)?;
         }
-        std::fs::write(dir.join("strip.raw"), raw)?;
+        p.end_planes()?;
+        for c in ["r", "g", "b"] {
+            p.add("", &format!("dark_{c}.u16"), &288u16.to_le_bytes().repeat(px))?;
+            let bright = (64000.0f64 * 65536.0 / 60000.0) as u32;
+            p.add("", &format!("bright_{c}.u32"), &bright.to_le_bytes().repeat(px))?;
+        }
         let mut doc = crate::meta::ScanDoc::new();
         doc.mode = Some(crate::meta::ModeT::of(Mode::default(), false));
         doc.corrections = Some(crate::meta::Corrections {
@@ -356,7 +364,8 @@ impl Sim {
             converged: true,
             ..Default::default()
         });
-        std::fs::write(dir.join(crate::meta::SCAN_FILE), doc.to_toml())
+        p.add("", crate::meta::SCAN_FILE, doc.to_toml().as_bytes())?;
+        p.finish("")
     }
 
     pub(crate) fn channel(&self) -> SimChannel {
@@ -537,15 +546,12 @@ impl State {
             if j >= self.pace.lead_in.unwrap_or(LEAD_IN_LINES) && self.src_left > 0 {
                 self.src_left -= 1;
                 let mut b = vec![0u8; n * CHANNELS * 2];
-                self.strip
-                    .file
-                    .read_exact(&mut b)
-                    .map_err(|e| SimError(format!("strip.raw: {e}")))?;
+                self.strip.plane.read_at(&mut b, self.strip.at).map_err(|e| SimError(format!("strip.raw: {e}")))?;
+                self.strip.at += b.len() as u64;
                 return Ok(b);
             }
         }
-        let l = synth_line(self, n, first);
-        Ok(l.iter().flat_map(|x| x.to_le_bytes()).collect())
+        Ok(crate::bytes::u16s_to_le(&synth_line(self, n, first)))
     }
 }
 
@@ -698,9 +704,7 @@ fn apply(st: &mut State, b: &[u8]) {
             } else {
                 st.strip.count
             };
-            let off = (st.strip.first * st.sensor.p * CHANNELS * 2) as u64;
-            // A failed seek shows up as a failed read of the first strip line.
-            let _ = st.strip.file.seek(SeekFrom::Start(off));
+            st.strip.at = (st.strip.first * st.sensor.p * CHANNELS * 2) as u64;
             st.reset_stream();
         }
         (COMMAND, 0x44, 0xA2) => {

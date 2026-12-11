@@ -20,17 +20,31 @@ fn eeprom_dir() -> Option<PathBuf> {
     d.join("sectionA-primary.bin").exists().then_some(d)
 }
 
+/// A fresh scratch folder.
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("pakon-sim-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
+    crate::pack::scratch(&format!("sim-{name}"))
 }
 
-/// A hand-made stored Base-16 scan: flat tables (dark 288, light 60000), `n` film lines whose
-/// samples count the line number, and the `scan.toml` tables the simulator reads ([mode],
-/// [corrections]).
-fn fixture(dir: &Path, n: usize) {
-    Sim::write_flat_scan(dir, n).unwrap();
+/// A packed roll's path in a fresh scratch folder.
+fn roll_in(name: &str) -> PathBuf {
+    scratch(name).join("roll.fx35")
+}
+
+/// Removes a test roll's scratch folder.
+fn cleanup(roll: &Path) {
+    let _ = std::fs::remove_dir_all(if crate::pack::is_pack_path(roll) { roll.parent().unwrap() } else { roll });
+}
+
+/// The whole strip.raw of a roll's strip (decompressed).
+fn plane(dir: &Path) -> Vec<u8> {
+    crate::pack::read(&dir.join("strip.raw")).unwrap()
+}
+
+/// A hand-made stored Base-16 scan (a packed roll): flat tables (dark 288, light 60000), `n`
+/// film lines whose samples count the line number, and the `scan.toml` tables the simulator
+/// reads ([mode], [corrections]).
+fn fixture(roll: &Path, n: usize) {
+    Sim::write_flat_scan(roll, n).unwrap();
 }
 
 /// Scan the simulator's strip through `job::scan_to_dir` and compare the written strip.raw
@@ -62,10 +76,9 @@ fn scan_and_compare(src: &SimSource, out: &Path, want_lines: usize) {
     );
     assert_eq!(done.status.stored, want_lines);
     let lb = scan::LINE_BYTES;
-    let all = std::fs::read(src.scan_dir.join("strip.raw")).unwrap();
+    let all = plane(&src.scan_dir);
     let want = &all[src.first_line * lb..(src.first_line + want_lines) * lb];
-    // A folder's strip.raw, or a packed roll's strip.raw.zst decompressed.
-    let got = crate::pack::read(&out.join("strip.raw")).unwrap();
+    let got = plane(out);
     assert!(got == want, "strip.raw differs from the served range ({} bytes)", got.len());
     // The job layer ran its whole sequence: tables, scan.toml and the calibration events.
     assert!(events.iter().any(|e| matches!(e, Event::ScanStarted(_))));
@@ -83,7 +96,7 @@ fn scan_of_a_stored_fixture_equals_the_served_range() {
         eprintln!("skipped: EEPROM backup not in work/eeprom-backup");
         return;
     };
-    let (dir, out) = (scratch("fixture"), scratch("fixture-out"));
+    let (dir, out) = (roll_in("fixture"), roll_in("fixture-out"));
     fixture(&dir, 300);
     let src = SimSource {
         scan_dir: dir.clone(),
@@ -91,16 +104,15 @@ fn scan_of_a_stored_fixture_equals_the_served_range() {
         first_line: 40,
         lines: Some(200),
     };
+    // strip.raw.zst gives the served range back, the roll opens (one part), and there is no
+    // strip.png and no working folder.
     scan_and_compare(&src, &out, 200);
-    // The same scan into a packed roll: strip.raw.zst gives the served range back, the roll
-    // opens, and there is no strip.png and no working folder.
-    let packed = out.join("roll.fx35");
-    scan_and_compare(&src, &packed, 200);
-    let a = crate::pack::archive(&packed).unwrap();
+    let a = crate::pack::archive(&out).unwrap();
     assert!(a.entry("strip.raw.zst").is_some() && a.entry("strip.png").is_none() && a.entry("activity.txt").is_some());
-    assert_eq!(crate::roll::Roll::open(&packed, &Default::default()).unwrap().parts.len(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&out);
+    assert_eq!(std::fs::read_dir(out.parent().unwrap()).unwrap().count(), 1, "only the .fx35 file");
+    assert_eq!(crate::roll::Roll::open(&out, &Default::default()).unwrap().parts.len(), 1);
+    cleanup(&dir);
+    cleanup(&out);
 }
 
 /// Cut strips through the job: the stored strip is fed `fed` times (one per motor start), then
@@ -116,7 +128,7 @@ fn cut_strips_run(name: &str, fed: usize, done_after: Option<usize>) -> Option<C
 /// exists).
 fn cut_strips_into(name: &str, fed: usize, done_after: Option<usize>, packed: Option<&Path>) -> Option<CutRun> {
     let ee = eeprom_dir()?;
-    let (dir, out) = (scratch(name), packed.map_or_else(|| scratch(&format!("{name}-out")), Path::to_path_buf));
+    let (dir, out) = (roll_in(name), packed.map_or_else(|| roll_in(&format!("{name}-out")), Path::to_path_buf));
     let files = match packed {
         Some(p) if p.exists() => ScanFiles::more_into(p).unwrap(),
         _ => ScanFiles::create_for(&out, true).unwrap(),
@@ -158,13 +170,13 @@ fn cut_strips_into(name: &str, fed: usize, done_after: Option<usize>, packed: Op
         },
     )
     .unwrap();
-    let all = std::fs::read(dir.join("strip.raw")).unwrap();
+    let all = plane(&dir);
     let lb = scan::LINE_BYTES;
     // This scan's strips: the last `r.strips` of roll.toml (scan more numbers on).
     let names = crate::roll::read_roll_list(&out).unwrap().unwrap();
     for k in 1..=r.strips {
         let name = &names[names.len() - r.strips + k - 1];
-        let got = crate::pack::read(&out.join(name).join("strip.raw")).unwrap();
+        let got = plane(&out.join(name));
         let want = &all[40 * lb..240 * lb];
         let first_diff = got.chunks(lb).zip(want.chunks(lb)).position(|(a, b)| a != b);
         assert!(
@@ -174,7 +186,7 @@ fn cut_strips_into(name: &str, fed: usize, done_after: Option<usize>, packed: Op
             want.len() / lb
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup(&dir);
     Some((out, r, strips, sim.sent()))
 }
 
@@ -193,7 +205,7 @@ fn cut_strips_two_strips_then_the_wait_ends_the_roll() {
     };
     assert_eq!((r.strips, r.end.clone()), (2, End::NoFilm));
     assert_eq!(strips, vec![(1, 200), (2, 200)]);
-    assert!(!out.join("strip.raw").exists(), "no strip.raw in the roll folder");
+    assert!(!crate::pack::exists(&out.join("strip.raw")), "no strip.raw at the roll's root");
     assert_eq!(crate::roll::read_roll_list(&out).unwrap().unwrap(), ["strip_01", "strip_02"]);
     // The roll's scan.toml: its mode and one [[strip]] per strip; each strip's scan.toml gives the
     // mode and film start the readers use.
@@ -223,7 +235,7 @@ fn cut_strips_two_strips_then_the_wait_ends_the_roll() {
     let roll = crate::roll::Roll::open(&out, &Default::default()).unwrap();
     assert_eq!(roll.parts.len(), 2);
     assert_eq!((roll.parts[1].offset, roll.reg_lines), (roll.parts[0].reg_lines, 2 * roll.parts[0].reg_lines));
-    let _ = std::fs::remove_dir_all(&out);
+    cleanup(&out);
 }
 
 /// Cut strips into a packed roll, then scan more into the same file: strip_01/02, then strip_03
@@ -231,9 +243,7 @@ fn cut_strips_two_strips_then_the_wait_ends_the_roll() {
 /// name, and the roll opens with three parts.
 #[test]
 fn cut_strips_into_a_packed_roll_and_scan_more() {
-    let base = scratch("packed-cut");
-    std::fs::create_dir_all(&base).unwrap();
-    let p = base.join("roll.fx35");
+    let p = roll_in("packed-cut");
     let Some((_, r, _, _)) = cut_strips_into("pcut", 2, None, Some(&p)) else {
         eprintln!("skipped: EEPROM backup not in work/eeprom-backup");
         return;
@@ -258,7 +268,7 @@ fn cut_strips_into_a_packed_roll_and_scan_more() {
     assert_eq!(names.len(), n, "one directory entry per name");
     assert!(names.contains(&"strip_03/strip.raw.zst") && !names.iter().any(|n| n.ends_with("strip.png")));
     assert_eq!(crate::roll::Roll::open(&p, &Default::default()).unwrap().parts.len(), 3);
-    let _ = std::fs::remove_dir_all(&base);
+    cleanup(&p);
 }
 
 /// Done pressed after the first strip ends the roll there (no second motor start).
@@ -273,7 +283,7 @@ fn cut_strips_done_after_a_strip_ends_the_roll() {
     assert_eq!(count(&sent, &scan::motor_run_request(Model::Plus)), 1);
     // A single-strip roll in cut mode still opens (one part).
     assert_eq!(crate::roll::Roll::open(&out, &Default::default()).unwrap().parts.len(), 1);
-    let _ = std::fs::remove_dir_all(&out);
+    cleanup(&out);
 }
 
 /// Hot start in a batch: two rolls into `batch/roll_01` and `roll_02` (`job::next_roll_dir`)
@@ -287,7 +297,7 @@ fn hot_start_second_roll_skips_the_corrections() {
         eprintln!("skipped: EEPROM backup not in work/eeprom-backup");
         return;
     };
-    let (dir, batch) = (scratch("hot"), scratch("hot-batch"));
+    let (dir, batch) = (roll_in("hot"), scratch("hot-batch"));
     fixture(&dir, 300);
     let sim = Sim::open(&SimSource {
         scan_dir: dir.clone(),
@@ -314,11 +324,11 @@ fn hot_start_second_roll_skips_the_corrections() {
         (out, sim.sent()[from..].to_vec(), events)
     };
     let (out1, sent1, ev1) = roll(&mut c);
-    assert_eq!(out1.file_name().unwrap(), "roll_01");
+    assert_eq!(out1.file_name().unwrap(), "roll_01.fx35");
     assert!(c.is_warm() && ev1.iter().any(|e| matches!(e, Event::Warm(job::WarmChange::Kept { .. }))));
     assert_eq!(sim.lamp_and_motor(), (true, false));
     let (out2, sent2, ev2) = roll(&mut c);
-    assert_eq!(out2.file_name().unwrap(), "roll_02");
+    assert_eq!(out2.file_name().unwrap(), "roll_02.fx35");
     assert!(ev2.iter().any(|e| matches!(e, Event::Warm(job::WarmChange::HotStart { .. }))));
     assert!(!ev2.iter().any(|e| matches!(e, Event::Phase(_))), "no calibration phase in the hot roll");
     let m = Model::Plus;
@@ -331,16 +341,15 @@ fn hot_start_second_roll_skips_the_corrections() {
     assert_eq!(count(&sent2, &scan::motor_run_request(m)), 1);
     assert_eq!(count(&sent2, &init::motor_stop(m.pic_m())), 1);
     let lb = scan::LINE_BYTES;
-    let all = std::fs::read(dir.join("strip.raw")).unwrap();
-    assert!(std::fs::read(out2.join("strip.raw")).unwrap() == all[40 * lb..240 * lb]);
-    let log2 = std::fs::read_to_string(out2.join(job::activity::FILE)).unwrap();
+    assert!(plane(&out2) == plane(&dir)[40 * lb..240 * lb]);
+    let log2 = crate::pack::read_to_string(&out2.join(job::activity::FILE)).unwrap();
     assert!(log2.contains("hot start") && log2.contains("stays warm"), "{log2}");
-    assert!(std::fs::read_to_string(out1.join(job::activity::FILE)).unwrap().contains("calibrating"));
+    assert!(crate::pack::read_to_string(&out1.join(job::activity::FILE)).unwrap().contains("calibrating"));
     // Ending the warm state: LEDs off, confirmed.
     job::end_warm(&mut c, "test", &mut |_| {}).unwrap();
     assert_eq!((sim.currents(), sim.lamp_and_motor()), ([0; 3], (false, false)));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&batch);
+    cleanup(&dir);
+    cleanup(&batch);
 }
 
 /// The fixture's scan.toml with a stored DX reading: the film started at line 1000; a guide
@@ -366,7 +375,7 @@ fn stored_dx(dir: &Path) {
         ],
         ..Default::default()
     });
-    std::fs::write(dir.join(crate::meta::SCAN_FILE), doc.to_toml()).unwrap();
+    crate::pack::write_file(&dir.join(crate::meta::SCAN_FILE), doc.to_toml().as_bytes()).unwrap();
 }
 
 /// Live DX: with the stored [dx] replies replayed, the job reports every 0x90 reply it reads as
@@ -378,7 +387,7 @@ fn dx_events_are_the_replies_of_scan_toml() {
         eprintln!("skipped: EEPROM backup not in work/eeprom-backup");
         return;
     };
-    let (dir, out) = (scratch("dx"), scratch("dx-out"));
+    let (dir, out) = (roll_in("dx"), roll_in("dx-out"));
     fixture(&dir, 300);
     stored_dx(&dir);
     let sim = Sim::open(&SimSource {
@@ -414,10 +423,9 @@ fn dx_events_are_the_replies_of_scan_toml() {
     let v = r.vote.expect("the replayed code is read");
     assert_eq!((v.product, v.generation, v.valid), (35, 3, 1));
     let lb = scan::LINE_BYTES;
-    let all = std::fs::read(dir.join("strip.raw")).unwrap();
-    assert!(std::fs::read(out.join("strip.raw")).unwrap() == all[40 * lb..240 * lb]);
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&out);
+    assert!(plane(&out) == plane(&dir)[40 * lb..240 * lb]);
+    cleanup(&dir);
+    cleanup(&out);
 }
 
 /// The fixture of `dx_events_are_the_replies_of_scan_toml` (300 lines, a stored code due at
@@ -454,8 +462,7 @@ fn scan_dx_fixture(dir: &Path, out: &Path, ee: &Path, dx_raw: bool) -> (Vec<Vec<
     .unwrap();
     assert_eq!(done.end, End::FilmEnd);
     let lb = scan::LINE_BYTES;
-    let all = std::fs::read(dir.join("strip.raw")).unwrap();
-    assert!(std::fs::read(out.join("strip.raw")).unwrap() == all[40 * lb..240 * lb], "strip.raw = served range");
+    assert!(plane(out) == plane(dir)[40 * lb..240 * lb], "strip.raw = served range");
     (sim.sent(), crate::meta::ScanMeta::read_dir(out).unwrap().text())
 }
 
@@ -468,7 +475,7 @@ fn dx_raw_adds_only_sensor_reads_and_writes_the_csv() {
         eprintln!("skipped: EEPROM backup not in work/eeprom-backup");
         return;
     };
-    let (dir, off, on) = (scratch("dxraw"), scratch("dxraw-off"), scratch("dxraw-on"));
+    let (dir, off, on) = (roll_in("dxraw"), roll_in("dxraw-off"), roll_in("dxraw-on"));
     fixture(&dir, 300);
     stored_dx(&dir);
     let (sent_off, txt_off) = scan_dx_fixture(&dir, &off, &ee, false);
@@ -485,8 +492,8 @@ fn dx_raw_adds_only_sensor_reads_and_writes_the_csv() {
     assert!(last93 < acq_off && acq_off < motor_stop);
     let replies = |d: &Path| crate::meta::ScanMeta::read_dir(d).unwrap().dx_replies().unwrap().unwrap();
     assert_eq!(replies(&off), replies(&on));
-    assert!(!off.join(crate::session::dxraw::FILE).exists() && !txt_off.contains("dx-raw"));
-    let csv = std::fs::read_to_string(on.join(crate::session::dxraw::FILE)).unwrap();
+    assert!(!crate::pack::exists(&off.join(crate::session::dxraw::FILE)) && !txt_off.contains("dx-raw"));
+    let csv = crate::pack::read_to_string(&on.join(crate::session::dxraw::FILE)).unwrap();
     let mut rows = csv.lines();
     assert_eq!(rows.next(), Some(crate::session::dxraw::HEADER));
     let rows: Vec<Vec<f64>> = rows.map(|r| r.split(',').map(|x| x.parse().unwrap()).collect()).collect();
@@ -502,7 +509,7 @@ fn dx_raw_adds_only_sensor_reads_and_writes_the_csv() {
     assert!(soft.starts_with("dx-soft: 0 codes, none valid"), "{soft}");
     assert!(!txt_off.contains("dx-soft"));
     for d in [&dir, &off, &on] {
-        let _ = std::fs::remove_dir_all(d);
+        cleanup(d);
     }
 }
 
@@ -515,7 +522,7 @@ fn dx_raw_sampler_ends_when_the_read_loop_panics() {
         eprintln!("skipped: EEPROM backup not in work/eeprom-backup");
         return;
     };
-    let (dir, out) = (scratch("dxraw-panic"), scratch("dxraw-panic-out"));
+    let (dir, out) = (roll_in("dxraw-panic"), roll_in("dxraw-panic-out"));
     fixture(&dir, 300);
     let sim = Sim::open(&SimSource {
         scan_dir: dir.clone(),
@@ -553,23 +560,23 @@ fn dx_raw_sampler_ends_when_the_read_loop_panics() {
     assert!(r.is_err(), "the panic reaches the caller");
     assert!(t.elapsed() < std::time::Duration::from_secs(30), "took {:?}", t.elapsed());
     for d in [&dir, &out] {
-        let _ = std::fs::remove_dir_all(d);
+        cleanup(d);
     }
 }
 
-/// The acceptance case: a range of the real short strip (work/captures/scan5, colour negative,
-/// Base 16) comes back as the same bytes, with film start and end found.
+/// The acceptance case: a range of the real short strip (work/captures/scan5.fx35, colour
+/// negative, Base 16) comes back as the same bytes, with film start and end found.
 #[test]
 fn scan_of_the_stored_strip_equals_the_source_range() {
-    let (Some(ee), scan5) = (eeprom_dir(), work().join("captures/scan5")) else {
+    let (Some(ee), scan5) = (eeprom_dir(), work().join("captures/scan5.fx35")) else {
         eprintln!("skipped: EEPROM backup not in work/");
         return;
     };
-    if !scan5.join("strip.raw").exists() {
-        eprintln!("skipped: work/captures/scan5 absent");
+    if !scan5.exists() {
+        eprintln!("skipped: work/captures/scan5.fx35 absent");
         return;
     }
-    let out = scratch("scan5-out");
+    let out = roll_in("scan5-out");
     let src = SimSource {
         scan_dir: scan5,
         eeprom_dir: ee,
@@ -577,7 +584,7 @@ fn scan_of_the_stored_strip_equals_the_source_range() {
         lines: Some(600),
     };
     scan_and_compare(&src, &out, 600);
-    let _ = std::fs::remove_dir_all(&out);
+    cleanup(&out);
 }
 
 /// The lamp-off job against the simulator: bit 4 of 0x83 follows the currents, the job's writes
@@ -588,7 +595,7 @@ fn lamp_off_and_the_status_bit_follows_the_currents() {
         eprintln!("skipped: EEPROM backup not in work/eeprom-backup");
         return;
     };
-    let dir = scratch("lampoff");
+    let dir = roll_in("lampoff");
     fixture(&dir, 10);
     let sim = Sim::open(&SimSource {
         scan_dir: dir.clone(),
@@ -613,21 +620,21 @@ fn lamp_off_and_the_status_bit_follows_the_currents() {
     assert_eq!(r.model, Model::Plus);
     assert_eq!(sim.currents(), [0; 3]);
     assert_eq!(status(&mut ch) & 0x10, 0x10);
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup(&dir);
 }
 
 /// The LED calibration (`led-cal`) against the simulated sensor converges with the stored
 /// scan's key figures, and leaves the LEDs off.
 #[test]
 fn led_cal_converges_on_the_simulated_sensor() {
-    let (Some(ee), scan5) = (eeprom_dir(), work().join("captures/scan5")) else {
+    let (Some(ee), scan5) = (eeprom_dir(), work().join("captures/scan5.fx35")) else {
         eprintln!("skipped: EEPROM backup not in work/");
         return;
     };
     // Any stored scan will do for the sensor model; the fixture has flat tables, scan5 the
     // real per-pixel response.
-    let dir = scratch("cal");
-    let scan_dir = if scan5.join("dark_g.u16").exists() {
+    let dir = roll_in("cal");
+    let scan_dir = if scan5.exists() {
         scan5
     } else {
         fixture(&dir, 10);
@@ -651,14 +658,14 @@ fn led_cal_converges_on_the_simulated_sensor() {
     assert!(phases > 10);
     assert!(o.dark.search.converged());
     assert_eq!(sim.currents(), [0; 3], "LEDs off after the calibration");
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup(&dir);
 }
 
 /// What is not in the allow-lists is refused, loudly: a bootloader address, the PicL 0x97
 /// EEPROM write, an acknowledge of flags that were never read, and another model's addresses.
 #[test]
 fn refuses_what_no_session_sends() {
-    let dir = scratch("refuse");
+    let dir = roll_in("refuse");
     fixture(&dir, 10);
     let sim = Sim::open(&SimSource {
         scan_dir: dir.clone(),
@@ -682,5 +689,5 @@ fn refuses_what_no_session_sends() {
     // an EEPROM write request is not even representable on the bus; an unknown read is refused
     let mut bus = sim.bus();
     assert!(eeprom::Bus::select(&mut bus, 0xA5, 0, 0).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup(&dir);
 }

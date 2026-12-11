@@ -570,12 +570,11 @@ impl Runner {
                 pending = self.on_conn(JobKind::Scan, rx, move |c, stop, ev| {
                     // An existing packed cut-strips roll as the target: scan more straight into
                     // it (`ScanFiles::more_into`); anything else is created new, never reused.
-                    let more = opts.limits.strips.is_some() && crate::pack::is_pack_path(&dir) && dir.is_file();
+                    let more = opts.limits.strips.is_some() && dir.is_file();
                     let files = if more { ScanFiles::more_into(&dir)? } else { ScanFiles::create_for(&dir, opts.limits.strips.is_some())? };
                     let r = job::scan_to_dir_ctl(c, files, &opts, job::ScanCtl { live: true, stop, done: &done }, ev);
-                    // Ended cleanly (e.g. stopped) before any film line was stored: no empty folder
-                    // left. A failed scan keeps its folder: its scan.toml says what went wrong.
-                    // (The files are closed by now; a folder holding data is never touched.)
+                    // Ended cleanly (e.g. stopped) before any film line was stored: no empty roll
+                    // left. A roll holding a plane is never removed (scan more stays safe).
                     if r.as_ref().is_ok_and(|d| d.status.stored == 0) {
                         let _ = job::discard_if_no_film(&dir);
                     }

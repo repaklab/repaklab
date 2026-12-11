@@ -227,11 +227,11 @@ enum Command {
     /// original's order with the motor running; stops at film end, marker loss, the time limit
     /// or Enter; LEDs off and motor stopped on every path (docs/design/session.md §11).
     Scan {
-        /// Directory for strip.raw (u16 LE, lines × P px × R,G,B as received, from film start;
-        /// P = 2000 at Base 16, 1500 at Base 8, 1000 at Base 4), with --ir strip-ir.raw (the
-        /// IR plane of the same lines, P samples each, as received) and the IR tables,
-        /// scan.toml (mode, settings, results and DX replies) and strip.png (quick-look picture); created
-        /// if missing, existing files are never overwritten.
+        /// The packed roll to write (a new `.fx35` file, never overwritten; its folder created if
+        /// missing): strip.raw (u16 LE, lines × P px × R,G,B as received, from film start;
+        /// P = 2000 at Base 16, 1500 at Base 8, 1000 at Base 4) and with IR strip-ir.raw (the
+        /// IR plane of the same lines, P samples each, as received), both seekable zstd, the
+        /// tables and scan.toml (mode, settings, results and DX replies).
         #[arg(long)]
         out: PathBuf,
         /// Resolution: 16 (2000 px), 8 (1500 px) or 4 (1000 px, binned; only with --ir and
@@ -262,7 +262,7 @@ enum Command {
         #[arg(long, hide = true)]
         dx_raw: bool,
         /// Cut strips: feed the strips one after another; each goes into its own folder
-        /// strip_01, strip_02, ... of the roll. Press Enter when the last strip is through
+        /// strip_01, strip_02, ... inside the roll. Press Enter when the last strip is through
         /// ("done"); Ctrl-C stops at once. Without it: one uncut roll, ending at its film end.
         #[arg(long)]
         strips: bool,
@@ -281,17 +281,17 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
         /// DEVELOPMENT ONLY (build feature `sim`): run this scan against the simulated scanner
-        /// that replays the stored scan in this directory (strip.raw, scan.toml, tables); no
-        /// USB access at all. Never selects a real device.
+        /// that replays the stored scan in this packed roll (its first strip: strip.raw,
+        /// scan.toml, tables); no USB access at all. Never selects a real device.
         #[cfg(feature = "sim")]
-        #[arg(long, hide = true, value_name = "SCAN_DIR")]
+        #[arg(long, hide = true, value_name = "ROLL_FX35")]
         simulate: Option<PathBuf>,
         /// DEVELOPMENT ONLY: the eeprom-backup directory the simulator serves.
         #[cfg(feature = "sim")]
         #[arg(long, hide = true, default_value = "work/eeprom-backup")]
         simulate_eeprom: PathBuf,
     },
-    /// Find the frames of a scan directory's strip (offline, no USB) and write frames/:
+    /// Find the frames of a packed roll (offline, no USB) and write <stem>_frames/ beside it:
     /// frame_NN.tif (16-bit RGB, full resolution), frame_NN.png (8-bit preview) and
     /// frames.toml (the rectangles). The resolution and film colour come from the scan's
     /// scan.toml. Framing follows the original's rules (docs/re/capture-scan.md §10); colour
@@ -299,8 +299,8 @@ enum Command {
     /// (docs/design/session.md §11.8); B&W the same, then grey; positive film is linear
     /// transmission (TLB's positive path is not decoded).
     Frames {
-        /// Scan directory with strip.raw (and the scan's dark_/bright_ tables and
-        /// negmatrix.txt if it kept them).
+        /// The packed roll (`.fx35`; the scan's dark_/bright_ tables and negmatrix.txt are used
+        /// if it kept them).
         dir: PathBuf,
         /// A led-cal output directory whose tables to use when the scan kept none (without
         /// either, gains are derived from the strip's own film base).
@@ -310,7 +310,7 @@ enum Command {
         /// not save negmatrix.txt; overrides it if both exist).
         #[arg(long)]
         eeprom: Option<PathBuf>,
-        /// Output directory (default <dir>/frames).
+        /// Output directory (default <stem>_frames beside the roll).
         #[arg(long)]
         out: Option<PathBuf>,
         /// Write TLB's 12-bit colour output (x 16) to the TIFFs instead of the display values.
@@ -360,21 +360,21 @@ enum Command {
         #[arg(long)]
         no_flatten: bool,
     },
-    /// The IR plane of a Base 4 + IR scan (offline, no USB): writes <dir>/ir/ir.png (the IR
-    /// plane corrected with its dark/bright tables), ir-mask.png (the dust and scratch mask)
+    /// The IR plane of an IR scan (offline, no USB): writes <stem>_ir/ir.png beside the roll (the
+    /// IR plane corrected with its dark/bright tables), ir-mask.png (the dust and scratch mask)
     /// and ir.txt. Full resolution, film travel left to right.
     Ir {
-        /// Scan directory with strip-ir.raw, dark_ir.u16 and bright_ir.u32.
+        /// The packed roll (`.fx35`) with strip-ir.raw, dark_ir.u16 and bright_ir.u32.
         dir: PathBuf,
-        /// Output directory (default <dir>/ir).
+        /// Output directory (default <stem>_ir beside the roll).
         #[arg(long)]
         out: Option<PathBuf>,
     },
     /// Decode the DX edge codes in our own software from a scan's raw sensor trace
     /// (dx-raw.csv, written by `scan --dx-raw`) or any trace CSV (ms,ch0..ch3), offline, no
-    /// USB; compares with the chip's reading (scan.toml [dx]) when the folder has one.
+    /// USB; compares with the chip's reading (scan.toml [dx]) when the roll has one.
     DxDecode {
-        /// Scan directory with dx-raw.csv, or a trace CSV.
+        /// A packed roll (`.fx35`, or a strip inside one) with dx-raw.csv, or a trace CSV.
         path: PathBuf,
         /// Slicer levels c0,d1,c2,d3 for the chip's reader (default: the scan's, from scan.toml [guide]).
         #[arg(long)]
@@ -398,15 +398,6 @@ enum Command {
     /// Print our stage-1 loader as Intel HEX (for the emulator and review).
     #[command(hide = true)]
     Stage1Hex,
-    /// Pack a roll folder (uncut or cut strips) into a packed roll file (.fx35): the same files,
-    /// strip.raw / strip-ir.raw as seekable zstd, no strip.png. Offline; the folder is only read.
-    #[command(hide = true)]
-    Pack {
-        /// The roll folder.
-        dir: PathBuf,
-        /// The new .fx35 file (never overwritten).
-        out: PathBuf,
-    },
 }
 
 /// `FIRST-LAST` (two 1-based frame numbers).
@@ -560,17 +551,6 @@ fn main() -> Result<()> {
         Command::KodakData { install, out } => kodak_data::kodak_data(&install, &out),
         Command::Stage1Hex => {
             print!("{}", pakon_fx35::stage1::to_hex());
-            Ok(())
-        }
-        Command::Pack { dir, out } => {
-            let t = Instant::now();
-            let (raw, packed) = pakon_fx35::pack::pack_folder(&dir, &out).map_err(anyhow::Error::msg)?;
-            println!(
-                "{}: raw planes {raw} bytes -> {packed} ({:.1} %), {:.1} s",
-                out.display(),
-                100.0 * packed as f64 / raw.max(1) as f64,
-                t.elapsed().as_secs_f64()
-            );
             Ok(())
         }
     }
@@ -2579,7 +2559,7 @@ fn scan(
         }
         if let Some(s) = strips {
             println!(
-                "\n--strips (cut strips, ours; TLB brackets each strip the same way): after each strip's film end the DX drain and the full stop path above run (LEDs off confirmed, motor stopped, front LED ready), then the scan start again for the next strip WITHOUT new corrections: the forced poll pass, ResetFifos, LampOn (80 01, 81, 82 + settle), motor speed + run, front LED scan, EP6 queued, acquire on, DX start 0x91 if the resolution has a word; the next strip must arrive within {} s (else the roll ends, clean stop path). At most {} strips. Enter = done (ends now if no strip is in the gate, else after it); Ctrl-C = stop at once. Strips go to {}/strip_01, strip_02, ... (each a complete scan folder), roll.toml lists them.",
+                "\n--strips (cut strips, ours; TLB brackets each strip the same way): after each strip's film end the DX drain and the full stop path above run (LEDs off confirmed, motor stopped, front LED ready), then the scan start again for the next strip WITHOUT new corrections: the forced poll pass, ResetFifos, LampOn (80 01, 81, 82 + settle), motor speed + run, front LED scan, EP6 queued, acquire on, DX start 0x91 if the resolution has a word; the next strip must arrive within {} s (else the roll ends, clean stop path). At most {} strips. Enter = done (ends now if no strip is in the gate, else after it); Ctrl-C = stop at once. Strips go into the packed roll {} as strip_01/, strip_02/, ... (each a complete single-strip scan), roll.toml lists them.",
                 s.wait.as_secs(),
                 s.max,
                 out.display()
@@ -2680,12 +2660,9 @@ fn scan(
         job::scan_to_dir_ctl(&mut c, files, &job::ScanOpts { mode, limits }, job::ScanCtl { live: false, stop: &stop, done: &done }, &mut print);
     drop(c);
     let done = result?;
-    // Each strip folder is a complete single-strip scan: DX report and framing per strip.
-    let dirs: Vec<PathBuf> = if strips.is_some() {
-        (1..=done.strips).map(|k| out.join(pakon_fx35::roll::strip_dir_name(k))).collect()
-    } else {
-        vec![out.to_path_buf()]
-    };
+    // Each strip is a complete single-strip scan (an uncut roll: one strip, the archive's root):
+    // DX report and framing per strip.
+    let dirs = pakon_fx35::roll::strip_dirs(out).unwrap_or_else(|_| vec![out.to_path_buf()]);
     for d in &dirs {
         if strips.is_some() {
             println!("== {}", d.display());

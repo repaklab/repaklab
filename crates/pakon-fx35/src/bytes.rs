@@ -21,6 +21,16 @@ pub fn u16s_from_le(b: &[u8]) -> Vec<u16> {
     b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
 }
 
+/// 32-bit values (the bright tables) as little-endian bytes.
+pub fn u32s_to_le(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// Little-endian bytes as 32-bit values; a partial last value is ignored.
+pub fn u32s_from_le(b: &[u8]) -> Vec<u32> {
+    b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -32,5 +42,6 @@ mod tests {
         assert_eq!(b, [2, 1, 0xFE, 0xFF, 0, 0]);
         assert_eq!(u16s_from_le(&b), v);
         assert_eq!(u16s_from_le(&b[..5]), v[..2]);
+        assert_eq!(u32s_from_le(&u32s_to_le(&[7, u32::MAX])), [7, u32::MAX]);
     }
 }

@@ -47,11 +47,8 @@ impl IrTables {
     /// `dark_ir.u16` and `bright_ir.u32` of a scan directory; `px` entries each.
     pub fn load(dir: &Path, px: usize) -> Result<IrTables, RollError> {
         let read = |n: &str| crate::pack::read(&dir.join(n)).map_err(|e| io(format!("reading {}", dir.join(n).display()), e));
-        let dark: Vec<u16> = read(DARK_IR_FILE)?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
-        let bright: Vec<u32> = read(BRIGHT_IR_FILE)?
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
+        let dark = crate::bytes::u16s_from_le(&read(DARK_IR_FILE)?);
+        let bright = crate::bytes::u32s_from_le(&read(BRIGHT_IR_FILE)?);
         if dark.len() != px || bright.len() != px {
             return Err(RollError::Bad(format!("{}: IR tables are not {px} entries each", dir.display())));
         }
@@ -67,8 +64,7 @@ pub struct IrFile {
 }
 
 impl IrFile {
-    /// `dir` may be a folder or a strip inside a packed roll (`strip-ir.raw` or its seekable
-    /// `.zst`, [`crate::pack::open_plane`]).
+    /// `dir`: a strip of a packed roll (its `strip-ir.raw.zst`, [`crate::pack::open_plane`]).
     pub fn open(dir: &Path, px: usize) -> Result<IrFile, RollError> {
         let p = dir.join(IR_FILE);
         let f = crate::pack::open_plane(&p).map_err(|e| io(format!("opening {} (a scan with the IR lane writes it)", p.display()), e))?;
@@ -348,13 +344,12 @@ mod tests {
     /// unchanged; the time for the frame is printed (run with --release for a usable figure).
     #[test]
     fn b16ir_frame_changes_only_at_defects() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/captures/b16ir-1");
-        if !dir.join(IR_FILE).exists() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/captures/b16ir-1.fx35");
+        if !dir.exists() {
             eprintln!("skipped: {} absent", dir.display());
             return;
         }
-        let len = |n: &str| std::fs::metadata(dir.join(n)).unwrap().len();
-        let lens = (len("strip.raw"), len(IR_FILE));
+        let lens = std::fs::metadata(&dir).unwrap().len();
         let roll = crate::roll::Roll::open(&dir, &Default::default()).unwrap();
         let cl = Cleaner::open(&roll).unwrap().expect("IR plane");
         let a = roll.analyse(None).unwrap();
@@ -391,6 +386,6 @@ mod tests {
         })
         .unwrap();
         assert!(changed > 0 && changed <= p.masked);
-        assert_eq!((len("strip.raw"), len(IR_FILE)), lens);
+        assert_eq!(std::fs::metadata(&dir).unwrap().len(), lens, "the roll is unchanged");
     }
 }

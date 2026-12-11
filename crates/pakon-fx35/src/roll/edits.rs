@@ -508,7 +508,7 @@ pub(crate) fn auto_box(first_line: usize, last_line: usize, first_px: usize, las
     }
 }
 
-/// `dir/edits.toml`, if there is one.
+/// The packed roll's edits.toml, if there is one.
 pub fn read_edits(dir: &Path) -> Result<Option<Edits>, RollError> {
     let p = dir.join(EDITS_FILE);
     if !crate::pack::exists(&p) {
@@ -518,8 +518,7 @@ pub fn read_edits(dir: &Path) -> Result<Option<Edits>, RollError> {
     Edits::from_toml(&t).map(Some).map_err(|e| RollError::Bad(format!("{}: {e}", p.display())))
 }
 
-/// Writes `dir/edits.toml`: in a folder as `.part`, then renamed over the old file; in a packed
-/// roll by append-update ([`crate::pack::write_file`]).
+/// Writes the packed roll's edits.toml by append-update ([`crate::pack::write_file`]).
 pub fn write_edits(dir: &Path, e: &Edits) -> Result<(), RollError> {
     let p = dir.join(EDITS_FILE);
     crate::pack::write_file(&p, e.to_toml().as_bytes()).map_err(|x| RollError::io(format!("writing {}", p.display()), x))
@@ -595,21 +594,19 @@ pub fn parse_frames_toml(text: &str) -> Vec<FrameBox> {
         .collect()
 }
 
-/// The auto framing the `frames` command saved: `dir/frames/frames.toml`, else
-/// `dir/frames.toml`, else beside a packed roll.
-pub fn read_frames(dir: &Path) -> Option<Vec<FrameBox>> {
-    // A packed roll: the `frames` output folder is beside it (`<stem>_frames`).
-    let beside = crate::pack::beside(dir, "frames");
-    for d in [dir.join("frames"), dir.to_path_buf(), beside] {
-        let Ok(t) = crate::pack::read_to_string(&d.join(FRAMES_FILE)) else { continue };
-        let mut v = parse_frames_toml(&t);
-        // Rows may be in film order (a roll read backward); boxes are kept in scan order.
-        v.sort_by_key(|b| (b.first_line, b.first_px));
-        if !v.is_empty() {
-            return Some(v);
-        }
-    }
-    None
+/// The auto framing the `frames` command saved for the packed roll `roll`: frames.toml in its
+/// output folder beside it (`<stem>_frames`, [`crate::pack::beside`]).
+pub fn read_frames(roll: &Path) -> Option<Vec<FrameBox>> {
+    read_frames_in(&crate::pack::beside(roll, "frames"))
+}
+
+/// The boxes of `dir/frames.toml` (a folder on disk) in scan order, if it has any.
+pub fn read_frames_in(dir: &Path) -> Option<Vec<FrameBox>> {
+    let t = std::fs::read_to_string(dir.join(FRAMES_FILE)).ok()?;
+    let mut v = parse_frames_toml(&t);
+    // Rows may be in film order (a roll read backward); boxes are kept in scan order.
+    v.sort_by_key(|b| (b.first_line, b.first_px));
+    (!v.is_empty()).then_some(v)
 }
 
 #[cfg(test)]
@@ -618,8 +615,11 @@ mod tests {
 
     #[test]
     fn edits_round_trip_and_orientation() {
-        let dir = std::env::temp_dir().join(format!("pakon-edits-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let base = crate::pack::scratch("edits");
+        let dir = base.join("r.fx35");
+        let mut w = crate::pack::zip::Writer::create(&dir).unwrap();
+        w.add("strip.raw", b"").unwrap();
+        w.commit().unwrap();
         let mut e = Edits::from_framing(&Framing {
             frames: vec![crate::frames::Frame {
                 first_line: 8,
@@ -641,10 +641,9 @@ mod tests {
         b.orient = Some(Orient { quarter_turns: 2, mirror: false });
         b.include = false;
         e.boxes.push(b);
+        assert_eq!(read_edits(&dir).unwrap(), None);
         write_edits(&dir, &e).unwrap();
-        assert!(dir.join(EDITS_FILE).exists() && !dir.join("edits.toml.part").exists());
         assert_eq!(read_edits(&dir).unwrap().unwrap(), e);
-        assert_eq!(read_edits(&dir.join("none")).unwrap(), None);
         // Adjustments: the roll's and a box's own; tone curves and colour grading travel with the
         // box too (docs/design/gui.md §7.9); a box without its own takes the roll's.
         e.roll_adjust = Adjust { brightness: 2, red: -1, ..Adjust::NONE };
@@ -671,7 +670,7 @@ mod tests {
             assert_eq!(Edits::from_toml(&t).unwrap(), e, "{t}");
         }
         assert!(Edits::from_toml(&format!("format = \"{FORMAT}\"\nfilm = \"ecn2\"\n")).is_err());
-        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&base).ok();
 
         // 2 x 1 image, pixels a b: quarter turn clockwise puts a above b; mirror swaps them.
         let img = [1u8, 1, 1, 2, 2, 2];

@@ -1,16 +1,14 @@
 //! The activity log: what the scanner is doing, step by step, in plain words, from the job's
 //! own event stream ([`Event`]). The GUI's activity panel shows the same lines; a scan writes
-//! them to `activity.txt` in its roll folder ([`Log`]), each with the local wall-clock time.
+//! them to `activity.txt` in its packed roll ([`Log`]), each with the local wall-clock time.
 //! Nothing here sends anything or changes what is stored.
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use super::{Event, Phase, WarmChange};
 use crate::session::scan::{End, Film};
 
-/// The roll folder's activity log file.
+/// The roll's activity log file.
 pub const FILE: &str = "activity.txt";
 
 fn secs(d: std::time::Duration) -> String {
@@ -130,65 +128,23 @@ pub fn now_text() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
 }
 
-/// `activity.txt` of one roll folder: one timestamped line per described event, written as it
-/// happens (buffered, flushed at the end of the job).
+/// `activity.txt` of one packed roll: one timestamped line per described event, kept in memory
+/// and stored in the archive when the job ends ([`Log::into_text`]).
 pub struct Log {
-    out: Out,
+    out: String,
     act: Activity,
 }
 
-enum Out {
-    File(BufWriter<File>),
-    /// A packed roll's log, stored in the archive when the job ends ([`Log::into_text`]).
-    Memory(Vec<u8>),
-}
-
-impl Write for Out {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Out::File(f) => f.write(b),
-            Out::Memory(v) => v.write(b),
-        }
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Out::File(f) => f.flush(),
-            Out::Memory(_) => Ok(()),
-        }
-    }
-}
-
 impl Log {
-    /// Create (or append to) `dir/activity.txt`.
-    pub fn create(dir: &Path) -> std::io::Result<Log> {
-        let f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(FILE))?;
-        Self::start(Out::File(BufWriter::new(f)), dir)
-    }
-
-    /// A log kept in memory (a packed roll: `roll` is the archive's path).
+    /// A new log of the roll at `roll` (the archive's path).
     pub fn memory(roll: &Path) -> Log {
-        Self::start(Out::Memory(Vec::new()), roll).expect("writing to memory")
+        let out = format!("{}  activity log of {}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), roll.display());
+        Log { out, act: Activity::default() }
     }
 
-    fn start(mut out: Out, dir: &Path) -> std::io::Result<Log> {
-        writeln!(
-            out,
-            "{}  activity log of {}",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-            dir.display()
-        )?;
-        Ok(Log {
-            out,
-            act: Activity::default(),
-        })
-    }
-
-    /// The text of a memory log (empty for a file log).
+    /// The log's text.
     pub fn into_text(self) -> String {
-        match self.out {
-            Out::Memory(v) => String::from_utf8_lossy(&v).into_owned(),
-            Out::File(_) => String::new(),
-        }
+        self.out
     }
 
     /// Log `e` if [`Activity::text`] has words for it.
@@ -198,12 +154,8 @@ impl Log {
         }
     }
 
-    /// One timestamped line (write errors are ignored: the log never fails a scan).
+    /// One timestamped line.
     pub fn line(&mut self, text: &str) {
-        let _ = writeln!(self.out, "{}  {text}", now_text());
-    }
-
-    pub fn flush(&mut self) {
-        let _ = self.out.flush();
+        self.out.push_str(&format!("{}  {text}\n", now_text()));
     }
 }

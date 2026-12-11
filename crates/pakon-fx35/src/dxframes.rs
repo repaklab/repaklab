@@ -503,15 +503,15 @@ mod tests {
     }
 
     /// Ground truth read off the film (user, 2026-12-10): on the barcode-down Portra roll
-    /// (work/captures/rolls/2026-12-10_2245, its reference framing in ref-frames/frames.toml;
-    /// skipped where absent) the two "NO ENTRY" frames carry the printed numbers 3 and 4. The
-    /// whole roll then runs 00, 0, 1 .. 36 in film order.
+    /// (work/captures/rolls/2026-12-10_2245.fx35, its reference framing in
+    /// 2026-12-10_2245_ref-frames/frames.toml; skipped where absent) the two "NO ENTRY" frames
+    /// carry the printed numbers 3 and 4. The whole roll then runs 00, 0, 1 .. 36 in film order.
     #[test]
     fn barcode_down_roll_matches_the_film_edge() {
-        let w = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work");
-        let dir = w.join("captures/rolls/2026-12-10_2245");
-        let Some(frames) = crate::roll::edits::read_frames(&dir.join("ref-frames")) else { return };
-        if !dir.join(crate::meta::SCAN_FILE).exists() {
+        let w = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/captures/rolls");
+        let dir = w.join("2026-12-10_2245.fx35");
+        let Some(frames) = crate::roll::edits::read_frames_in(&w.join("2026-12-10_2245_ref-frames")) else { return };
+        if !dir.exists() {
             return;
         }
         let f: Vec<(usize, usize)> = frames.iter().map(|b| (b.first_line, b.last_line)).collect();
@@ -533,7 +533,7 @@ mod tests {
             ("b16ir-1", BASE16, ["17", "18", "19", "20"]),
             ("b4ir-1", crate::frames::BASE4, ["17", "18", "19", "20"]),
         ] {
-            let dir = root.join(name);
+            let dir = root.join(format!("{name}.fx35"));
             let Some(frames) = crate::roll::edits::read_frames(&dir) else { continue };
             let f: Vec<(usize, usize)> = frames.iter().map(|b| (b.first_line, b.last_line)).collect();
             let n = for_dir(&dir, &fmt, 13_000, &f).expect(name);

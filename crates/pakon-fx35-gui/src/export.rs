@@ -1,5 +1,5 @@
 //! Kodak-style rendering for the roll view and the export pipeline (docs/design/gui.md §3.3,
-//! §4.7). Offline: reads only the scan folder; never touches a device.
+//! §4.7). Offline: reads only the roll file; never touches a device.
 //!
 //! [`Kd`] holds Kodak's bundled data, the film code from the scan's DX replies (scan.toml [dx]; same rule as the
 //! CLI's `frames`: the voted code if enough valid codes agree) and a cache of per-frame
@@ -281,7 +281,7 @@ impl Kd {
     }
 }
 
-/// The roll's film code: [`film_code`] of each strip folder in turn (an uncut roll has one, a
+/// The roll's film code: [`film_code`] of each strip in turn (an uncut roll has one, a
 /// cut-strips roll one per strip), the first strip that has one; otherwise the first strip's note.
 fn roll_film_code(roll: &Roll) -> (Option<(i16, i16)>, String) {
     let mut first = None;

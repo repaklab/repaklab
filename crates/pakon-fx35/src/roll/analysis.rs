@@ -525,8 +525,8 @@ mod tests {
     /// when absent): shown in film order from the leader, and dust removal works on a cut strip.
     #[test]
     fn real_cut_strip_roll_opens_in_film_order() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/captures/rolls/2026-12-11_1815");
-        if !dir.join(crate::roll::ROLL_FILE).exists() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/captures/rolls/2026-12-11_1815.fx35");
+        if !dir.exists() {
             eprintln!("skipped: no stored roll");
             return;
         }
@@ -551,7 +551,7 @@ mod tests {
     /// capture is not present); a frame comes out at the scaled size.
     #[test]
     fn framing_equals_frames_toml_on_a_stored_scan() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/captures/scan5");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/captures/scan5.fx35");
         let Some(want) = read_frames(&dir) else {
             eprintln!("skipped: no stored scan");
             return;

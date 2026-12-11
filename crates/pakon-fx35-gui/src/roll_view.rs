@@ -1,6 +1,6 @@
-//! The Roll screen's logic (docs/design/gui.md §3, §4.3, §4.6): opens a scan folder without a
+//! The Roll screen's logic (docs/design/gui.md §3, §4.3, §4.6): opens a packed roll without a
 //! device, shows the strip overview with the frame boxes, edits boxes and orientation, keeps the
-//! edits in the roll folder (`edits.toml`; `frames.toml` is only read; `strip.raw` is only read),
+//! edits in the roll file (`edits.toml`; `frames.toml` is only read; `strip.raw` is only read),
 //! and renders thumbnails and the frame view on worker threads.
 //!
 //! The UI thread never reads the strip or renders: opening (one analysis pass) runs on its own
@@ -711,7 +711,7 @@ impl RollUi {
     }
 
     /// Starts opening `dir` (replaces the roll on show; the previous roll's threads stop).
-    /// `dir`: a roll folder or a packed roll (`.fx35`). Unsaved edits of the roll shown are
+    /// `dir`: a packed roll (`.fx35`). Unsaved edits of the roll shown are
     /// dropped: ask first ([`Self::ask_leave`]).
     pub fn open(&mut self, dir: &str) {
         self.dirty = false;
@@ -720,7 +720,7 @@ impl RollUi {
         self.open_with(dir, false, None);
     }
 
-    /// The folder of the roll shown, if one is open.
+    /// The file of the roll shown, if one is open.
     pub fn loaded_dir(&self) -> Option<PathBuf> {
         self.loaded.as_ref().map(|l| l.dir.clone())
     }
@@ -2718,7 +2718,7 @@ fn hist_path(bins: &[u32; HIST_BINS]) -> String {
 
 /// Wires the Roll screen into the window. Returns the shared state and the timer that drains the
 /// result queue (keep both alive).
-/// Opens `path` (a picked roll file or folder), after the unsaved-edits prompt if needed.
+/// Opens `path` (a picked roll file), after the unsaved-edits prompt if needed.
 fn open_asking(u: &Rc<RefCell<RollUi>>, path: String) {
     let mut r = u.borrow_mut();
     if r.ask_leave(Leave::Open(path.clone())) {

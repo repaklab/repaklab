@@ -104,8 +104,8 @@ fn kodak_line(name: &str, b: &render::FrameBalance) -> String {
     )
 }
 
-/// Runs the framing on `dir` (strip.raw [+ tables], the mode from scan.toml) and writes
-/// `dir/frames/` (or `o.out`): frame_NN.tif (16-bit RGB, full resolution), frame_NN.png (8-bit
+/// Runs the framing on `dir` (a packed roll or a strip inside one: strip.raw [+ tables], the mode
+/// from scan.toml) and writes `<stem>_frames/` beside the roll (or `o.out`): frame_NN.tif (16-bit RGB, full resolution), frame_NN.png (8-bit
 /// preview, 1/4 size, gamma 1/[`sc::GAMMA`]) and frames.toml. Framing constants and polarity
 /// from the scan's resolution and film colour. Colour per film (`pakon_fx35::colour::Path`):
 /// colour negative TLB's path to 12 bits, then our display step (film base removed per channel,
@@ -303,7 +303,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     for (k, f) in r.frames.iter().enumerate() {
         let w = f.last_line - f.first_line + 1;
         let h = f.last_px - f.first_px + 1;
-        // Film travel along the width, pixel index down the height (as strip.png).
+        // Film travel along the width, pixel index down the height.
         let mut img16 = vec![0u16; w * h * 3];
         let want12 = o.kodak12 || kodak.is_some();
         let mut k12 = if want12 { vec![0u16; w * h * 3] } else { Vec::new() };

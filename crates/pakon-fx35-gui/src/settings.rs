@@ -174,7 +174,9 @@ impl Settings {
     /// Write `dir/settings.toml` (as `.part`, then renamed).
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         fs::create_dir_all(dir)?;
-        pakon_fx35::pack::write_file(&dir.join(FILE), self.to_toml().as_bytes())
+        let part = dir.join(format!("{FILE}.part"));
+        fs::write(&part, self.to_toml())?;
+        fs::rename(&part, dir.join(FILE))
     }
 
     /// A firmware file to load instead of our own embedded firmware, if one is set.

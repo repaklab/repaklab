@@ -82,10 +82,14 @@ mod with_sim {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../work")
     }
 
+    /// A packed roll's path in a fresh scratch folder.
     fn scratch(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("pakon-worker-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        d
+        crate::pack::scratch(&format!("worker-{name}")).join("roll.fx35")
+    }
+
+    /// Removes a test roll's scratch folder.
+    fn cleanup(roll: PathBuf) {
+        let _ = std::fs::remove_dir_all(roll.parent().unwrap());
     }
 
     /// A hand-made stored Base-16 scan (flat tables, `n` film lines), as the simulator's tests.
@@ -236,7 +240,7 @@ mod with_sim {
         // idle again: Status events keep coming
         until(&rx, 10, |e| matches!(e, Event::Status(s) if s.leds_off_confirmed));
         assert!(w.shutdown(Duration::from_secs(10)));
-        let _ = std::fs::remove_dir_all(dir);
+        cleanup(dir);
     }
 
     /// Stop during the scan, with a job command and a Disconnect sent meanwhile: the scan ends
@@ -277,7 +281,7 @@ mod with_sim {
         let led = w_all.iter().rposition(|x| x == LED_STOPPED).unwrap();
         assert!(led > at[5] && w_all[led + 1].starts_with("02 06 44 03 82 09"), "front LED stopped, then ready");
         assert_eq!(sim.currents(), [0; 3]);
-        let raw = std::fs::read(out.join("strip.raw")).unwrap();
+        let raw = crate::pack::read(&out.join("strip.raw")).unwrap();
         assert_eq!(raw.len(), stored * scan::LINE_BYTES);
         // the rest: the refused job, then the disconnect
         ev.extend(until(&rx, 10, |e| matches!(e, Event::Disconnected { .. })));
@@ -291,8 +295,8 @@ mod with_sim {
             .sum();
         assert_eq!(lines, stored, "every stored line was handed over (queue not full)");
         assert!(w.shutdown(Duration::from_secs(10)));
-        let _ = std::fs::remove_dir_all(dir);
-        let _ = std::fs::remove_dir_all(out);
+        cleanup(dir);
+        cleanup(out);
     }
 
     /// Shutdown during a scan: the stop path runs, the thread ends within the bound.
@@ -332,8 +336,8 @@ mod with_sim {
         }
         assert!(ev.iter().any(|e| matches!(e, Event::JobFinished(JobResult { outcome: Ok(JobDone::Scanned(d)), .. }) if d.end == scan::End::UserStop)));
         assert!(ev.iter().any(|e| matches!(e, Event::Disconnected { .. })));
-        let _ = std::fs::remove_dir_all(dir);
-        let _ = std::fs::remove_dir_all(out);
+        cleanup(dir);
+        cleanup(out);
     }
 
     /// A poll error ends the connection with an event and the worker does not poll again.
@@ -352,7 +356,7 @@ mod with_sim {
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_none());
         assert_eq!(sim.sent().len(), n);
         assert!(w.shutdown(Duration::from_secs(5)));
-        let _ = std::fs::remove_dir_all(dir);
+        cleanup(dir);
     }
 
     /// A panic inside a scan (injected in its event sink) still runs the emergency stop on the
@@ -402,8 +406,8 @@ mod with_sim {
         w.send(Command::ConnectSim(sim.clone()));
         until(&rx, 20, |e| matches!(e, Event::Connected { .. }));
         assert!(w.shutdown(Duration::from_secs(10)));
-        let _ = std::fs::remove_dir_all(dir);
-        let _ = std::fs::remove_dir_all(out);
+        cleanup(dir);
+        cleanup(out);
     }
 
     /// Nobody reads the live lines and the queue holds two blocks: previews are dropped (counted),
@@ -437,13 +441,13 @@ mod with_sim {
         assert!(blocks <= 2, "{blocks}");
         assert!(rx.dropped_line_blocks() > 0, "1200 lines are 19 blocks");
         assert!(matches!(ev.last(), Some(Event::JobFinished(JobResult { outcome: Ok(JobDone::Scanned(_)), .. }))));
-        let all = std::fs::read(dir.join("strip.raw")).unwrap();
+        let all = crate::pack::read(&dir.join("strip.raw")).unwrap();
         let lb = scan::LINE_BYTES;
-        let got = std::fs::read(out.join("strip.raw")).unwrap();
+        let got = crate::pack::read(&out.join("strip.raw")).unwrap();
         assert!(got == all[40 * lb..(40 + 1200) * lb], "strip.raw differs from the served range");
         assert!(w.shutdown(Duration::from_secs(10)));
-        let _ = std::fs::remove_dir_all(dir);
-        let _ = std::fs::remove_dir_all(out);
+        cleanup(dir);
+        cleanup(out);
     }
 
     /// Hot start: one roll with `keep_warm`, run to its end; returns the worker with the
@@ -487,10 +491,10 @@ mod with_sim {
         // The next idle ticks read the LEDs off (0x83 bit 4) and no warm state.
         let ev = until(&rx, 5, |e| matches!(e, Event::Status(s) if s.leds_off_confirmed));
         assert!(matches!(ev.last(), Some(Event::Status(s)) if s.warm.is_none()));
-        assert!(std::fs::read_to_string(out.join(job::activity::FILE)).unwrap().contains("stays warm"));
+        assert!(crate::pack::read_to_string(&out.join(job::activity::FILE)).unwrap().contains("stays warm"));
         assert!(w.shutdown(Duration::from_secs(10)));
-        let _ = std::fs::remove_dir_all(dir);
-        let _ = std::fs::remove_dir_all(out);
+        cleanup(dir);
+        cleanup(out);
     }
 
     /// Disconnect while warm: the LEDs go off (confirmed) before the link is released.
@@ -503,8 +507,8 @@ mod with_sim {
         assert_eq!(sim.currents(), [0; 3]);
         assert_eq!(sim.lamp_and_motor(), (false, false));
         assert!(w.shutdown(Duration::from_secs(10)));
-        let _ = std::fs::remove_dir_all(dir);
-        let _ = std::fs::remove_dir_all(out);
+        cleanup(dir);
+        cleanup(out);
     }
 
     /// Closing the app while warm (Shutdown): the LEDs go off before the thread ends.
@@ -514,7 +518,7 @@ mod with_sim {
         assert!(w.shutdown(Duration::from_secs(10)));
         assert_eq!(sim.currents(), [0; 3]);
         assert_eq!(sim.lamp_and_motor(), (false, false));
-        let _ = std::fs::remove_dir_all(dir);
-        let _ = std::fs::remove_dir_all(out);
+        cleanup(dir);
+        cleanup(out);
     }
 }

@@ -1,9 +1,6 @@
 //! Our metadata files as TOML (user decision 2026-12-11): a scan folder's `scan.toml` (what the
 //! scan was, how it was set up, what it read, and its log), and small helpers the other TOML
-//! files share (`edits.toml`, `roll.toml`, `frames.toml`). Every reader still accepts the
-//! older plain-text files (`scan.txt` with `dx.txt`, `edits.txt`, `roll.txt`, `frames.txt`), so
-//! folders and packed rolls written before keep opening unchanged; a folder holding both reads
-//! the TOML file. docs/design/session.md §11.12.
+//! files share (`edits.toml`, `roll.toml`, `frames.toml`). docs/design/session.md §11.12.
 
 use std::path::Path;
 
@@ -11,10 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::session::mode::{FilmType, Mode, Resolution};
 
-/// The scan file of a scan folder (since 2026-12-11).
+/// The scan file of a scan folder.
 pub const SCAN_FILE: &str = "scan.toml";
-/// The scan file of older scans: the log lines only, read when there is no [`SCAN_FILE`].
-pub const SCAN_TXT: &str = "scan.txt";
 /// `format` of a scan.toml.
 pub const SCAN_FORMAT: &str = "pakon-fx35 scan";
 /// `version` of the scan.toml this code writes.
@@ -254,10 +249,6 @@ pub struct Log {
 pub struct ScanDoc {
     pub format: String,
     pub version: u32,
-    /// Set when the file was converted from an older scan.txt (+ dx.txt): only [mode], [dx] and
-    /// [log] are filled then; the readers take everything else from the log lines.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub converted_from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scanner: Option<Scanner>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -308,7 +299,7 @@ impl ScanDoc {
         Ok(d)
     }
 
-    /// The log as the old scan.txt held it: one line each, `\n` after each.
+    /// The log lines as text: one line each, `\n` after each.
     pub fn text(&self) -> String {
         self.log.lines.iter().map(|l| format!("{l}\n")).collect()
     }
@@ -340,79 +331,50 @@ fn join_number_arrays(t: &str) -> String {
     out
 }
 
-/// A scan folder's metadata: its scan.toml, or the log lines of an older scan.txt (with the
-/// folder's dx.txt replies left to [`crate::session::dx::read_dir`]).
+/// A scan folder's metadata: its scan.toml.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScanMeta {
     pub doc: ScanDoc,
-    /// Read from a scan.toml (false: a scan.txt, structured tables all empty).
-    pub toml: bool,
 }
 
 impl ScanMeta {
-    /// `dir/scan.toml`, else `dir/scan.txt` (folders and packed rolls); `NotFound` when neither.
+    /// `dir/scan.toml` (folders and packed rolls); `NotFound` when there is none.
     pub fn read_dir(dir: &Path) -> std::io::Result<ScanMeta> {
-        match crate::pack::read_to_string(&dir.join(SCAN_FILE)) {
-            Ok(t) => ScanDoc::from_toml(&t)
-                .map(|doc| ScanMeta { doc, toml: true })
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {e}", dir.display()))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let t = crate::pack::read_to_string(&dir.join(SCAN_TXT))?;
-                Ok(ScanMeta::from_txt(&t))
-            }
-            Err(e) => Err(e),
-        }
+        let t = crate::pack::read_to_string(&dir.join(SCAN_FILE))?;
+        ScanDoc::from_toml(&t)
+            .map(|doc| ScanMeta { doc })
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {e}", dir.display())))
     }
 
-    /// An older scan.txt: its lines become the log.
-    pub fn from_txt(t: &str) -> ScanMeta {
-        let doc = ScanDoc { log: Log { lines: t.lines().map(str::to_string).collect() }, ..ScanDoc::default() };
-        ScanMeta { doc, toml: false }
-    }
-
-    /// The log lines as text (scan.txt's content for an older scan).
+    /// The log lines as text.
     pub fn text(&self) -> String {
         self.doc.text()
     }
 
-    /// The scan's mode: [mode], else the `resolution` / `film` lines (a file without either is
-    /// the v1 mode, Base 16 colour negative).
+    /// The scan's mode: [mode]; a file without it is an error.
     pub fn mode(&self) -> Result<Mode, String> {
         match &self.doc.mode {
             Some(m) => m.mode(),
-            None => Mode::from_text(&self.text()),
+            None => Err(format!("{SCAN_FILE}: no [mode]")),
         }
     }
 
-    /// The IR lane was scanned: [mode] ir, else an `ir:` line.
+    /// The IR lane was scanned: [mode] ir (false without [mode]).
     pub fn ir(&self) -> bool {
-        match &self.doc.mode {
-            Some(m) => m.ir,
-            None => self.doc.log.lines.iter().any(|l| l.starts_with("ir:")),
-        }
+        self.doc.mode.as_ref().is_some_and(|m| m.ir)
     }
 
-    /// The read line of the film start: [scan] film_start_line, else the `end:` line's `start: N`.
+    /// The read line of the film start: [scan] film_start_line, if known.
     pub fn film_start(&self) -> Option<usize> {
-        if let Some(s) = &self.doc.scan {
-            return s.film_start_line.map(|v| v as usize);
-        }
-        let l = self.doc.log.lines.iter().find(|l| l.starts_with("end:"))?;
-        let i = l.find("start: ")? + 7;
-        l[i..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+        self.doc.scan.as_ref()?.film_start_line.map(|v| v as usize)
     }
 
-    /// The DX reader's levels (c0, d1, c2, d3) the scan ran with: [guide] dx_levels, else the
-    /// `DX clock levels` / `guide thresholds: EEPROM` lines.
+    /// The DX reader's levels (c0, d1, c2, d3) the scan ran with: [guide] dx_levels, if known.
     pub fn dx_levels(&self) -> Option<[u8; 4]> {
-        if let Some(g) = &self.doc.guide {
-            return <[u8; 4]>::try_from(g.dx_levels.as_slice()).ok();
-        }
-        crate::dxsoft::levels_from_scan_txt(&self.text())
+        <[u8; 4]>::try_from(self.doc.guide.as_ref()?.dx_levels.as_slice()).ok()
     }
 
-    /// The raw PicL 0x90 replies of a scan.toml's [dx] (`None`: no [dx] table or DX not started;
-    /// an older scan keeps them in dx.txt).
+    /// The raw PicL 0x90 replies of a scan.toml's [dx] (`None`: no [dx] table or DX not started).
     pub fn dx_replies(&self) -> Option<Result<Vec<Vec<u8>>, String>> {
         let d = self.doc.dx.as_ref().filter(|d| d.started)?;
         Some(
@@ -424,40 +386,29 @@ impl ScanMeta {
         )
     }
 
-    /// Gains, LED currents and open-gate duties (R, G, B) of the corrections: [corrections],
-    /// else the `corrections:` line.
+    /// Gains, LED currents and open-gate duties (R, G, B) of the corrections: [corrections], if
+    /// known.
     pub fn corrections(&self) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
         let three = |v: Vec<f64>| <[f64; 3]>::try_from(v).ok();
-        if let Some(c) = &self.doc.corrections {
-            return Some((
-                three(c.gains.iter().map(|&x| x as f64).collect())?,
-                three(c.currents.iter().map(|&x| x as f64).collect())?,
-                three(c.open_gate_duties.clone())?,
-            ));
-        }
-        let l = self.doc.log.lines.iter().find(|l| l.starts_with("corrections:"))?;
-        let list = |k: &str| -> Option<[f64; 3]> {
-            let i = l.find(&format!("{k} ["))? + k.len() + 2;
-            let j = l[i..].find(']')? + i;
-            three(l[i..j].split(',').map(|x| x.trim().parse().ok()).collect::<Option<Vec<f64>>>()?)
-        };
-        Some((list("gains")?, list("currents")?, list("open-gate duties")?))
+        let c = self.doc.corrections.as_ref()?;
+        Some((
+            three(c.gains.iter().map(|&x| x as f64).collect())?,
+            three(c.currents.iter().map(|&x| x as f64).collect())?,
+            three(c.open_gate_duties.clone())?,
+        ))
     }
 }
 
 /// Cut strips, scan more: the roll's own scan file with `new`'s strips and log appended after a
-/// `head` line (`scan more: strip_03, strip_04 ...`). `old` is the roll's file (an older
-/// scan.txt: its lines become the log); `None` gives `new` with the head line.
+/// `head` line (`scan more: strip_03, strip_04 ...`). `old` is the roll's file; `None` gives
+/// `new` with the head line.
 pub fn merge_more(old: Option<ScanMeta>, head: &str, new: ScanDoc) -> ScanDoc {
     let Some(old) = old else {
         let mut d = new;
         d.log.lines.insert(0, head.to_string());
         return d;
     };
-    let mut d = if old.toml { old.doc } else { ScanDoc { log: old.doc.log, ..new.clone() } };
-    if !old.toml {
-        d.strips.clear();
-    }
+    let mut d = old.doc;
     d.format = SCAN_FORMAT.into();
     d.version = SCAN_VERSION;
     if d.mode.is_none() {
@@ -477,13 +428,15 @@ pub fn merge_more(old: Option<ScanMeta>, head: &str, new: ScanDoc) -> ScanDoc {
 mod tests {
     use super::*;
 
-    /// The structured keys win over the log; an older scan.txt reads through its lines.
+    /// A scan.toml reads back through its tables; the log is only kept, never parsed.
     #[test]
-    fn scan_toml_and_old_scan_txt_read_alike() {
+    fn scan_toml_reads_back() {
         let txt = "model F-135 Plus\nresolution 8\nfilm bw\nend: FilmEnd; lines read 10, stored 5 (strip.raw: 0 bytes), film Ended { start: 42, end: 50 }, thresholds white 1 / film 2\nir: x\n";
-        let old = ScanMeta::from_txt(txt);
         let mode = Mode { res: Resolution::Base8, film: FilmType::Bw };
-        assert_eq!((old.mode(), old.film_start(), old.ir()), (Ok(mode), Some(42), true));
+        // Without [mode] the mode is an error, not a default; the log lines are not read.
+        let bare = ScanMeta { doc: ScanDoc { log: Log { lines: txt.lines().map(str::to_string).collect() }, ..ScanDoc::new() } };
+        assert!(bare.mode().is_err());
+        assert_eq!((bare.film_start(), bare.ir(), bare.dx_levels()), (None, false, None));
         let mut d = ScanDoc::new();
         d.mode = Some(ModeT::of(mode, false));
         d.scan = Some(ScanT { film_start_line: Some(42), end: "FilmEnd".into(), ..ScanT::default() });
@@ -492,7 +445,7 @@ mod tests {
         d.corrections = Some(Corrections { gains: vec![13, 13, 13], open_gate_duties: vec![0.5, 0.4, 0.15], ..Corrections::default() });
         let back = ScanDoc::from_toml(&d.to_toml()).unwrap();
         assert_eq!(back, d);
-        let m = ScanMeta { doc: back, toml: true };
+        let m = ScanMeta { doc: back };
         assert_eq!((m.mode(), m.film_start(), m.ir(), m.text()), (Ok(mode), Some(42), false, txt.to_string()));
         assert_eq!(m.dx_replies(), Some(Ok(vec![vec![9, 0x9C, 2]])));
     }

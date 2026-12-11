@@ -17,7 +17,7 @@
 //!   (status 0x02 "stable", plus bit 4 whenever all three LED currents last written are zero,
 //!   setpoint 40.0 degC, lamp 40.1, board 31.0), the guide-threshold step's EEPROM bytes
 //!   (0xE6) and live guide readings (empty gate), an empty DX event buffer (or, after
-//!   [`Sim::replay_dx`], the stored scan's dx.txt replies at their lines).
+//!   [`Sim::replay_dx`], the stored scan's [dx] replies at their lines).
 //! * **EEPROM.** The four copies from a stored backup directory (`sectionA-primary.bin`, ...)
 //!   at their EEPROM addresses; only the select and IN requests of `eeprom::read_all`.
 //! * **EP 0x86.** Lines of 16-bit samples (R, G, B per pixel), the start-of-line marker (bit 0
@@ -26,7 +26,7 @@
 //!   from LED current x on-time x PGA gain, per-pixel response of the stored scan); with the
 //!   motor running they are open-gate lines (the same sensor model at the scan's on-times),
 //!   then the stored strip's lines **verbatim** (a range of `strip.raw`), then open gate again.
-//!   The sensor model is fitted to the stored scan (its `scan.txt` corrections line, its
+//!   The sensor model is fitted to the stored scan (its `scan.toml` [corrections], its
 //!   dark/bright tables), so the host's own corrections come out close to the stored scan's
 //!   and the film start and end are found where the strip begins and ends.
 //!
@@ -74,7 +74,7 @@ fn err<T>(s: impl Into<String>) -> Result<T, SimError> {
 /// What the simulated scanner holds: a stored scan and a stored EEPROM backup.
 #[derive(Debug, Clone)]
 pub struct SimSource {
-    /// A scan directory (`strip.raw`, `scan.txt`, `dark_*.u16`, `bright_*.u32`).
+    /// A scan directory (`strip.raw`, `scan.toml`, `dark_*.u16`, `bright_*.u32`).
     pub scan_dir: PathBuf,
     /// A backup directory (`sectionA-primary.bin`, ...) as `eeprom-backup` writes it.
     pub eeprom_dir: PathBuf,
@@ -181,11 +181,11 @@ fn pga(code: u16) -> f64 {
 }
 
 impl Sim {
-    /// Open the stored scan and the EEPROM backup. Fails if the scan lacks `scan.txt` with a
-    /// `corrections:` line, its correction tables or `strip.raw`.
+    /// Open the stored scan and the EEPROM backup. Fails if the scan lacks a `scan.toml` with
+    /// [mode] and [corrections], its correction tables or `strip.raw`.
     pub fn open(src: &SimSource) -> Result<Sim, SimError> {
         let meta = crate::meta::ScanMeta::read_dir(&src.scan_dir)
-            .map_err(|e| SimError(format!("{}: no scan.toml / scan.txt: {e}", src.scan_dir.display())))?;
+            .map_err(|e| SimError(format!("{}: no scan.toml: {e}", src.scan_dir.display())))?;
         let mode = meta.mode().map_err(SimError)?;
         let p = mode.res.pixels();
         let (tables, _) = roll::load_tables(&src.scan_dir, None, p)
@@ -298,32 +298,23 @@ impl Sim {
     pub fn set_pace(&self, pace: SimPace) {
         self.lock().pace = pace;
     }
-    /// Development (live DX display): replay the stored scan's `dx.txt` during the scan, read
-    /// only. Each stored 0x90 reply is served, bytes unchanged and in order, once the simulated
-    /// scan reaches its line (TMR1 minus the stored film start from scan.txt's `end:` line, placed
-    /// at the same distance from the served strip's start; approximate, by line). While a
-    /// reply is due, PicL reg 2 reads interrupt pending with flag 0x20 (the PIC's queue flag),
-    /// so the session drains the queue as on hardware. Returns the replies loaded (0 without a
-    /// dx.txt). Off unless called: the tests' packet sequences stay as they are.
+    /// Development (live DX display): replay the stored scan's DX replies (scan.toml [dx])
+    /// during the scan, read only. Each stored 0x90 reply is served, bytes unchanged and in
+    /// order, once the simulated scan reaches its line (TMR1 minus the stored film start, scan.toml
+    /// [scan] film_start_line, placed at the same distance from the served strip's start;
+    /// approximate, by line). While a reply is due, PicL reg 2 reads interrupt pending with flag
+    /// 0x20 (the PIC's queue flag), so the session drains the queue as on hardware. Returns the
+    /// replies loaded (0 without [dx] replies). Off unless called: the tests' packet sequences
+    /// stay as they are.
     pub fn replay_dx(&self) -> Result<usize, SimError> {
         let mut st = self.lock();
         let dir = st.scan_dir.clone();
-        let meta = crate::meta::ScanMeta::read_dir(&dir).ok();
-        let replies = match meta.as_ref().filter(|m| m.toml) {
-            Some(m) => match m.dx_replies() {
-                Some(r) => r.map_err(SimError)?,
-                None => return Ok(0),
-            },
-            None => {
-                let text = match std::fs::read_to_string(dir.join(super::dx::FILE)) {
-                    Ok(t) => t,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-                    Err(e) => return err(format!("{}: {e}", dir.join(super::dx::FILE).display())),
-                };
-                super::dx::replies_from_text(&text).map_err(SimError)?
-            }
+        let Ok(meta) = crate::meta::ScanMeta::read_dir(&dir) else { return Ok(0) };
+        let replies = match meta.dx_replies() {
+            Some(r) => r.map_err(SimError)?,
+            None => return Ok(0),
         };
-        let film_start = meta.as_ref().and_then(|m| m.film_start()).unwrap_or(0) as i64;
+        let film_start = meta.film_start().unwrap_or(0) as i64;
         let (mut wraps, mut last) = (0i64, 0u16);
         st.dx.clear();
         for d in replies {
@@ -339,6 +330,39 @@ impl Sim {
         }
         Ok(st.dx.len())
     }
+
+    /// A hand-made stored Base-16 colour-negative scan in `dir` for tests and development:
+    /// flat tables (dark 288, light 60000), `n` film lines whose samples count the line number,
+    /// and a scan.toml with the [mode] and [corrections] [`Sim::open`] reads.
+    pub fn write_flat_scan(dir: &std::path::Path, n: usize) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let px = 2000;
+        for c in ["r", "g", "b"] {
+            std::fs::write(dir.join(format!("dark_{c}.u16")), 288u16.to_le_bytes().repeat(px))?;
+            let bright = (64000.0f64 * 65536.0 / 60000.0) as u32;
+            std::fs::write(dir.join(format!("bright_{c}.u32")), bright.to_le_bytes().repeat(px))?;
+        }
+        let mut raw = Vec::with_capacity(n * px * CHANNELS * 2);
+        for j in 0..n {
+            for s in 0..px * CHANNELS {
+                let x = (20000 + 2 * (j % 100) as u16 + 2 * (s % 3) as u16) & !1;
+                raw.extend((if s == 0 { x | 1 } else { x }).to_le_bytes());
+            }
+        }
+        std::fs::write(dir.join("strip.raw"), raw)?;
+        let mut doc = crate::meta::ScanDoc::new();
+        doc.mode = Some(crate::meta::ModeT::of(Mode::default(), false));
+        doc.corrections = Some(crate::meta::Corrections {
+            offsets: vec![47, 44, 46],
+            gains: vec![21, 13, 13],
+            currents: vec![4, 7, 5],
+            open_gate_duties: vec![0.70945, 0.38105, 0.16150],
+            converged: true,
+            ..Default::default()
+        });
+        std::fs::write(dir.join(crate::meta::SCAN_FILE), doc.to_toml())
+    }
+
     pub(crate) fn channel(&self) -> SimChannel {
         SimChannel(self.clone())
     }

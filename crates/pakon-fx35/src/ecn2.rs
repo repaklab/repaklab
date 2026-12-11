@@ -31,7 +31,7 @@ pub enum Stock {
 impl Stock {
     pub const ALL: [Stock; 4] = [Stock::V50D, Stock::V250D, Stock::V200T, Stock::V500T];
 
-    /// The word in `edits.txt` (`film ecn2 500t`).
+    /// The word in `edits.toml` (`film_stock = "500t"`).
     pub fn arg(self) -> &'static str {
         match self {
             Stock::V50D => "50d",

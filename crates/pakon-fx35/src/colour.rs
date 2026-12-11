@@ -272,7 +272,7 @@ impl Path {
         matches!(self, Path::Negative | Path::Ecn2)
     }
 
-    /// One line for scan.txt / frames.txt.
+    /// One line for the scan's and the `frames` command's logs.
     pub fn describe(self) -> &'static str {
         match self {
             Path::Ecn2 => "TLB colour-negative path (14-bit correction, density LUT, NegMatrix, 12 bits), then our display step with each channel fitted to its own span (ECN-2 roll balance, ours)",

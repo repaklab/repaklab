@@ -90,33 +90,7 @@ mod with_sim {
 
     /// A hand-made stored Base-16 scan (flat tables, `n` film lines), as the simulator's tests.
     fn fixture(dir: &Path, n: usize) {
-        std::fs::create_dir_all(dir).unwrap();
-        let px = 2000;
-        for c in ["r", "g", "b"] {
-            std::fs::write(dir.join(format!("dark_{c}.u16")), 288u16.to_le_bytes().repeat(px)).unwrap();
-            let bright = (64000.0f64 * 65536.0 / 60000.0) as u32;
-            std::fs::write(dir.join(format!("bright_{c}.u32")), bright.to_le_bytes().repeat(px)).unwrap();
-        }
-        let mut raw = Vec::new();
-        for j in 0..n {
-            for s in 0..px * 3 {
-                let x = (20000 + 2 * (j % 100) as u16 + 2 * (s % 3) as u16) & !1;
-                raw.extend((if s == 0 { x | 1 } else { x }).to_le_bytes());
-            }
-        }
-        std::fs::write(dir.join("strip.raw"), raw).unwrap();
-        let mode = Mode {
-            res: Resolution::Base16,
-            film: FilmType::Negative,
-        };
-        std::fs::write(
-            dir.join("scan.txt"),
-            format!(
-                "{}corrections: offsets R/G/B [47, 44, 46], gains [21, 13, 13], currents [4, 7, 5], open-gate duties [0.70945, 0.38105, 0.16150], film duties None, converged true\n",
-                mode.to_text()
-            ),
-        )
-        .unwrap();
+        Sim::write_flat_scan(dir, n).unwrap();
     }
 
     /// The simulator over a fixture of `n` lines, or None when the EEPROM backup is absent.

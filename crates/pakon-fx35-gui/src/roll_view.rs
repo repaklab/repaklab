@@ -1,6 +1,6 @@
 //! The Roll screen's logic (docs/design/gui.md §3, §4.3, §4.6): opens a scan folder without a
 //! device, shows the strip overview with the frame boxes, edits boxes and orientation, keeps the
-//! edits in the roll folder (`edits.txt`; `frames.txt` is only read; `strip.raw` is only read),
+//! edits in the roll folder (`edits.toml`; `frames.toml` is only read; `strip.raw` is only read),
 //! and renders thumbnails and the frame view on worker threads.
 //!
 //! The UI thread never reads the strip or renders: opening (one analysis pass) runs on its own
@@ -366,14 +366,14 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
     let a = roll.analyse(Some(done)).map_err(|e| e.to_string())?;
     let formats = format_words(format, a.kind, &a.kinds);
     let found = Edits::from_framing(&a.framing);
-    // frames.txt is the original's (full-frame) framing: used only with the automatic format.
-    let txt = if format == Choice::Auto { read_frames_txt_or_none(dir) } else { None };
+    // frames.toml is the original's (full-frame) framing: used only with the automatic format.
+    let framed = if format == Choice::Auto { roll::read_frames(dir) } else { None };
     // The UI says only where the boxes come from; the framing comparison goes to the log.
-    let auto = match &txt {
+    let auto = match &framed {
         Some(t) => {
             let same = t.len() == found.boxes.len() && t.iter().zip(&found.boxes).all(|(a, b)| a.same_geometry(b));
             eprintln!(
-                "[roll] boxes from frames.txt ({} frames; the library's framing gives {})",
+                "[roll] boxes from frames.toml ({} frames; the library's framing gives {})",
                 t.len(),
                 if same { "the same boxes" } else { "DIFFERENT boxes" }
             );
@@ -462,10 +462,6 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
     Ok(())
 }
 
-fn read_frames_txt_or_none(dir: &Path) -> Option<Vec<FrameBox>> {
-    roll::read_frames_txt(dir)
-}
-
 // ---- UI state ----------------------------------------------------------------------------
 
 struct Entry {
@@ -546,10 +542,10 @@ struct Loaded {
     bal_tried: u64,
     bal_err: Option<String>,
     cache: Vec<Cached>,
-    /// The film choice of this roll (saved in edits.txt) and the picker's filter text.
+    /// The film choice of this roll (saved in edits.toml) and the picker's filter text.
     film: FilmChoice,
     film_query: String,
-    /// Dust and scratch removal (IR) chosen for this roll (saved in edits.txt; used only when
+    /// Dust and scratch removal (IR) chosen for this roll (saved in edits.toml; used only when
     /// the roll has an IR plane).
     ir_on: bool,
     /// The roll's adjustments (frames without their own), the view shown without adjustments
@@ -568,7 +564,7 @@ struct Loaded {
     /// tiles on screen are drawn upside down (they follow `roll_orient`, `Orient::flips_rows`).
     tile_src: Vec<(usize, usize, SharedPixelBuffer<Rgb8Pixel>)>,
     tiles_flipped: bool,
-    /// The frame order (saved in edits.txt; docs/design/gui.md §4.8), the picture format chosen
+    /// The frame order (saved in edits.toml; docs/design/gui.md §4.8), the picture format chosen
     /// and the even-light step (both saved; a change opens the roll again), and the detected
     /// format in words.
     order: Order,
@@ -722,7 +718,7 @@ impl RollUi {
     }
 
     /// Opens `dir`; `reframe`: find the boxes again with the saved picture format (open_roll);
-    /// `edits`: the roll's edits in memory instead of its edits.txt (reopen with unsaved edits).
+    /// `edits`: the roll's edits in memory instead of its edits.toml (reopen with unsaved edits).
     fn open_with(&mut self, dir: &str, reframe: bool, edits: Option<Edits>) {
         let dir = PathBuf::from(dir.trim());
         self.epoch += 1;
@@ -1496,7 +1492,7 @@ impl RollUi {
         self.publish_flags();
     }
 
-    /// The roll's edits as they stand (what Save writes to edits.txt).
+    /// The roll's edits as they stand (what Save writes to edits.toml).
     fn current_edits(&self) -> Option<Edits> {
         let l = self.loaded.as_ref()?;
         Some(Edits {
@@ -1532,7 +1528,7 @@ impl RollUi {
         self.dirty && self.loaded.is_some()
     }
 
-    /// Save: writes edits.txt (a roll folder: the file replaced; a packed roll: append-update of
+    /// Save: writes edits.toml (a roll folder: the file replaced; a packed roll: append-update of
     /// the archive).
     pub fn save(&mut self) -> Result<(), String> {
         let Some(e) = self.current_edits() else { return Ok(()) };
@@ -2548,7 +2544,7 @@ impl RollUi {
         self.publish_curve();
     }
 
-    /// The pointer let go: the curve as it is now is final (thumbnails, edits.txt).
+    /// The pointer let go: the curve as it is now is final (thumbnails, edits.toml).
     fn curve_release(&mut self) {
         let Some(d) = self.loaded.as_mut().and_then(|l| l.curve_drag.take()) else { return };
         let cur = self.panel_adjust().curves[d.ch];

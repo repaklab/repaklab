@@ -1,6 +1,6 @@
 //! DX edge codes decoded in our own software from the raw sensor trace a scan can record
 //! (`scan --dx-raw`, `session::dxraw`, file `dx-raw.csv`: `ms,line,stored,ch0,ch1,ch2,ch3`), as
-//! a second reading next to the PicL's own (`dx.txt`, `session::dx`). Pure functions, no
+//! a second reading next to the PicL's own (scan.toml [dx], `session::dx`). Pure functions, no
 //! hardware; our own code.
 //!
 //! Two modes:
@@ -786,39 +786,6 @@ pub fn search(rows: &[Sample], base: &Params) -> Decoding {
 
 // ---- scan folders --------------------------------------------------------------------------
 
-/// The levels a scan sent (0x95), from its scan.txt: the `DX clock levels: ... -> ...` line
-/// (applied) or else the EEPROM bytes 2..5 of the `guide thresholds: EEPROM 2..9 = ..` line
-/// (kept); `None` if neither is there.
-pub fn levels_from_scan_txt(text: &str) -> Option<[u8; 4]> {
-    for l in text.lines() {
-        if let Some(rest) = l.strip_prefix("DX clock levels:") {
-            // "top a -> c0, bottom b -> c2; data levels: top c -> d1, bottom d -> d3"
-            let v: Vec<u8> = rest
-                .split("->")
-                .skip(1)
-                .filter_map(|p| p.trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok())
-                .collect();
-            if let [c0, c2, d1, d3] = v[..] {
-                return Some([c0, d1, c2, d3]);
-            }
-        }
-    }
-    for l in text.lines() {
-        if let Some(rest) = l.strip_prefix("guide thresholds: EEPROM 2..9 = ") {
-            let v: Vec<u8> = rest
-                .split(';')
-                .next()?
-                .split_whitespace()
-                .filter_map(|x| u8::from_str_radix(x, 16).ok())
-                .collect();
-            if v.len() >= 4 {
-                return Some([v[0], v[1], v[2], v[3]]);
-            }
-        }
-    }
-    None
-}
-
 /// The levels the PicL ran with after the guide step (applied levels, else the EEPROM's).
 pub fn levels_from_guide(g: &dxdiag::Guide) -> [u8; 4] {
     match &g.decision {
@@ -844,7 +811,7 @@ impl Both {
         }
     }
 
-    /// The scan.txt line.
+    /// The scan log's `dx-soft:` line.
     pub fn line(&self) -> String {
         format!(
             "dx-soft: {}; chip's reader on the same trace: {}; decoded from {}",
@@ -855,7 +822,8 @@ impl Both {
     }
 }
 
-/// Decode `dir/dx-raw.csv` with the levels of `dir/scan.txt`; `None` without a trace.
+/// Decode `dir/dx-raw.csv` with the levels of `dir/scan.toml` ([guide] dx_levels); `None`
+/// without a trace.
 pub fn read_dir(dir: &Path) -> Result<Option<Both>, String> {
     let p = dir.join(crate::session::dxraw::FILE);
     let text = match crate::pack::read_to_string(&p) {
@@ -957,16 +925,6 @@ mod tests {
             .collect();
         assert!(decode(&rows, &Params::default()).found.is_empty());
         assert!(search(&rows, &Params::default()).found.is_empty());
-    }
-
-    /// The scan.txt level lines, applied and kept.
-    #[test]
-    fn levels_from_scan_lines() {
-        let t = "x\nDX clock levels: top 131 -> 50, bottom 88 -> 53; data levels: top 147 -> 97, bottom 63 -> 58 (RAM only)\n";
-        assert_eq!(levels_from_scan_txt(t), Some([50, 97, 53, 58]));
-        let k = "guide thresholds: EEPROM 2..9 = 83 93 58 3F E6 F3 D3 C7; 16 samples, channel 0 1..2\n";
-        assert_eq!(levels_from_scan_txt(k), Some([0x83, 0x93, 0x58, 0x3F]));
-        assert_eq!(levels_from_scan_txt("nothing"), None);
     }
 
     /// The two hardware captures of 2026-12-08 (Kodak Portra 160, DX 95-14; gitignored, skipped

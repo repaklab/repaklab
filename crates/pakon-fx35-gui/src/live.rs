@@ -654,28 +654,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let (src, out) = (tmp.join("src"), tmp.join("out"));
         // A stored Base-16 scan: flat tables, 40 + 1200 lines with a little structure.
-        std::fs::create_dir_all(&src).unwrap();
-        let px = 2000;
-        for c in ["r", "g", "b"] {
-            std::fs::write(src.join(format!("dark_{c}.u16")), 288u16.to_le_bytes().repeat(px)).unwrap();
-            let bright = (64000.0f64 * 65536.0 / 60000.0) as u32;
-            std::fs::write(src.join(format!("bright_{c}.u32")), bright.to_le_bytes().repeat(px)).unwrap();
-        }
-        let n = 1240;
-        let mut raw = Vec::with_capacity(n * LINE_BYTES);
-        for j in 0..n {
-            for s in 0..px * 3 {
-                let x = (20000 + 2 * (j % 100) as u16 + 2 * (s % 3) as u16) & !1;
-                raw.extend((if s == 0 { x | 1 } else { x }).to_le_bytes());
-            }
-        }
-        std::fs::write(src.join("strip.raw"), &raw).unwrap();
+        Sim::write_flat_scan(&src, 1240).unwrap();
+        let raw = std::fs::read(src.join("strip.raw")).unwrap();
         let mode = Mode { res: Resolution::Base16, film: FilmType::Negative };
-        std::fs::write(
-            src.join("scan.txt"),
-            format!("{}corrections: offsets R/G/B [47, 44, 46], gains [21, 13, 13], currents [4, 7, 5], open-gate duties [0.70945, 0.38105, 0.16150], film duties None, converged true\n", mode.to_text()),
-        )
-        .unwrap();
         let sim = Sim::open(&SimSource { scan_dir: src.clone(), eeprom_dir: ee, first_line: 40, lines: Some(1200) }).unwrap();
 
         let (w, rx) = Worker::spawn(WorkerOpts { enumerate_every: None, ..Default::default() });

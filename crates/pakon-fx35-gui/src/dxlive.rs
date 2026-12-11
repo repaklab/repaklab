@@ -1,5 +1,5 @@
 //! The film code (DX) of a running scan, live (docs/design/gui.md §2.6): the scan's PicL 0x90
-//! replies as they are read (`job::Event::Dx`, the same replies dx.txt gets), decoded again with
+//! replies as they are read (`job::Event::Dx`, the same replies scan.toml's [dx] gets), decoded again with
 //! `dx::read` after each one, and said in plain words; and the latest code drawn as the edge
 //! barcode from its decoded bits. (The drawn film-edge bands around the live picture were
 //! removed on 2026-12-08, user decision: no illustration of the edges until real sensor data
@@ -325,16 +325,21 @@ mod tests {
     use super::*;
     use pakon_fx35::session::mode::{FilmType, Resolution};
 
-    /// The 2026-12-07_2323 scan's dx.txt (three codes 35-3 on the top sensors).
-    const RUN: &str = "\
-reply 0C CF 01 27 01 0C 7F CC 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-reply 0C D2 01 20 01 0C 7F CC 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-reply 11 14 01 37 02 10 DF CC 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-reply 11 17 01 30 02 10 DF CC 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-reply 38 54 05 35 01 25 4F CC 03 01 98 C6 08 05 01 2B B8 CC 03 01 9D C6 08 05 01 31 D0 CC 00 00
-reply 38 57 02 33 01 A1 C6 08 05 01 38 3D CC 05 01 2B B8 CC 03 01 9D C6 08 05 01 31 D0 CC 00 00
-reply 38 5A 01 30 01 A1 C6 08 05 01 38 3D CC 05 01 2B B8 CC 03 01 9D C6 08 05 01 31 D0 CC 00 00
-";
+    /// The 2026-12-07_2323 scan's DX replies (scan.toml [dx]; three codes 35-3 on the top
+    /// sensors).
+    const RUN: [&str; 7] = [
+        "0C CF 01 27 01 0C 7F CC 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+        "0C D2 01 20 01 0C 7F CC 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+        "11 14 01 37 02 10 DF CC 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+        "11 17 01 30 02 10 DF CC 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+        "38 54 05 35 01 25 4F CC 03 01 98 C6 08 05 01 2B B8 CC 03 01 9D C6 08 05 01 31 D0 CC 00 00",
+        "38 57 02 33 01 A1 C6 08 05 01 38 3D CC 05 01 2B B8 CC 03 01 9D C6 08 05 01 31 D0 CC 00 00",
+        "38 5A 01 30 01 A1 C6 08 05 01 38 3D CC 05 01 2B B8 CC 03 01 9D C6 08 05 01 31 D0 CC 00 00",
+    ];
+
+    fn run() -> Vec<Vec<u8>> {
+        RUN.iter().map(|r| pakon_fx35::meta::parse_hex_bytes(r).unwrap()).collect()
+    }
 
     fn base16() -> Mode {
         Mode { res: Resolution::Base16, film: FilmType::Negative }
@@ -344,7 +349,7 @@ reply 38 5A 01 30 01 A1 C6 08 05 01 38 3D CC 05 01 2B B8 CC 03 01 9D C6 08 05 01
     /// stays after the scan ends; Base 8 reads none.
     #[test]
     fn replies_to_status_and_code() {
-        let replies = dx::replies_from_text(RUN).unwrap();
+        let replies = run();
         let mut d = DxLive::start(base16());
         assert_eq!(d.view().title, "Waiting for the film edge code...");
         d.push(&replies[0]);
@@ -404,7 +409,7 @@ reply 38 5A 01 30 01 A1 C6 08 05 01 38 3D CC 05 01 2B B8 CC 03 01 9D C6 08 05 01
         assert_eq!(d.view().title, "No film edge code was read");
         let mut read = DxLive::start(base16());
         read.guide(&guide([false, true]));
-        for r in &dx::replies_from_text(RUN).unwrap() {
+        for r in &run() {
             read.push(r);
         }
         assert!(read.view().title.starts_with("Read: "));
@@ -435,7 +440,7 @@ reply 38 5A 01 30 01 A1 C6 08 05 01 38 3D CC 05 01 2B B8 CC 03 01 9D C6 08 05 01
         assert_eq!(v.title, "No film edge code was read");
         assert!(v.soft.starts_with("Our decoder") && v.soft.contains("3 of 3 codes agree") && v.soft.contains("The colours use this code"), "{v:?}");
         let mut chip = DxLive::start(base16());
-        for r in &dx::replies_from_text(RUN).unwrap() {
+        for r in &run() {
             chip.push(r);
         }
         chip.finish();

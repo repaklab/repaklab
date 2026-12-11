@@ -16,7 +16,7 @@
 //!   dropped when more than [`WorkerOpts::lines_queue`] of them are unread. strip.raw is written
 //!   by the job before the hand-off and does not depend on the queue. `Step` events are not
 //!   forwarded. DX replies ([`job::Event::Dx`]) are control events: never coalesced or dropped
-//!   (a few dozen per scan), so a display can re-run `dx::read` on exactly dx.txt's replies.
+//!   (a few dozen per scan), so a display can re-run `dx::read` on exactly the replies scan.toml's [dx] keeps.
 //! * **Idle**: while connected and idle one poll tick (`lamp::poll_tick`: the same reads and
 //!   acknowledges as every session's poll tick) every [`WorkerOpts::poll_every`] gives a
 //!   [`Event::Status`]; a poll error ends the connection with [`Event::Disconnected`] (no retry
@@ -574,7 +574,7 @@ impl Runner {
                     let files = if more { ScanFiles::more_into(&dir)? } else { ScanFiles::create_for(&dir, opts.limits.strips.is_some())? };
                     let r = job::scan_to_dir_strips(c, files, &opts, true, stop, &done, ev);
                     // Ended cleanly (e.g. stopped) before any film line was stored: no empty folder
-                    // left. A failed scan keeps its folder: its scan.txt says what went wrong.
+                    // left. A failed scan keeps its folder: its scan.toml says what went wrong.
                     // (The files are closed by now; a folder holding data is never touched.)
                     if r.as_ref().is_ok_and(|d| d.status.stored == 0) {
                         let _ = job::discard_if_no_film(&dir);

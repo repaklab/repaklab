@@ -90,7 +90,7 @@ impl Capture {
         Some(((s[s.len() - 1].ms - s[0].ms) / (s.len() - 1) as f64, max))
     }
 
-    /// The scan.txt line.
+    /// The scan log's `dx-raw:` line.
     pub fn summary(&self) -> String {
         format!(
             "dx-raw: PicL 0x93 sampled during the read loop, {} samples{}, {} busy replies skipped{}; raw in {FILE}",

@@ -1900,7 +1900,7 @@ pub fn plan_ir(
     if let Some(w) = dx {
         v.push(Planned::Write(dx_start_request(model, w)));
         v.push(Planned::Note(format!(
-            "DX: a PicL 0x90 read on every poll tick that shows flags 0xA4, drained up to {DX_DRAIN_MAX} reads until no record is left, once more at the end of the transport; raw replies to dx.txt; 0x92 is never sent"
+            "DX: a PicL 0x90 read on every poll tick that shows flags 0xA4, drained up to {DX_DRAIN_MAX} reads until no record is left, once more at the end of the transport; raw replies to scan.toml [dx]; 0x92 is never sent"
         )));
     }
     let (white, film_t) = mode.film.thresholds();

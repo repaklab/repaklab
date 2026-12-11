@@ -14,18 +14,18 @@ fn append_update_keeps_one_entry_per_name() {
     let d = scratch("append");
     let a = d.join("roll.fx35");
     let mut w = zip::Writer::create(&a).unwrap();
-    w.add("scan.txt", b"model Plus\n").unwrap();
-    w.add("strip_01/scan.txt", b"one\n").unwrap();
+    w.add("scan.toml", b"model Plus\n").unwrap();
+    w.add("strip_01/scan.toml", b"one\n").unwrap();
     w.commit().unwrap();
-    assert_eq!(read_to_string(&a.join("strip_01").join("scan.txt")).unwrap(), "one\n");
-    assert!(exists(&a.join("strip_01")) && !exists(&a.join("edits.txt")));
+    assert_eq!(read_to_string(&a.join("strip_01").join("scan.toml")).unwrap(), "one\n");
+    assert!(exists(&a.join("strip_01")) && !exists(&a.join("edits.toml")));
     for t in ["first\n", "second, longer\n"] {
-        write_file(&a.join("edits.txt"), t.as_bytes()).unwrap();
+        write_file(&a.join("edits.toml"), t.as_bytes()).unwrap();
     }
     let ar = archive(&a).unwrap();
-    assert_eq!(read_to_string(&a.join("edits.txt")).unwrap(), "second, longer\n");
+    assert_eq!(read_to_string(&a.join("edits.toml")).unwrap(), "second, longer\n");
     let names: Vec<&str> = ar.entries().iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names, ["scan.txt", "strip_01/scan.txt", "edits.txt"]);
+    assert_eq!(names, ["scan.toml", "strip_01/scan.toml", "edits.toml"]);
     for e in ar.entries() {
         ar.read(&e.name).unwrap();
     }
@@ -70,10 +70,7 @@ fn packed_rolls_read_like_their_folders() {
             assert_eq!((f.offset, f.reg_lines, f.strip.lines), (p.offset, p.reg_lines, p.strip.lines));
         }
         let (af, ap) = (rf.analyse(None).unwrap(), rp.analyse(None).unwrap());
-        let boxes = |a: &crate::roll::Analysis| -> Vec<crate::roll::FrameBox> {
-            let t: String = a.framing.frames.iter().enumerate().map(|(i, f)| format!("{} {} {} {} {}\n", i + 1, f.first_line, f.last_line, f.first_px, f.last_px)).collect();
-            crate::roll::edits::parse_frames_txt(&t)
-        };
+        let boxes = |a: &crate::roll::Analysis| crate::roll::Edits::from_framing(&a.framing).boxes;
         let (bf, bp) = (boxes(&af), boxes(&ap));
         assert!(!bf.is_empty() && bf.len() == bp.len());
         assert!(bf.iter().zip(&bp).all(|(a, b)| a.same_geometry(b)));

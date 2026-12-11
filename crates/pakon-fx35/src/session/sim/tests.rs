@@ -7,7 +7,7 @@ use std::path::Path;
 
 use super::*;
 use crate::job::{self, Event, ScanFiles, ScanOpts, StopToken};
-use crate::session::mode::{FilmType, Resolution};
+use crate::session::mode::Resolution;
 use crate::session::scan::{End, Film, Limits};
 use crate::session::Packet;
 
@@ -27,35 +27,10 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 /// A hand-made stored Base-16 scan: flat tables (dark 288, light 60000), `n` film lines whose
-/// samples count the line number, and the `scan.txt` lines the simulator reads.
+/// samples count the line number, and the `scan.toml` tables the simulator reads ([mode],
+/// [corrections]).
 fn fixture(dir: &Path, n: usize) {
-    std::fs::create_dir_all(dir).unwrap();
-    let px = 2000;
-    for c in ["r", "g", "b"] {
-        std::fs::write(dir.join(format!("dark_{c}.u16")), 288u16.to_le_bytes().repeat(px)).unwrap();
-        let bright = (64000.0f64 * 65536.0 / 60000.0) as u32;
-        std::fs::write(dir.join(format!("bright_{c}.u32")), bright.to_le_bytes().repeat(px)).unwrap();
-    }
-    let mut raw = Vec::new();
-    for j in 0..n {
-        for s in 0..px * 3 {
-            let x = (20000 + 2 * (j % 100) as u16 + 2 * (s % 3) as u16) & !1;
-            raw.extend((if s == 0 { x | 1 } else { x }).to_le_bytes());
-        }
-    }
-    std::fs::write(dir.join("strip.raw"), raw).unwrap();
-    let mode = Mode {
-        res: Resolution::Base16,
-        film: FilmType::Negative,
-    };
-    std::fs::write(
-        dir.join("scan.txt"),
-        format!(
-            "{}corrections: offsets R/G/B [47, 44, 46], gains [21, 13, 13], currents [4, 7, 5], open-gate duties [0.70945, 0.38105, 0.16150], film duties None, converged true\n",
-            mode.to_text()
-        ),
-    )
-    .unwrap();
+    Sim::write_flat_scan(dir, n).unwrap();
 }
 
 /// Scan the simulator's strip through `job::scan_to_dir` and compare the written strip.raw
@@ -92,7 +67,7 @@ fn scan_and_compare(src: &SimSource, out: &Path, want_lines: usize) {
     // A folder's strip.raw, or a packed roll's strip.raw.zst decompressed.
     let got = crate::pack::read(&out.join("strip.raw")).unwrap();
     assert!(got == want, "strip.raw differs from the served range ({} bytes)", got.len());
-    // The job layer ran its whole sequence: tables, scan.txt and the calibration events.
+    // The job layer ran its whole sequence: tables, scan.toml and the calibration events.
     assert!(events.iter().any(|e| matches!(e, Event::ScanStarted(_))));
     assert!(crate::pack::exists(&out.join(crate::meta::SCAN_FILE)) && crate::pack::exists(&out.join("dark_g.u16")));
     // Everything the host sent was allow-listed (the simulator refuses anything else), and the
@@ -210,7 +185,7 @@ fn count(sent: &[Vec<u8>], r: &crate::session::Request) -> usize {
 }
 
 /// Two cut strips with a gap, then nothing until the wait bound: two strip folders, one roll
-/// (roll.txt; `Roll::open` joins them in feed order), each motor start followed by its stop
+/// (roll.toml; `Roll::open` joins them in feed order), each motor start followed by its stop
 /// path (LEDs off, motor stop) before the next, and the roll ends cleanly on the wait.
 #[test]
 fn cut_strips_two_strips_then_the_wait_ends_the_roll() {
@@ -222,7 +197,6 @@ fn cut_strips_two_strips_then_the_wait_ends_the_roll() {
     assert_eq!(strips, vec![(1, 200), (2, 200)]);
     assert!(!out.join("strip.raw").exists(), "no strip.raw in the roll folder");
     assert_eq!(crate::roll::read_roll_list(&out).unwrap().unwrap(), ["strip_01", "strip_02"]);
-    assert!(!out.join(crate::roll::ROLL_TXT).exists() && !out.join(crate::meta::SCAN_TXT).exists());
     // The roll's scan.toml: its mode and one [[strip]] per strip; each strip's scan.toml gives the
     // mode and film start the readers use.
     let rm = crate::meta::ScanMeta::read_dir(&out).unwrap();
@@ -255,7 +229,7 @@ fn cut_strips_two_strips_then_the_wait_ends_the_roll() {
 }
 
 /// Cut strips into a packed roll, then scan more into the same file: strip_01/02, then strip_03
-/// appended, roll.txt and scan.txt continued, saved edits set aside, one directory entry per
+/// appended, roll.toml and scan.toml continued, saved edits set aside, one directory entry per
 /// name, and the roll opens with three parts.
 #[test]
 fn cut_strips_into_a_packed_roll_and_scan_more() {
@@ -270,7 +244,7 @@ fn cut_strips_into_a_packed_roll_and_scan_more() {
     assert_eq!(crate::roll::read_roll_list(&p).unwrap().unwrap(), ["strip_01", "strip_02"]);
     // The roll-level scan.toml: mode and one [[strip]] per strip, read back.
     let m = crate::meta::ScanMeta::read_dir(&p).unwrap();
-    assert!(m.toml && m.doc.strips.len() == 2 && m.mode().is_ok());
+    assert!(m.doc.strips.len() == 2 && m.mode().is_ok());
     crate::roll::write_edits(&p, &crate::roll::Edits::default()).unwrap();
     let (_, r, _, _) = cut_strips_into("pmore", 1, None, Some(&p)).unwrap();
     assert_eq!(r.strips, 1);
@@ -279,7 +253,6 @@ fn cut_strips_into_a_packed_roll_and_scan_more() {
     assert!(m.text().contains("scan more: strip_03") && m.doc.strips.len() == 3);
     let a = crate::pack::archive(&p).unwrap();
     assert!(a.entry("edits.toml").is_none() && a.entry("edits-before-more.toml").is_some());
-    assert!(a.entry("roll.txt").is_none() && a.entry("scan.txt").is_none());
     let mut names: Vec<&str> = a.entries().iter().map(|e| e.name.as_str()).collect();
     let n = names.len();
     names.sort_unstable();
@@ -372,27 +345,44 @@ fn hot_start_second_roll_skips_the_corrections() {
     let _ = std::fs::remove_dir_all(&batch);
 }
 
-/// Live DX: with the stored dx.txt replayed, the job reports every 0x90 reply it reads as an
-/// `Event::Dx`, exactly the replies (and order) of the dx.txt it writes, and strip.raw is still
+/// The fixture's scan.toml with a stored DX reading: the film started at line 1000; a guide
+/// record at TMR1 1090, then a code 35-3 (position 1184) and an empty reply: due at served
+/// lines 120 and 220.
+fn stored_dx(dir: &Path) {
+    let mut doc = crate::meta::ScanMeta::read_dir(dir).unwrap().doc;
+    doc.scan = Some(crate::meta::ScanT {
+        end: "FilmEnd".into(),
+        lines_read: 1400,
+        lines_stored: 300,
+        film_start_line: Some(1000),
+        film_end_line: Some(1300),
+        ..Default::default()
+    });
+    let pad = " 00".repeat(15);
+    doc.dx = Some(crate::meta::DxT {
+        started: true,
+        replies: vec![
+            format!("04 4C 01 27 01 04 42 CC{pad} 00 00 00 00 00"),
+            format!("04 B0 02 35 01 04 A0 CC 03 01 98 C6 08{pad}"),
+            format!("04 B1 01 30 01 04 A0 CC{pad} 00 00 00 00 00"),
+        ],
+        ..Default::default()
+    });
+    std::fs::write(dir.join(crate::meta::SCAN_FILE), doc.to_toml()).unwrap();
+}
+
+/// Live DX: with the stored [dx] replies replayed, the job reports every 0x90 reply it reads as
+/// an `Event::Dx`, exactly the replies (and order) of the [dx] it writes, and strip.raw is still
 /// the served range.
 #[test]
-fn dx_events_are_the_replies_of_dx_txt() {
+fn dx_events_are_the_replies_of_scan_toml() {
     let Some(ee) = eeprom_dir() else {
         eprintln!("skipped: EEPROM backup not in work/eeprom-backup");
         return;
     };
     let (dir, out) = (scratch("dx"), scratch("dx-out"));
     fixture(&dir, 300);
-    // The stored scan's film started at line 1000; a guide record at TMR1 1090, then a code
-    // 35-3 (position 1184) and an empty reply: due at served lines 120 and 220.
-    let mut meta = std::fs::read_to_string(dir.join("scan.txt")).unwrap();
-    meta.push_str("end: FilmEnd; lines read 1400, stored 300, film Ended { start: 1000, end: 1300 }\n");
-    std::fs::write(dir.join("scan.txt"), meta).unwrap();
-    let pad = " 00".repeat(15);
-    let stored = format!(
-        "reply 04 4C 01 27 01 04 42 CC{pad} 00 00 00 00 00\nreply 04 B0 02 35 01 04 A0 CC 03 01 98 C6 08{pad}\nreply 04 B1 01 30 01 04 A0 CC{pad} 00 00 00 00 00\n"
-    );
-    std::fs::write(dir.join(crate::session::dx::FILE), &stored).unwrap();
+    stored_dx(&dir);
     let sim = Sim::open(&SimSource {
         scan_dir: dir.clone(),
         eeprom_dir: ee,
@@ -419,8 +409,6 @@ fn dx_events_are_the_replies_of_dx_txt() {
             _ => None,
         })
         .collect();
-    // New scans keep the replies in scan.toml's [dx] (no dx.txt).
-    assert!(!out.join(crate::session::dx::FILE).exists());
     let written = crate::meta::ScanMeta::read_dir(&out).unwrap().dx_replies().unwrap().unwrap();
     assert_eq!(live, written);
     assert_eq!(crate::session::dx::read_dir(&out).unwrap().unwrap().vote.map(|v| v.product), Some(35));
@@ -434,9 +422,9 @@ fn dx_events_are_the_replies_of_dx_txt() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
-/// The fixture of `dx_events_are_the_replies_of_dx_txt` (300 lines, a stored code due at served
-/// lines 120 and 220), scanned at 4000 lines/s with `dx_raw` on or off. Returns the packets sent
-/// and the scan.txt.
+/// The fixture of `dx_events_are_the_replies_of_scan_toml` (300 lines, a stored code due at
+/// served lines 120 and 220), scanned at 4000 lines/s with `dx_raw` on or off. Returns the
+/// packets sent and the scan's log.
 fn scan_dx_fixture(dir: &Path, out: &Path, ee: &Path, dx_raw: bool) -> (Vec<Vec<u8>>, String) {
     let sim = Sim::open(&SimSource {
         scan_dir: dir.to_path_buf(),
@@ -474,7 +462,7 @@ fn scan_dx_fixture(dir: &Path, out: &Path, ee: &Path, dx_raw: bool) -> (Vec<Vec<
 }
 
 /// `--dx-raw`: the sampler adds 0x93 reads and nothing else (every other packet identical and
-/// in the same order as without it), all of them before the stop path; strip.raw and dx.txt are
+/// in the same order as without it), all of them before the stop path; strip.raw and [dx] are
 /// unchanged, and dx-raw.csv holds the simulator's empty-gate readings stamped with line counts.
 #[test]
 fn dx_raw_adds_only_sensor_reads_and_writes_the_csv() {
@@ -484,15 +472,7 @@ fn dx_raw_adds_only_sensor_reads_and_writes_the_csv() {
     };
     let (dir, off, on) = (scratch("dxraw"), scratch("dxraw-off"), scratch("dxraw-on"));
     fixture(&dir, 300);
-    let mut meta = std::fs::read_to_string(dir.join("scan.txt")).unwrap();
-    meta.push_str("end: FilmEnd; lines read 1400, stored 300, film Ended { start: 1000, end: 1300 }\n");
-    std::fs::write(dir.join("scan.txt"), meta).unwrap();
-    let pad = " 00".repeat(15);
-    std::fs::write(
-        dir.join(crate::session::dx::FILE),
-        format!("reply 04 4C 01 27 01 04 42 CC{pad} 00 00 00 00 00\nreply 04 B0 02 35 01 04 A0 CC 03 01 98 C6 08{pad}\nreply 04 B1 01 30 01 04 A0 CC{pad} 00 00 00 00 00\n"),
-    )
-    .unwrap();
+    stored_dx(&dir);
     let (sent_off, txt_off) = scan_dx_fixture(&dir, &off, &ee, false);
     let (sent_on, txt_on) = scan_dx_fixture(&dir, &on, &ee, true);
     let live = dxdiag::live(0x40).packet.bytes().to_vec();
@@ -517,10 +497,10 @@ fn dx_raw_adds_only_sensor_reads_and_writes_the_csv() {
     assert!(rows.iter().all(|r| r[3..] == [164.0, 140.0, 174.0, 141.0]));
     assert!(rows.windows(2).all(|w| w[0][0] <= w[1][0] && w[0][1] <= w[1][1] && w[0][2] <= w[1][2]));
     assert!(rows.last().unwrap()[1] <= 260.0 + 1.0);
-    let note = txt_on.lines().find(|l| l.starts_with("dx-raw:")).expect("scan.txt dx-raw line");
+    let note = txt_on.lines().find(|l| l.starts_with("dx-raw:")).expect("log dx-raw line");
     assert!(note.contains(&format!("{} samples", rows.len())) && note.contains("0 busy"), "{note}");
     // Our decoder's line follows (crate::dxsoft): the empty gate holds no code.
-    let soft = txt_on.lines().find(|l| l.starts_with("dx-soft:")).expect("scan.txt dx-soft line");
+    let soft = txt_on.lines().find(|l| l.starts_with("dx-soft:")).expect("log dx-soft line");
     assert!(soft.starts_with("dx-soft: 0 codes, none valid"), "{soft}");
     assert!(!txt_off.contains("dx-soft"));
     for d in [&dir, &off, &on] {

@@ -282,7 +282,7 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
         /// DEVELOPMENT ONLY (build feature `sim`): run this scan against the simulated scanner
-        /// that replays the stored scan in this directory (strip.raw, scan.toml or scan.txt, tables); no
+        /// that replays the stored scan in this directory (strip.raw, scan.toml, tables); no
         /// USB access at all. Never selects a real device.
         #[cfg(feature = "sim")]
         #[arg(long, hide = true, value_name = "SCAN_DIR")]
@@ -295,7 +295,7 @@ enum Command {
     /// Find the frames of a scan directory's strip (offline, no USB) and write frames/:
     /// frame_NN.tif (16-bit RGB, full resolution), frame_NN.png (8-bit preview) and
     /// frames.toml (the rectangles). The resolution and film colour come from the scan's
-    /// scan.toml (older scans: scan.txt). Framing follows the original's rules (docs/re/capture-scan.md §10); colour
+    /// scan.toml. Framing follows the original's rules (docs/re/capture-scan.md §10); colour
     /// negative follows TLB's colour path with the unit's NegMatrix, then our display step
     /// (docs/design/session.md §11.8); B&W the same, then grey; positive film is linear
     /// transmission (TLB's positive path is not decoded).
@@ -373,11 +373,11 @@ enum Command {
     },
     /// Decode the DX edge codes in our own software from a scan's raw sensor trace
     /// (dx-raw.csv, written by `scan --dx-raw`) or any trace CSV (ms,ch0..ch3), offline, no
-    /// USB; compares with the chip's reading (dx.txt) when the folder has one.
+    /// USB; compares with the chip's reading (scan.toml [dx]) when the folder has one.
     DxDecode {
         /// Scan directory with dx-raw.csv, or a trace CSV.
         path: PathBuf,
-        /// Slicer levels c0,d1,c2,d3 for the chip's reader (default: the scan's, from scan.txt).
+        /// Slicer levels c0,d1,c2,d3 for the chip's reader (default: the scan's, from scan.toml [guide]).
         #[arg(long)]
         levels: Option<String>,
         /// List every code our decoder found.
@@ -2580,7 +2580,7 @@ fn scan(
         }
         if let Some(s) = strips {
             println!(
-                "\n--strips (cut strips, ours; TLB brackets each strip the same way): after each strip's film end the DX drain and the full stop path above run (LEDs off confirmed, motor stopped, front LED ready), then the scan start again for the next strip WITHOUT new corrections: the forced poll pass, ResetFifos, LampOn (80 01, 81, 82 + settle), motor speed + run, front LED scan, EP6 queued, acquire on, DX start 0x91 if the resolution has a word; the next strip must arrive within {} s (else the roll ends, clean stop path). At most {} strips. Enter = done (ends now if no strip is in the gate, else after it); Ctrl-C = stop at once. Strips go to {}/strip_01, strip_02, ... (each a complete scan folder), roll.txt lists them.",
+                "\n--strips (cut strips, ours; TLB brackets each strip the same way): after each strip's film end the DX drain and the full stop path above run (LEDs off confirmed, motor stopped, front LED ready), then the scan start again for the next strip WITHOUT new corrections: the forced poll pass, ResetFifos, LampOn (80 01, 81, 82 + settle), motor speed + run, front LED scan, EP6 queued, acquire on, DX start 0x91 if the resolution has a word; the next strip must arrive within {} s (else the roll ends, clean stop path). At most {} strips. Enter = done (ends now if no strip is in the gate, else after it); Ctrl-C = stop at once. Strips go to {}/strip_01, strip_02, ... (each a complete scan folder), roll.toml lists them.",
                 s.wait.as_secs(),
                 s.max,
                 out.display()
@@ -2693,7 +2693,7 @@ fn scan(
         }
         print_dx(d, kodak_install);
         if done.frameable {
-            // Framing is offline work on the files just written (mode from scan.txt); a
+            // Framing is offline work on the files just written (mode from scan.toml); a
             // failure here does not fail the scan.
             let fo = frames::Opts {
                 kodak,
@@ -2742,7 +2742,7 @@ fn stop_done_flags() -> Result<(job::StopToken, job::StopToken)> {
 }
 
 /// After a scan: the film's DX code (product, generation, ISO, label) and the frame codes read,
-/// from the scan directory's DX replies (scan.toml [dx]; older scans: dx.txt). ISO and label come from Kodak's common-ProdCodeTable.dpi
+/// from the scan directory's DX replies (scan.toml [dx]). ISO and label come from Kodak's common-ProdCodeTable.dpi
 /// (bundled; `--kodak-install` reads the user's copy instead).
 fn print_dx(dir: &Path, install: Option<&Path>) {
     use session::dx;
@@ -2759,9 +2759,9 @@ fn print_dx(dir: &Path, install: Option<&Path>) {
     };
     let Some(v) = r.vote else {
         println!(
-            "DX: no valid code among {} read; raw 0x90 replies are in {}",
+            "DX: no valid code among {} read; raw 0x90 replies are in {} [dx]",
             r.codes.len(),
-            dx::FILE
+            pakon_fx35::meta::SCAN_FILE
         );
         return;
     };

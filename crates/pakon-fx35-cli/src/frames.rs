@@ -1,7 +1,6 @@
 //! `frames`: find the frames of a scanned strip and export each one (offline: reads only the
 //! scan directory). Framing rules: `pakon_fx35::frames` (after the original's post-scan framing).
-//! The scan's resolution and film colour come from its scan.txt (`resolution` / `film` lines;
-//! a scan.txt without them is a v1 scan: Base 16, colour negative). The file work (strip reader,
+//! The scan's resolution and film colour come from its scan.toml [mode]. The file work (strip reader,
 //! tables, matrix, TIFF/PNG writers) is `pakon_fx35::roll`; this file orders it and prints.
 
 use std::path::Path;
@@ -54,7 +53,7 @@ pub struct Opts<'a> {
     pub no_flatten: bool,
 }
 
-/// The film's DX code as the scan read it (`dx.txt`): the voted product and generation, if at
+/// The film's DX code as the scan read it (scan.toml [dx]): the voted product and generation, if at
 /// least [`dx::MIN_VOTES`] valid codes agree; else our decoder's on the scan's raw sensor
 /// trace (`dxsoft`, dx-raw.csv), under the same rule.
 fn dx_from_scan(dir: &Path) -> Option<(i16, i16)> {
@@ -81,23 +80,18 @@ fn dx_from_scan(dir: &Path) -> Option<(i16, i16)> {
     }
 }
 
-/// The chip's reading (`dx.txt`).
+/// The chip's reading (scan.toml [dx]).
 fn dx_from_chip(dir: &Path) -> Option<(i16, i16)> {
     use pakon_fx35::session::dx;
+    const FROM: &str = "scan.toml [dx]";
     match dx::read_dir(dir) {
         Ok(Some(r)) => match r.vote.filter(|v| v.votes >= dx::MIN_VOTES) {
             Some(v) => {
-                println!(
-                    "DX code {}-{} from {} ({} agreeing codes)",
-                    v.product,
-                    v.generation,
-                    dx::FILE,
-                    v.votes
-                );
+                println!("DX code {}-{} from {FROM} ({} agreeing codes)", v.product, v.generation, v.votes);
                 Some((v.product as i16, v.generation as i16))
             }
             None => {
-                println!("{}: no film code with {} agreeing valid codes", dx::FILE, dx::MIN_VOTES);
+                println!("{FROM}: no film code with {} agreeing valid codes", dx::MIN_VOTES);
                 None
             }
         },
@@ -152,9 +146,9 @@ fn kodak_line(name: &str, b: &render::FrameBalance) -> String {
     )
 }
 
-/// Runs the framing on `dir` (strip.raw [+ tables], the mode from scan.txt) and writes
+/// Runs the framing on `dir` (strip.raw [+ tables], the mode from scan.toml) and writes
 /// `dir/frames/` (or `o.out`): frame_NN.tif (16-bit RGB, full resolution), frame_NN.png (8-bit
-/// preview, 1/4 size, gamma 1/[`sc::GAMMA`]) and frames.txt. Framing constants and polarity
+/// preview, 1/4 size, gamma 1/[`sc::GAMMA`]) and frames.toml. Framing constants and polarity
 /// from the scan's resolution and film colour. Colour per film (`pakon_fx35::colour::Path`):
 /// colour negative TLB's path to 12 bits, then our display step (film base removed per channel,
 /// one common span); B&W the same, then grey; positive linear transmission (TLB's positive path
@@ -408,7 +402,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
             bail!("--kodak-roll {first}-{last}: the scan has frames 1-{}", stats.len());
         }
         let scp_lut = if o.kodak_scplut { render::ScpLut::Built } else { render::ScpLut::Identity };
-        // --kodak-dx wins; else the film code the scan read (dx.txt), if enough codes agree; an
+        // --kodak-dx wins; else the film code the scan read (scan.toml [dx]), if enough codes agree; an
         // ECN-2 roll without one runs the film step as other colour negative film (ecn2.md §4).
         let dx_code = o
             .kodak_dx

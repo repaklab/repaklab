@@ -98,7 +98,7 @@ pub struct Rgb8 {
 
 impl Roll {
     /// Open a scan folder: an uncut roll (strip.raw in `dir`) or a cut-strips roll (`dir`'s
-    /// roll.txt, [`super::strip_dirs`]: the strips joined in feed order, or by their DX frame
+    /// roll.toml, [`super::strip_dirs`]: the strips joined in feed order, or by their DX frame
     /// numbers when every strip has some ([`strip_order`]); the mode, tables and matrix of the
     /// first strip fed, which all strips of one scan share).
     /// `top` may also be a packed roll (`.fx35`, [`crate::pack`]): its parts' `dir` are then
@@ -199,7 +199,7 @@ impl Roll {
     }
 
     /// The roll's DX index list (`crate::dxframes`): each strip's own list from its folder
-    /// (dx.txt, scan.txt), moved to the roll's line numbers and joined in feed order; `None` when
+    /// (its scan.toml), moved to the roll's line numbers and joined in feed order; `None` when
     /// no strip has one. The numbers are the film's own, so they carry across the strips.
     pub fn dx_list(&self) -> Option<Vec<crate::dxframes::Entry>> {
         if self.parts.len() == 1 {
@@ -502,7 +502,7 @@ pub fn strip_order(keys: &[Option<(i32, bool)>]) -> (Vec<usize>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::roll::edits::read_frames_txt;
+    use crate::roll::edits::read_frames;
 
     /// Cut strips: joined by their DX numbers whatever the feed order and direction, as one roll
     /// fed the way most strips went; a strip without numbers stays behind the one fed before it.
@@ -526,7 +526,7 @@ mod tests {
     #[test]
     fn real_cut_strip_roll_opens_in_film_order() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/captures/rolls/2026-12-11_1815");
-        if !dir.join("roll.txt").exists() {
+        if !dir.join(crate::roll::ROLL_FILE).exists() {
             eprintln!("skipped: no stored roll");
             return;
         }
@@ -547,12 +547,12 @@ mod tests {
         assert!(cl.patch(&roll, &b).unwrap().masked > 0);
     }
 
-    /// On a stored scan the framing equals the `frames` command's frames.txt (skipped where the
+    /// On a stored scan the framing equals the `frames` command's frames.toml (skipped where the
     /// capture is not present); a frame comes out at the scaled size.
     #[test]
-    fn framing_equals_frames_txt_on_a_stored_scan() {
+    fn framing_equals_frames_toml_on_a_stored_scan() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/captures/scan5");
-        let Some(want) = read_frames_txt(&dir) else {
+        let Some(want) = read_frames(&dir) else {
             eprintln!("skipped: no stored scan");
             return;
         };

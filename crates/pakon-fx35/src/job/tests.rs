@@ -284,7 +284,7 @@ fn lamp_off_job_and_its_failure() {
 }
 
 /// (d) The event stream of a scan to the film end: `ScanStarted` with the correction tables
-/// first, then data-flow progress, then the summary notes (= scan.txt), and the files.
+/// first, then data-flow progress, then the summary notes (= scan.toml's log), and the files.
 #[test]
 fn scan_event_stream() {
     let mut s = rp::scanner();
@@ -335,15 +335,14 @@ fn scan_event_stream() {
     assert!(notes.contains("end: FilmEnd"));
     // scan.toml: the notes as its log, and the structured values the readers use.
     let meta = crate::meta::ScanMeta::read_dir(&dir).unwrap();
-    assert!(meta.toml && !dir.join(crate::meta::SCAN_TXT).exists());
     assert_eq!(meta.text(), notes);
     let (mode, _) = roll::read_mode(&dir).unwrap();
     assert_eq!(meta.mode(), Ok(mode));
     let scan_t = meta.doc.scan.as_ref().unwrap();
     assert_eq!((scan_t.end.as_str(), scan_t.lines_stored), ("FilmEnd", 100));
     // The film start the DX labels use equals the one the log line names.
-    assert_eq!(meta.film_start(), crate::meta::ScanMeta::from_txt(&notes).film_start());
-    assert!(meta.film_start().is_some());
+    let start = meta.film_start().expect("film start");
+    assert!(notes.contains(&format!("start: {start}")), "{notes}");
     let raw = std::fs::metadata(dir.join("strip.raw")).unwrap().len() as usize;
     assert_eq!(raw, 100 * scan::LINE_BYTES);
     assert!(std::fs::metadata(dir.join("strip.png")).unwrap().len() > 0);

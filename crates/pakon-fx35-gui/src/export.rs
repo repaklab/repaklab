@@ -1,7 +1,7 @@
 //! Kodak-style rendering for the roll view and the export pipeline (docs/design/gui.md §3.3,
 //! §4.7). Offline: reads only the scan folder; never touches a device.
 //!
-//! [`Kd`] holds Kodak's bundled data, the film code from the scan's `dx.txt` (same rule as the
+//! [`Kd`] holds Kodak's bundled data, the film code from the scan's DX replies (scan.toml [dx]; same rule as the
 //! CLI's `frames`: the voted code if enough valid codes agree) and a cache of per-frame
 //! statistics keyed by the box geometry, so an edit recomputes only the frames it touched. The
 //! roll balance ([`Bal`]) is made over the frames marked Use, in film order.
@@ -130,7 +130,7 @@ impl Bal {
 pub struct Kd {
     kodak: Kodak,
     base: [i64; 3],
-    /// The film code the scan read (`dx.txt`) and what it said.
+    /// The film code the scan read (scan.toml [dx]) and what it said.
     scan_dx: Option<(i16, i16)>,
     scan_note: String,
     /// The bundled film table (for the picker) and its list.
@@ -305,7 +305,7 @@ fn roll_film_code(roll: &Roll) -> (Option<(i16, i16)>, String) {
     (None, first.unwrap_or_else(|| "no film code read".into()))
 }
 
-/// The film code the scan read (`dx.txt`, the scanner's own reader), as the CLI's `frames`
+/// The film code the scan read (scan.toml [dx], the scanner's own reader), as the CLI's `frames`
 /// takes it; when that has none with enough agreeing readings, our decoder's
 /// (`pakon_fx35::dxsoft` on dx-raw.csv, if the scan recorded it). The note says which.
 fn film_code(dir: &Path) -> (Option<(i16, i16)>, String) {
@@ -314,7 +314,7 @@ fn film_code(dir: &Path) -> (Option<(i16, i16)>, String) {
             Some(v) => {
                 return (
                     Some((v.product as i16, v.generation as i16)),
-                    format!("film code {}-{} from {} (the scanner's reader)", v.product, v.generation, dx::FILE),
+                    format!("film code {}-{} from {} (the scanner's reader)", v.product, v.generation, pakon_fx35::meta::SCAN_FILE),
                 );
             }
             None => "no film code with enough agreeing readings".to_string(),
@@ -667,7 +667,7 @@ mod tests {
         }
         let roll = Roll::open(&scan, &OpenOpts::default()).unwrap();
         let a = roll.analyse(None).unwrap();
-        let boxes = pakon_fx35::roll::read_frames_txt(&scan).expect("frames.txt");
+        let boxes = pakon_fx35::roll::read_frames(&scan).expect("frames.toml");
         let kd = Kd::new(&roll, &a.render).expect("colour negative").unwrap();
         // Per process: two test runs at once must not share (and delete) each other's folder.
         let out = root().join(format!("target/test-gui-m8-export-{}", std::process::id()));
@@ -725,7 +725,7 @@ mod tests {
         }
         let roll = Roll::open(&scan, &OpenOpts::default()).unwrap();
         let a = roll.analyse(None).unwrap();
-        let boxes = pakon_fx35::roll::read_frames_txt(&scan).expect("frames.txt");
+        let boxes = pakon_fx35::roll::read_frames(&scan).expect("frames.toml");
         let kd = Kd::new(&roll, &a.render).expect("colour negative").unwrap();
         let run = |film: FilmChoice, name: &str| {
             let out = root().join("target").join(name);
@@ -796,7 +796,7 @@ mod tests {
         }
         let roll = Roll::open(&scan, &OpenOpts::default()).unwrap();
         let a = roll.analyse(None).unwrap();
-        let boxes = pakon_fx35::roll::read_frames_txt(&scan).expect("frames.txt");
+        let boxes = pakon_fx35::roll::read_frames(&scan).expect("frames.toml");
         let kd = Kd::new(&roll, &a.render).expect("colour negative").unwrap();
         let run = |adj: Option<Adjust>, kodak8: bool| {
             let out = root().join(format!("target/test-gui-adjust-{}-{kodak8}-{}", adj.is_some(), std::process::id()));
@@ -851,7 +851,7 @@ mod tests {
     #[test]
     fn cut_strip_roll_has_its_film_code() {
         let dir = root().join("work/captures/rolls/2026-12-11_1815");
-        if !dir.join("roll.txt").exists() {
+        if !dir.join(pakon_fx35::roll::ROLL_FILE).exists() {
             eprintln!("skipping: no cut-strips roll");
             return;
         }

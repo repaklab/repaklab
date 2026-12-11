@@ -12,7 +12,7 @@ pub mod edits;
 pub mod export;
 
 pub use analysis::{Analysis, OpenOpts, Overview, Rgb8, Roll};
-pub use edits::{Directions, Edits, FilmChoice, FrameBox, Orient, Origin, read_edits, read_frames_txt, write_edits};
+pub use edits::{Directions, Edits, FilmChoice, FrameBox, Orient, Origin, read_edits, read_frames, write_edits};
 
 use std::fs::File;
 use std::path::Path;
@@ -30,8 +30,6 @@ pub const NEG_MATRIX_FILE: &str = "negmatrix.txt";
 
 /// A cut-strips roll folder's list of its strip folders in feed order (`strips = [...]`).
 pub const ROLL_FILE: &str = "roll.toml";
-/// The list in older rolls: one name per line; read when there is no [`ROLL_FILE`].
-pub const ROLL_TXT: &str = "roll.txt";
 const ROLL_FORMAT: &str = "pakon-fx35 roll";
 
 /// The text of a roll.toml listing `names`.
@@ -43,13 +41,13 @@ pub fn roll_list_toml(names: &[String]) -> String {
     )
 }
 
-/// `dir` (a folder or packed roll) is a cut-strips roll: it has a roll.toml or an older roll.txt.
+/// `dir` (a folder or packed roll) is a cut-strips roll: it has a roll.toml.
 pub fn is_cut_roll(dir: &Path) -> bool {
-    pack::exists(&dir.join(ROLL_FILE)) || pack::exists(&dir.join(ROLL_TXT))
+    pack::exists(&dir.join(ROLL_FILE))
 }
 
-/// The strip folder names of a cut-strips roll: its roll.toml, else its roll.txt (folders and
-/// packed rolls). `Ok(None)`: neither file.
+/// The strip folder names of a cut-strips roll: its roll.toml (folders and packed rolls).
+/// `Ok(None)`: no roll.toml.
 pub fn read_roll_list(dir: &Path) -> Result<Option<Vec<String>>, RollError> {
     let p = dir.join(ROLL_FILE);
     match pack::read_to_string(&p) {
@@ -65,11 +63,7 @@ pub fn read_roll_list(dir: &Path) -> Result<Option<Vec<String>>, RollError> {
             }
             Ok(Some(l.strips))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match pack::read_to_string(&dir.join(ROLL_TXT)) {
-            Ok(t) => Ok(Some(t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(RollError::io(format!("reading {}", dir.join(ROLL_TXT).display()), e)),
-        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(RollError::io(format!("reading {}", p.display()), e)),
     }
 }
@@ -89,7 +83,7 @@ pub fn strip_dirs(dir: &Path) -> Result<Vec<std::path::PathBuf>, RollError> {
     let p = dir.join(ROLL_FILE);
     let names = read_roll_list(dir)?.ok_or_else(|| {
         RollError::io(
-            format!("{}: no strip.raw and no {ROLL_FILE} / {ROLL_TXT}", dir.display()),
+            format!("{}: no strip.raw and no {ROLL_FILE}", dir.display()),
             std::io::ErrorKind::NotFound.into(),
         )
     })?;
@@ -108,9 +102,9 @@ pub fn strip_dirs(dir: &Path) -> Result<Vec<std::path::PathBuf>, RollError> {
 
 /// "Scan more" (ours): moves the strips of the cut-strips scan `more` into the cut-strips roll
 /// `roll` as its next strips (`strip_NN` numbered on from the roll's highest), adds them to the
-/// roll's [`ROLL_FILE`], appends `more`'s scan.txt and activity.txt to the roll's, and removes
-/// the then empty `more` folder. The roll's frame edits (edits.txt, in roll lines that the new
-/// strips move) are kept aside as `edits-before-more.txt`. Both folders must be on one volume
+/// roll's [`ROLL_FILE`], appends `more`'s scan.toml strips and log and its activity.txt to the
+/// roll's, and removes the then empty `more` folder. The roll's frame edits (edits.toml, in roll
+/// lines that the new strips move) are kept aside as `edits-before-more.toml`. Both folders must be on one volume
 /// (`more` is made beside `roll`). Returns the new strips' folder names.
 pub fn append_strips(roll: &Path, more: &Path) -> Result<Vec<String>, RollError> {
     let io = |what: String| move |e: std::io::Error| RollError::io(what, e);
@@ -131,19 +125,17 @@ pub fn append_strips(roll: &Path, more: &Path) -> Result<Vec<String>, RollError>
         std::fs::rename(s, roll.join(&name)).map_err(io(format!("moving {} into {}", s.display(), roll.display())))?;
         names.push(name.clone());
         // Written after each move, so the roll lists every strip it holds even if a later move
-        // fails; an older roll's roll.txt is replaced by roll.toml.
+        // fails.
         std::fs::write(&list, roll_list_toml(&names)).map_err(io(format!("writing {}", list.display())))?;
-        let _ = std::fs::remove_file(roll.join(ROLL_TXT));
         added.push(name);
         next += 1;
     }
-    // The roll's scan file continued (an older scan.txt carried into scan.toml's log).
+    // The roll's scan file continued.
     if let Ok(new) = crate::meta::ScanMeta::read_dir(more) {
         let head = format!("scan more: {} from {}", added.join(", "), more.display());
         let doc = crate::meta::merge_more(crate::meta::ScanMeta::read_dir(roll).ok(), &head, new.doc);
         let p = roll.join(crate::meta::SCAN_FILE);
         std::fs::write(&p, doc.to_toml()).map_err(io(format!("writing {}", p.display())))?;
-        let _ = std::fs::remove_file(roll.join(crate::meta::SCAN_TXT));
     }
     if let Ok(t) = std::fs::read_to_string(more.join("activity.txt")) {
         let file = "activity.txt";
@@ -154,11 +146,9 @@ pub fn append_strips(roll: &Path, more: &Path) -> Result<Vec<String>, RollError>
         old.push_str(&t);
         std::fs::write(roll.join(file), old).map_err(io(format!("writing {}", roll.join(file).display())))?;
     }
-    for (from, to) in [(edits::EDITS_FILE, "edits-before-more.toml"), (edits::EDITS_TXT, "edits-before-more.txt")] {
-        let edits = roll.join(from);
-        if edits.exists() {
-            std::fs::rename(&edits, roll.join(to)).map_err(io(format!("moving {}", edits.display())))?;
-        }
+    let edits = roll.join(edits::EDITS_FILE);
+    if edits.exists() {
+        std::fs::rename(&edits, roll.join("edits-before-more.toml")).map_err(io(format!("moving {}", edits.display())))?;
     }
     std::fs::remove_dir_all(more).map_err(io(format!("removing {}", more.display())))?;
     Ok(added)
@@ -188,22 +178,16 @@ impl RollError {
     }
 }
 
-/// The scan's mode from `dir/scan.txt` (v1 mode if the file is absent), with a note saying where
-/// it came from.
+/// The scan's mode from `dir/scan.toml` [mode], with a note saying where it came from. A folder
+/// without scan.toml, or a scan.toml without [mode], is an error.
 pub fn read_mode(dir: &Path) -> Result<(Mode, String), RollError> {
     let p = dir.join(crate::meta::SCAN_FILE);
-    match crate::meta::ScanMeta::read_dir(dir) {
-        Ok(s) => {
-            let m = s.mode().map_err(RollError::Bad)?;
-            let p = if s.toml { p } else { dir.join(crate::meta::SCAN_TXT) };
-            Ok((m, format!("mode from {}", p.display())))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(RollError::Bad(e.to_string())),
-        Err(_) => Ok((
-            Mode::default(),
-            format!("no {}: assuming Base 16, colour negative", p.display()),
-        )),
-    }
+    let s = crate::meta::ScanMeta::read_dir(dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::InvalidData => RollError::Bad(e.to_string()),
+        _ => RollError::io(format!("reading {}", p.display()), e),
+    })?;
+    let m = s.mode().map_err(|e| RollError::Bad(format!("{}: {e}", dir.display())))?;
+    Ok((m, format!("mode from {}", p.display())))
 }
 
 /// The scan's correction tables if it kept them (`dark_r.u16`, `bright_r.u32`, ...), else those
@@ -480,41 +464,34 @@ pub const SAMPLE_LINE_STEP: usize = SAMPLE_EVERY;
 mod tests {
     use super::*;
 
-    /// Scan more: the new strips go in as the roll's next strip folders, listed in roll.txt,
-    /// with scan.txt continued, edits set aside and the temporary folder gone.
+    /// Scan more: the new strips go in as the roll's next strip folders, listed in roll.toml,
+    /// with scan.toml continued, edits set aside and the temporary folder gone.
     #[test]
     fn scan_more_appends_strips() {
         let base = std::env::temp_dir().join(format!("pakon-more-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (roll, more) = (base.join("roll"), base.join("roll_more"));
-        // The roll is an older one (roll.txt, scan.txt, edits.txt), the new scan writes TOML.
-        for (d, n) in [(&roll, 2), (&more, 2)] {
+        for (d, n, log) in [(&roll, 2, "old scan"), (&more, 2, "new scan")] {
             let mut list = Vec::new();
             for k in 1..=n {
                 std::fs::create_dir_all(d.join(strip_dir_name(k))).unwrap();
                 std::fs::write(d.join(strip_dir_name(k)).join("strip.raw"), [k as u8]).unwrap();
                 list.push(strip_dir_name(k));
             }
-            if d == &roll {
-                std::fs::write(d.join(ROLL_TXT), list.join("\n")).unwrap();
-                std::fs::write(d.join(crate::meta::SCAN_TXT), "model x\nresolution 16\nfilm neg\n").unwrap();
-            } else {
-                std::fs::write(d.join(ROLL_FILE), roll_list_toml(&list)).unwrap();
-                let mut doc = crate::meta::ScanDoc::new();
-                doc.log.lines = vec!["new scan".into()];
-                std::fs::write(d.join(crate::meta::SCAN_FILE), doc.to_toml()).unwrap();
-            }
+            std::fs::write(d.join(ROLL_FILE), roll_list_toml(&list)).unwrap();
+            let mut doc = crate::meta::ScanDoc::new();
+            doc.log.lines = vec![log.into()];
+            std::fs::write(d.join(crate::meta::SCAN_FILE), doc.to_toml()).unwrap();
         }
-        std::fs::write(roll.join("edits.txt"), "x").unwrap();
+        std::fs::write(roll.join(edits::EDITS_FILE), "x").unwrap();
         assert_eq!(append_strips(&roll, &more).unwrap(), ["strip_03", "strip_04"]);
         let dirs: Vec<_> = strip_dirs(&roll).unwrap().iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(dirs, ["strip_01", "strip_02", "strip_03", "strip_04"]);
         assert_eq!(std::fs::read(roll.join("strip_04").join("strip.raw")).unwrap(), [2]);
-        assert!(!roll.join(ROLL_TXT).exists() && !roll.join(crate::meta::SCAN_TXT).exists());
         let m = crate::meta::ScanMeta::read_dir(&roll).unwrap();
-        assert!(m.toml && m.text().starts_with("model x\nresolution 16\nfilm neg\nscan more: strip_03, strip_04"), "{}", m.text());
+        assert!(m.text().starts_with("old scan\nscan more: strip_03, strip_04"), "{}", m.text());
         assert!(m.text().ends_with("new scan\n"));
-        assert!(!roll.join("edits.txt").exists() && roll.join("edits-before-more.txt").exists());
+        assert!(!roll.join(edits::EDITS_FILE).exists() && roll.join("edits-before-more.toml").exists());
         assert!(!more.exists());
         let _ = std::fs::remove_dir_all(&base);
     }

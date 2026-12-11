@@ -270,30 +270,10 @@ impl Mode {
         Ok(())
     }
 
-    /// `resolution Base 8` / `film pos` lines as `scan` writes them into scan.txt.
+    /// `resolution Base 8` / `film pos` lines for the scan's log (scan.toml [log]; the mode
+    /// itself reads back from [mode]).
     pub fn to_text(self) -> String {
         format!("resolution {}\nfilm {}\n", self.res.arg(), self.film.arg())
-    }
-
-    /// Reads the `resolution` and `film` lines of a scan.txt; a scan.txt without them (scans
-    /// before modes existed) is the v1 mode, Base 16 colour negative.
-    pub fn from_text(t: &str) -> Result<Mode, String> {
-        let mut m = Mode::default();
-        for l in t.lines() {
-            let mut it = l.splitn(2, ' ');
-            match (it.next(), it.next()) {
-                (Some("resolution"), Some(v)) => {
-                    // Older scan.txt files have a longer "resolution Base 16: ..." line.
-                    let v = v.split(':').next().unwrap_or(v);
-                    m.res = Resolution::parse(v).ok_or(format!("scan.txt: resolution {v:?}"))?;
-                }
-                (Some("film"), Some(v)) => {
-                    m.film = FilmType::parse(v).ok_or(format!("scan.txt: film {v:?}"))?;
-                }
-                _ => {}
-            }
-        }
-        Ok(m)
     }
 }
 
@@ -301,9 +281,9 @@ impl Mode {
 mod tests {
     use super::*;
 
-    /// The per-film values of TLB's light configs, and the mode line of scan.txt read back.
+    /// The per-film values of TLB's light configs.
     #[test]
-    fn film_values_and_scan_txt() {
+    fn film_values() {
         let d = |f: FilmType| f.density().map(|d| (1.0 / 10f64.powf(d) * 1000.0).round());
         assert_eq!(d(FilmType::Negative), [718.0, 398.0, 193.0]);
         assert_eq!(d(FilmType::Positive), d(FilmType::Negative));
@@ -324,18 +304,5 @@ mod tests {
         assert_eq!((e.density(), e.thresholds(), e.light_config(), e.code()), (n.density(), n.thresholds(), n.light_config(), n.code()));
         assert_eq!((e.framing(), e.open_gate_at_scan()), (n.framing(), n.open_gate_at_scan()));
         assert!(b4(e).is_ok() && b16(e).supported_ir(true).is_ok());
-        let m = Mode { res: Resolution::Base16, film: e };
-        assert_eq!(Mode::from_text(&m.to_text()), Ok(m));
-        let m = Mode {
-            res: Resolution::Base8,
-            film: FilmType::BwC41,
-        };
-        assert_eq!(Mode::from_text(&format!("model F-135 Plus\n{}", m.to_text())), Ok(m));
-        // A v1 scan.txt (no mode lines; its resolution line carries more text).
-        assert_eq!(
-            Mode::from_text("resolution Base 16: window reg4 81 / reg5 2081\n"),
-            Ok(Mode::default())
-        );
-        assert_eq!(Mode::from_text("model x\n"), Ok(Mode::default()));
     }
 }

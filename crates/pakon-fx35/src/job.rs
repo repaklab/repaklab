@@ -149,13 +149,13 @@ pub enum Event {
     ScanStarted(ScanStart),
     /// Data flow status, every poll tick of the scan.
     ScanProgress(scan::Status),
-    /// One line of a job's result summary (for a scan: the lines of scan.txt).
+    /// One line of a job's result summary (for a scan: the lines of scan.toml's [log]).
     Note(String),
     Warning(String),
     /// Raw strip lines for a live preview (only when [`scan_to_dir_live`] was asked for them).
     Lines(LineBlock),
     /// One PicL 0x90 reply (the DX event queue, data bytes) read during the scan, in order: the
-    /// same replies, in the same order, that end up in dx.txt (`session::dx::read` decodes
+    /// same replies, in the same order, that end up in scan.toml's [dx] (`session::dx::read` decodes
     /// them). A copy for display; reading them changes nothing in what is sent or stored.
     Dx(Vec<u8>),
     /// Cut strips: the transport runs and waits for strip `index` (from 1): "feed the next
@@ -805,11 +805,11 @@ fn create_new(dir: &Path, name: &str) -> Result<File, JobError> {
 }
 
 impl ScanFiles {
-    /// Create `dir` if missing and strip.raw, scan.txt and strip.png in it.
+    /// Create `dir` if missing and strip.raw, scan.toml and strip.png in it.
     pub fn create(dir: &Path) -> Result<ScanFiles, JobError> {
         Self::create_for(dir, false)
     }
-    /// [`Self::create`] for an uncut roll; with `cut` (cut strips) only scan.txt: the strips'
+    /// [`Self::create`] for an uncut roll; with `cut` (cut strips) only scan.toml: the strips'
     /// own folders and files are created as each strip arrives.
     ///
     /// A `dir` ending with `.fx35` makes a packed roll instead ([`crate::pack`]): the archive is
@@ -867,7 +867,7 @@ impl ScanFiles {
 }
 
 /// After a scan that ended without storing film: remove its folder, but only if it holds nothing
-/// except files this scan creates (strip.raw, scan.txt, strip.png, negmatrix.txt, dx.txt, dx-raw.csv, the
+/// except files this scan creates (strip.raw, scan.toml, strip.png, negmatrix.txt, dx-raw.csv, the
 /// dark_/bright_ tables) and strip.raw has no data. Anything else (a strip.raw with bytes, a file
 /// or sub-folder we did not create) leaves the folder untouched. `Ok(true)` = removed.
 ///
@@ -890,13 +890,10 @@ pub fn discard_if_no_film(dir: &Path) -> std::io::Result<bool> {
             "strip.raw"
                 | IR_FILE
                 | crate::meta::SCAN_FILE
-                | crate::meta::SCAN_TXT
                 | "strip.png"
                 | roll::NEG_MATRIX_FILE
-                | crate::session::dx::FILE
                 | crate::session::dxraw::FILE
                 | roll::ROLL_FILE
-                | roll::ROLL_TXT
                 | activity::FILE
         )
             || ((n.starts_with("dark_") || n.starts_with("bright_") || n.starts_with("irlag_"))
@@ -943,7 +940,7 @@ pub const POSITIVE_NOTE: &str = "positive film: the quick-look picture and `fram
 
 /// The film scan (`scan`): `session::scan::run` with the unit's EEPROM values (stage-2 init,
 /// corrections at the mode's entry, the scan, the stop path on every path, tick and probe),
-/// strip.raw written through a 1 MiB buffer on this thread, then scan.txt (each line also as
+/// strip.raw written through a 1 MiB buffer on this thread, then scan.toml (each log line also as
 /// [`Event::Note`]), strip.png, the correction tables and negmatrix.txt. The framing is left to
 /// the caller ([`ScanDone::frameable`]).
 pub fn scan_to_dir(
@@ -973,9 +970,9 @@ pub fn scan_to_dir_live(
 /// [`scan_to_dir_live`] with the cut-strips "Done" token (used only with
 /// `opts.limits.strips`; `files` from [`ScanFiles::create_for`] with `cut` set). Each strip
 /// that stored film gets its own folder `strip_NN/` (NN from 01, feed order) holding a complete
-/// single-strip scan (strip.raw, strip-ir.raw, scan.txt, strip.png, tables, negmatrix.txt,
-/// dx.txt, dx-raw.csv); the roll folder gets scan.txt (mode and one line per strip) and
-/// roll.txt (the strip folders in feed order). `done` ends the roll while the gate is empty,
+/// single-strip scan (strip.raw, strip-ir.raw, scan.toml, strip.png, tables, negmatrix.txt,
+/// dx-raw.csv); the roll folder gets scan.toml (mode and one [[strip]] per strip) and
+/// roll.toml (the strip folders in feed order). `done` ends the roll while the gate is empty,
 /// or after the strip in the gate; `stop` stops at once (the clean stop path either way).
 pub fn scan_to_dir_strips(
     c: &mut Connected,
@@ -1435,7 +1432,7 @@ where
             None => {
                 if meta_file.is_none() || png_file.is_none() {
                     return Err(JobError::File {
-                        what: "uncut roll without scan.txt / strip.png".into(),
+                        what: "uncut roll without scan.toml / strip.png".into(),
                         source: "ScanFiles::create_for(dir, false) creates them".into(),
                     });
                 }
@@ -1496,9 +1493,9 @@ where
     })
 }
 
-/// The files of one scanned strip in `dir` beside its strip.raw (and strip-ir.raw): scan.txt
-/// (each line also as [`Event::Note`]), strip.png, the correction tables, the IR tables,
-/// negmatrix.txt, dx.txt, dx-raw.csv. Returns (frameable, our DX decode). A packed roll gets the
+/// The files of one scanned strip in `dir` beside its strip.raw (and strip-ir.raw): scan.toml
+/// (each log line also as [`Event::Note`]), strip.png, the correction tables, the IR tables,
+/// negmatrix.txt, dx-raw.csv. Returns (frameable, our DX decode). A packed roll gets the
 /// same files in the strip's folder inside the archive, but no strip.png (derived; nothing reads it).
 fn write_outputs(
     out: &Out,
@@ -1580,7 +1577,7 @@ fn write_outputs(
     };
     let mut files = m::Files::default();
     line(format!("model {}", o.model));
-    // The mode lines `frames` reads back (Mode::from_text).
+    // The mode lines of the log (the mode itself reads back from [mode]).
     for l in o.mode.to_text().lines() {
         line(l.to_string());
     }
@@ -1778,7 +1775,7 @@ fn write_outputs(
     }
     // DX edge codes: the raw 0x90 replies for `frames` and the CLI's report.
     if o.dx_started {
-        // The raw replies go into scan.toml's [dx] (older scans: dx.txt).
+        // The raw replies go into scan.toml's [dx].
         let r = crate::session::dx::read(&o.dx_replies);
         doc.dx = Some(m::DxT {
             started: true,
@@ -1813,7 +1810,7 @@ fn write_outputs(
         out.put(crate::session::dxraw::FILE, cap.to_csv().as_bytes())?;
         line(cap.summary());
         // Our own decode of the trace (crate::dxsoft): one line, no file. The chip's reader
-        // runs with the levels the guide step left the PicL with (what scan.txt says above).
+        // runs with the levels the guide step left the PicL with (what the log says above).
         let rows = crate::dxsoft::from_capture(&cap.samples);
         let levels = o.cal.guide.as_ref().map(crate::dxsoft::levels_from_guide);
         let both = crate::dxsoft::Both::run(&rows, levels);
@@ -1854,8 +1851,8 @@ impl Out<'_> {
     }
 }
 
-/// Cut strips: the roll folder's own scan.txt (the mode lines, so the roll's mode reads back
-/// from it, and one line per strip), returned; the caller writes it and roll.txt (`names`, the
+/// Cut strips: the roll folder's own scan.toml ([mode], so the roll's mode reads back from it,
+/// and one [[strip]] per strip), returned; the caller writes it and roll.toml (`names`, the
 /// strip folders in feed order).
 fn write_roll_files(o: &scan::Outcome, names: &[String], emit: &dyn Fn(Event)) -> crate::meta::ScanDoc {
     use crate::meta as m;

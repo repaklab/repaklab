@@ -3,8 +3,8 @@
 //! compressed frame by frame straight into its archive entry (local header patched when the strip
 //! ends), the IR plane is compressed into memory and written when the strip ends, and the central
 //! directory is written after every strip, so the file is a valid archive after each strip. The
-//! remaining small files (scan.txt, tables, dx.txt, ...) are added when the roll ends, then
-//! [`ScanPack::finish`] adds roll.txt / scan.txt / activity.txt and commits.
+//! remaining small files (scan.toml, tables, negmatrix.txt, ...) are added when the roll ends,
+//! then [`ScanPack::finish`] adds roll.toml / scan.toml / activity.txt and commits.
 
 use std::io;
 use std::path::Path;
@@ -12,8 +12,8 @@ use std::path::Path;
 use super::seekable::PlaneWriter;
 use super::zip::Writer;
 use super::ZST;
-use crate::meta::{SCAN_FILE, SCAN_TXT, ScanDoc, ScanMeta};
-use crate::roll::{ROLL_FILE, ROLL_TXT, strip_dir_name};
+use crate::meta::{SCAN_FILE, ScanDoc, ScanMeta};
+use crate::roll::{ROLL_FILE, strip_dir_name};
 
 /// The job's activity log (`job::activity::FILE`).
 const ACTIVITY: &str = "activity.txt";
@@ -33,7 +33,7 @@ pub struct ScanPack {
     /// Raw plane bytes taken and their packed bytes.
     pub raw_bytes: u64,
     pub packed_bytes: u64,
-    /// Cut strips: this scan's strip folders in feed order and its roll-level scan.txt
+    /// Cut strips: this scan's strip folders in feed order and its roll-level scan.toml
     /// ([`Self::set_roll`]).
     roll_names: Vec<String>,
     roll_scan: Option<ScanDoc>,
@@ -52,7 +52,7 @@ impl ScanPack {
     /// More strips into the existing cut-strips roll at `path` (numbered on from its highest).
     pub fn more(path: &Path) -> io::Result<ScanPack> {
         let w = Writer::append(path)?;
-        if !w.has(ROLL_FILE) && !w.has(ROLL_TXT) {
+        if !w.has(ROLL_FILE) {
             return Err(io::Error::other(format!("{}: not a cut-strips roll (no {ROLL_FILE})", path.display())));
         }
         let base = w.entries().iter().filter_map(|e| strip_number(&e.name)).max().unwrap_or(0);
@@ -63,7 +63,7 @@ impl ScanPack {
         ScanPack { w, base, more, prefix: String::new(), vis: None, ir: None, raw_bytes: 0, packed_bytes: 0, roll_names: Vec::new(), roll_scan: None }
     }
 
-    /// Cut strips: this scan's strip folders in feed order and its roll-level scan.txt, written
+    /// Cut strips: this scan's strip folders in feed order and its roll-level scan.toml, written
     /// by [`Self::finish`].
     pub fn set_roll(&mut self, names: Vec<String>, scan: ScanDoc) {
         self.roll_names = names;
@@ -148,9 +148,9 @@ impl ScanPack {
         self.raw_bytes > 0 || self.vis.is_some()
     }
 
-    /// The roll's own files ([`Self::set_roll`]: roll.txt, scan.txt; `activity` the job's
-    /// activity log) and the commit. Scan more appends roll.txt, scan.txt and
-    /// activity.txt to the roll's and sets its frame edits aside as `edits-before-more.txt`
+    /// The roll's own files ([`Self::set_roll`]: roll.toml, scan.toml; `activity` the job's
+    /// activity log) and the commit. Scan more appends to the roll's roll.toml, scan.toml and
+    /// activity.txt and sets its frame edits aside as `edits-before-more.toml`
     /// (the new strips can move roll lines: strips are joined in DX order), as
     /// [`crate::roll::append_strips`] does for folders. A scan more that stored no strip changes
     /// nothing in the roll but its activity log.
@@ -166,50 +166,38 @@ impl ScanPack {
             a.push_str(b);
             a
         };
-        // Scan more into an older roll: its roll.txt / scan.txt are carried into roll.toml /
-        // scan.toml and dropped from the directory.
         if !roll_names.is_empty() {
             let mut list = Vec::new();
-            if self.more {
-                if let Some(t) = old(&self.w, ROLL_FILE) {
-                    list = toml::from_str::<toml::Table>(&t)
-                        .ok()
-                        .and_then(|t| t.get("strips").and_then(|s| s.as_array()).cloned())
-                        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-                        .unwrap_or_default();
-                } else if let Some(t) = old(&self.w, ROLL_TXT) {
-                    list = t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
-                }
+            if self.more
+                && let Some(t) = old(&self.w, ROLL_FILE)
+            {
+                list = toml::from_str::<toml::Table>(&t)
+                    .ok()
+                    .and_then(|t| t.get("strips").and_then(|s| s.as_array()).cloned())
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
             }
             list.extend(roll_names.iter().cloned());
             self.w.add(ROLL_FILE, crate::roll::roll_list_toml(&list).as_bytes())?;
-            self.w.remove(ROLL_TXT);
         }
         if let Some(doc) = scan.filter(|_| !roll_names.is_empty() || !self.more) {
             let doc = if self.more {
-                let prev = match old(&self.w, SCAN_FILE) {
-                    Some(t) => ScanDoc::from_toml(&t).ok().map(|doc| ScanMeta { doc, toml: true }),
-                    None => old(&self.w, SCAN_TXT).map(|t| ScanMeta::from_txt(&t)),
-                };
+                let prev = old(&self.w, SCAN_FILE).and_then(|t| ScanDoc::from_toml(&t).ok()).map(|doc| ScanMeta { doc });
                 crate::meta::merge_more(prev, &format!("scan more: {}", roll_names.join(", ")), doc)
             } else {
                 doc
             };
             self.w.add(SCAN_FILE, doc.to_toml().as_bytes())?;
-            self.w.remove(SCAN_TXT);
         }
         if !activity.is_empty() {
             let a = join(old(&self.w, ACTIVITY).unwrap_or_default(), activity);
             self.w.add(ACTIVITY, a.as_bytes())?;
         }
-        if self.more && !roll_names.is_empty() {
-            for (from, to) in [(crate::roll::edits::EDITS_FILE, "edits-before-more.toml"), (crate::roll::edits::EDITS_TXT, "edits-before-more.txt")] {
-                if self.w.has(from) {
-                    let e = self.w.read(from)?;
-                    self.w.add(to, &e)?;
-                    self.w.remove(from);
-                }
-            }
+        let edits = crate::roll::edits::EDITS_FILE;
+        if self.more && !roll_names.is_empty() && self.w.has(edits) {
+            let e = self.w.read(edits)?;
+            self.w.add("edits-before-more.toml", &e)?;
+            self.w.remove(edits);
         }
         self.w.commit()
     }

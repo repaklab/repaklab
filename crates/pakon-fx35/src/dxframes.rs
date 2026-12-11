@@ -57,7 +57,7 @@ pub struct Geometry {
     pub pitch: usize,
     /// PIC TMR1 counts per stored line: 1, or 2 when every line was read twice (IR scans) [V].
     pub counts_per_line: u32,
-    /// Read line at which the strip's line 0 was stored (scan.txt `start:`).
+    /// Read line at which the strip's line 0 was stored (scan.toml [scan] film_start_line).
     pub film_start: usize,
 }
 
@@ -270,9 +270,8 @@ pub fn assign(frames: &[(usize, usize)], list: &[Entry]) -> Vec<Option<i32>> {
     out
 }
 
-/// Frame numbers of a scan directory: reads `scan.toml` (film start, IR, DX replies), or an
-/// older scan's `scan.txt` and `dx.txt`. `None` when the scan has no DX reading or no film start
-/// (e.g. Base 8 scans, which read no DX).
+/// Frame numbers of a scan directory: reads `scan.toml` (film start, IR, DX replies). `None`
+/// when the scan has no DX reading or no film start.
 pub fn for_dir(dir: &Path, fmt: &Format, lines: usize, frames: &[(usize, usize)]) -> Option<Numbers> {
     let scan = crate::meta::ScanMeta::read_dir(dir).ok()?;
     let start = scan.film_start()?;
@@ -285,13 +284,6 @@ pub fn for_dir(dir: &Path, fmt: &Format, lines: usize, frames: &[(usize, usize)]
     }
     let values = assign(frames, &list);
     Some(Numbers { list, values })
-}
-
-/// The read line of the film start in scan.txt's `end:` line (`start: N`).
-pub fn film_start(scan_txt: &str) -> Option<usize> {
-    let l = scan_txt.lines().find(|l| l.starts_with("end:"))?;
-    let i = l.find("start: ")? + 7;
-    l[i..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
 /// The roll was fed tail first (barcode down, or a strip entered from its last frame): the DX
@@ -455,8 +447,8 @@ mod tests {
     /// place in the shown order (a manual order, or a roll without DX reversed).
     #[test]
     fn positional_names_follow_the_shown_order() {
-        use crate::roll::edits::{Order, move_items, parse_frames_txt};
-        let boxes = parse_frames_txt("01 0 2999 0 1999 P\n02 3200 6199 0 1999 P\n03 6400 9399 0 1999 P\n04 9600 12599 0 1999 P\n");
+        use crate::roll::edits::{Order, auto_box, move_items};
+        let boxes: Vec<_> = [0, 3200, 6400, 9600].into_iter().map(|l| auto_box(l, l + 2999, 0, 1999)).collect();
         let labels = vec![None; 4];
         // Reversed: the strip's last frame is shown first and exported as frame_01.
         let shown = Order::Reversed.apply(&boxes, &Default::default());
@@ -492,12 +484,12 @@ mod tests {
     /// that order keeps every edit on its physical frame.
     #[test]
     fn edits_stay_with_their_frame_after_reordering() {
-        use crate::roll::edits::{Edits, Orient, parse_frames_txt};
-        let mut boxes = parse_frames_txt("01 300 3299 0 1999 Picture\n02 3500 6499 0 1999 Picture\n");
+        use crate::roll::edits::{Edits, Orient, auto_box};
+        let mut boxes = [auto_box(300, 3299, 0, 1999), auto_box(3500, 6499, 0, 1999)];
         boxes[0].orient = Some(Orient { quarter_turns: 1, mirror: false });
         boxes[1].include = false;
         let mut e = Edits { boxes: boxes.iter().rev().copied().collect(), ..Edits::default() };
-        e = Edits::from_text(&e.to_text()).unwrap();
+        e = Edits::from_toml(&e.to_toml()).unwrap();
         let at = |l: usize| e.boxes.iter().find(|b| b.first_line == l).unwrap();
         assert_eq!(at(300).orient, Some(Orient { quarter_turns: 1, mirror: false }));
         assert!(at(300).include && !at(3500).include);
@@ -511,15 +503,15 @@ mod tests {
     }
 
     /// Ground truth read off the film (user, 2026-12-10): on the barcode-down Portra roll
-    /// (work/captures/rolls/2026-12-10_2245, its reference framing in ref-frames/frames.txt;
+    /// (work/captures/rolls/2026-12-10_2245, its reference framing in ref-frames/frames.toml;
     /// skipped where absent) the two "NO ENTRY" frames carry the printed numbers 3 and 4. The
     /// whole roll then runs 00, 0, 1 .. 36 in film order.
     #[test]
     fn barcode_down_roll_matches_the_film_edge() {
         let w = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work");
         let dir = w.join("captures/rolls/2026-12-10_2245");
-        let Some(frames) = crate::roll::edits::read_frames_txt(&dir.join("ref-frames")) else { return };
-        if !dir.join("dx.txt").exists() {
+        let Some(frames) = crate::roll::edits::read_frames(&dir.join("ref-frames")) else { return };
+        if !dir.join(crate::meta::SCAN_FILE).exists() {
             return;
         }
         let f: Vec<(usize, usize)> = frames.iter().map(|b| (b.first_line, b.last_line)).collect();
@@ -542,9 +534,10 @@ mod tests {
             ("b4ir-1", crate::frames::BASE4, ["17", "18", "19", "20"]),
         ] {
             let dir = root.join(name);
-            let Some(frames) = crate::roll::edits::read_frames_txt(&dir) else { continue };
+            let Some(frames) = crate::roll::edits::read_frames(&dir) else { continue };
             let f: Vec<(usize, usize)> = frames.iter().map(|b| (b.first_line, b.last_line)).collect();
-            let n = for_dir(&dir, &fmt, 13_000, &f).expect(name);            let labels: Vec<String> = (0..f.len()).map(|k| n.label(k)).collect();
+            let n = for_dir(&dir, &fmt, 13_000, &f).expect(name);
+            let labels: Vec<String> = (0..f.len()).map(|k| n.label(k)).collect();
             assert_eq!(labels, want, "{name}");
             for (k, &(a, b)) in f.iter().enumerate() {
                 let c = (a + b) as i64 / 2;

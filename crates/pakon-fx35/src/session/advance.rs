@@ -91,7 +91,7 @@ pub fn advance<C: Channel>(
     }
 }
 
-/// This unit's Base-16 scan speed (scan.txt "motor speed 5860"): the film moves past the DX
+/// This unit's Base-16 scan speed (scan log "motor speed 5860"): the film moves past the DX
 /// sensors as it does in a scan, slow enough for a few readings per barcode bar.
 pub const WATCH_SPEED: u16 = 5860;
 /// Pause between live readings while the film runs, ms (each reading is a USB round trip and an

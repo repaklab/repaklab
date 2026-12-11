@@ -1,5 +1,5 @@
 //! `dx-decode`: our own DX decoder (`pakon_fx35::dxsoft`) on a scan folder's dx-raw.csv or
-//! any trace CSV, offline (no USB), compared with the chip's reading in dx.txt when present.
+//! any trace CSV, offline (no USB), compared with the chip's reading in scan.toml [dx] when present.
 
 use std::path::Path;
 

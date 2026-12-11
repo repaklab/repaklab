@@ -235,58 +235,18 @@ pub fn read(replies: &[Reply]) -> Reading {
     Reading { codes, vote }
 }
 
-/// Name of the raw-replies file in an older scan directory (new scans keep the replies in
-/// scan.toml's [dx]).
-pub const FILE: &str = "dx.txt";
-
 /// Fewest agreeing valid codes before `frames` takes the film code on its own: one 21-bit
 /// parity-checked code can still be a false positive (half of random bit patterns pass).
 pub const MIN_VOTES: usize = 2;
 
-/// The reading of the scan's raw replies: scan.toml [dx] replies, else `dir/dx.txt`; `None` if
-/// the scan kept none (DX not read).
+/// The reading of the scan's raw replies (scan.toml [dx] replies); `None` if the scan kept none
+/// (no scan.toml, or DX not read).
 pub fn read_dir(dir: &Path) -> Result<Option<Reading>, String> {
-    if let Ok(m) = crate::meta::ScanMeta::read_dir(dir)
-        && m.toml
-    {
-        return m.dx_replies().transpose().map(|r| r.map(|r| read(&r)));
-    }
-    let p = dir.join(FILE);
-    match crate::pack::read_to_string(&p) {
-        Ok(t) => Ok(Some(read(&replies_from_text(&t)?))),
+    match crate::meta::ScanMeta::read_dir(dir) {
+        Ok(m) => m.dx_replies().transpose().map(|r| r.map(|r| read(&r))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", p.display())),
+        Err(e) => Err(e.to_string()),
     }
-}
-
-/// The raw replies as text for the scan directory (`dx.txt`): one `reply <hex bytes>` line per
-/// reply, `#` lines are comments.
-pub fn replies_to_text(replies: &[Reply]) -> String {
-    let mut t = String::from(
-        "# raw PicL 0x90 replies read during the scan (data bytes: TMR1 hi lo, count, records of 5)\n",
-    );
-    for d in replies {
-        let h: Vec<String> = d.iter().map(|b| format!("{b:02X}")).collect();
-        t.push_str(&format!("reply {}\n", h.join(" ")));
-    }
-    t
-}
-
-/// Inverse of [`replies_to_text`]; unreadable lines are errors.
-pub fn replies_from_text(t: &str) -> Result<Vec<Reply>, String> {
-    let mut out = Vec::new();
-    for (n, line) in t.lines().enumerate() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix("reply ") else {
-            continue;
-        };
-        let d: Result<Vec<u8>, _> = rest
-            .split_whitespace()
-            .map(|x| u8::from_str_radix(x, 16))
-            .collect();
-        out.push(d.map_err(|e| format!("dx.txt line {}: {e}", n + 1))?);
-    }
-    Ok(out)
 }
 
 /// The bundle name of the film table.
@@ -411,8 +371,6 @@ mod tests {
         assert_eq!(r.codes[2].pos, Some(0x1_0050));
         let v = r.vote.unwrap();
         assert_eq!((v.product, v.generation, v.votes, v.valid, v.total), (43, 1, 2, 2, 3));
-        // the text form round-trips
-        assert_eq!(replies_from_text(&replies_to_text(&replies)).unwrap(), replies);
     }
 
     /// Type 4 (12 bits) and the leader-mark frame field.

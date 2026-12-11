@@ -3,7 +3,7 @@
 //! A `.fx35` file is a ZIP64 archive of stored entries ([`zip`]) holding the same layout as a
 //! roll folder; the raw planes are `strip.raw.zst` / `strip-ir.raw.zst` in the zstd seekable
 //! format ([`seekable`]). Readers use *virtual paths*: a path inside an archive is the archive's
-//! path joined with the entry's path (`D:/scans/2026-12-11_1815.fx35/strip_01/scan.txt`), and the
+//! path joined with the entry's path (`D:/scans/2026-12-11_1815.fx35/strip_01/scan.toml`), and the
 //! functions here ([`read`], [`read_to_string`], [`exists`], [`open_plane`]) resolve a path
 //! either on disk or inside an archive. A plane `X.raw` may be stored as `X.raw` or as the seekable
 //! `X.raw.zst`, on disk or in an archive; [`open_plane`] and [`exists`] treat both as `X.raw`.
@@ -237,7 +237,7 @@ pub fn write_file(path: &Path, data: &[u8]) -> io::Result<()> {
 
 /// Packs the roll folder `dir` (uncut or cut strips) into the new archive `out`: every file at the
 /// same relative path, `strip.raw` / `strip-ir.raw` as seekable `.zst` (frames of
-/// [`seekable::FRAME_LINES`] lines; the line length from the folder's scan.txt), `strip.png`
+/// [`seekable::FRAME_LINES`] lines; the line length from the folder's scan.toml), `strip.png`
 /// left out (derived), sub-folders other than the roll's strip folders left out. Returns
 /// (raw plane bytes, their packed bytes).
 pub fn pack_folder(dir: &Path, out: &Path) -> Result<(u64, u64), String> {

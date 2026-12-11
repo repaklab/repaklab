@@ -30,7 +30,7 @@ pub const STEP_CV: f32 = 25.6;
 /// Kodak's contrast pivot and the scene balance's aim point (ansel.md §2, §11).
 pub const KODAK_PIVOT: f32 = 1550.0;
 
-/// One control: key in `edits.txt`, label in the window, range, what it does.
+/// One control: key in `edits.toml`, label in the window, range, what it does.
 #[derive(Debug, Clone, Copy)]
 pub struct Control {
     pub key: &'static str,
@@ -64,7 +64,7 @@ pub const CONTROLS: [Control; 19] = [
     Control { key: "grade_blend", label: "Blending", min: -50, max: 50 },
 ];
 
-/// Curve channels: master (all three), red, green, blue; their keys in `edits.txt`.
+/// Curve channels: master (all three), red, green, blue; their keys in `edits.toml`.
 pub const CURVE_KEYS: [&str; 4] = ["curve_rgb", "curve_red", "curve_green", "curve_blue"];
 
 /// Colour grading: a tint per tonal zone (hue in degrees, 0 red, 120 green, 240 blue; saturation
@@ -164,36 +164,6 @@ impl Adjust {
             17 => self.grade.balance = v,
             _ => self.grade.blend = v,
         }
-    }
-
-    /// `key value` pairs of the non-zero controls and the non-default curves (empty when none),
-    /// as `edits.txt` stores them.
-    pub fn to_words(&self) -> String {
-        let mut v: Vec<String> = (0..CONTROLS.len()).filter(|&k| self.get(k) != 0).map(|k| format!("{} {}", CONTROLS[k].key, self.get(k))).collect();
-        for (c, key) in self.curves.iter().zip(CURVE_KEYS) {
-            if !c.is_identity() {
-                v.push(format!("{key} {}", c.to_word()));
-            }
-        }
-        v.join(" ")
-    }
-
-    /// Reads `key value` pairs (any order; missing keys are 0, missing curves the identity).
-    pub fn from_words(w: &[&str]) -> Result<Adjust, String> {
-        if w.len() % 2 != 0 {
-            return Err("adjustments must be key value pairs".into());
-        }
-        let mut a = Adjust::NONE;
-        for p in w.chunks_exact(2) {
-            if let Some(c) = CURVE_KEYS.iter().position(|k| *k == p[0]) {
-                a.curves[c] = Curve::from_word(p[1]).map_err(|e| format!("{}: {e}", p[0]))?;
-                continue;
-            }
-            let k = CONTROLS.iter().position(|c| c.key == p[0]).ok_or_else(|| format!("unknown adjustment {:?}", p[0]))?;
-            let v: i16 = p[1].parse().map_err(|_| format!("bad value {:?} for {}", p[1], p[0]))?;
-            a.set(k, v);
-        }
-        Ok(a)
     }
 
     /// For export.txt: "none" or "brightness +3, red -2, curve_rgb 0/0,64/40,255/255".
@@ -650,31 +620,5 @@ mod tests {
         assert!(d.lo < d.black && d.black < d.pivot && d.pivot < d.white && d.white < d.hi, "{d:?}");
         let lum = |v: u16| k.icc.pixel([v; 3]).iter().map(|&c| c as u32).sum::<u32>();
         assert!(lum(1550 + 256) > lum(1550));
-    }
-
-    #[test]
-    fn words_round_trip() {
-        let a = Adjust { brightness: -3, red: 2, sharpness: 40, ..Adjust::NONE };
-        let t = a.to_words();
-        assert_eq!(t, "brightness -3 red 2 sharpness 40");
-        let w: Vec<&str> = t.split_whitespace().collect();
-        assert_eq!(Adjust::from_words(&w).unwrap(), a);
-        assert_eq!(Adjust::from_words(&[]).unwrap(), Adjust::NONE);
-        assert!(Adjust::from_words(&["glow", "3"]).is_err());
-        // Out of range values are clamped to the control's range.
-        assert_eq!(Adjust::from_words(&["contrast", "999"]).unwrap().contrast, 40);
-        // Curves and grading.
-        let mut a = Adjust { brightness: 1, ..Adjust::NONE };
-        a.curves[0] = Curve::from_points(&[(64, 40), (192, 210)]);
-        a.curves[3] = Curve::from_points(&[(0, 12)]);
-        a.grade = Grade { hue: [220, 0, 40, 0], sat: [30, 0, 25, 0], balance: -20, blend: 10 };
-        let t = a.to_words();
-        assert_eq!(
-            t,
-            "brightness 1 shadow_hue 220 shadow_sat 30 high_hue 40 high_sat 25 grade_balance -20 grade_blend 10 \
-             curve_rgb 0/0,64/40,192/210,255/255 curve_blue 0/12,255/255"
-        );
-        let w: Vec<&str> = t.split_whitespace().collect();
-        assert_eq!(Adjust::from_words(&w).unwrap(), a);
     }
 }

@@ -132,7 +132,7 @@ impl Curve {
         Lut((0..=LUT_N).map(|i| s.eval(i as f64 / LUT_N as f64) as f32).collect())
     }
 
-    /// `x/y,x/y,...` as `edits.txt` stores it.
+    /// `x/y,x/y,...` (export.txt's log and the GUI's curve messages).
     pub fn to_word(&self) -> String {
         self.points().iter().map(|p| format!("{}/{}", p.0, p.1)).collect::<Vec<_>>().join(",")
     }

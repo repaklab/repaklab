@@ -270,33 +270,52 @@ type Slot = Arc<OnceLock<Result<Arc<Patch>, String>>>;
 /// Patches kept before the cache starts over (boxes edited many times leave old geometries).
 const CACHE_MAX: usize = 256;
 
-/// The IR plane of one scan opened for cleaning frames, with a cache of [`Patch`]es by box
-/// geometry. `&self` throughout: several render threads share one cleaner; a box asked for by
-/// two threads at once is cleaned once (the second waits for the first).
-pub struct Cleaner {
+/// The IR plane of one strip of a roll: its file and tables, and the roll line of its line 0.
+struct IrPart {
+    offset: usize,
+    lines: usize,
     irf: IrFile,
     it: IrTables,
+}
+
+/// The IR planes of a roll opened for cleaning frames (one per strip: an uncut roll has one, a
+/// cut-strips roll one per strip folder), with a cache of [`Patch`]es by box geometry. `&self`
+/// throughout: several render threads share one cleaner; a box asked for by two threads at
+/// once is cleaned once (the second waits for the first).
+pub struct Cleaner {
+    parts: Vec<IrPart>,
     pub params: Params,
     cache: Mutex<HashMap<BoxKey, Slot>>,
 }
 
 impl Cleaner {
-    /// `None` when the scan has no IR plane ([`IR_FILE`]); an error when it has one but it or
-    /// its tables cannot be read.
-    pub fn open(dir: &Path, px: usize) -> Result<Option<Cleaner>, RollError> {
-        if !dir.join(IR_FILE).exists() {
-            return Ok(None);
+    /// `None` when no strip of the roll has an IR plane ([`IR_FILE`]); an error when one has but
+    /// it or its tables cannot be read.
+    pub fn open(roll: &crate::roll::Roll) -> Result<Option<Cleaner>, RollError> {
+        let px = roll.fmt.pixels;
+        let mut parts = Vec::new();
+        for p in &roll.parts {
+            if p.dir.join(IR_FILE).exists() {
+                parts.push(IrPart { offset: p.offset, lines: p.reg_lines, irf: IrFile::open(&p.dir, px)?, it: IrTables::load(&p.dir, px)? });
+            }
         }
-        Ok(Some(Cleaner {
-            irf: IrFile::open(dir, px)?,
-            it: IrTables::load(dir, px)?,
-            params: Params,
-            cache: Mutex::new(HashMap::new()),
-        }))
+        Ok((!parts.is_empty()).then(|| Cleaner { parts, params: Params, cache: Mutex::new(HashMap::new()) }))
     }
 
-    /// The patch of box `b` (cleaned once, then from the cache). Only the box geometry counts.
-    pub fn patch(&self, strip: &StripFile, t: &Tables, b: &FrameBox) -> Result<Arc<Patch>, RollError> {
+    /// The patch of box `b` in roll lines (cleaned once, then from the cache). Only the box
+    /// geometry counts. A cut strip's box is cleaned on its own strip.
+    pub fn patch(&self, roll: &crate::roll::Roll, b: &FrameBox) -> Result<Arc<Patch>, RollError> {
+        let ip = self
+            .parts
+            .iter()
+            .find(|p| b.first_line >= p.offset && b.last_line < p.offset + p.lines)
+            .ok_or_else(|| RollError::Bad("no IR plane for this frame's strip".into()))?;
+        let part = roll
+            .part_of(b.first_line, b.last_line)
+            .ok_or_else(|| RollError::Bad("frame box spans two cut strips".into()))?;
+        let mut local = *b;
+        local.first_line -= ip.offset;
+        local.last_line -= ip.offset;
         let key = [b.first_line, b.last_line, b.first_px, b.last_px];
         let slot: Slot = {
             let mut c = self.cache.lock().map_err(|_| RollError::Bad("IR patch cache poisoned".into()))?;
@@ -305,7 +324,14 @@ impl Cleaner {
             }
             c.entry(key).or_default().clone()
         };
-        slot.get_or_init(|| Patch::of_box(strip, &self.irf, t, &self.it, b, &self.params).map(Arc::new).map_err(|e| e.to_string()))
+        slot.get_or_init(|| {
+            Patch::of_box(&part.strip, &ip.irf, &roll.tables, &ip.it, &local, &self.params)
+                .map(|mut p| {
+                    p.first_line += ip.offset;
+                    Arc::new(p)
+                })
+                .map_err(|e| e.to_string())
+        })
             .clone()
             .map_err(RollError::Bad)
     }
@@ -329,7 +355,7 @@ mod tests {
         let len = |n: &str| std::fs::metadata(dir.join(n)).unwrap().len();
         let lens = (len("strip.raw"), len(IR_FILE));
         let roll = crate::roll::Roll::open(&dir, &Default::default()).unwrap();
-        let cl = Cleaner::open(&dir, roll.fmt.pixels).unwrap().expect("IR plane");
+        let cl = Cleaner::open(&roll).unwrap().expect("IR plane");
         let a = roll.analyse(None).unwrap();
         let fb = a.framing.frames.get(1).or(a.framing.frames.first()).expect("a frame");
         let b = FrameBox {
@@ -343,7 +369,7 @@ mod tests {
             adjust: None,
         };
         let t0 = std::time::Instant::now();
-        let p = cl.patch(&roll.strip, &roll.tables, &b).unwrap();
+        let p = cl.patch(&roll, &b).unwrap();
         eprintln!(
             "ICE on {} x {} px: {} rebuilt ({:.3} %) in {:.0} ms; {:?}",
             b.lines(),
@@ -355,7 +381,7 @@ mod tests {
         );
         assert!(p.masked > 0);
         assert!((p.masked as f64) < 0.05 * (b.lines() * b.pixels()) as f64);
-        assert!(Arc::ptr_eq(&p, &cl.patch(&roll.strip, &roll.tables, &b).unwrap()));
+        assert!(Arc::ptr_eq(&p, &cl.patch(&roll, &b).unwrap()));
         let mut changed = 0usize;
         roll.box_x14(&b, 1, None, |x, line| {
             let mut l2 = line.to_vec();

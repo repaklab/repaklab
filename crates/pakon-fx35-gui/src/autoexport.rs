@@ -62,7 +62,7 @@ pub fn run(dir: &Path, cancel: &AtomicBool, mut line: impl FnMut(String)) -> Res
     let mut included: Vec<FrameBox> = frames.iter().map(|f| f.1).collect();
     included.sort_by_key(|b| (b.first_line, b.first_px));
     let kd = Kd::new(&roll, &a.render).and_then(Result::ok);
-    let ir: Option<Cleaner> = Cleaner::open(dir, roll.fmt.pixels).ok().flatten();
+    let ir: Option<Cleaner> = Cleaner::open(&roll).ok().flatten();
     let job = ExportJob {
         names: Vec::new(),
         dir: dir.join("export"),

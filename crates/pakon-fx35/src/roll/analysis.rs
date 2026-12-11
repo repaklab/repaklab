@@ -428,8 +428,8 @@ impl Roll {
         let t = &self.tables;
         let mut line = vec![[0u16; 3]; b.pixels()];
         if self.parts.len() > 1 {
-            // A cut strip: the box's lines read from its strip; IR cleaning is per strip folder
-            // and not joined (no strip-ir.raw in the roll folder, so no patch is offered).
+            // A cut strip: the box's lines read from its strip; a patch is in roll lines
+            // (`ir::Cleaner` cleans each box on its own strip's IR plane).
             let p = self
                 .part_of(b.first_line, b.last_line)
                 .ok_or_else(|| RollError::Bad("frame box spans two cut strips".into()))?;
@@ -437,6 +437,9 @@ impl Roll {
             return p.strip.registered_step(b.first_line - off, b.last_line - off, step.max(1), |j, raw| {
                 for (k, v) in line.iter_mut().enumerate() {
                     *v = x14(t, raw, b.first_px + k);
+                }
+                if let Some(p) = patch {
+                    p.apply(j + off, b.first_px, &mut line);
                 }
                 f(j + off - b.first_line, &line);
             });
@@ -494,6 +497,28 @@ mod tests {
         // Already in order, or a strip without DX: kept as fed.
         assert_eq!(strip_order(&[Some((2, false)), Some((10, false))]), None);
         assert_eq!(strip_order(&[Some((18, false)), None]), None);
+    }
+
+    /// The first real cut-strips roll (10 strips, each read backward, fed in film order; skipped
+    /// when absent): shown in film order from the leader, and dust removal works on a cut strip.
+    #[test]
+    fn real_cut_strip_roll_opens_in_film_order() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/captures/rolls/2026-12-11_1815");
+        if !dir.join("roll.txt").exists() {
+            eprintln!("skipped: no stored roll");
+            return;
+        }
+        let roll = Roll::open(&dir, &OpenOpts::default()).unwrap();
+        assert!(roll.parts[0].dir.ends_with("strip_10"));
+        let a = roll.analyse(None).unwrap();
+        let spans: Vec<(usize, usize)> = a.framing.frames.iter().map(|f| (f.first_line, f.last_line)).collect();
+        let n = crate::dxframes::naming(roll.dx_list().as_deref(), &spans);
+        let shown: Vec<String> = n.order.iter().map(|&i| n.labels[i].clone().unwrap_or_default()).collect();
+        assert_eq!(shown[..6], ["XX", "XXA", "XA", "00A", "0A", "1A"]);
+        assert_eq!(shown.last().map(String::as_str), Some("34A"));
+        let cl = crate::ir::Cleaner::open(&roll).unwrap().expect("IR planes");
+        let b = crate::roll::edits::Edits::from_framing(&a.framing).boxes[n.order[5]];
+        assert!(cl.patch(&roll, &b).unwrap().masked > 0);
     }
 
     /// On a stored scan the framing equals the `frames` command's frames.txt (skipped where the

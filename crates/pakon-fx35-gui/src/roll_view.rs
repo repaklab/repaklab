@@ -412,7 +412,7 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
         None => (None, None),
     };
     // The IR plane (strip-ir.raw and its tables), only read; cleaning makes new images only.
-    let (ir, ir_err) = match Cleaner::open(dir, roll.fmt.pixels) {
+    let (ir, ir_err) = match Cleaner::open(&roll) {
         Ok(c) => (c, None),
         Err(e) => {
             eprintln!("[roll] IR plane: {e}");

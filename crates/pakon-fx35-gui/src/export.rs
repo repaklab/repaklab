@@ -108,7 +108,7 @@ pub fn sample_plain(roll: &Roll, render: &Render, b: &FrameBox, line: usize, px:
 /// The IR patch of box `b` when cleaning is asked for and the roll has an IR plane.
 pub fn ir_patch(roll: &Roll, ir: Option<&Cleaner>, b: &FrameBox) -> Result<Option<Arc<Patch>>, String> {
     match ir {
-        Some(c) => c.patch(&roll.strip, &roll.tables, b).map(Some).map_err(|e| format!("dust removal: {e}")),
+        Some(c) => c.patch(roll, b).map(Some).map_err(|e| format!("dust removal: {e}")),
         None => Ok(None),
     }
 }
@@ -152,7 +152,7 @@ impl Kd {
         let base = render.display.as_ref()?.base.map(|v| v as i64);
         let ecn2 = ColourPath::of(roll.mode.film) == ColourPath::Ecn2;
         Some(Kodak::bundled().and_then(|kodak| {
-            let (scan_dx, scan_note) = film_code(&roll.dir);
+            let (scan_dx, scan_note) = roll_film_code(roll);
             let table = ProdTable::bundled()?;
             let films = films::list();
             Ok(Kd { kodak, base, scan_dx, scan_note, table, films, ecn2, stats: Mutex::new(HashMap::new()) })
@@ -277,6 +277,21 @@ impl Kd {
         Kodak::balance(&mut img, &bal.rb, i);
         Ok(mean3(img.data.iter().map(|&v| v as f32)))
     }
+}
+
+/// The roll's film code: [`film_code`] of each strip folder in turn (an uncut roll has one, a
+/// cut-strips roll one per strip), the first strip that has one; otherwise the first strip's note.
+fn roll_film_code(roll: &Roll) -> (Option<(i16, i16)>, String) {
+    let mut first = None;
+    for p in &roll.parts {
+        let (code, note) = film_code(&p.dir);
+        if code.is_some() {
+            let note = if roll.parts.len() > 1 { format!("{note}, strip {}", p.dir.file_name().unwrap_or_default().to_string_lossy()) } else { note };
+            return (code, note);
+        }
+        first.get_or_insert(note);
+    }
+    (None, first.unwrap_or_else(|| "no film code read".into()))
 }
 
 /// The film code the scan read (`dx.txt`, the scanner's own reader), as the CLI's `frames`
@@ -773,6 +788,18 @@ mod tests {
         }
     }
 
+    /// A cut-strips roll (skipped when absent) takes its film code from the strip folders.
+    #[test]
+    fn cut_strip_roll_has_its_film_code() {
+        let dir = root().join("work/captures/rolls/2026-12-11_1815");
+        if !dir.join("roll.txt").exists() {
+            eprintln!("skipping: no cut-strips roll");
+            return;
+        }
+        let roll = Roll::open(&dir, &OpenOpts::default()).unwrap();
+        assert_eq!(roll_film_code(&roll).0, Some((35, 3)));
+    }
+
     /// A roll with an IR plane (the Base 4 + IR capture; skipped when absent): the export with
     /// dust removal on differs from the one with it off, says so in export.txt, and the scan's
     /// files keep their sizes.
@@ -788,7 +815,7 @@ mod tests {
         let roll = Roll::open(&scan, &OpenOpts::default()).unwrap();
         let a = roll.analyse(None).unwrap();
         let b = Edits::from_framing(&a.framing).boxes[0];
-        let ir = Cleaner::open(&scan, roll.fmt.pixels).unwrap().expect("IR plane");
+        let ir = Cleaner::open(&roll).unwrap().expect("IR plane");
         let run = |on: bool| {
             let out = root().join(format!("target/test-gui-ir-{on}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&out);

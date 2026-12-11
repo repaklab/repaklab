@@ -1501,10 +1501,16 @@ CLI `--dx-raw`; GUI check box "Record raw DX sensor data (experimental)"). Code:
   dx.txt, dx-raw.csv). Reason: every per-folder tool (`frames`, `dx-decode`, IR, the simulator) works on a strip
   unchanged, and a strip's raw data is never mixed with another's. A folder with strip.raw is an uncut roll
   (`roll::strip_dirs`), so every older scan loads as before.
-- Joined roll (`roll::Roll`): `parts` in feed order; each cut strip's registered lines rounded down to whole
-  framing lines so the overview columns join; each strip framed on its own (as TLB frames each strip buffer), frames
-  moved to roll lines; one display fit over all strips; a frame box spanning two strips is refused; DX lists per
-  strip moved and joined (`Roll::dx_list`). IR cleaning of a cut-strips roll is not joined yet (no patch offered).
+- Joined roll (`roll::Roll`): `parts` in feed order, or, when every strip has DX frame numbers, sorted by them
+  (`roll::strip_order`, 2026-12-11): ascending, descending when most strips were read backward, so the joined roll
+  reads as one uncut roll fed that way and film order, orientation and overview follow as for an uncut roll (the
+  first real roll, 2026-12-11_1815: ten strips each read backward, fed in film order, had opened strip 10 first).
+  A strip read against the majority direction keeps its frames in scan order (not handled yet). Each cut strip's
+  registered lines rounded down to whole framing lines so the overview columns join; each strip framed on its own
+  (as TLB frames each strip buffer), frames moved to roll lines; one display fit over all strips; a frame box
+  spanning two strips is refused; DX lists per strip moved and joined (`Roll::dx_list`); the film code from the
+  first strip folder that has one (GUI `export::roll_film_code`); IR cleaning per strip (`ir::Cleaner` holds one
+  IR plane per strip and cleans a box on its own strip).
 
 ### 11.12 Hot start between rolls, batches, activity log (2026-12-10)
 

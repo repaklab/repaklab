@@ -95,8 +95,9 @@ pub struct Rgb8 {
 
 impl Roll {
     /// Open a scan folder: an uncut roll (strip.raw in `dir`) or a cut-strips roll (`dir`'s
-    /// roll.txt, [`super::strip_dirs`]: the strips joined in feed order; the mode, tables and
-    /// matrix of the first strip, which all strips of one scan share).
+    /// roll.txt, [`super::strip_dirs`]: the strips joined in feed order, or by their DX frame
+    /// numbers when every strip has some ([`strip_order`]); the mode, tables and matrix of the
+    /// first strip fed, which all strips of one scan share).
     pub fn open(top: &Path, o: &OpenOpts) -> Result<Roll, RollError> {
         let dirs = super::strip_dirs(top)?;
         let dir = dirs[0].as_path();
@@ -134,6 +135,27 @@ impl Roll {
         }
         if parts.is_empty() {
             return Err(RollError::Bad(format!("{}: every strip is too short", top.display())));
+        }
+        // Cut strips fed out of film order: joined so the roll reads as one uncut roll would.
+        if parts.len() > 1 {
+            let keys: Vec<Option<(i32, bool)>> = parts
+                .iter()
+                .map(|p| {
+                    let l = crate::dxframes::for_dir(&p.dir, &fmt, p.reg_lines, &[])?.list;
+                    let mut v: Vec<i32> = l.iter().map(|e| e.value).collect();
+                    v.sort_unstable();
+                    (!v.is_empty()).then(|| (v[v.len() / 2], crate::dxframes::descending(&l)))
+                })
+                .collect();
+            if let Some(order) = strip_order(&keys) {
+                let mut old: Vec<Option<Part>> = parts.into_iter().map(Some).collect();
+                parts = order.into_iter().filter_map(|i| old[i].take()).collect();
+                let mut at = 0;
+                for p in &mut parts {
+                    p.offset = at;
+                    at += p.reg_lines;
+                }
+            }
         }
         let (tables, tables_src) = match load_tables(dir, o.tables.as_deref(), fmt.pixels)? {
             Some(t) => t,
@@ -437,10 +459,42 @@ struct Chunk {
     cells: Vec<u16>,
 }
 
+/// The order to join cut strips in (ours), from each strip's DX frame numbers in feed order:
+/// `(median half-frame value, read backward)`, `None` for a strip without DX. When every strip
+/// has numbers, the strips are sorted by them, ascending, or descending when most strips were read
+/// backward, so the joined roll reads as one uncut roll fed the same way (and the roll's film
+/// order, orientation and overview follow from it as for an uncut roll). `None` keeps the feed
+/// order (a strip without numbers cannot be placed, or the order is already right).
+pub fn strip_order(keys: &[Option<(i32, bool)>]) -> Option<Vec<usize>> {
+    let k: Vec<(i32, bool)> = keys.iter().copied().collect::<Option<_>>()?;
+    let backward = 2 * k.iter().filter(|x| x.1).count() > k.len();
+    let mut order: Vec<usize> = (0..k.len()).collect();
+    order.sort_by_key(|&i| k[i].0);
+    if backward {
+        order.reverse();
+    }
+    (order.iter().enumerate().any(|(n, &i)| n != i)).then_some(order)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::roll::edits::read_frames_txt;
+
+    /// Cut strips: joined by their DX numbers whatever the feed order, as one roll fed the way most
+    /// strips went; feed order kept when a strip has no numbers.
+    #[test]
+    fn cut_strips_join_in_film_order() {
+        // Backward strips fed in film order (2026-12-11_1815): the last strip goes first.
+        let back = [Some((2, true)), Some((10, true)), Some((18, true))];
+        assert_eq!(strip_order(&back), Some(vec![2, 1, 0]));
+        // Forward strips fed in reverse: sorted ascending.
+        let fwd = [Some((18, false)), Some((2, false)), Some((10, false))];
+        assert_eq!(strip_order(&fwd), Some(vec![1, 2, 0]));
+        // Already in order, or a strip without DX: kept as fed.
+        assert_eq!(strip_order(&[Some((2, false)), Some((10, false))]), None);
+        assert_eq!(strip_order(&[Some((18, false)), None]), None);
+    }
 
     /// On a stored scan the framing equals the `frames` command's frames.txt (skipped where the
     /// capture is not present); a frame comes out at the scaled size.

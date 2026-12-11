@@ -339,15 +339,18 @@ fn settings_from_window(win: &AppWindow) -> Settings {
         batch: win.get_batch(),
         auto_export: win.get_auto_export(),
         debug_log: win.get_debug_log(),
-        // The window's place is kept by the caller (remember_window).
+        // The window's place and the sheet size are kept by the caller (remember_window).
         window: None,
         window_max: false,
+        sheet_cell: settings::SHEET_CELL,
     }
 }
 
-/// Remembers the window's place and size in the settings file (at close), so the next start
-/// opens it there. A maximized window keeps its last normal size and place.
+/// Remembers the window's place and size and the contact sheet's thumbnail size in the
+/// settings file (at close), so the next start opens the same way. A maximized window keeps its
+/// last normal size and place.
 fn remember_window(win: &AppWindow, a: &mut App) {
+    a.settings.sheet_cell = win.global::<RollState>().get_sheet_cell().round().clamp(100.0, 480.0) as u32;
     let w = win.window();
     a.settings.window_max = w.is_maximized();
     if !w.is_maximized() && !w.is_minimized() {
@@ -559,6 +562,7 @@ fn main() {
     win.set_batch(loaded.batch);
     win.set_auto_export(loaded.auto_export);
     win.set_debug_log(loaded.debug_log);
+    win.global::<RollState>().set_sheet_cell(loaded.sheet_cell as f32);
     win.set_driver_help(help::driver_help().into());
     win.set_licence_text(help::LICENCE.into());
     refresh_settings_checks(&win, &loaded);
@@ -851,7 +855,12 @@ fn main() {
         win.on_settings_save(move || {
             let Some(win) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();
-            a.settings = Settings { window: a.settings.window, window_max: a.settings.window_max, ..settings_from_window(&win) };
+            a.settings = Settings {
+                window: a.settings.window,
+                window_max: a.settings.window_max,
+                sheet_cell: a.settings.sheet_cell,
+                ..settings_from_window(&win)
+            };
             a.state.firmware_path = a.settings.firmware_path();
             a.settings_note = match a.cfg_dir.as_deref().map(|d| a.settings.save(d)) {
                 Some(Ok(())) => "Saved.".into(),

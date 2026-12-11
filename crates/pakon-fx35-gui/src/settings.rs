@@ -44,6 +44,8 @@ pub struct Settings {
     /// its last unmaximized state, and whether it was maximized.
     pub window: Option<(i32, i32, u32, u32)>,
     pub window_max: bool,
+    /// The contact sheet's thumbnail size (cell width, px; its Size slider).
+    pub sheet_cell: u32,
 }
 
 /// Defaults: IR and raw DX on (user decision 2026-12-09: read IR and DX by default).
@@ -65,9 +67,14 @@ impl Default for Settings {
             debug_log: false,
             window: None,
             window_max: false,
+            sheet_cell: SHEET_CELL,
         }
     }
 }
+
+/// The contact sheet's default thumbnail width and the Size slider's range (roll.slint).
+pub const SHEET_CELL: u32 = 204;
+const SHEET_CELL_RANGE: std::ops::RangeInclusive<u32> = 100..=480;
 
 const FILE: &str = "settings.txt";
 
@@ -108,6 +115,11 @@ impl Settings {
                     }
                 }
                 "window_max" => s.window_max = v == "1",
+                "sheet_cell" => {
+                    if let Some(c) = v.parse::<u32>().ok().filter(|c| SHEET_CELL_RANGE.contains(c)) {
+                        s.sheet_cell = c;
+                    }
+                }
                 _ => {}
             }
         }
@@ -130,7 +142,8 @@ impl Settings {
             u8::from(self.batch),
             u8::from(self.auto_export),
             u8::from(self.debug_log)
-        ) + &match self.window {
+        ) + &format!("sheet_cell = {}\n", self.sheet_cell)
+            + &match self.window {
             Some((x, y, w, h)) => format!("window = {x},{y},{w},{h}\nwindow_max = {}\n", u8::from(self.window_max)),
             None => String::new(),
         }
@@ -220,6 +233,7 @@ mod tests {
             debug_log: true,
             window: Some((-1200, 40, 1400, 900)),
             window_max: true,
+            sheet_cell: 320,
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);

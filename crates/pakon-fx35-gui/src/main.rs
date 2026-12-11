@@ -737,6 +737,12 @@ fn main() {
     }
     {
         let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
+        let w2 = win.as_weak();
+        win.global::<RollState>().on_go_scan(move || {
+            if let Some(w) = w2.upgrade() {
+                w.set_screen(0);
+            }
+        });
         win.global::<RollState>().on_scan_more(move || {
             let Some(win) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();

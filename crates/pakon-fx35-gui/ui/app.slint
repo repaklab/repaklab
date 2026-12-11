@@ -365,11 +365,32 @@ export component AppWindow inherits Window {
             // ---- main frame ----
             if root.context == 0: live-canvas := Canvas {
                 horizontal-stretch: 1;
-                if !root.has-live: EmptyState {
-                    title: root.can-stop ? root.activity : "Live view";
+                if !root.has-live && root.can-stop: EmptyState {
+                    title: root.activity;
                     note: root.scan-phase == 2 ? "The scan starts by itself when the film reaches the lamp. Stop ends the scan at any time."
-                        : root.can-stop ? "The film appears here while it is scanned."
-                        : "Choose the film and resolution on the left, then Start scan. The film appears here while it is scanned.";
+                        : "The film appears here while it is scanned.";
+                }
+                // Nothing scanned yet: start a scan or open a roll scanned before.
+                if !root.has-live && !root.can-stop: EmptyState {
+                    title: "Scan film, or open a roll";
+                    note: root.can-scan ? "Choose the film and resolution on the left, then Start scan. The film appears here while it is scanned."
+                        : root.connected ? (root.scan-note != "" ? root.scan-note : "The scanner is busy.")
+                        : "Switch the scanner on to scan; it is started and connected by itself. Rolls scanned before can be opened any time.";
+                    Button {
+                        text: "Start scan";
+                        kind: ButtonKind.primary;
+                        large: true;
+                        enabled: root.can-scan;
+                        clicked => { root.start-scan(); }
+                    }
+                    Button {
+                        text: "Open roll...";
+                        large: true;
+                        clicked => {
+                            root.screen = 1;
+                            RollState.browse();
+                        }
+                    }
                 }
                 if root.has-live: VerticalLayout {
                     padding: Theme.space-4;

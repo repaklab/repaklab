@@ -191,6 +191,8 @@ export global RollState {
     in property <bool> is-cut-roll;
     in property <bool> can-scan-more;
     callback scan-more();
+    // The empty Roll screen's "Scan a roll": to the Scan screen.
+    callback go-scan();
     // Open roll...: the system folder picker (Rust side).
     callback browse();
     callback toggle-add();
@@ -762,7 +764,13 @@ export component MainFrameView inherits VerticalLayout {
             Button {
                 text: "Open roll...";
                 kind: ButtonKind.primary;
+                large: true;
                 clicked => { RollState.browse(); }
+            }
+            Button {
+                text: "Scan a roll";
+                large: true;
+                clicked => { RollState.go-scan(); }
             }
         }
         if RollState.progress < 0 && RollState.has-roll && !RollState.has-selection: EmptyState {

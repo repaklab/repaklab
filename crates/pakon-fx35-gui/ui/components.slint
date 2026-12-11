@@ -374,9 +374,10 @@ export component EmptyState inherits VerticalLayout {
         horizontal-alignment: center;
         wrap: word-wrap;
     }
-    // An optional action under the text (e.g. a centred button).
+    // Optional actions under the text (centred buttons, side by side).
     HorizontalLayout {
         alignment: center;
+        spacing: Theme.space-3;
         @children
     }
 }

@@ -29,7 +29,7 @@ fn grey_png(path: &Path, lines: usize, px: usize, v: impl Fn(usize) -> u8) -> Re
         }
     }
     let f = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    export::png8(f, lines, px, &rgb).with_context(|| format!("writing {}", path.display()))
+    export::png8(f, lines, px, &rgb, None).with_context(|| format!("writing {}", path.display()))
 }
 
 /// `ir <dir>`: writes `ir.png` (the corrected IR plane, IR / strip median stretched
@@ -139,10 +139,10 @@ impl Clean {
             }
         }
         let tif = out.join(format!("{name}_clean.tif"));
-        export::tiff16(&tif, w, h, &img16, px).with_context(|| format!("writing {}", tif.display()))?;
+        export::tiff16(&tif, w, h, &img16, px, &Default::default()).with_context(|| format!("writing {}", tif.display()))?;
         let (pw, ph, rgb) = export::preview8(&img16, w, h, lut8);
-        export::png8(std::fs::File::create(out.join(format!("{name}_clean.png")))?, pw, ph, &rgb).context("writing preview")?;
-        export::png8(std::fs::File::create(out.join(format!("{name}_mask.png")))?, w, h, &mask8).context("writing mask")?;
+        export::png8(std::fs::File::create(out.join(format!("{name}_clean.png")))?, pw, ph, &rgb, None).context("writing preview")?;
+        export::png8(std::fs::File::create(out.join(format!("{name}_mask.png")))?, w, h, &mask8, None).context("writing mask")?;
         let line = format!(
             "{name}: ICE rebuilt {n} of {} pixels ({:.3} %); {:?}\n",
             w * h,

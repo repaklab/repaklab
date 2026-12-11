@@ -368,16 +368,16 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         let tif = out.join(format!("{name}.tif"));
         if o.kodak12 {
             let x16: Vec<u16> = k12.iter().map(|v| v << 4).collect();
-            export::tiff16(&tif, w, h, &x16, fmt.pixels)
+            export::tiff16(&tif, w, h, &x16, fmt.pixels, &Default::default())
         } else {
-            export::tiff16(&tif, w, h, &img16, fmt.pixels)
+            export::tiff16(&tif, w, h, &img16, fmt.pixels, &Default::default())
         }
         .with_context(|| format!("writing {}", tif.display()))?;
         drop(k12);
         // Preview: PREVIEW × PREVIEW box average of the display values, then the display gamma.
         let (pw, ph, rgb) = export::preview8(&img16, w, h, &lut8);
         let png = std::fs::File::create(out.join(format!("{name}.png")))?;
-        export::png8(png, pw, ph, &rgb).context("writing preview")?;
+        export::png8(png, pw, ph, &rgb, None).context("writing preview")?;
         println!("{name}: lines {}..{} ({:?})", f.first_line, f.last_line, f.found);
         if let Some(c) = ir_clean.as_mut() {
             c.frame(&strip, &t, &render, f, &name, &out, &lut8)?;
@@ -430,7 +430,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
             let (rgb, op) = kd.render(&mut img, &roll, i, o.kodak_tone).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
             kt.push_str(&format!("{name} tone {}\n", op.name()));
             let png = std::fs::File::create(out.join(format!("{name}_kodak.png")))?;
-            export::png8(png, img.w, img.h, &rgb).context("writing Kodak-style rendering")?;
+            export::png8(png, img.w, img.h, &rgb, None).context("writing Kodak-style rendering")?;
             println!("{name}_kodak.png: final shifts {:?}, tone {}", roll.frames[i].fin, op.name());
         }
         print!("{kt}");

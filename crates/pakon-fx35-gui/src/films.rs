@@ -78,6 +78,26 @@ pub fn ecn2_filter(query: &str) -> Vec<Stock> {
         .collect()
 }
 
+/// The film's name without the ISO and its ISO, for exported files' metadata: the curated list's
+/// name ("Kodak Portra 400"), else Kodak's table's label in title case ("Kodak Gold"); `None`
+/// when neither knows the code.
+pub fn name_iso(t: &ProdTable, product: u8, generation: u8) -> Option<(String, u32)> {
+    if let Some(&(name, iso, ..)) = CURATED.iter().find(|c| (c.2, c.3) == (product, generation)) {
+        return Some((name.to_string(), iso));
+    }
+    let iso = t.iso(product, generation)?;
+    let words: Vec<String> = t
+        .label(product)
+        .split_whitespace()
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase())
+        })
+        .collect();
+    let name = if words.is_empty() { format!("Film {product}-{generation}") } else { words.join(" ") };
+    Some((name, iso))
+}
+
 /// The name of a code: the curated list's, else Kodak's table's; `None` when neither has it.
 pub fn describe(t: &ProdTable, product: u8, generation: u8) -> Option<String> {
     if let Some(&(name, iso, ..)) = CURATED.iter().find(|c| (c.2, c.3) == (product, generation)) {

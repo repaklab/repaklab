@@ -1617,7 +1617,7 @@ fn write_outputs(
             dev.push(&l);
         }
         let img = dev.finish();
-        roll::export::png8(png_file, img.width, img.height, &img.rgb)
+        roll::export::png8(png_file, img.width, img.height, &img.rgb, None)
             .map_err(file_err("writing strip.png".into()))?;
         line(format!(
             "strip.png: {} x {} (film travel left to right, 1/{bin} resolution), {}{}, gamma 1/{}",

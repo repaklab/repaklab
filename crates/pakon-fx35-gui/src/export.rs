@@ -169,6 +169,17 @@ impl Kd {
         self.scan_dx
     }
 
+    /// The film's name and ISO for the exported files' metadata: the user's choice, or the code
+    /// the scan read; `None` for unknown, other or ECN-2 film (no code to name).
+    pub fn film_meta(&self, c: FilmChoice) -> Option<(String, u32)> {
+        let (p, g) = match c {
+            FilmChoice::Code(p, g) => (p, g),
+            FilmChoice::FromScan => self.scan_dx.and_then(|(p, g)| Some((u8::try_from(p).ok()?, u8::try_from(g).ok()?)))?,
+            _ => return None,
+        };
+        films::name_iso(&self.table, p, g)
+    }
+
     /// The code Kodak's roll correction gets for the user's choice, and a line saying why.
     pub fn resolve(&self, c: FilmChoice) -> (Option<(i16, i16)>, String) {
         match c {
@@ -485,12 +496,22 @@ pub fn run_export(
     let total = job.frames.len();
     // File names from the DX frame numbers (docs/re/dx-framing.md §6): frame_17A, else frame_NN.
     let names = if job.names.len() == job.frames.len() { job.names.clone() } else { stems_of(roll, &job.frames) };
+    // The film's name and ISO for every file's metadata (the DX code or the user's choice).
+    let (film, iso) = kd.and_then(|k| k.film_meta(job.film)).map_or((None, None), |(n, i)| (Some(n), Some(i)));
+    if let Some(f) = &film {
+        log.push_str(&format!("metadata: film {f}, ISO {}\n", iso.unwrap_or_default()));
+    }
     for (n, (pos, b, orient)) in job.frames.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             res.cancelled = true;
             break;
         }
         let name = names[n].clone();
+        let meta = wr::ImageMeta {
+            film: film.clone(),
+            iso,
+            frame: Some(name.strip_prefix("frame_").unwrap_or(&name).to_string()),
+        };
         let adj = b.adjust.unwrap_or(job.roll_adjust);
         progress(n, total, format!("Frame {}", pos + 1));
         log.push_str(&format!("{name}: adjustments {}\n", adj.describe()));
@@ -519,7 +540,7 @@ pub fn run_export(
             } else {
                 patch().and_then(|p| plain16(roll, render, b, p.as_deref(), &adj)).and_then(|(w, h, d)| {
                     let (w, h, d) = orient.apply(&d, w, h);
-                    publish(&path, |part| wr::tiff16(part, w, h, &d, roll.fmt.pixels).map_err(|e| e.to_string()))
+                    publish(&path, |part| wr::tiff16(part, w, h, &d, roll.fmt.pixels, &meta).map_err(|e| e.to_string()))
                 })
             };
             step(&file, r, &mut res, &mut log);
@@ -553,14 +574,17 @@ pub fn run_export(
                         if job.png {
                             let r = publish(&png_path, |part| {
                                 let f = std::fs::File::create_new(part).map_err(|e| e.to_string())?;
-                                wr::png8(f, img.w, img.h, &img.rgb).map_err(|e| e.to_string())
+                                wr::png8(f, img.w, img.h, &img.rgb, Some(&meta)).map_err(|e| e.to_string())
                             });
                             step(&format!("{stem}.png"), r, &mut res, &mut log);
                         }
                         if job.jpeg {
                             let r = publish(&jpg_path, |part| {
                                 let f = std::fs::File::create_new(part).map_err(|e| e.to_string())?;
-                                let enc = jpeg_encoder::Encoder::new(std::io::BufWriter::new(f), job.quality.clamp(1, 100));
+                                let mut enc = jpeg_encoder::Encoder::new(std::io::BufWriter::new(f), job.quality.clamp(1, 100));
+                                for seg in wr::jpeg_app1(&meta) {
+                                    enc.add_app_segment(1, seg).map_err(|e| e.to_string())?;
+                                }
                                 enc.encode(&img.rgb, img.w as u16, img.h as u16, jpeg_encoder::ColorType::Rgb).map_err(|e| e.to_string())
                             });
                             step(&format!("{stem}.jpg"), r, &mut res, &mut log);
@@ -668,13 +692,19 @@ mod tests {
         let names = stems_of(&roll, &job.frames);
         for k in 1..=boxes.len() {
             let n = &names[k - 1];
-            assert_eq!(std::fs::read(out.join(format!("{n}.tif"))).unwrap(), std::fs::read(cli.join(format!("frame_{k:02}.tif"))).unwrap(), "tif {k}");
+            // The same pictures (the GUI's files also carry metadata the CLI's do not).
+            assert_eq!(tiff_pixels(&out.join(format!("{n}.tif"))), tiff_pixels(&cli.join(format!("frame_{k:02}.tif"))), "tif {k}");
             assert_eq!(
-                std::fs::read(out.join(format!("{n}_kodak.png"))).unwrap(),
-                std::fs::read(cli.join(format!("frame_{k:02}_kodak.png"))).unwrap(),
+                png_idat(&out.join(format!("{n}_kodak.png"))),
+                png_idat(&cli.join(format!("frame_{k:02}_kodak.png"))),
                 "kodak png {k}"
             );
-            assert!(out.join(format!("{n}_kodak.jpg")).metadata().unwrap().len() > 1000);
+            let jpg = std::fs::read(out.join(format!("{n}_kodak.jpg"))).unwrap();
+            assert!(jpg.len() > 1000);
+            // EXIF and XMP in the JPEG: the frame's label in the description.
+            assert!(jpg.windows(6).any(|w| w == b"Exif\0\0"));
+            assert!(jpg.windows(n.len() - 6).any(|w| w == &n.as_bytes()[6..]));
+            assert!(jpg.windows(28).any(|w| w == b"http://ns.adobe.com/xap/1.0/"));
         }
         // A second run leaves every file alone.
         let r2 = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
@@ -716,13 +746,42 @@ mod tests {
             };
             let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
             assert!(r.failed.is_empty(), "{r:?}");
-            (std::fs::read(out.join("frame_01_kodak.png")).unwrap(), std::fs::read_to_string(out.join("export.txt")).unwrap())
+            let png = std::fs::read(out.join("frame_01_kodak.png")).unwrap();
+            (png_idat(&out.join("frame_01_kodak.png")), std::fs::read_to_string(out.join("export.txt")).unwrap(), png)
         };
-        let (chosen, log) = run(FilmChoice::Code(96, 1), "test-film-chosen");
-        assert_eq!(chosen, std::fs::read(cli.join("frame_01_kodak.png")).unwrap());
+        let (chosen, log, file) = run(FilmChoice::Code(96, 1), "test-film-chosen");
+        assert_eq!(chosen, png_idat(&cli.join("frame_01_kodak.png")));
         assert!(log.contains("KODAK GOLD 400 GEN 9"), "{log}");
-        let (unknown, _) = run(FilmChoice::Unknown, "test-film-unknown");
+        // The chosen film's ISO in the file's metadata (XMP keyword).
+        assert!(file.windows(23).any(|w| w == b"<rdf:li>ISO 400</rdf:li"), "no ISO keyword");
+        let (unknown, _, _) = run(FilmChoice::Unknown, "test-film-unknown");
         assert_ne!(chosen, unknown);
+    }
+
+    /// A TIFF's pixel data: from StripOffsets (one strip) to the end of the file.
+    fn tiff_pixels(p: &Path) -> Vec<u8> {
+        let b = std::fs::read(p).unwrap();
+        let ifd = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+        let n = u16::from_le_bytes([b[ifd], b[ifd + 1]]) as usize;
+        let e = (0..n).map(|k| ifd + 2 + 12 * k).find(|&e| u16::from_le_bytes([b[e], b[e + 1]]) == 273).expect("StripOffsets");
+        let at = u32::from_le_bytes(b[e + 8..e + 12].try_into().unwrap()) as usize;
+        b[at..].to_vec()
+    }
+
+    /// A PNG's IHDR and IDAT chunk data (the picture, without text or metadata chunks).
+    fn png_idat(p: &Path) -> Vec<u8> {
+        let b = std::fs::read(p).unwrap();
+        let mut out = Vec::new();
+        let mut i = 8;
+        while i + 8 <= b.len() {
+            let len = u32::from_be_bytes(b[i..i + 4].try_into().unwrap()) as usize;
+            let kind = &b[i + 4..i + 8];
+            if kind == b"IHDR" || kind == b"IDAT" {
+                out.extend_from_slice(&b[i + 8..i + 8 + len]);
+            }
+            i += 12 + len;
+        }
+        out
     }
 
     /// Adjustments reach every file: with a frame's own settings the TIFF, the plain PNG and the

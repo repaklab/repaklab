@@ -521,7 +521,7 @@ fn write_shot(w: &AppWindow, path: &std::path::Path) {
         Ok(buf) => {
             let rgb: Vec<u8> = buf.as_slice().iter().flat_map(|p| [p.r, p.g, p.b]).collect();
             let f = std::fs::File::create(path).map(std::io::BufWriter::new);
-            match f.map(|f| pakon_fx35::roll::export::png8(f, buf.width() as usize, buf.height() as usize, &rgb)) {
+            match f.map(|f| pakon_fx35::roll::export::png8(f, buf.width() as usize, buf.height() as usize, &rgb, None)) {
                 Ok(Ok(())) => eprintln!("[shot] wrote {}", path.display()),
                 other => eprintln!("[shot] cannot write {}: {other:?}", path.display()),
             }

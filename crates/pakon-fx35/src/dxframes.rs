@@ -270,12 +270,13 @@ pub fn assign(frames: &[(usize, usize)], list: &[Entry]) -> Vec<Option<i32>> {
     out
 }
 
-/// Frame numbers of a scan directory: reads `scan.txt` (film start, IR) and `dx.txt`. `None`
-/// when the scan has no DX reading or no film start (e.g. Base 8 scans, which read no DX).
+/// Frame numbers of a scan directory: reads `scan.toml` (film start, IR, DX replies), or an
+/// older scan's `scan.txt` and `dx.txt`. `None` when the scan has no DX reading or no film start
+/// (e.g. Base 8 scans, which read no DX).
 pub fn for_dir(dir: &Path, fmt: &Format, lines: usize, frames: &[(usize, usize)]) -> Option<Numbers> {
-    let scan = crate::pack::read_to_string(&dir.join("scan.txt")).ok()?;
-    let start = film_start(&scan)?;
-    let ir = scan.lines().any(|l| l.starts_with("ir:"));
+    let scan = crate::meta::ScanMeta::read_dir(dir).ok()?;
+    let start = scan.film_start()?;
+    let ir = scan.ir();
     let reading = dx::read_dir(dir).ok()??;
     let g = Geometry::new(fmt, ir, start);
     let list = index_list(&reading.codes, &g, lines);

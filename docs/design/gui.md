@@ -442,7 +442,9 @@ queue in it and coalesces `Status`/`ScanProgress` to the latest.
 
 ### 4.5 Settings
 
-`settings.txt` (`key = value`, one per line) in the per-user config dir: `%APPDATA%\pakon-fx35\` (Windows),
+`settings.toml` (since 2026-12-11; TOML, the same keys as the older `settings.txt`, booleans `true`/`false`,
+`window = [x, y, w, h]`; an older `settings.txt` of `key = value` lines is read when there is no settings.toml, and
+the next save writes settings.toml, leaving the old file alone) in the per-user config dir: `%APPDATA%\pakon-fx35\` (Windows),
 `$XDG_CONFIG_HOME/pakon-fx35/` (Linux), `~/Library/Application Support/pakon-fx35/` (macOS). Keys: `firmware`,
 `kodak_install`, `output_root`, `mode`, `film`, `export_tiff`, `export_jpeg`, `jpeg_quality`, `export_png`,
 `export_rendering` (`kodak` | `plain`). Nothing Kodak is copied; paths only.
@@ -451,15 +453,38 @@ queue in it and coalesces `Status`/`ScanProgress` to the latest.
 
 ```
 <output_root>/<roll name>/          default name YYYY-MM-DD_HHMM, never reused (create_new semantics)
-  strip.raw scan.txt dark_*.u16 bright_*.u32 negmatrix.txt strip.png    as `pakon-fx35 scan` (unchanged)
-  frames/frames.txt (+ the CLI's frame files if made by the CLI)        auto framing, never edited by the GUI
-  edits.txt                                                              user boxes + orientation (below)
+  strip.raw scan.toml dark_*.u16 bright_*.u32 negmatrix.txt strip.png   as `pakon-fx35 scan` (older: scan.txt)
+  frames/frames.toml (+ the CLI's frame files if made by the CLI)       auto framing, never edited by the GUI
+  edits.toml                                                             user boxes + orientation (below)
   export/  frame_17A.tif frame_17A.jpg|png export.txt                    export-2/, -3/ if export/ exists
                                                                          (names below)
   cache/                                                                 thumbnails, frame stats; deletable
 ```
 
-`edits.txt` (written as `.part` then renamed):
+`edits.toml` (since 2026-12-11; written as `.part` then renamed; layout in session.md §11.14):
+
+```
+format = "pakon-fx35 edits"
+version = 1
+roll_orient = { quarter_turns = 2, mirror = true }
+order = "film"                        film | reversed | manual (§4.8)
+picture_format = "auto"               auto | full | half | xpan (frame-geometry.md §1)
+even_light = true                     (frame-geometry.md §3)
+ir_clean = true                       (§7.7)
+film = "scan"                         scan | unknown | other | code (+ film_code = [P, G]) | ecn2 (+ film_stock)
+roll_adjust = { brightness = 2, red = -1 }                (§7.8; {} = none)
+
+[[box]]
+lines = [3315, 6314]
+pixels = [0, 1999]
+origin = "user"
+include = true
+orient = { quarter_turns = 2, mirror = false }            absent: the roll's
+adjust = { contrast = 5, curve_rgb = [[0, 0], [64, 40], [255, 255]] }   absent: the roll's; {} = own, neutral
+```
+
+Saving writes edits.toml and leaves an older `edits.txt` alone; the reader prefers edits.toml. The older format,
+still read when there is no edits.toml:
 
 ```
 pakon-fx35 edits 1
@@ -473,7 +498,7 @@ box 01 auto 1 3021 0 1999 include 1 orient default
 box 02 user 3315 6314 0 1999 include 1 orient 2 0 adjust contrast 5 sharpness 30
 ```
 
-If `edits.txt` is absent, boxes come from the auto framing. "Reset to auto" rewrites it from frames.txt.
+If neither edits.toml nor `edits.txt` is there, boxes come from the auto framing. "Reset to auto" rewrites it from frames.txt.
 Older files (none of the `order` / `format` / `even_light` lines) read as film order, auto format, even
 light on, and a file with only defaults is written exactly as before; a program older than 2026-12-10 does
 not read a file that has one of these lines.
@@ -888,7 +913,8 @@ says "before adjustments" / "adjusted"), and a note saying whose settings are sh
   `pick:FX:FY`, `copy`, `paste`, `adjreset`, `kodak:0|1`, and `waitbal` / `waitview` (the rest of
   the script runs once the roll balance / the selected frame's current view is in).
 
-**Storage** (`edits.txt`, backwards compatible: old files have no such words and read as none):
+**Storage** (edits.toml: `roll_adjust = { brightness = 2, red = -1 }` and a box's `adjust = { ... }` /
+`adjust = {}`, keys as below; the older `edits.txt` words, backwards compatible: old files have no such words and read as none):
 `roll_adjust brightness 2 red -1` (only when set) and, on a box line after its orientation,
 `adjust contrast 5 sharpness 30` or `adjust none` (own settings, all neutral). The settings live on
 the box, so they stay with the physical frame when the display order is reversed (§4.7) or boxes
@@ -976,7 +1002,8 @@ everything. The tint is added after the curves, so grading does not change with 
 - Script actions: `curvech:N`, `curve:N:x/y,x/y,..`, `cpress:FX:FY`, `cdrag:FX:FY`, `crelease`,
   `cdouble:FX:FY`, `creset`, `zone:N`; grading through `adj:shadow_hue:220` etc.
 
-**Storage** (`edits.txt`, same lines as §7.8): `curve_rgb 0/0,64/40,192/210,255/255` (and
+**Storage** (edits.toml: in the adjust table, `curve_rgb = [[0, 0], [64, 40], [192, 210], [255, 255]]`; the
+older `edits.txt`, same lines as §7.8): `curve_rgb 0/0,64/40,192/210,255/255` (and
 `curve_red` / `curve_green` / `curve_blue`) only for a curve other than the default; grading
 keys `shadow_hue shadow_sat mid_hue mid_sat high_hue high_sat global_hue global_sat
 grade_balance grade_blend` only when not 0. Old files read as before. A curve whose points all lie

@@ -19,6 +19,7 @@ pub mod ir;
 #[cfg(feature = "usb")]
 pub mod job;
 pub mod loader;
+pub mod meta;
 pub mod pack;
 pub mod render;
 pub mod roll;

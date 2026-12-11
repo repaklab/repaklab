@@ -333,7 +333,17 @@ fn scan_event_stream() {
         })
         .collect();
     assert!(notes.contains("end: FilmEnd"));
-    assert_eq!(std::fs::read_to_string(dir.join("scan.txt")).unwrap(), notes);
+    // scan.toml: the notes as its log, and the structured values the readers use.
+    let meta = crate::meta::ScanMeta::read_dir(&dir).unwrap();
+    assert!(meta.toml && !dir.join(crate::meta::SCAN_TXT).exists());
+    assert_eq!(meta.text(), notes);
+    let (mode, _) = roll::read_mode(&dir).unwrap();
+    assert_eq!(meta.mode(), Ok(mode));
+    let scan_t = meta.doc.scan.as_ref().unwrap();
+    assert_eq!((scan_t.end.as_str(), scan_t.lines_stored), ("FilmEnd", 100));
+    // The film start the DX labels use equals the one the log line names.
+    assert_eq!(meta.film_start(), crate::meta::ScanMeta::from_txt(&notes).film_start());
+    assert!(meta.film_start().is_some());
     let raw = std::fs::metadata(dir.join("strip.raw")).unwrap().len() as usize;
     assert_eq!(raw, 100 * scan::LINE_BYTES);
     assert!(std::fs::metadata(dir.join("strip.png")).unwrap().len() > 0);

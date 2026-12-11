@@ -1495,10 +1495,11 @@ CLI `--dx-raw`; GUI check box "Record raw DX sensor data (experimental)"). Code:
 - Done (`run_strips`/`scan_with_strips` `done`, `job::scan_to_dir_strips`, `Worker::done`, CLI Enter, GUI "Done —
   finish roll"): with the gate empty it ends the read (`End::Done`) and the stop path runs; during a strip it takes
   effect after that strip's own stop path. Stop / Ctrl-C stop at once as before.
-- Files: the roll folder holds scan.txt (mode lines, one line per strip) and `roll.txt` (strip folders in feed
-  order); each strip that stored film gets `strip_NN/` (01, 02, ...) holding a complete single-strip scan exactly
-  as an uncut roll's folder (strip.raw / strip-ir.raw as received, scan.txt, strip.png, tables, negmatrix.txt,
-  dx.txt, dx-raw.csv). Reason: every per-folder tool (`frames`, `dx-decode`, IR, the simulator) works on a strip
+- Files: the roll folder holds scan.toml (mode, one `[[strip]]` per strip; older rolls: scan.txt) and `roll.toml`
+  (strip folders in feed order; older rolls: roll.txt; §11.14); each strip that stored film gets `strip_NN/` (01,
+  02, ...) holding a complete single-strip scan exactly as an uncut roll's folder (strip.raw / strip-ir.raw as
+  received, scan.toml with the DX replies, strip.png, tables, negmatrix.txt, dx-raw.csv; older scans: scan.txt and
+  dx.txt). Reason: every per-folder tool (`frames`, `dx-decode`, IR, the simulator) works on a strip
   unchanged, and a strip's raw data is never mixed with another's. A folder with strip.raw is an uncut roll
   (`roll::strip_dirs`), so every older scan loads as before.
 - Joined roll (`roll::Roll`): `parts` sorted by their DX frame numbers (`roll::strip_order`, 2026-12-11), whatever
@@ -1517,8 +1518,10 @@ CLI `--dx-raw`; GUI check box "Record raw DX sensor data (experimental)"). Code:
 
 - Scan more (2026-12-11, GUI "Scan more strips into this roll"): a cut-strips scan in the roll's own mode (and IR
   as its first strip) into a new folder `<roll>_more` beside it; when it ends `roll::append_strips` moves its strips
-  in as the roll's next `strip_NN`, adds them to roll.txt, continues scan.txt and activity.txt, sets edits.txt
-  aside as `edits-before-more.txt` (the new strips move the roll lines) and removes the folder. The target is the
+  in as the roll's next `strip_NN`, adds them to roll.toml, continues scan.toml and activity.txt (an older roll's
+  roll.txt / scan.txt are carried into the TOML files and removed, §11.14), sets edits.toml aside as
+  `edits-before-more.toml` (an old edits.txt as `edits-before-more.txt`; the new strips move the roll lines) and
+  removes the folder. The target is the
   roll open on the Roll screen, else the last scan, when it is a cut-strips roll. A strip wait that runs out
   (`scan::STRIP_WAIT`, 2 min) ends the roll as before; Scan more continues it.
 
@@ -1594,8 +1597,10 @@ open everywhere; the hidden CLI command `pack <folder> <out.fx35>` converts one 
 - always a ZIP64 end-of-central-directory record and locator, then the classic end record (with real values
   where they fit, entry counts capped at `0xFFFF`), no comment.
 
-**Layout inside** = the folder layout: an uncut roll has its files at the root; a cut-strips roll has `roll.txt`,
-`scan.txt`, `activity.txt` at the root and `strip_NN/...` per strip (§11.11). `edits.txt` lives inside too.
+**Layout inside** = the folder layout: an uncut roll has its files at the root; a cut-strips roll has `roll.toml`,
+`scan.toml`, `activity.txt` at the root and `strip_NN/...` per strip (§11.11). `edits.toml` lives inside too.
+Archives written before 2026-12-11 hold `roll.txt`, `scan.txt`, `dx.txt`, `edits.txt` instead and read unchanged
+(§11.14); the hidden CLI `pack <folder> <out.fx35>` keeps a folder's files as they are.
 `strip.png` is not stored (derived; nothing reads it). Other sub-folders of a roll folder (e.g. `frames/`) are not
 packed. The raw planes are `strip.raw.zst` and `strip-ir.raw.zst` instead of `strip.raw` / `strip-ir.raw`.
 
@@ -1613,7 +1618,7 @@ cached).
 write_file}` resolve a path on disk or inside an archive; a plane `X.raw` may be stored as `X.raw` or `X.raw.zst`
 (either place). Every reader of scan files goes through them (`roll::strip_dirs`, `read_mode`, `load_tables`,
 `load_matrix`, `StripFile`, `ir::IrFile`/`IrTables`/`Cleaner`, `dxframes::for_dir`, `session::dx::read_dir`,
-`dxsoft::read_dir`, `edits.txt`, `frames.txt`), so `Roll::open` and `Part.dir` work unchanged on both. Opened
+`dxsoft::read_dir`, `meta::ScanMeta::read_dir`, edits, frames), so `Roll::open` and `Part.dir` work unchanged on both. Opened
 archives are cached per path and re-read when the file changed.
 
 **Append-update.** Writing an entry into an existing archive (`zip::Writer::append`) writes it where the old
@@ -1626,7 +1631,7 @@ folder, no temp files. The archive is created at the start (never overwritten). 
 being read is compressed frame by frame on the scan's thread and streamed straight into its entry; the IR plane
 is compressed into memory and written when the strip ends; the central directory is committed after every strip
 (the file is a valid archive after each strip; crash safety is not a goal: film can be rescanned). The small files
-(scan.txt, tables, negmatrix.txt, dx.txt, dx-raw.csv) follow when the roll ends; the activity log is kept in
+(scan.toml, tables, negmatrix.txt, dx-raw.csv) follow when the roll ends; the activity log is kept in
 memory and stored as `activity.txt` last. A scan that stored no film removes the file (`discard_if_no_film`:
 only when it holds no plane). Memory peak: the IR plane of one strip compressed (an uncut Base 16 + IR roll:
 ~0.5 GB raw IR, ~0.42 GB compressed at the measured 84 %) plus one frame buffer per plane (~4 MB); the visible
@@ -1634,8 +1639,9 @@ plane never sits in memory. Compression cost: ~500-650 MB/s on one core (measure
 takes ~5 ms against the ~0.64 s its 256 lines take to arrive at Base 16; it runs inline in the line sink.
 
 **Scan more** into a packed cut-strips roll (`ScanFiles::more_into`, chosen by the worker when the target is an
-existing `.fx35`): the new strips are appended as the next `strip_NN`, `roll.txt`, `scan.txt` (with a `scan more:`
-line) and `activity.txt` are continued, and the saved `edits.txt` is set aside as `edits-before-more.txt`, as
+existing `.fx35`): the new strips are appended as the next `strip_NN`, `roll.toml`, `scan.toml` (with a `scan more:`
+line) and `activity.txt` are continued (an older archive's roll.txt / scan.txt carried over and dropped from the
+directory), and the saved `edits.toml` (or old `edits.txt`) is set aside as `edits-before-more.toml` (`.txt`), as
 `roll::append_strips` does for folders (new strips can move roll lines: strips are joined in DX order). A scan
 more that stored nothing leaves the roll unchanged. Folder rolls keep the folder path (`<roll>_more`, then
 `append_strips`).
@@ -1645,7 +1651,7 @@ more that stored nothing leaves the roll unchanged. Folder rolls keep the folder
 `<dir>/export`, `<dir>/frames`.
 
 **Edits (GUI).** Edits are no longer written on every change: they are kept in memory, the Roll section's title
-says "unsaved" and its Save button stores them (folder: `edits.txt` replaced; packed: append-update). Opening
+says "unsaved" and its Save button stores them (folder: `edits.toml` replaced; packed: append-update; §11.14). Opening
 another roll, Start scan, Scan more, the automatic opening of a finished scan and closing the window ask Save /
 Discard / Cancel when there are unsaved edits. A picture-format or even-light change reopens the roll with the
 edits in memory (not written). Every edit goes through one place (`RollUi::mark_dirty`) for a later undo.
@@ -1653,6 +1659,61 @@ edits in memory (not written). Every edit goes through one place (`RollUi::mark_
 Measured (release, warm file cache): `2026-12-10_2245` (uncut Base 8 + IR) planes 1 163 736 000 B -> 1 005 352 996 B
 (86.4 %; visible 87.2 %, IR 84.0 %) in 1.8 s; `2026-12-11_1815` (cut, Base 16 + IR, 10 strips) 2 002 864 000 B ->
 1 702 014 509 B (85.0 %) in 4.0 s. `unzip -t` and Python's `zipfile.testzip()` report no errors.
+
+### 11.14 Metadata files: TOML (2026-12-11)
+
+User decision 2026-12-11: our metadata files are TOML (`toml` crate; a standard format, easier to read than
+JSON). Every new scan, roll and save writes TOML; every reader still accepts the older plain-text files, so folders
+and packed rolls from before open unchanged. Where both exist, the TOML file wins. No conversion in the product
+(a one-off upgrade is an ignored test, `meta::upgrade`, run by hand on a roll).
+
+| New file | Replaces | Written by | Read by (falls back to the old file) |
+|---|---|---|---|
+| `scan.toml` | `scan.txt` + `dx.txt` | `job::write_outputs` (each strip folder / uncut roll), `job::write_roll_files` (cut roll's own) | `meta::ScanMeta::read_dir` (mode, IR, film start, DX levels, corrections, DX replies) |
+| `roll.toml` | `roll.txt` | job (folder), `ScanPack::finish` (packed), `roll::append_strips` | `roll::read_roll_list` / `strip_dirs` |
+| `edits.toml` | `edits.txt` | `roll::write_edits` (GUI Save) | `roll::read_edits` |
+| `frames.toml` | `frames.txt` | CLI `frames` | `roll::read_frames_txt` |
+| `settings.toml` (GUI) | `settings.txt` | GUI `Settings::save` | `Settings::load` |
+
+**scan.toml** (`meta::ScanDoc`): `format = "pakon-fx35 scan"`, `version = 1`, then tables: `[scanner]` model;
+`[mode]` resolution (16/8/4), film (`scan --film` word), ir; `[eeprom]` offset, motor_speed, motor_adjust;
+`[window]` entry, reg4, reg5, four_line, pixels, period, integration, film, light_config, density, detect_white /
+detect_film; `[corrections]` offsets, gains, currents, open_gate_duties, film_duties, converged (failed);
+`[scan]` on_times (open_gate_on_times), motor_speed, stagger_g_lines / stagger_b_lines, end, lines_read,
+lines_stored, strip_raw_bytes, film_start_line / film_end_line (read lines), threshold_white / threshold_film,
+data_seconds, transfers, timeouts, markers_ok, total_seconds; `[files]` tables, neg_matrix, strip_png; `[ir]` file,
+current, density, open_gate_duty, film_duty, scan_on_time, max, tables; `[guide]` eeprom (PicL data EEPROM 2..9),
+applied, dx_levels (c0, d1, c2, d3: what the chip's DX reader ran with); `[dx]` started, replies (the raw 0x90 reply
+data bytes as hex strings, in read order: what dx.txt held), codes, valid, product / generation / votes;
+`[dx_raw]` file, samples, busy, soft_product / soft_generation / soft_votes (our decoder); a cut roll's own file
+has `[roll]` strips, end and one `[[strip]]` (name, end, lines_stored, data_seconds) per strip. Last, `[log]
+lines`: the summary lines exactly as shown (`job::Event::Note`; the log is the old scan.txt's content). The notes
+are unchanged except where they name a file: `raw replies in scan.toml [dx]` (was `dx.txt`) and the cut roll's
+`(roll.toml)`. A new scan writes no dx.txt. Readers take the structured key and fall back to the log lines (an
+older scan.txt is read as a log with no tables). An upgraded file has `converted_from = "scan.txt, dx.txt"` and
+only `[mode]`, `[dx]` and `[log]`.
+
+**roll.toml**: `format = "pakon-fx35 roll"`, `version = 1`, `strips = ["strip_01", ...]` in feed order. Scan more
+(folder: `append_strips`; packed: `ScanPack::finish`) writes the whole list into roll.toml and the merged roll-level
+scan.toml (`meta::merge_more`: the old file's tables kept, the new `[[strip]]` tables and a `scan more: ...` line
+plus the new log appended; an older scan.txt becomes the log) and removes the roll's old roll.txt / scan.txt (their
+content is carried over). Saved edits are set aside as `edits-before-more.toml` (and an old `edits.txt` as
+`edits-before-more.txt`).
+
+**edits.toml** (`Edits::to_toml` / `from_toml`): `format = "pakon-fx35 edits"`, `version = 1`, `roll_orient =
+{ quarter_turns, mirror }`, `order` (film / reversed / manual), `picture_format` (auto / full / half / xpan),
+`even_light`, `ir_clean`, `film` (scan / unknown / other / code with `film_code = [product, generation]` / ecn2 with
+`film_stock`), `roll_adjust = { ... }`, then one `[[box]]` per box in the order shown: `lines = [first, last]`,
+`pixels = [first, last]`, `origin` (auto / user), `include`, `orient = { ... }` (absent: the roll's), `adjust = {
+... }` (absent: the roll's; `{}`: its own, neutral). An adjust table holds the non-zero controls by their
+`adjust::CONTROLS` keys and the non-identity curves as `curve_rgb = [[x, y], ...]` (0..255). Saving writes
+edits.toml and leaves an older edits.txt as it is (the reader prefers edits.toml; nothing is deleted on Save).
+
+**frames.toml** (CLI `frames`): `notes` (the summary lines it prints), then `[[frame]]` per frame in film order:
+number, lines, pixels, found, film (Kodak's label), file, scan (scan-order index), picture_format. The printed
+table is unchanged.
+
+Unchanged: activity.txt and export.txt (logs), dx-raw.csv, negmatrix.txt, the binary tables, kodak.txt.
 
 ## 12. Rendering colour negatives: TLB, Kodak's Ansel, ours
 

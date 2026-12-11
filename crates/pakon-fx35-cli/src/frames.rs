@@ -307,7 +307,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     txt.push_str(&format!("{flat_note}\n"));
     match &dx_numbers {
         Some(n) => txt.push_str(&format!(
-            "film frame numbers: from dx.txt, {} index entries ({} read), Kodak's labels (DX_ERROR = no number)\n",
+            "film frame numbers: from the scan's DX replies, {} index entries ({} read), Kodak's labels (DX_ERROR = no number)\n",
             n.list.len(),
             n.list.iter().filter(|e| e.read).count()
         )),
@@ -316,9 +316,22 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     if naming.order.first().is_some_and(|&k| k != 0) {
         txt.push_str("film order: the roll was read backward (DX numbers fall along the strip); rows in film order, `scan` = scan-order index\n");
     }
+    let notes: Vec<String> = txt.lines().map(str::to_string).collect();
+    let mut rows = Vec::new();
     txt.push_str("frame first_line last_line first_px last_px found film file scan format\n");
     for (d, &k) in naming.order.iter().enumerate() {
         let f = &r.frames[k];
+        rows.push(pakon_fx35::roll::edits::FramesRow {
+            first_line: f.first_line,
+            last_line: f.last_line,
+            first_px: f.first_px,
+            last_px: f.last_px,
+            found: format!("{:?}", f.found),
+            film: film_label(k).to_string(),
+            file: naming.stems[k].to_string(),
+            scan: k + 1,
+            picture_format: layout.kinds[k].name().to_string(),
+        });
         txt.push_str(&format!(
             "{:02} {} {} {} {} {:?} {} {} {:02} {}\n",
             d + 1,
@@ -334,7 +347,8 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         ));
     }
     print!("{txt}");
-    std::fs::write(out.join("frames.txt"), &txt).context("writing frames.txt")?;
+    let ft = pakon_fx35::roll::edits::FRAMES_FILE;
+    std::fs::write(out.join(ft), pakon_fx35::roll::edits::frames_toml(&notes, &rows)).with_context(|| format!("writing {ft}"))?;
     let mut stats = Vec::new();
     let mut ir_clean = if o.ir_clean { Some(crate::ir::Clean::open(dir, px)?) } else { None };
     for (k, f) in r.frames.iter().enumerate() {

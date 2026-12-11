@@ -278,7 +278,7 @@ fn refresh(win: &AppWindow, app: &App) {
     win.set_can_scan(st.can_scan() && mode_ok && st.model != Some(pakon_fx35::session::Model::F135));
     {
         let rs = win.global::<RollState>();
-        let cut = st.roll_open.as_deref().is_some_and(|d| pakon_fx35::pack::exists(&d.join(pakon_fx35::roll::ROLL_FILE)));
+        let cut = st.roll_open.as_deref().is_some_and(pakon_fx35::roll::is_cut_roll);
         rs.set_is_cut_roll(cut);
         rs.set_can_scan_more(cut && st.can_scan() && st.model != Some(pakon_fx35::session::Model::F135));
     }

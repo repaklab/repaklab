@@ -36,5 +36,8 @@ jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
 # Local date and time for new scan folder names (already in the tree through Slint).
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
+# settings.toml (settings.rs).
+toml = "1.2"
+
 [build-dependencies]
 slint-build = "1.19"

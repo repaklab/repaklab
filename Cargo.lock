@@ -3402,8 +3402,10 @@ dependencies = [
  "chrono",
  "crc32fast",
  "nusb",
+ "serde",
  "sha2",
  "thiserror 2.0.21",
+ "toml",
  "zstd",
 ]
 
@@ -3428,6 +3430,7 @@ dependencies = [
  "rfd",
  "slint",
  "slint-build",
+ "toml",
 ]
 
 [[package]]

@@ -12,7 +12,8 @@ use std::path::Path;
 use super::seekable::PlaneWriter;
 use super::zip::Writer;
 use super::ZST;
-use crate::roll::{ROLL_FILE, strip_dir_name};
+use crate::meta::{SCAN_FILE, SCAN_TXT, ScanDoc, ScanMeta};
+use crate::roll::{ROLL_FILE, ROLL_TXT, strip_dir_name};
 
 /// The job's activity log (`job::activity::FILE`).
 const ACTIVITY: &str = "activity.txt";
@@ -35,7 +36,7 @@ pub struct ScanPack {
     /// Cut strips: this scan's strip folders in feed order and its roll-level scan.txt
     /// ([`Self::set_roll`]).
     roll_names: Vec<String>,
-    roll_scan: Option<String>,
+    roll_scan: Option<ScanDoc>,
 }
 
 fn strip_number(name: &str) -> Option<usize> {
@@ -51,7 +52,7 @@ impl ScanPack {
     /// More strips into the existing cut-strips roll at `path` (numbered on from its highest).
     pub fn more(path: &Path) -> io::Result<ScanPack> {
         let w = Writer::append(path)?;
-        if !w.has(ROLL_FILE) {
+        if !w.has(ROLL_FILE) && !w.has(ROLL_TXT) {
             return Err(io::Error::other(format!("{}: not a cut-strips roll (no {ROLL_FILE})", path.display())));
         }
         let base = w.entries().iter().filter_map(|e| strip_number(&e.name)).max().unwrap_or(0);
@@ -64,9 +65,9 @@ impl ScanPack {
 
     /// Cut strips: this scan's strip folders in feed order and its roll-level scan.txt, written
     /// by [`Self::finish`].
-    pub fn set_roll(&mut self, names: Vec<String>, scan_txt: String) {
+    pub fn set_roll(&mut self, names: Vec<String>, scan: ScanDoc) {
         self.roll_names = names;
-        self.roll_scan = Some(scan_txt);
+        self.roll_scan = Some(scan);
     }
 
     pub fn path(&self) -> &Path {
@@ -156,9 +157,8 @@ impl ScanPack {
     pub fn finish(mut self, activity: &str) -> io::Result<()> {
         self.end_planes()?;
         let roll_names = std::mem::take(&mut self.roll_names);
-        let scan_txt = self.roll_scan.take();
-        let scan_txt = scan_txt.as_deref();
-        let old = |w: &Writer, n: &str| w.read(n).ok().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let scan = self.roll_scan.take();
+        let old = |w: &Writer, n: &str| w.read(n).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
         let join = |mut a: String, b: &str| {
             if !a.is_empty() && !a.ends_with('\n') {
                 a.push('\n');
@@ -166,27 +166,50 @@ impl ScanPack {
             a.push_str(b);
             a
         };
+        // Scan more into an older roll: its roll.txt / scan.txt are carried into roll.toml /
+        // scan.toml and dropped from the directory.
         if !roll_names.is_empty() {
-            let list: String = roll_names.iter().map(|n| format!("{n}\n")).collect();
-            let list = if self.more { join(old(&self.w, ROLL_FILE), &list) } else { list };
-            self.w.add(ROLL_FILE, list.as_bytes())?;
+            let mut list = Vec::new();
+            if self.more {
+                if let Some(t) = old(&self.w, ROLL_FILE) {
+                    list = toml::from_str::<toml::Table>(&t)
+                        .ok()
+                        .and_then(|t| t.get("strips").and_then(|s| s.as_array()).cloned())
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                } else if let Some(t) = old(&self.w, ROLL_TXT) {
+                    list = t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+                }
+            }
+            list.extend(roll_names.iter().cloned());
+            self.w.add(ROLL_FILE, crate::roll::roll_list_toml(&list).as_bytes())?;
+            self.w.remove(ROLL_TXT);
         }
-        if let Some(t) = scan_txt.filter(|_| !roll_names.is_empty() || !self.more) {
-            let t = if self.more {
-                join(old(&self.w, "scan.txt"), &format!("scan more: {}\n{t}", roll_names.join(", ")))
+        if let Some(doc) = scan.filter(|_| !roll_names.is_empty() || !self.more) {
+            let doc = if self.more {
+                let prev = match old(&self.w, SCAN_FILE) {
+                    Some(t) => ScanDoc::from_toml(&t).ok().map(|doc| ScanMeta { doc, toml: true }),
+                    None => old(&self.w, SCAN_TXT).map(|t| ScanMeta::from_txt(&t)),
+                };
+                crate::meta::merge_more(prev, &format!("scan more: {}", roll_names.join(", ")), doc)
             } else {
-                t.to_string()
+                doc
             };
-            self.w.add("scan.txt", t.as_bytes())?;
+            self.w.add(SCAN_FILE, doc.to_toml().as_bytes())?;
+            self.w.remove(SCAN_TXT);
         }
         if !activity.is_empty() {
-            let a = join(old(&self.w, ACTIVITY), activity);
+            let a = join(old(&self.w, ACTIVITY).unwrap_or_default(), activity);
             self.w.add(ACTIVITY, a.as_bytes())?;
         }
-        if self.more && !roll_names.is_empty() && self.w.has("edits.txt") {
-            let e = self.w.read("edits.txt")?;
-            self.w.add("edits-before-more.txt", &e)?;
-            self.w.remove("edits.txt");
+        if self.more && !roll_names.is_empty() {
+            for (from, to) in [(crate::roll::edits::EDITS_FILE, "edits-before-more.toml"), (crate::roll::edits::EDITS_TXT, "edits-before-more.txt")] {
+                if self.w.has(from) {
+                    let e = self.w.read(from)?;
+                    self.w.add(to, &e)?;
+                    self.w.remove(from);
+                }
+            }
         }
         self.w.commit()
     }

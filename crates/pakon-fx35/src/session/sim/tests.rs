@@ -3,6 +3,8 @@
 //! and a packet outside the allow-lists is refused. The EEPROM backup (`work/eeprom-backup`,
 //! the user's unit) is needed for the unit's values; those tests skip when it is absent.
 
+use std::path::Path;
+
 use super::*;
 use crate::job::{self, Event, ScanFiles, ScanOpts, StopToken};
 use crate::session::mode::{FilmType, Resolution};
@@ -92,7 +94,7 @@ fn scan_and_compare(src: &SimSource, out: &Path, want_lines: usize) {
     assert!(got == want, "strip.raw differs from the served range ({} bytes)", got.len());
     // The job layer ran its whole sequence: tables, scan.txt and the calibration events.
     assert!(events.iter().any(|e| matches!(e, Event::ScanStarted(_))));
-    assert!(crate::pack::exists(&out.join("scan.txt")) && crate::pack::exists(&out.join("dark_g.u16")));
+    assert!(crate::pack::exists(&out.join(crate::meta::SCAN_FILE)) && crate::pack::exists(&out.join("dark_g.u16")));
     // Everything the host sent was allow-listed (the simulator refuses anything else), and the
     // LEDs ended off.
     assert!(sim.sent().len() > 100);
@@ -185,11 +187,10 @@ fn cut_strips_into(name: &str, fed: usize, done_after: Option<usize>, packed: Op
     .unwrap();
     let all = std::fs::read(dir.join("strip.raw")).unwrap();
     let lb = scan::LINE_BYTES;
-    // This scan's strips: the last `r.strips` of roll.txt (scan more numbers on).
-    let list = crate::pack::read_to_string(&out.join(crate::roll::ROLL_FILE)).unwrap();
-    let names: Vec<&str> = list.lines().collect();
+    // This scan's strips: the last `r.strips` of roll.toml (scan more numbers on).
+    let names = crate::roll::read_roll_list(&out).unwrap().unwrap();
     for k in 1..=r.strips {
-        let name = names[names.len() - r.strips + k - 1];
+        let name = &names[names.len() - r.strips + k - 1];
         let got = crate::pack::read(&out.join(name).join("strip.raw")).unwrap();
         let want = &all[40 * lb..240 * lb];
         let first_diff = got.chunks(lb).zip(want.chunks(lb)).position(|(a, b)| a != b);
@@ -220,7 +221,19 @@ fn cut_strips_two_strips_then_the_wait_ends_the_roll() {
     assert_eq!((r.strips, r.end.clone()), (2, End::NoFilm));
     assert_eq!(strips, vec![(1, 200), (2, 200)]);
     assert!(!out.join("strip.raw").exists(), "no strip.raw in the roll folder");
-    assert_eq!(std::fs::read_to_string(out.join(crate::roll::ROLL_FILE)).unwrap(), "strip_01\nstrip_02\n");
+    assert_eq!(crate::roll::read_roll_list(&out).unwrap().unwrap(), ["strip_01", "strip_02"]);
+    assert!(!out.join(crate::roll::ROLL_TXT).exists() && !out.join(crate::meta::SCAN_TXT).exists());
+    // The roll's scan.toml: its mode and one [[strip]] per strip; each strip's scan.toml gives the
+    // mode and film start the readers use.
+    let rm = crate::meta::ScanMeta::read_dir(&out).unwrap();
+    let names: Vec<&str> = rm.doc.strips.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!((names, rm.doc.strips[0].lines_stored), (vec!["strip_01", "strip_02"], 200));
+    for s in ["strip_01", "strip_02"] {
+        let sm = crate::meta::ScanMeta::read_dir(&out.join(s)).unwrap();
+        assert_eq!(sm.mode(), rm.mode());
+        assert_eq!(sm.film_start(), sm.doc.scan.as_ref().unwrap().film_start_line.map(|v| v as usize));
+        assert_eq!(crate::roll::read_mode(&out.join(s)).unwrap().0, rm.mode().unwrap());
+    }
     let m = Model::Plus;
     let (run, stop) = (scan::motor_run_request(m), init::motor_stop(m.pic_m()));
     // Two strips and the final (empty) wait: three motor starts, each closed by a motor stop.
@@ -254,14 +267,19 @@ fn cut_strips_into_a_packed_roll_and_scan_more() {
         return;
     };
     assert_eq!(r.strips, 2);
-    assert_eq!(crate::pack::read_to_string(&p.join("roll.txt")).unwrap(), "strip_01\nstrip_02\n");
-    crate::pack::write_file(&p.join("edits.txt"), b"format auto\n").unwrap();
+    assert_eq!(crate::roll::read_roll_list(&p).unwrap().unwrap(), ["strip_01", "strip_02"]);
+    // The roll-level scan.toml: mode and one [[strip]] per strip, read back.
+    let m = crate::meta::ScanMeta::read_dir(&p).unwrap();
+    assert!(m.toml && m.doc.strips.len() == 2 && m.mode().is_ok());
+    crate::roll::write_edits(&p, &crate::roll::Edits::default()).unwrap();
     let (_, r, _, _) = cut_strips_into("pmore", 1, None, Some(&p)).unwrap();
     assert_eq!(r.strips, 1);
-    assert_eq!(crate::pack::read_to_string(&p.join("roll.txt")).unwrap(), "strip_01\nstrip_02\nstrip_03\n");
-    assert!(crate::pack::read_to_string(&p.join("scan.txt")).unwrap().contains("scan more: strip_03"));
+    assert_eq!(crate::roll::read_roll_list(&p).unwrap().unwrap(), ["strip_01", "strip_02", "strip_03"]);
+    let m = crate::meta::ScanMeta::read_dir(&p).unwrap();
+    assert!(m.text().contains("scan more: strip_03") && m.doc.strips.len() == 3);
     let a = crate::pack::archive(&p).unwrap();
-    assert!(a.entry("edits.txt").is_none() && a.entry("edits-before-more.txt").is_some());
+    assert!(a.entry("edits.toml").is_none() && a.entry("edits-before-more.toml").is_some());
+    assert!(a.entry("roll.txt").is_none() && a.entry("scan.txt").is_none());
     let mut names: Vec<&str> = a.entries().iter().map(|e| e.name.as_str()).collect();
     let n = names.len();
     names.sort_unstable();
@@ -401,8 +419,11 @@ fn dx_events_are_the_replies_of_dx_txt() {
             _ => None,
         })
         .collect();
-    let written = crate::session::dx::replies_from_text(&std::fs::read_to_string(out.join("dx.txt")).unwrap()).unwrap();
+    // New scans keep the replies in scan.toml's [dx] (no dx.txt).
+    assert!(!out.join(crate::session::dx::FILE).exists());
+    let written = crate::meta::ScanMeta::read_dir(&out).unwrap().dx_replies().unwrap().unwrap();
     assert_eq!(live, written);
+    assert_eq!(crate::session::dx::read_dir(&out).unwrap().unwrap().vote.map(|v| v.product), Some(35));
     let r = crate::session::dx::read(&live);
     let v = r.vote.expect("the replayed code is read");
     assert_eq!((v.product, v.generation, v.valid), (35, 3, 1));
@@ -449,7 +470,7 @@ fn scan_dx_fixture(dir: &Path, out: &Path, ee: &Path, dx_raw: bool) -> (Vec<Vec<
     let lb = scan::LINE_BYTES;
     let all = std::fs::read(dir.join("strip.raw")).unwrap();
     assert!(std::fs::read(out.join("strip.raw")).unwrap() == all[40 * lb..240 * lb], "strip.raw = served range");
-    (sim.sent(), std::fs::read_to_string(out.join("scan.txt")).unwrap())
+    (sim.sent(), crate::meta::ScanMeta::read_dir(out).unwrap().text())
 }
 
 /// `--dx-raw`: the sampler adds 0x93 reads and nothing else (every other packet identical and
@@ -484,7 +505,8 @@ fn dx_raw_adds_only_sensor_reads_and_writes_the_csv() {
     let acq_off = sent_on.iter().rposition(|p| *p == [2, 6, 0x44, 3, 0x82, 0, 0x60, 0]).unwrap();
     let motor_stop = sent_on.iter().rposition(|p| *p == [4, 3, 0x44, 0, 0xA2]).unwrap();
     assert!(last93 < acq_off && acq_off < motor_stop);
-    assert_eq!(std::fs::read(off.join("dx.txt")).unwrap(), std::fs::read(on.join("dx.txt")).unwrap());
+    let replies = |d: &Path| crate::meta::ScanMeta::read_dir(d).unwrap().dx_replies().unwrap().unwrap();
+    assert_eq!(replies(&off), replies(&on));
     assert!(!off.join(crate::session::dxraw::FILE).exists() && !txt_off.contains("dx-raw"));
     let csv = std::fs::read_to_string(on.join(crate::session::dxraw::FILE)).unwrap();
     let mut rows = csv.lines();

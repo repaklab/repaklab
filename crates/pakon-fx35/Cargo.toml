@@ -24,3 +24,6 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # the zip entries.
 zstd = { version = "0.13", default-features = false }
 crc32fast = "1.4"
+# Our metadata files (scan.toml, edits.toml, roll.toml, frames.toml; meta.rs).
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"

@@ -9,9 +9,64 @@ use super::RollError;
 use crate::adjust::Adjust;
 use crate::frames::{Choice, Framing};
 
-/// File name of the user's boxes and orientation in the roll folder.
-pub const EDITS_FILE: &str = "edits.txt";
+/// File name of the user's boxes and orientation in the roll folder (since 2026-12-11).
+pub const EDITS_FILE: &str = "edits.toml";
+/// The older plain-text edits file: read when there is no [`EDITS_FILE`], never written. Saving
+/// writes edits.toml and leaves an old edits.txt as it is (the reader prefers edits.toml).
+pub const EDITS_TXT: &str = "edits.txt";
 const HEADER: &str = "pakon-fx35 edits 1";
+const FORMAT: &str = "pakon-fx35 edits";
+
+/// `{ quarter_turns = 2, mirror = true }`.
+fn orient_toml(o: Orient) -> String {
+    format!("{{ quarter_turns = {}, mirror = {} }}", o.quarter_turns, o.mirror)
+}
+
+/// An adjustment set as an inline table: the non-zero controls, then the non-default curves as
+/// `[[x, y], ...]` points (0..255); `{}` = all neutral.
+fn adjust_toml(a: &Adjust) -> String {
+    use crate::adjust::{CONTROLS, CURVE_KEYS};
+    let mut v: Vec<String> = (0..CONTROLS.len()).filter(|&k| a.get(k) != 0).map(|k| format!("{} = {}", CONTROLS[k].key, a.get(k))).collect();
+    for (c, key) in a.curves.iter().zip(CURVE_KEYS) {
+        if !c.is_identity() {
+            let p: Vec<String> = c.points().iter().map(|p| format!("[{}, {}]", p.0, p.1)).collect();
+            v.push(format!("{key} = [{}]", p.join(", ")));
+        }
+    }
+    if v.is_empty() { "{}".into() } else { format!("{{ {} }}", v.join(", ")) }
+}
+
+fn adjust_from(t: &toml::Table) -> Result<Adjust, String> {
+    use crate::adjust::{CONTROLS, CURVE_KEYS, Curve};
+    let mut a = Adjust::NONE;
+    for (k, v) in t {
+        if let Some(c) = CURVE_KEYS.iter().position(|x| x == k) {
+            let pts: Option<Vec<(u8, u8)>> = v
+                .as_array()
+                .ok_or(format!("{k}: not a list of points"))?
+                .iter()
+                .map(|p| {
+                    let p = p.as_array()?;
+                    let n = |i: usize| p.get(i)?.as_integer().and_then(|x| u8::try_from(x).ok());
+                    Some((n(0)?, n(1)?))
+                })
+                .collect();
+            a.curves[c] = Curve::from_points(&pts.ok_or(format!("{k}: bad point"))?);
+            continue;
+        }
+        let i = CONTROLS.iter().position(|c| c.key == k).ok_or_else(|| format!("unknown adjustment {k:?}"))?;
+        let x = v.as_integer().and_then(|x| i16::try_from(x).ok()).ok_or_else(|| format!("bad value for {k}"))?;
+        a.set(i, x);
+    }
+    Ok(a)
+}
+
+fn orient_from(v: &toml::Value) -> Result<Orient, String> {
+    let t = v.as_table().ok_or("orient: not a table")?;
+    let q = t.get("quarter_turns").and_then(toml::Value::as_integer).filter(|q| (0..4).contains(q)).ok_or("orient: quarter_turns 0..3")?;
+    let m = t.get("mirror").and_then(toml::Value::as_bool).ok_or("orient: mirror true/false")?;
+    Ok(Orient { quarter_turns: q as u8, mirror: m })
+}
 
 /// How a frame image is turned for display and export: mirrored left-right first (if set), then
 /// rotated clockwise by `quarter_turns` (0-3). Frame images are made with the film travelling
@@ -330,6 +385,126 @@ impl Edits {
         self.boxes.sort_by_key(|b| (b.first_line, b.first_px));
     }
 
+    /// The edits.toml text: every choice written out (defaults too), then one `[[box]]` per frame
+    /// box in the order shown.
+    pub fn to_toml(&self) -> String {
+        let mut t = format!(
+            "# pakon-fx35 edits: the frame boxes and roll choices saved in the GUI (strip.raw is never changed).\n\
+             # Lines and pixels are registered strip coordinates, inclusive. A box without `orient` /\n\
+             # `adjust` takes the roll's; `adjust = {{}}` is its own, all neutral.\n\
+             format = \"{FORMAT}\"\nversion = 1\n\nroll_orient = {}\norder = \"{}\"\npicture_format = \"{}\"\neven_light = {}\nir_clean = {}\n",
+            orient_toml(self.roll_orient),
+            match self.order {
+                Order::Film => "film",
+                Order::Reversed => "reversed",
+                Order::Manual => "manual",
+            },
+            self.format.name(),
+            self.even_light,
+            self.ir_clean
+        );
+        match self.film {
+            FilmChoice::FromScan => t.push_str("film = \"scan\"\n"),
+            FilmChoice::Unknown => t.push_str("film = \"unknown\"\n"),
+            FilmChoice::Other => t.push_str("film = \"other\"\n"),
+            FilmChoice::Code(p, g) => t.push_str(&format!("film = \"code\"\nfilm_code = [{p}, {g}]  # DX product, generation\n")),
+            FilmChoice::Ecn2(s) => t.push_str(&format!("film = \"ecn2\"\nfilm_stock = {}\n", crate::meta::toml_str(s.arg()))),
+        }
+        t.push_str(&format!("roll_adjust = {}\n", adjust_toml(&self.roll_adjust)));
+        for b in &self.boxes {
+            t.push_str(&format!(
+                "\n[[box]]\nlines = [{}, {}]\npixels = [{}, {}]\norigin = \"{}\"\ninclude = {}\n",
+                b.first_line,
+                b.last_line,
+                b.first_px,
+                b.last_px,
+                if b.origin == Origin::Auto { "auto" } else { "user" },
+                b.include
+            ));
+            if let Some(o) = b.orient {
+                t.push_str(&format!("orient = {}\n", orient_toml(o)));
+            }
+            if let Some(a) = &b.adjust {
+                t.push_str(&format!("adjust = {}\n", adjust_toml(a)));
+            }
+        }
+        t
+    }
+
+    /// Reads an edits.toml; missing keys keep their defaults.
+    pub fn from_toml(text: &str) -> Result<Edits, String> {
+        let t: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+        if t.get("format").and_then(toml::Value::as_str) != Some(FORMAT) {
+            return Err(format!("not an edits file (format must be {FORMAT:?})"));
+        }
+        let s = |k: &str| t.get(k).and_then(toml::Value::as_str);
+        let b = |k: &str, d: bool| t.get(k).and_then(toml::Value::as_bool).unwrap_or(d);
+        let mut e = Edits::default();
+        if let Some(v) = t.get("roll_orient") {
+            e.roll_orient = orient_from(v)?;
+        }
+        e.order = match s("order") {
+            None | Some("film") => Order::Film,
+            Some("reversed") => Order::Reversed,
+            Some("manual") => Order::Manual,
+            Some(x) => return Err(format!("order {x:?}")),
+        };
+        if let Some(f) = s("picture_format") {
+            e.format = Choice::parse(f).ok_or(format!("picture_format {f:?}"))?;
+        }
+        e.even_light = b("even_light", true);
+        e.ir_clean = b("ir_clean", true);
+        e.film = match s("film") {
+            None | Some("scan") => FilmChoice::FromScan,
+            Some("unknown") => FilmChoice::Unknown,
+            Some("other") => FilmChoice::Other,
+            Some("code") => {
+                let c = t.get("film_code").and_then(toml::Value::as_array).ok_or("film_code missing")?;
+                let n = |i: usize, max: i64| c.get(i).and_then(toml::Value::as_integer).filter(|x| (0..=max).contains(x)).ok_or("film_code: [product 0..127, generation 0..15]");
+                FilmChoice::Code(n(0, 127)? as u8, n(1, 15)? as u8)
+            }
+            Some("ecn2") => FilmChoice::Ecn2(s("film_stock").and_then(crate::ecn2::Stock::parse).ok_or("film_stock: not a known ECN-2 stock")?),
+            Some(x) => return Err(format!("film {x:?}")),
+        };
+        if let Some(a) = t.get("roll_adjust") {
+            e.roll_adjust = adjust_from(a.as_table().ok_or("roll_adjust: not a table")?).map_err(|x| format!("roll_adjust: {x}"))?;
+        }
+        for (n, bx) in t.get("box").and_then(toml::Value::as_array).map(Vec::as_slice).unwrap_or_default().iter().enumerate() {
+            let bad = |w: &str| format!("box {}: {w}", n + 1);
+            let bt = bx.as_table().ok_or_else(|| bad("not a table"))?;
+            let pair = |k: &str| -> Result<(usize, usize), String> {
+                let a = bt.get(k).and_then(toml::Value::as_array).ok_or_else(|| bad(k))?;
+                let x = |i: usize| a.get(i).and_then(toml::Value::as_integer).and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad(k));
+                Ok((x(0)?, x(1)?))
+            };
+            let (l, p) = (pair("lines")?, pair("pixels")?);
+            let fb = FrameBox {
+                first_line: l.0,
+                last_line: l.1,
+                first_px: p.0,
+                last_px: p.1,
+                origin: match bt.get("origin").and_then(toml::Value::as_str) {
+                    Some("user") => Origin::User,
+                    None | Some("auto") => Origin::Auto,
+                    Some(_) => return Err(bad("origin")),
+                },
+                orient: bt.get("orient").map(orient_from).transpose().map_err(|x| bad(&x))?,
+                include: bt.get("include").and_then(toml::Value::as_bool).unwrap_or(true),
+                adjust: bt
+                    .get("adjust")
+                    .map(|a| a.as_table().ok_or_else(|| "adjust: not a table".to_string()).and_then(adjust_from))
+                    .transpose()
+                    .map_err(|x| bad(&x))?,
+            };
+            if fb.last_line < fb.first_line || fb.last_px < fb.first_px {
+                return Err(bad("empty box"));
+            }
+            e.boxes.push(fb);
+        }
+        Ok(e)
+    }
+
+    /// The older edits.txt text (no longer written; kept for tests of the old reader).
     pub fn to_text(&self) -> String {
         let mut t = format!("{HEADER}\nroll_orient {} {}\n", self.roll_orient.quarter_turns, self.roll_orient.mirror as u8);
         match self.order {
@@ -474,21 +649,25 @@ fn auto_box(first_line: usize, last_line: usize, first_px: usize, last_px: usize
     }
 }
 
-/// `dir/edits.txt` if there is one.
+/// `dir/edits.toml`, else `dir/edits.txt` (older rolls), if there is one.
 pub fn read_edits(dir: &Path) -> Result<Option<Edits>, RollError> {
-    let p = dir.join(EDITS_FILE);
-    if !crate::pack::exists(&p) {
-        return Ok(None);
+    for (name, toml) in [(EDITS_FILE, true), (EDITS_TXT, false)] {
+        let p = dir.join(name);
+        if !crate::pack::exists(&p) {
+            continue;
+        }
+        let t = crate::pack::read_to_string(&p).map_err(|e| RollError::io(format!("reading {}", p.display()), e))?;
+        let e = if toml { Edits::from_toml(&t) } else { Edits::from_text(&t) };
+        return e.map(Some).map_err(|e| RollError::Bad(format!("{}: {e}", p.display())));
     }
-    let t = crate::pack::read_to_string(&p).map_err(|e| RollError::io(format!("reading {}", p.display()), e))?;
-    Edits::from_text(&t).map(Some).map_err(|e| RollError::Bad(format!("{}: {e}", p.display())))
+    Ok(None)
 }
 
-/// Writes `dir/edits.txt`: in a folder as `.part`, then renamed over the old file; in a packed
-/// roll by append-update ([`crate::pack::write_file`]).
+/// Writes `dir/edits.toml`: in a folder as `.part`, then renamed over the old file; in a packed
+/// roll by append-update ([`crate::pack::write_file`]). An older edits.txt is left as it is.
 pub fn write_edits(dir: &Path, e: &Edits) -> Result<(), RollError> {
     let p = dir.join(EDITS_FILE);
-    crate::pack::write_file(&p, e.to_text().as_bytes()).map_err(|x| RollError::io(format!("writing {}", p.display()), x))
+    crate::pack::write_file(&p, e.to_toml().as_bytes()).map_err(|x| RollError::io(format!("writing {}", p.display()), x))
 }
 
 /// The rows of a `frames.txt` as the `frames` command writes it (after the header line
@@ -506,13 +685,85 @@ pub fn parse_frames_txt(t: &str) -> Vec<FrameBox> {
         .collect()
 }
 
-/// The auto framing the `frames` command saved: `dir/frames/frames.txt`, else `dir/frames.txt`.
+/// The `frames` command's output list (since 2026-12-11; older outputs have frames.txt).
+pub const FRAMES_FILE: &str = "frames.toml";
+const FRAMES_FORMAT: &str = "pakon-fx35 frames";
+
+/// One row of frames.toml (film order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FramesRow {
+    pub first_line: usize,
+    pub last_line: usize,
+    pub first_px: usize,
+    pub last_px: usize,
+    /// How the frame was found (`Picture`, ...).
+    pub found: String,
+    /// Kodak's film frame label.
+    pub film: String,
+    /// The frame's file stem.
+    pub file: String,
+    /// Scan-order index (from 1).
+    pub scan: usize,
+    /// Picture format (`full`, `half`, `xpan`).
+    pub picture_format: String,
+}
+
+/// The frames.toml text: `notes` (the summary lines the command printed), then one `[[frame]]`
+/// per row in film order.
+pub fn frames_toml(notes: &[String], rows: &[FramesRow]) -> String {
+    let s = crate::meta::toml_str;
+    let mut t = format!(
+        "# pakon-fx35 frames: the frames the `frames` command found on this scan (registered strip\n# lines and pixels, inclusive), in film order.\nformat = \"{FRAMES_FORMAT}\"\nversion = 1\nnotes = [\n{}]\n",
+        notes.iter().map(|n| format!("  {},\n", s(n))).collect::<String>()
+    );
+    for (k, r) in rows.iter().enumerate() {
+        t.push_str(&format!(
+            "\n[[frame]]\nnumber = {}\nlines = [{}, {}]\npixels = [{}, {}]\nfound = {}\nfilm = {}\nfile = {}\nscan = {}\npicture_format = {}\n",
+            k + 1,
+            r.first_line,
+            r.last_line,
+            r.first_px,
+            r.last_px,
+            s(&r.found),
+            s(&r.film),
+            s(&r.file),
+            r.scan,
+            s(&r.picture_format)
+        ));
+    }
+    t
+}
+
+/// The boxes of a frames.toml.
+pub fn parse_frames_toml(text: &str) -> Vec<FrameBox> {
+    let Ok(t) = text.parse::<toml::Table>() else { return Vec::new() };
+    if t.get("format").and_then(toml::Value::as_str) != Some(FRAMES_FORMAT) {
+        return Vec::new();
+    }
+    let rows = t.get("frame").and_then(toml::Value::as_array).cloned().unwrap_or_default();
+    rows.iter()
+        .filter_map(|r| {
+            let r = r.as_table()?;
+            let pair = |k: &str| -> Option<(usize, usize)> {
+                let a = r.get(k)?.as_array()?;
+                let x = |i: usize| a.get(i)?.as_integer().and_then(|v| usize::try_from(v).ok());
+                Some((x(0)?, x(1)?))
+            };
+            let (l, p) = (pair("lines")?, pair("pixels")?);
+            Some(auto_box(l.0, l.1, p.0, p.1))
+        })
+        .collect()
+}
+
+/// The auto framing the `frames` command saved: `dir/frames/frames.toml` (or `.txt`), else
+/// `dir/frames.toml` (or `.txt`), else beside a packed roll.
 pub fn read_frames_txt(dir: &Path) -> Option<Vec<FrameBox>> {
     // A packed roll: the `frames` output folder is beside it (`<stem>_frames`).
-    let beside = crate::pack::beside(dir, "frames").join("frames.txt");
-    for p in [dir.join("frames").join("frames.txt"), dir.join("frames.txt"), beside] {
-        if let Ok(t) = crate::pack::read_to_string(&p) {
-            let mut v = parse_frames_txt(&t);
+    let beside = crate::pack::beside(dir, "frames");
+    for d in [dir.join("frames"), dir.to_path_buf(), beside] {
+        for (name, toml) in [(FRAMES_FILE, true), ("frames.txt", false)] {
+            let Ok(t) = crate::pack::read_to_string(&d.join(name)) else { continue };
+            let mut v = if toml { parse_frames_toml(&t) } else { parse_frames_txt(&t) };
             // Rows may be in film order (a roll read backward); boxes are kept in scan order.
             v.sort_by_key(|b| (b.first_line, b.first_px));
             if !v.is_empty() {
@@ -553,7 +804,7 @@ mod tests {
         b.include = false;
         e.boxes.push(b);
         write_edits(&dir, &e).unwrap();
-        assert!(!dir.join("edits.txt.part").exists());
+        assert!(dir.join(EDITS_FILE).exists() && !dir.join("edits.toml.part").exists());
         assert_eq!(read_edits(&dir).unwrap().unwrap(), e);
         assert_eq!(read_edits(&dir.join("none")).unwrap(), None);
         // Unknown and Other round-trip; the default writes no film line (old files stay as they were).
@@ -594,6 +845,26 @@ mod tests {
         assert_eq!(back.adjust_of(0).curves[0], own.curves[0]);
         e.boxes[1].adjust = None;
         assert_eq!(Edits::from_text(&e.to_text()).unwrap().adjust_of(1), e.roll_adjust);
+
+        // edits.toml: every field round-trips (per-box adjust with curve and grading, a box's own
+        // neutral adjust, orientation, film code / ECN-2 stock, order, format, even light, IR).
+        e.boxes[1].adjust = Some(Adjust::NONE);
+        e.order = Order::Manual;
+        e.format = Choice::parse("half").unwrap();
+        e.even_light = false;
+        for film in [FilmChoice::Code(35, 3), FilmChoice::Ecn2(crate::ecn2::Stock::V500T), FilmChoice::Unknown, FilmChoice::FromScan] {
+            e.film = film;
+            let t = e.to_toml();
+            assert_eq!(Edits::from_toml(&t).unwrap(), e, "{t}");
+        }
+        // An old edits.txt still reads; once saved, edits.toml wins and the old file is left alone.
+        std::fs::remove_file(dir.join(EDITS_FILE)).unwrap();
+        let old = Edits { boxes: vec![e.boxes[0]], ..Edits::default() };
+        std::fs::write(dir.join(EDITS_TXT), old.to_text()).unwrap();
+        assert_eq!(read_edits(&dir).unwrap().unwrap(), old);
+        write_edits(&dir, &e).unwrap();
+        assert_eq!(read_edits(&dir).unwrap().unwrap(), e);
+        assert!(dir.join(EDITS_TXT).exists());
         std::fs::remove_dir_all(&dir).ok();
 
         // 2 x 1 image, pixels a b: quarter turn clockwise puts a above b; mirror swaps them.

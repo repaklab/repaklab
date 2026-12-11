@@ -230,7 +230,7 @@ enum Command {
         /// Directory for strip.raw (u16 LE, lines × P px × R,G,B as received, from film start;
         /// P = 2000 at Base 16, 1500 at Base 8, 1000 at Base 4), with --ir strip-ir.raw (the
         /// IR plane of the same lines, P samples each, as received) and the IR tables,
-        /// scan.txt (mode, settings and results) and strip.png (quick-look picture); created
+        /// scan.toml (mode, settings, results and DX replies) and strip.png (quick-look picture); created
         /// if missing, existing files are never overwritten.
         #[arg(long)]
         out: PathBuf,
@@ -282,7 +282,7 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
         /// DEVELOPMENT ONLY (build feature `sim`): run this scan against the simulated scanner
-        /// that replays the stored scan in this directory (strip.raw, scan.txt, tables); no
+        /// that replays the stored scan in this directory (strip.raw, scan.toml or scan.txt, tables); no
         /// USB access at all. Never selects a real device.
         #[cfg(feature = "sim")]
         #[arg(long, hide = true, value_name = "SCAN_DIR")]
@@ -294,8 +294,8 @@ enum Command {
     },
     /// Find the frames of a scan directory's strip (offline, no USB) and write frames/:
     /// frame_NN.tif (16-bit RGB, full resolution), frame_NN.png (8-bit preview) and
-    /// frames.txt (the rectangles). The resolution and film colour come from the scan's
-    /// scan.txt. Framing follows the original's rules (docs/re/capture-scan.md §10); colour
+    /// frames.toml (the rectangles). The resolution and film colour come from the scan's
+    /// scan.toml (older scans: scan.txt). Framing follows the original's rules (docs/re/capture-scan.md §10); colour
     /// negative follows TLB's colour path with the unit's NegMatrix, then our display step
     /// (docs/design/session.md §11.8); B&W the same, then grey; positive film is linear
     /// transmission (TLB's positive path is not decoded).
@@ -2706,7 +2706,7 @@ fn scan(
         }
     }
     if strips.is_some() {
-        println!("cut strips: {} strip(s) in {} (roll.txt); the GUI's Roll screen shows them as one roll", done.strips, out.display());
+        println!("cut strips: {} strip(s) in {} (roll.toml); the GUI's Roll screen shows them as one roll", done.strips, out.display());
     }
     match done.end {
         sc::End::FilmEnd | sc::End::MaxLines | sc::End::TimeLimit | sc::End::UserStop | sc::End::Done => Ok(()),
@@ -2742,14 +2742,14 @@ fn stop_done_flags() -> Result<(job::StopToken, job::StopToken)> {
 }
 
 /// After a scan: the film's DX code (product, generation, ISO, label) and the frame codes read,
-/// from the scan directory's dx.txt. ISO and label come from Kodak's common-ProdCodeTable.dpi
+/// from the scan directory's DX replies (scan.toml [dx]; older scans: dx.txt). ISO and label come from Kodak's common-ProdCodeTable.dpi
 /// (bundled; `--kodak-install` reads the user's copy instead).
 fn print_dx(dir: &Path, install: Option<&Path>) {
     use session::dx;
     let r = match dx::read_dir(dir) {
         Ok(Some(r)) => r,
         Ok(None) => {
-            println!("DX: not read (see scan.txt)");
+            println!("DX: not read (see scan.toml)");
             return;
         }
         Err(e) => {

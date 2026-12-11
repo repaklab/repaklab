@@ -30,8 +30,8 @@ pub fn run(path: &Path, levels: Option<&str>, list: bool) -> Result<()> {
             Some(a)
         }
         None => dir
-            .and_then(|d| pakon_fx35::pack::read_to_string(&d.join("scan.txt")).ok())
-            .and_then(|t| dxsoft::levels_from_scan_txt(&t)),
+            .and_then(|d| pakon_fx35::meta::ScanMeta::read_dir(d).ok())
+            .and_then(|m| m.dx_levels()),
     };
     let both = dxsoft::Both::run(&rows, levels);
     let table = ProdTable::bundled().ok();
@@ -83,13 +83,13 @@ pub fn run(path: &Path, levels: Option<&str>, list: bool) -> Result<()> {
             let valid = r.codes.iter().filter(|c| c.valid).count();
             match r.vote {
                 Some(v) => println!(
-                    "chip (dx.txt):   {} codes ({valid} valid), film code product {} generation {} ({} agreeing)",
+                    "chip (scan DX):  {} codes ({valid} valid), film code product {} generation {} ({} agreeing)",
                     r.codes.len(),
                     v.product,
                     v.generation,
                     v.votes
                 ),
-                None => println!("chip (dx.txt):   {} codes, none valid", r.codes.len()),
+                None => println!("chip (scan DX):  {} codes, none valid", r.codes.len()),
             }
             let ours = both.ours.vote.map(|v| (v.product, v.generation));
             let chip = r.vote.map(|v| (v.product, v.generation));
@@ -104,7 +104,7 @@ pub fn run(path: &Path, levels: Option<&str>, list: bool) -> Result<()> {
                 }
             );
         }
-        None => println!("chip (dx.txt):   none in this folder"),
+        None => println!("chip (scan DX):  none in this folder"),
     }
     Ok(())
 }

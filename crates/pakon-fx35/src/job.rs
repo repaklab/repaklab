@@ -828,7 +828,7 @@ impl ScanFiles {
             return Ok(ScanFiles {
                 dir: dir.to_path_buf(),
                 raw: None,
-                meta: Some(create_new(dir, "scan.txt")?),
+                meta: Some(create_new(dir, crate::meta::SCAN_FILE)?),
                 png: None,
                 pack: None,
                 cut,
@@ -837,7 +837,7 @@ impl ScanFiles {
         Ok(ScanFiles {
             dir: dir.to_path_buf(),
             raw: Some(create_new(dir, "strip.raw")?),
-            meta: Some(create_new(dir, "scan.txt")?),
+            meta: Some(create_new(dir, crate::meta::SCAN_FILE)?),
             png: Some(create_new(dir, "strip.png")?),
             pack: None,
             cut,
@@ -889,12 +889,14 @@ pub fn discard_if_no_film(dir: &Path) -> std::io::Result<bool> {
             n,
             "strip.raw"
                 | IR_FILE
-                | "scan.txt"
+                | crate::meta::SCAN_FILE
+                | crate::meta::SCAN_TXT
                 | "strip.png"
                 | roll::NEG_MATRIX_FILE
                 | crate::session::dx::FILE
                 | crate::session::dxraw::FILE
                 | roll::ROLL_FILE
+                | roll::ROLL_TXT
                 | activity::FILE
         )
             || ((n.starts_with("dark_") || n.starts_with("bright_") || n.starts_with("irlag_"))
@@ -1463,7 +1465,7 @@ where
             Some(p) => write_outputs(&Out::Pack(p, name.clone()), None, None, &so, t0, emit_ref)?,
             None => {
                 let sdir = dir.join(name);
-                let (meta, png) = (create_new(&sdir, "scan.txt")?, create_new(&sdir, "strip.png")?);
+                let (meta, png) = (create_new(&sdir, crate::meta::SCAN_FILE)?, create_new(&sdir, "strip.png")?);
                 write_outputs(&Out::Dir(sdir), Some(meta), Some(png), &so, t0, emit_ref)?
             }
         };
@@ -1476,13 +1478,12 @@ where
     match (&pack, meta_file) {
         (Some(p), _) => lock(p).set_roll(names, meta),
         (None, Some(mut f)) => {
-            let list: String = names.iter().map(|n| format!("{n}\n")).collect();
             create_new(&dir, roll::ROLL_FILE)?
-                .write_all(list.as_bytes())
+                .write_all(roll::roll_list_toml(&names).as_bytes())
                 .map_err(file_err(format!("writing {}", roll::ROLL_FILE)))?;
-            f.write_all(meta.as_bytes()).map_err(file_err("writing scan.txt".into()))?;
+            f.write_all(meta.to_toml().as_bytes()).map_err(file_err(format!("writing {}", crate::meta::SCAN_FILE)))?;
         }
-        (None, None) => return Err(JobError::File { what: "cut-strips roll without scan.txt".into(), source: "ScanFiles::create_for creates it".into() }),
+        (None, None) => return Err(JobError::File { what: "cut-strips roll without scan.toml".into(), source: "ScanFiles::create_for creates it".into() }),
     }
     Ok(ScanDone {
         dir,
@@ -1507,6 +1508,7 @@ fn write_outputs(
     t0: Instant,
     emit: &dyn Fn(Event),
 ) -> Result<(bool, Option<crate::dxsoft::Decoding>), JobError> {
+    use crate::meta as m;
     let s = &o.status;
     let mut meta = String::new();
     let mut line = |t: String| {
@@ -1516,6 +1518,67 @@ fn write_outputs(
     };
     let e = o.cal.dark.entry;
     let k = o.mode.res.code();
+    let u32s = |v: &[u16]| v.iter().map(|&x| x as u32).collect::<Vec<u32>>();
+    let (film_start, film_end) = match s.film {
+        scan::Film::Gate => (None, None),
+        scan::Film::Film { start } => (Some(start as u64), None),
+        scan::Film::Ended { start, end } => (Some(start as u64), Some(end as u64)),
+    };
+    // scan.toml: the structured values; its [log] gets the lines below.
+    let mut doc = m::ScanDoc {
+        scanner: Some(m::Scanner { model: o.model.to_string() }),
+        mode: Some(m::ModeT::of(o.mode, o.cal.ir.is_some())),
+        eeprom: Some(m::Eeprom {
+            offset: o.unit.bases[k][0] as u32,
+            motor_speed: o.unit.bases[k][1] as u32,
+            motor_adjust: o.unit.adjusts[k] as u32,
+        }),
+        window: Some(m::Window {
+            entry: e.name.into(),
+            reg4: e.offset as u32,
+            reg5: e.cal_last_pixel() as u32,
+            four_line: e.four_line,
+            pixels: e.p as u32,
+            period: e.period(o.model) as u32,
+            integration: e.integration(o.model) as u32,
+            film: o.mode.film.name().into(),
+            light_config: o.mode.film.light_config().into(),
+            density: o.cal.density.to_vec(),
+            detect_white: o.mode.film.thresholds().0,
+            detect_film: o.mode.film.thresholds().1,
+        }),
+        corrections: Some(m::Corrections {
+            offsets: o.cal.dark.search.offsets.iter().map(|&x| x as i64).collect(),
+            gains: o.cal.gains.to_vec(),
+            currents: o.cal.currents.to_vec(),
+            open_gate_duties: o.cal.open_gate.to_vec(),
+            film_duties: o.cal.film.map(|f| f.to_vec()),
+            converged: o.cal.converged,
+            failed: o.cal.failed.clone(),
+        }),
+        scan: Some(m::ScanT {
+            on_times: o.on_times.map(|t| u32s(&t)),
+            open_gate_on_times: o.open_gate_on_times.map(|t| u32s(&t)),
+            motor_speed: o.speed as u32,
+            stagger_g_lines: e.stagger() as u32,
+            stagger_b_lines: 2 * e.stagger() as u32,
+            end: format!("{:?}", o.end),
+            lines_read: s.lines as u64,
+            lines_stored: s.stored as u64,
+            strip_raw_bytes: (s.stored * e.p as usize * 6) as u64,
+            film_start_line: film_start,
+            film_end_line: film_end,
+            threshold_white: m::round(o.thresholds.0, 1),
+            threshold_film: m::round(o.thresholds.1, 1),
+            data_seconds: m::round(s.elapsed.as_secs_f64(), 2),
+            transfers: s.transfers as u64,
+            timeouts: s.timeouts,
+            markers_ok: s.markers_ok,
+            total_seconds: m::round(t0.elapsed().as_secs_f64(), 1),
+        }),
+        ..m::ScanDoc::new()
+    };
+    let mut files = m::Files::default();
     line(format!("model {}", o.model));
     // The mode lines `frames` reads back (Mode::from_text).
     for l in o.mode.to_text().lines() {
@@ -1619,6 +1682,7 @@ fn write_outputs(
         let img = dev.finish();
         roll::export::png8(png_file, img.width, img.height, &img.rgb, None)
             .map_err(file_err("writing strip.png".into()))?;
+        files.strip_png = Some("strip.png".into());
         line(format!(
             "strip.png: {} x {} (film travel left to right, 1/{bin} resolution), {}{}, gamma 1/{}",
             img.width,
@@ -1641,6 +1705,7 @@ fn write_outputs(
     if o.tables.usable() {
         for (name, bytes) in roll::table_files(&o.tables) {
             out.put(&name, &bytes)?;
+            files.tables.push(name);
         }
         line(format!(
             "tables: dark_r/g/b.u16 and bright_r/g/b.u32 (the scan's corrections, {} px each)",
@@ -1679,9 +1744,28 @@ fn write_outputs(
             "ir tables: {} (dark / bright of the IR plane, IR-lag tables of R, G, B: TLB bCalibrateFixedPatternIrLag)",
             files.iter().map(|f| f.0.as_str()).collect::<Vec<_>>().join(", ")
         ));
+        doc.ir = Some(m::IrT {
+            file: IR_FILE.into(),
+            current: ir.current,
+            density: ir.density,
+            open_gate_duty: ir.open_gate,
+            film_duty: ir.film,
+            scan_on_time: ir_on as u32,
+            max: ir.max,
+            tables: files.iter().map(|f| f.0.clone()).collect(),
+        });
     }
     // The unit's colour-negative matrix, for `frames` on this directory later.
     out.put(roll::NEG_MATRIX_FILE, o.unit.neg_matrix.to_text().as_bytes())?;
+    files.neg_matrix = Some(roll::NEG_MATRIX_FILE.into());
+    doc.files = Some(files);
+    if let Some(g) = &o.cal.guide {
+        doc.guide = Some(m::GuideT {
+            eeprom: g.ee.to_vec(),
+            applied: matches!(g.decision, crate::session::dxdiag::Decision::Apply { .. }),
+            dx_levels: crate::dxsoft::levels_from_guide(g).to_vec(),
+        });
+    }
     line(format!(
         "{}: the unit's NegMatrix (EEPROM section A +0x26)",
         roll::NEG_MATRIX_FILE
@@ -1694,19 +1778,30 @@ fn write_outputs(
     }
     // DX edge codes: the raw 0x90 replies for `frames` and the CLI's report.
     if o.dx_started {
-        out.put(crate::session::dx::FILE, crate::session::dx::replies_to_text(&o.dx_replies).as_bytes())?;
+        // The raw replies go into scan.toml's [dx] (older scans: dx.txt).
         let r = crate::session::dx::read(&o.dx_replies);
+        doc.dx = Some(m::DxT {
+            started: true,
+            replies: o.dx_replies.iter().map(|d| m::hex_bytes(d)).collect(),
+            codes: r.codes.len() as u32,
+            valid: r.codes.iter().filter(|c| c.valid).count() as u32,
+            product: r.vote.map(|v| v.product),
+            generation: r.vote.map(|v| v.generation),
+            votes: r.vote.map(|v| v.votes as u32),
+        });
+        let at = format!("{} [dx]", m::SCAN_FILE);
         line(match r.vote {
             Some(v) => format!(
-                "dx: {} 0x90 replies, {} codes ({} valid); film code product {} generation {} ({} agreeing); raw replies in {}",
-                o.dx_replies.len(), v.total, v.valid, v.product, v.generation, v.votes, crate::session::dx::FILE
+                "dx: {} 0x90 replies, {} codes ({} valid); film code product {} generation {} ({} agreeing); raw replies in {at}",
+                o.dx_replies.len(), v.total, v.valid, v.product, v.generation, v.votes
             ),
             None => format!(
-                "dx: {} 0x90 replies, {} codes, none valid: DX not read; raw replies in {}",
-                o.dx_replies.len(), r.codes.len(), crate::session::dx::FILE
+                "dx: {} 0x90 replies, {} codes, none valid: DX not read; raw replies in {at}",
+                o.dx_replies.len(), r.codes.len()
             ),
         });
     } else {
+        doc.dx = Some(m::DxT::default());
         line(format!(
             "dx: not read (no captured PicL 0x91 word at {}, DX session not started)",
             o.mode.res.name()
@@ -1723,11 +1818,22 @@ fn write_outputs(
         let levels = o.cal.guide.as_ref().map(crate::dxsoft::levels_from_guide);
         let both = crate::dxsoft::Both::run(&rows, levels);
         line(both.line());
+        let v = both.ours.vote;
+        doc.dx_raw = Some(m::DxRawT {
+            file: crate::session::dxraw::FILE.into(),
+            samples: cap.samples.len() as u64,
+            busy: cap.busy as u64,
+            soft_product: v.map(|v| v.product),
+            soft_generation: v.map(|v| v.generation),
+            soft_votes: v.map(|v| v.votes as u32),
+        });
         dx_soft = Some(both.ours);
     }
+    doc.log.lines = meta.lines().map(str::to_string).collect();
+    let toml = doc.to_toml();
     match meta_file {
-        Some(mut f) => f.write_all(meta.as_bytes()).map_err(file_err("writing scan.txt".into()))?,
-        None => out.put("scan.txt", meta.as_bytes())?,
+        Some(mut f) => f.write_all(toml.as_bytes()).map_err(file_err(format!("writing {}", m::SCAN_FILE)))?,
+        None => out.put(m::SCAN_FILE, toml.as_bytes())?,
     }
     Ok((lines_stored > 2 * stagger + 8 && o.tables.usable(), dx_soft))
 }
@@ -1751,7 +1857,24 @@ impl Out<'_> {
 /// Cut strips: the roll folder's own scan.txt (the mode lines, so the roll's mode reads back
 /// from it, and one line per strip), returned; the caller writes it and roll.txt (`names`, the
 /// strip folders in feed order).
-fn write_roll_files(o: &scan::Outcome, names: &[String], emit: &dyn Fn(Event)) -> String {
+fn write_roll_files(o: &scan::Outcome, names: &[String], emit: &dyn Fn(Event)) -> crate::meta::ScanDoc {
+    use crate::meta as m;
+    let mut doc = m::ScanDoc {
+        scanner: Some(m::Scanner { model: o.model.to_string() }),
+        mode: Some(m::ModeT::of(o.mode, o.cal.ir.is_some())),
+        roll: Some(m::RollT { strips: o.strips.len() as u32, end: format!("{:?}", o.end) }),
+        strips: names
+            .iter()
+            .zip(&o.strips)
+            .map(|(name, s)| m::StripT {
+                name: name.clone(),
+                end: format!("{:?}", s.end),
+                lines_stored: s.status.stored as u64,
+                data_seconds: m::round(s.status.elapsed.as_secs_f64(), 2),
+            })
+            .collect(),
+        ..m::ScanDoc::new()
+    };
     let mut meta = String::new();
     let mut line = |t: String| {
         emit(Event::Note(t.clone()));
@@ -1776,7 +1899,8 @@ fn write_roll_files(o: &scan::Outcome, names: &[String], emit: &dyn Fn(Event)) -
             s.status.elapsed.as_secs_f64()
         ));
     }
-    meta
+    doc.log.lines = meta.lines().map(str::to_string).collect();
+    doc
 }
 
 #[cfg(test)]

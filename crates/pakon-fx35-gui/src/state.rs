@@ -430,7 +430,7 @@ impl AppState {
     /// The cut-strips roll "Scan more" would add to: the roll open on the Roll screen, else the
     /// last scan's folder, when it is a cut-strips roll.
     pub fn more_target(&self) -> Option<&Path> {
-        let cut = |d: &&Path| pakon_fx35::pack::exists(&d.join(pakon_fx35::roll::ROLL_FILE));
+        let cut = |d: &&Path| pakon_fx35::roll::is_cut_roll(d);
         if self.scanning {
             return None;
         }

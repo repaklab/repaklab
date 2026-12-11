@@ -1,5 +1,6 @@
-//! The settings file: `settings.txt` (`key = value`, one per line) in the per-user config dir
-//! (docs/design/gui.md §4.5). Paths only; nothing Kodak is copied.
+//! The settings file: `settings.toml` in the per-user config dir (docs/design/gui.md §4.5); an
+//! older `settings.txt` (`key = value`, one per line) is read when there is no settings.toml.
+//! Paths only; nothing Kodak is copied.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -76,17 +77,48 @@ impl Default for Settings {
 pub const SHEET_CELL: u32 = 204;
 const SHEET_CELL_RANGE: std::ops::RangeInclusive<u32> = 100..=480;
 
-const FILE: &str = "settings.txt";
+/// The settings file (since 2026-12-11).
+const FILE: &str = "settings.toml";
+/// The older `key = value` file: read when there is no [`FILE`]; the next save writes the TOML
+/// file and leaves this one as it is.
+const OLD_FILE: &str = "settings.txt";
 
 impl Settings {
+    /// The older settings.txt.
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
-            let v = v.trim().to_string();
+            s.apply(k.trim(), v.trim());
+        }
+        s
+    }
+
+    /// A settings.toml: each key as the old file spelled it (booleans 1/0, the window as
+    /// `x,y,w,h`), so both files go through the same checks; an unreadable file gives the defaults.
+    pub fn parse_toml(text: &str) -> Settings {
+        let mut s = Settings::default();
+        let Ok(t) = text.parse::<toml::Table>() else { return s };
+        for (k, v) in &t {
+            let v = match v {
+                toml::Value::String(x) => x.clone(),
+                toml::Value::Integer(n) => n.to_string(),
+                toml::Value::Boolean(b) => if *b { "1" } else { "0" }.to_string(),
+                toml::Value::Array(a) => a.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","),
+                _ => continue,
+            };
+            s.apply(k, &v);
+        }
+        s
+    }
+
+    fn apply(&mut self, k: &str, v: &str) {
+        let s = self;
+        {
+            let v = v.to_string();
             // A value that is not one of the offered choices keeps the default.
             let choice = |max: i32| v.parse::<i32>().ok().filter(|n| (0..=max).contains(n));
-            match k.trim() {
+            match k {
                 "kodak_install" => s.kodak_install = v.clone(),
                 "firmware" => s.firmware = v.clone(),
                 "output_root" => s.output_root = v.clone(),
@@ -123,46 +155,52 @@ impl Settings {
                 _ => {}
             }
         }
-        s
     }
 
-    pub fn to_text(&self) -> String {
+    /// The settings.toml text (same keys as the old settings.txt).
+    pub fn to_toml(&self) -> String {
+        let q = |s: &str| toml::Value::String(s.to_string()).to_string();
         format!(
-            "kodak_install = {}\nfirmware = {}\noutput_root = {}\nfilm = {}\nbw_c41 = {}\nres = {}\ndx_raw = {}\nir_clean = {}\ncut_strips = {}\nhot_start = {}\nbatch = {}\nauto_export = {}\ndebug_log = {}\n",
-            self.kodak_install,
-            self.firmware,
-            self.output_root,
+            "# pakon-fx35 GUI settings (Settings dialog, Scan screen choices, window place).\n\
+             kodak_install = {}\nfirmware = {}\noutput_root = {}\nfilm = {}  # 0 colour C-41, 1 slide, 2 B&W\nbw_c41 = {}\nres = {}  # 0 Base 16, 1 Base 8, 2 Base 4\ndx_raw = {}\nir_clean = {}\ncut_strips = {}\nhot_start = {}\nbatch = {}\nauto_export = {}\ndebug_log = {}\nsheet_cell = {}\n",
+            q(&self.kodak_install),
+            q(&self.firmware),
+            q(&self.output_root),
             self.film,
-            u8::from(self.bw_c41),
+            self.bw_c41,
             self.res,
-            u8::from(self.dx_raw),
-            u8::from(self.ir_clean),
-            u8::from(self.cut_strips),
-            u8::from(self.hot_start),
-            u8::from(self.batch),
-            u8::from(self.auto_export),
-            u8::from(self.debug_log)
-        ) + &format!("sheet_cell = {}\n", self.sheet_cell)
-            + &match self.window {
-            Some((x, y, w, h)) => format!("window = {x},{y},{w},{h}\nwindow_max = {}\n", u8::from(self.window_max)),
+            self.dx_raw,
+            self.ir_clean,
+            self.cut_strips,
+            self.hot_start,
+            self.batch,
+            self.auto_export,
+            self.debug_log,
+            self.sheet_cell
+        ) + &match self.window {
+            Some((x, y, w, h)) => format!("window = [{x}, {y}, {w}, {h}]  # x, y, width, height (px)\nwindow_max = {}\n", self.window_max),
             None => String::new(),
         }
     }
 
-    /// Read `dir/settings.txt`; a missing or unreadable file gives the defaults.
+    /// Read `dir/settings.toml`, else the older `dir/settings.txt`; a missing or unreadable file
+    /// gives the defaults.
     pub fn load(dir: &Path) -> Settings {
-        let mut s = fs::read_to_string(dir.join(FILE)).map(|t| Settings::parse(&t)).unwrap_or_default();
+        let mut s = match fs::read_to_string(dir.join(FILE)) {
+            Ok(t) => Settings::parse_toml(&t),
+            Err(_) => fs::read_to_string(dir.join(OLD_FILE)).map(|t| Settings::parse(&t)).unwrap_or_default(),
+        };
         if s.output_root.is_empty() {
             s.output_root = default_output_root().to_string_lossy().into_owned();
         }
         s
     }
 
-    /// Write `dir/settings.txt` (as `.part`, then renamed).
+    /// Write `dir/settings.toml` (as `.part`, then renamed).
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         fs::create_dir_all(dir)?;
         let part = dir.join(format!("{FILE}.part"));
-        fs::write(&part, self.to_text())?;
+        fs::write(&part, self.to_toml())?;
         fs::rename(&part, dir.join(FILE))
     }
 
@@ -235,8 +273,20 @@ mod tests {
             window_max: true,
             sheet_cell: 320,
         };
+        // Migration: an old settings.txt is read when there is no settings.toml; the next save
+        // writes settings.toml, which wins from then on.
+        fs::create_dir_all(&dir).unwrap();
+        let old = "kodak_install = C:\\Kodak copy\nfirmware = \noutput_root = D:\\scans\nfilm = 2\nbw_c41 = 1\nres = 1\ndx_raw = 1\nir_clean = 1\ncut_strips = 1\nhot_start = 0\nbatch = 1\nauto_export = 1\ndebug_log = 1\nsheet_cell = 320\nwindow = -1200,40,1400,900\nwindow_max = 1\n";
+        fs::write(dir.join(OLD_FILE), old).unwrap();
+        assert_eq!(Settings::load(&dir), s);
+        let mut s2 = s.clone();
+        s2.res = 2;
+        s2.save(&dir).unwrap();
+        assert!(dir.join(FILE).exists() && dir.join(OLD_FILE).exists());
+        assert_eq!(Settings::load(&dir), s2);
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);
+        assert!(fs::read_to_string(dir.join(FILE)).unwrap().contains("window = [-1200, 40, 1400, 900]"));
         // Garbage scan choices fall back to the defaults (colour, Base 16, raw DX and IR on);
         // missing keys too; only an explicit 0 turns raw DX / IR off.
         let g = Settings::parse("film = 9\nres = x\nbw_c41 = maybe\ndx_raw = yes\nir_clean = on");
@@ -244,7 +294,7 @@ mod tests {
         assert_eq!(Settings::parse("film = 3").film, 0); // ECN-2 is parked
         let o = Settings::parse("dx_raw = 0\nir_clean = 0");
         assert!(!o.dx_raw && !o.ir_clean && Settings::parse("").ir_clean);
-        assert!(!dir.join("settings.txt.part").exists());
+        assert!(!dir.join("settings.toml.part").exists());
         // Unknown keys and junk lines are ignored.
         assert_eq!(Settings::parse("x = 1\njunk\nfirmware=a.hex").firmware, "a.hex");
         let _ = fs::remove_dir_all(&dir);

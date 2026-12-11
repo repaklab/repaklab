@@ -36,7 +36,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -175,17 +175,6 @@ pub struct Sim {
     state: Arc<Mutex<State>>,
 }
 
-fn parse_list(text: &str, key: &str) -> Option<Vec<f64>> {
-    let at = text.find(key)? + key.len();
-    let rest = &text[at..];
-    let a = rest.find('[')?;
-    let b = rest.find(']')?;
-    if a > b {
-        return None;
-    }
-    rest[a + 1..b].split(',').map(|x| x.trim().parse().ok()).collect()
-}
-
 /// AD9826 PGA gain for a code (the same law `ledcal` assumes).
 fn pga(code: u16) -> f64 {
     6.0 / (1.0 + 5.0 * (63.0 - code as f64) / 63.0)
@@ -195,23 +184,16 @@ impl Sim {
     /// Open the stored scan and the EEPROM backup. Fails if the scan lacks `scan.txt` with a
     /// `corrections:` line, its correction tables or `strip.raw`.
     pub fn open(src: &SimSource) -> Result<Sim, SimError> {
-        let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| SimError(format!("{}: {e}", p.display())));
-        let txt = read(&src.scan_dir.join("scan.txt"))?;
-        let mode = Mode::from_text(&txt).map_err(SimError)?;
+        let meta = crate::meta::ScanMeta::read_dir(&src.scan_dir)
+            .map_err(|e| SimError(format!("{}: no scan.toml / scan.txt: {e}", src.scan_dir.display())))?;
+        let mode = meta.mode().map_err(SimError)?;
         let p = mode.res.pixels();
         let (tables, _) = roll::load_tables(&src.scan_dir, None, p)
             .map_err(|e| SimError(e.to_string()))?
             .ok_or_else(|| SimError(format!("{}: no correction tables", src.scan_dir.display())))?;
-        let corr = txt
-            .lines()
-            .find(|l| l.starts_with("corrections:"))
-            .ok_or_else(|| SimError("scan.txt has no `corrections:` line".into()))?;
-        let list = |k: &str| {
-            parse_list(corr, k)
-                .filter(|v| v.len() == CHANNELS)
-                .ok_or_else(|| SimError(format!("scan.txt corrections: no `{k}`")))
-        };
-        let (gains, currents, duties) = (list("gains")?, list("currents")?, list("open-gate duties")?);
+        let (gains, currents, duties) = meta
+            .corrections()
+            .ok_or_else(|| SimError("the scan file has no corrections (gains, currents, open-gate duties)".into()))?;
         let mut k = [0.0; CHANNELS];
         let mut shape: [Vec<f64>; CHANNELS] = Default::default();
         for c in 0..CHANNELS {
@@ -326,14 +308,22 @@ impl Sim {
     pub fn replay_dx(&self) -> Result<usize, SimError> {
         let mut st = self.lock();
         let dir = st.scan_dir.clone();
-        let text = match std::fs::read_to_string(dir.join(super::dx::FILE)) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return err(format!("{}: {e}", dir.join(super::dx::FILE).display())),
+        let meta = crate::meta::ScanMeta::read_dir(&dir).ok();
+        let replies = match meta.as_ref().filter(|m| m.toml) {
+            Some(m) => match m.dx_replies() {
+                Some(r) => r.map_err(SimError)?,
+                None => return Ok(0),
+            },
+            None => {
+                let text = match std::fs::read_to_string(dir.join(super::dx::FILE)) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+                    Err(e) => return err(format!("{}: {e}", dir.join(super::dx::FILE).display())),
+                };
+                super::dx::replies_from_text(&text).map_err(SimError)?
+            }
         };
-        let replies = super::dx::replies_from_text(&text).map_err(SimError)?;
-        let meta = std::fs::read_to_string(dir.join("scan.txt")).unwrap_or_default();
-        let film_start = film_start_of(&meta).unwrap_or(0) as i64;
+        let film_start = meta.as_ref().and_then(|m| m.film_start()).unwrap_or(0) as i64;
         let (mut wraps, mut last) = (0i64, 0u16);
         st.dx.clear();
         for d in replies {
@@ -639,13 +629,6 @@ fn reply(st: &mut State, b: &[u8]) -> Result<Vec<u8>, SimError> {
     }
 }
 
-/// The film-start line of a stored scan's scan.txt (`end: ... film Ended { start: N, ...` or
-/// `Film { start: N }`).
-fn film_start_of(meta: &str) -> Option<usize> {
-    let l = meta.lines().find(|l| l.starts_with("end:"))?;
-    let at = l.find("start: ")? + "start: ".len();
-    l[at..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
-}
 
 /// The data-EEPROM byte the guide-threshold step reads (levels all 0xE6, as the bench unit).
 fn guide_eeprom(_addr: u8) -> u8 {

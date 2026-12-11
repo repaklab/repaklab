@@ -450,8 +450,8 @@ mod with_sim {
                 limits: scan::Limits::default(),
             },
         });
-        // do not read: wait for scan.txt (written last), bounded
-        let meta = out.join("scan.txt");
+        // do not read: wait for scan.toml (written last), bounded
+        let meta = out.join(crate::meta::SCAN_FILE);
         for _ in 0..600 {
             if std::fs::metadata(&meta).map(|m| m.len() > 0).unwrap_or(false) {
                 break;

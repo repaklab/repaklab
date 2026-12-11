@@ -235,15 +235,22 @@ pub fn read(replies: &[Reply]) -> Reading {
     Reading { codes, vote }
 }
 
-/// Name of the raw-replies file in a scan directory.
+/// Name of the raw-replies file in an older scan directory (new scans keep the replies in
+/// scan.toml's [dx]).
 pub const FILE: &str = "dx.txt";
 
 /// Fewest agreeing valid codes before `frames` takes the film code on its own: one 21-bit
 /// parity-checked code can still be a false positive (half of random bit patterns pass).
 pub const MIN_VOTES: usize = 2;
 
-/// The reading of `dir/dx.txt`; `None` if the scan wrote none (DX not read).
+/// The reading of the scan's raw replies: scan.toml [dx] replies, else `dir/dx.txt`; `None` if
+/// the scan kept none (DX not read).
 pub fn read_dir(dir: &Path) -> Result<Option<Reading>, String> {
+    if let Ok(m) = crate::meta::ScanMeta::read_dir(dir)
+        && m.toml
+    {
+        return m.dx_replies().transpose().map(|r| r.map(|r| read(&r)));
+    }
     let p = dir.join(FILE);
     match crate::pack::read_to_string(&p) {
         Ok(t) => Ok(Some(read(&replies_from_text(&t)?))),

@@ -864,7 +864,7 @@ pub fn read_dir(dir: &Path) -> Result<Option<Both>, String> {
         Err(e) => return Err(format!("{}: {e}", p.display())),
     };
     let rows = parse_csv(&text).map_err(|e| format!("{}: {e}", p.display()))?;
-    let levels = crate::pack::read_to_string(&dir.join("scan.txt")).ok().and_then(|t| levels_from_scan_txt(&t));
+    let levels = crate::meta::ScanMeta::read_dir(dir).ok().and_then(|m| m.dx_levels());
     Ok(Some(Both::run(&rows, levels)))
 }
 

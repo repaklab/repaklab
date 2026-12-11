@@ -2848,31 +2848,6 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
             }
         });
     }
-    {
-        // A roll folder (scans before packed rolls, the CLI's output): the folder picker.
-        let u = ui.clone();
-        let g2 = win.as_weak();
-        g.on_browse_folder(move || {
-            let u = u.clone();
-            let start = g2
-                .upgrade()
-                .map(|w| w.global::<RollState>().get_path().to_string())
-                .filter(|p| !p.trim().is_empty())
-                .and_then(|p| Path::new(p.trim()).parent().map(Path::to_path_buf));
-            let picked = async move {
-                let mut d = rfd::AsyncFileDialog::new().set_title("Open a scanned roll folder");
-                if let Some(s) = start.filter(|s| s.is_dir()) {
-                    d = d.set_directory(s);
-                }
-                if let Some(f) = d.pick_folder().await {
-                    open_asking(&u, f.path().to_string_lossy().into_owned());
-                }
-            };
-            if let Err(e) = slint::spawn_local(picked) {
-                eprintln!("[roll] folder picker: {e}");
-            }
-        });
-    }
     hook!(on_toggle_add, |r| r.toggle_add());
     hook!(on_remove, |r| r.remove());
     hook!(on_rotate, |r, cw| r.orient_change(|o| o.rotated(cw)));

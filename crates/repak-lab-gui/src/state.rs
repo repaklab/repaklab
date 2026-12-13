@@ -60,7 +60,7 @@ impl State {
     /// doing (the top bar's chip). Short; details go to the status line.
     pub fn label(self) -> &'static str {
         match self {
-            State::NoDevice => "Scanner off or not found",
+            State::NoDevice => "No scanner detected",
             State::NeedsDriver => "Driver needed",
             State::Unloaded => "Not started",
             State::Loading => "Starting scanner...",

@@ -3,7 +3,7 @@
 // and the selected frame. Driven from Rust through the RollState global; built only from
 // components.slint.
 import { ScrollView } from "std-widgets.slint";
-import { Button, ButtonKind, Canvas, Check, CurveEditor, CurvePoint, EmptyState, FormField, Label, MessageLine, Picker, ProgressBar, Section, Segmented, Slider, SliderRow, TextField, Theme, Tile, Toolbar, Tone } from "components.slint";
+import { Button, ButtonKind, Canvas, Caption, Check, CurveEditor, CurvePoint, EdgeLabel, EmptyState, FormField, Label, MessageLine, MonoText, Picker, ProgressBar, Section, Segmented, Slider, SliderRow, Sprockets, TextField, Theme, Tile, Toggle, Toolbar, Tone } from "components.slint";
 
 export struct TileItem {
     image: image,
@@ -40,8 +40,10 @@ export global RollState {
     in-out property <int> view-mode: 0;
     in-out property <float> sheet-cell: 204;
     in property <int> marked-count;
+    // Frames marked Use.
+    in property <int> used-count;
     in property <int> selected-index: -1;
-    // Frame order: 0 film order, 1 reversed, 2 the user's own.
+    // Frame order: 0 film order, 1 reversed, 2 the user's own, 3 as scanned.
     in property <int> order-mode;
     // Picture format choice (0 auto, 1 full, 2 half, 3 XPan) and the even-light step.
     in property <int> format-current;
@@ -58,10 +60,16 @@ export global RollState {
     callback sheet-move(int);
     callback reverse-order();
     callback reset-order();
+    // Choose an order: 0 film, 1 reversed, 3 as scanned (2, the user's own, comes from a drag).
+    callback set-order(int);
     callback set-format(int);
     callback set-even-light(bool);
     in-out property <string> path;
     in property <string> info;
+    // The Roll panel's head: when it was scanned ("11 Dec 2026 · 18:15") and its facts (film,
+    // resolution, frames) in mono capitals.
+    in property <string> roll-title;
+    in property <string> roll-facts;
     in property <string> status;
     in property <float> progress: -1;
     in property <[TileItem]> tiles;
@@ -104,9 +112,23 @@ export global RollState {
     // Says what the choice does to the colour.
     in property <string> film-note;
     // Export section.
-    in-out property <bool> export-tiff: true;
-    in-out property <bool> export-jpeg: false;
-    in-out property <bool> export-png: true;
+    // JPEG only by default; TIFF and PNG on request.
+    in-out property <bool> export-tiff: false;
+    in-out property <bool> export-jpeg: true;
+    in-out property <bool> export-png: false;
+    // File names: the pattern (empty = the default, frame_%frame%), the first names it gives and a
+    // note on unknown variables. export-refresh: recompute the preview.
+    in-out property <string> export-pattern;
+    in property <string> export-preview;
+    in property <string> export-pattern-note;
+    callback export-refresh();
+    // Files already exist (non-empty text): the question, the folder, some of the names and how
+    // many; the answer goes to export-clash (0 cancel export, 1 skip existing, 2 replace).
+    in property <string> export-clash-text;
+    in property <string> export-clash-folder;
+    in property <string> export-clash-names;
+    in property <int> export-clash-count;
+    callback export-clash(int);
     in-out property <float> export-quality: 90;
     // 8-bit files: false Kodak colour, true plain.
     in-out property <bool> export-plain8: false;
@@ -250,7 +272,7 @@ component StripBand inherits Canvas {
             y: b.y;
             width: b.w;
             height: b.h;
-            background: b.selected ? Theme.accent-subtle : transparent;
+            background: transparent;
             border-width: b.selected ? Theme.select-width : Theme.border-width;
             border-color: !b.include ? Theme.text-disabled : b.selected ? Theme.accent : #ffffffb0;
             Rectangle {
@@ -261,7 +283,8 @@ component StripBand inherits Canvas {
                 background: b.selected ? Theme.accent : #000000a0;
                 lbl := Text {
                     text: b.label;
-                    color: Theme.text-on-fill;
+                    color: b.selected ? Theme.text-on-accent : Theme.text-on-fill;
+                    font-family: Theme.font-mono;
                     font-size: Theme.font-small;
                     font-weight: Theme.weight-strong;
                 }
@@ -309,11 +332,16 @@ component StripBand inherits Canvas {
 // paste adjustments; dragging marked frames moves them (the order becomes the user's own).
 component ContactSheet inherits Canvas {
     in property <int> selected-index;
-    property <length> gap: Theme.space-2;
+    // Each row of the sheet is drawn as a strip of negative: sprocket holes along both edges, the
+    // edge print (frame number, Use) above each picture.
+    property <length> gap: Theme.space-3;
+    property <length> band: Theme.sprocket-band;
     property <length> cell-w: RollState.sheet-cell * 1px;
-    property <length> label-h: 20px;
+    property <length> label-h: 18px;
     property <length> pic-h: root.cell-w * 2 / 3;
-    property <length> cell-h: root.pic-h + root.label-h + 3 * Theme.space-1;
+    property <length> label-y: root.band + Theme.space-1;
+    property <length> pic-y: root.label-y + root.label-h + Theme.space-1;
+    property <length> cell-h: root.pic-y + root.pic-h + Theme.space-1 + root.band;
     property <length> step-x: root.cell-w + root.gap;
     property <length> step-y: root.cell-h + root.gap;
     property <int> n: RollState.frames.length;
@@ -377,6 +405,23 @@ component ContactSheet inherits Canvas {
         sv := ScrollView {
             content-width: sv.visible-width;
             content-height: root.rows * root.step-y + root.gap;
+            for r in root.rows: Rectangle {
+                x: 0;
+                y: root.gap + r * root.step-y;
+                width: sv.visible-width;
+                height: root.cell-h;
+                background: Theme.film-base;
+                Sprockets {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                }
+                Sprockets {
+                    x: 0;
+                    y: parent.height - Theme.sprocket-band;
+                    width: parent.width;
+                }
+            }
             for f[i] in RollState.frames: cell := Rectangle {
                 property <bool> sel: f.selected;
                 init => { if (self.sel) { root.reveal(i); } }
@@ -385,20 +430,28 @@ component ContactSheet inherits Canvas {
                 y: root.gap + floor(i / root.cols) * root.step-y;
                 width: root.cell-w;
                 height: root.cell-h;
-                border-radius: Theme.radius;
-                background: f.selected || f.marked ? Theme.accent-subtle : ta.has-hover ? Theme.raised : Theme.panel;
-                border-width: f.selected ? Theme.select-width : f.marked ? Theme.focus-width : Theme.border-width;
-                border-color: f.selected ? Theme.accent : f.marked ? Theme.accent-hover : Theme.border;
+                background: transparent;
                 opacity: root.dragging && f.marked ? 0.5 : 1;
                 accessible-role: list-item;
                 accessible-label: "Frame " + f.film;
                 accessible-item-selected: f.marked;
+                // Selection ring 2 px outside the picture (marked frames: a lighter ring).
                 Rectangle {
-                    x: Theme.space-1;
-                    y: Theme.space-1;
-                    width: parent.width - 2 * Theme.space-1;
+                    x: -4px;
+                    y: root.pic-y - 4px;
+                    width: parent.width + 8px;
+                    height: root.pic-h + 8px;
+                    border-radius: 2px;
+                    border-width: f.selected ? Theme.select-width : f.marked ? Theme.select-width : ta.has-hover ? 1px : 0;
+                    border-color: f.selected ? Theme.accent : f.marked ? Theme.caption : Theme.border;
+                }
+                Rectangle {
+                    x: 0;
+                    y: root.pic-y;
+                    width: parent.width;
                     height: root.pic-h;
                     background: Theme.canvas;
+                    clip: true;
                     Image {
                         width: parent.width;
                         height: parent.height;
@@ -448,41 +501,26 @@ component ContactSheet inherits Canvas {
                     double-clicked => { RollState.sheet-open(i); }
                 }
                 HorizontalLayout {
-                    x: Theme.space-1;
-                    y: Theme.space-1 * 2 + root.pic-h;
-                    width: parent.width - 2 * Theme.space-1;
+                    x: 2px;
+                    y: root.label-y;
+                    width: parent.width - 2px;
                     height: root.label-h;
-                    spacing: Theme.space-1;
-                    HorizontalLayout {
-                        alignment: start;
+                    spacing: Theme.space-2;
+                    EdgeLabel {
+                        label: f.film;
+                        dim: !f.include;
                         horizontal-stretch: 1;
-                        Rectangle {
-                            background: f.selected ? Theme.accent : transparent;
-                            border-radius: 3px;
-                            HorizontalLayout {
-                                padding-left: 5px;
-                                padding-right: 5px;
-                                Text {
-                                    text: f.film;
-                                    color: f.selected ? Theme.text-on-fill : Theme.text-secondary;
-                                    font-size: Theme.font-body;
-                                    font-weight: Theme.weight-strong;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                            }
-                        }
                     }
-                    if f.own: Text {
-                        text: "edited";
-                        color: Theme.text-disabled;
-                        font-size: Theme.font-small;
-                        vertical-alignment: center;
+                    if f.own: MonoText {
+                        text: "EDITED";
+                        font-size: 9px;
+                        color: Theme.caption;
                     }
                     Check {
-                        text: "Use";
+                        text: "";
                         height: root.label-h;
                         checked: f.include;
+                        accessible-label: "Use frame " + f.film;
                         toggled(on) => { RollState.set-include(i, on); }
                     }
                 }
@@ -496,37 +534,6 @@ component ContactSheet inherits Canvas {
                 background: Theme.accent;
             }
         }
-    }
-}
-
-// One of the view header's two view buttons: a single picture (Frame, key E) or a grid (Sheet,
-// key G); filled with the accent when its view is shown.
-component ViewIcon inherits Rectangle {
-    in property <bool> grid;
-    in property <bool> on;
-    in property <bool> enabled: true;
-    callback clicked();
-    width: 30px;
-    border-radius: Theme.radius-small;
-    background: root.on ? Theme.accent : ta.has-hover && root.enabled ? Theme.raised-hover : transparent;
-    accessible-role: button;
-    accessible-label: root.grid ? "Sheet view (G)" : "Frame view (E)";
-    accessible-action-default => { if (root.enabled) { root.clicked(); } }
-    Path {
-        width: 18px;
-        height: 14px;
-        viewbox-width: 18;
-        viewbox-height: 14;
-        stroke: root.on ? Theme.text-on-fill : root.enabled ? (ta.has-hover ? Theme.text : Theme.text-secondary) : Theme.text-disabled;
-        stroke-width: 1.6px;
-        fill: transparent;
-        commands: root.grid
-            ? "M 1 1 L 7.5 1 L 7.5 6 L 1 6 Z M 10.5 1 L 17 1 L 17 6 L 10.5 6 Z M 1 8 L 7.5 8 L 7.5 13 L 1 13 Z M 10.5 8 L 17 8 L 17 13 L 10.5 13 Z"
-            : "M 1 1 L 17 1 L 17 13 L 1 13 Z";
-    }
-    ta := TouchArea {
-        enabled: root.enabled;
-        clicked => { root.clicked(); }
     }
 }
 
@@ -633,54 +640,43 @@ export component MainFrameView inherits VerticalLayout {
         }
     }
     Toolbar {
-        bar: 32px;
-        surface: Theme.background;
-        // Frame | Sheet as two icon buttons (one picture, a grid); keys E and G switch too.
-        Rectangle {
-            width: 66px;
-            border-radius: Theme.radius;
-            background: Theme.panel;
-            HorizontalLayout {
-                padding: 2px;
-                spacing: 2px;
-                ViewIcon {
-                    grid: false;
-                    on: RollState.view-mode == 0;
-                    enabled: RollState.has-roll;
-                    clicked => { RollState.view-mode = 0; }
-                }
-                ViewIcon {
-                    grid: true;
-                    on: RollState.view-mode == 1;
-                    enabled: RollState.has-roll;
-                    clicked => { RollState.view-mode = 1; }
-                }
+        bar: Theme.view-bar;
+        surface: Theme.canvas;
+        line-below: false;
+        // Frame | Sheet (keys E and G switch too).
+        VerticalLayout {
+            alignment: center;
+            Segmented {
+                compact: true;
+                items: ["Frame", "Sheet"];
+                current: RollState.view-mode;
+                enabled: RollState.has-roll;
+                selected(i) => { RollState.view-mode = i; }
             }
         }
-        if RollState.view-mode == 0: Label {
+        if RollState.view-mode == 0: MonoText {
             text: RollState.view-ready ? RollState.view-note : "";
-            secondary: true;
-            small: true;
             wrap: TextWrap.no-wrap;
             overflow: TextOverflow.elide;
             horizontal-stretch: 1;
         }
-        // Sheet: the order (film order, reversed, or the user's own after a drag), what to do
-        // with several selected frames (Ctrl/Shift-click), and the thumbnail size.
-        if RollState.view-mode == 1: Label {
-            text: "Order";
-            secondary: true;
-            small: true;
+        // Sheet: the order (film order, the order scanned, reversed, or the user's own after a
+        // drag), what to do with several selected frames (Ctrl/Shift-click), and the thumbnail size.
+        if RollState.view-mode == 1: Caption {
+            text: "ORDER";
         }
-        if RollState.view-mode == 1: Segmented {
-            items: RollState.order-mode == 2 ? ["Film", "Reversed", "Custom"] : ["Film", "Reversed"];
-            current: RollState.order-mode;
-            enabled: RollState.has-roll;
-            selected(i) => {
-                if (i == 0 && RollState.order-mode != 0) { RollState.reset-order(); }
-                if (i == 1 && RollState.order-mode != 1) {
-                    if (RollState.order-mode == 2) { RollState.reset-order(); }
-                    RollState.reverse-order();
+        // order-mode: 0 film, 1 reversed, 2 the user's own, 3 as scanned.
+        if RollState.view-mode == 1: VerticalLayout {
+            alignment: center;
+            Segmented {
+                compact: true;
+                items: RollState.order-mode == 2 ? ["Film", "Scanned", "Reversed", "Custom"] : ["Film", "Scanned", "Reversed"];
+                current: RollState.order-mode == 0 ? 0 : RollState.order-mode == 3 ? 1 : RollState.order-mode == 1 ? 2 : 3;
+                enabled: RollState.has-roll;
+                selected(i) => {
+                    if (i == 0) { RollState.set-order(0); }
+                    if (i == 1) { RollState.set-order(3); }
+                    if (i == 2) { RollState.set-order(1); }
                 }
             }
         }
@@ -792,33 +788,51 @@ export component MainFrameView inherits VerticalLayout {
 // the export.
 export component FilmReel inherits Canvas {
     height: Theme.reel-height;
-    property <length> step: Theme.tile-width + Theme.space-2;
+    background: Theme.film-base;
+    property <length> step: Theme.tile-width + 10px;
+    property <length> tile-h: 16px + Theme.space-1 + Theme.tile-width * 2 / 3;
+    Rectangle {
+        y: 0;
+        height: 1px;
+        background: Theme.divider;
+    }
     if RollState.frames.length == 0: EmptyState {
         title: "";
         note: "The frames of the open roll appear here.";
     }
     // Scroll so that tile i is fully visible (content-x is 0 or negative).
     function reveal(i: int) {
-        let left = Theme.space-2 + i * root.step;
-        let right = left + Theme.tile-width + Theme.space-2;
+        let left = Theme.space-4 + i * root.step;
+        let right = left + Theme.tile-width + Theme.space-4;
         if (left < -reel.content-x) {
-            reel.content-x = -(left - Theme.space-2);
+            reel.content-x = -(left - Theme.space-4);
         } else if (right > -reel.content-x + reel.visible-width) {
             reel.content-x = reel.visible-width - right;
         }
     }
     reel := ScrollView {
-        content-width: RollState.frames.length * root.step + Theme.space-2;
-        content-height: Theme.reel-height - 14px;
+        content-width: max(reel.visible-width, RollState.frames.length * root.step + Theme.space-4);
+        content-height: Theme.reel-height - 4px;
+        // The film's edges: sprocket holes above and below the frames, scrolling with them.
+        if RollState.frames.length > 0: Sprockets {
+            x: 0;
+            y: 6px;
+            width: reel.content-width;
+        }
+        if RollState.frames.length > 0: Sprockets {
+            x: 0;
+            y: 6px + Theme.sprocket-band + 4px + root.tile-h + 4px;
+            width: reel.content-width;
+        }
         for f[i] in RollState.frames: Tile {
             init => { if (self.selected) { root.reveal(i); } }
             changed selected => { if (self.selected) { root.reveal(i); } }
-            x: Theme.space-2 + i * root.step;
-            y: Theme.space-2;
-            height: Theme.reel-height - 14px - Theme.space-2;
+            x: Theme.space-4 + i * root.step;
+            y: 6px + Theme.sprocket-band + 4px;
+            height: root.tile-h;
             image: f.thumb;
             has-image: f.has-thumb;
-            label: f.label;
+            label: f.film;
             selected: f.selected;
             include: f.include;
             clicked => { RollState.select-frame(i); }
@@ -830,23 +844,40 @@ export component FilmReel inherits Canvas {
 // Left panel while reviewing: which roll, what it holds.
 export component RollSection inherits Section {
     // A dot after the title: unsaved edits.
-    title: RollState.dirty ? "Roll \u{2022} unsaved" : "Roll";
-    // Rolls are packed files (.fx35); roll folders are no longer opened.
-    Button {
-        text: "Open roll...";
-        kind: ButtonKind.primary;
-        clicked => { RollState.browse(); }
+    title: RollState.dirty ? "Roll \u{b7} unsaved" : "Roll";
+    if RollState.has-roll: Text {
+        text: RollState.roll-title;
+        color: Theme.text;
+        font-size: Theme.font-title;
+        font-weight: Theme.weight-medium;
+        wrap: word-wrap;
     }
-    Button {
-        text: RollState.dirty ? "Save changes" : "Saved";
-        kind: RollState.dirty ? ButtonKind.primary : ButtonKind.secondary;
-        enabled: RollState.dirty && RollState.has-roll;
-        clicked => { RollState.save(); }
+    if RollState.has-roll: MonoText {
+        text: RollState.roll-facts;
+        wrap: word-wrap;
+    }
+    // Rolls are packed files (.fx35); roll folders are no longer opened.
+    HorizontalLayout {
+        spacing: Theme.space-2;
+        padding-top: Theme.space-1;
+        Button {
+            text: RollState.dirty ? "Save" : "Saved";
+            kind: RollState.dirty ? ButtonKind.primary : ButtonKind.secondary;
+            enabled: RollState.dirty && RollState.has-roll;
+            horizontal-stretch: 1;
+            clicked => { RollState.save(); }
+        }
+        Button {
+            text: "Open roll\u{2026}";
+            kind: RollState.has-roll ? ButtonKind.secondary : ButtonKind.primary;
+            horizontal-stretch: 1;
+            clicked => { RollState.browse(); }
+        }
     }
     if RollState.path != "": Label {
         text: RollState.path;
         small: true;
-        secondary: true;
+        dim: true;
         wrap: word-wrap;
     }
     if RollState.info != "": Label {
@@ -875,7 +906,7 @@ export component RollSection inherits Section {
             selected(i) => { RollState.set-format(i); }
         }
     }
-    Check {
+    Toggle {
         text: "Even light (plain colour)";
         checked: RollState.even-light;
         enabled: RollState.has-roll && RollState.progress < 0;
@@ -941,10 +972,12 @@ export component FrameSection inherits Section {
 }
 
 // A group heading inside the Adjustments section.
-component AdjGroup inherits Label {
-    secondary: true;
-    small: true;
-    strong: true;
+component AdjGroup inherits Text {
+    color: Theme.text-secondary;
+    font-family: Theme.font-mono;
+    font-size: Theme.font-caption;
+    letter-spacing: Theme.caps-spacing-tight;
+    vertical-alignment: center;
 }
 
 // Right panel while reviewing: the image adjustments of the selected frame or the whole roll
@@ -1212,8 +1245,8 @@ export component RenderingSection inherits Section {
         small: true;
         visible: RollState.kodak-available;
     }
-    if RollState.ir-available: Check {
-        text: "Remove dust and scratches (IR)";
+    if RollState.ir-available: Toggle {
+        text: "Dust removal (IR)";
         checked <=> RollState.ir-on;
         enabled: RollState.has-roll;
         toggled(on) => { RollState.set-ir(on); }
@@ -1227,13 +1260,18 @@ export component RenderingSection inherits Section {
 
 // Right panel while reviewing: the Export button (opens the export dialog) and, while an export
 // runs or after it, its progress and result.
-export component ExportBar inherits Section {
-    title: "Export";
-    collapsible: false;
+export component ExportBar inherits VerticalLayout {
     callback open();
+    padding-left: 18px;
+    padding-right: 18px;
+    padding-top: Theme.space-3;
+    padding-bottom: Theme.space-4;
+    spacing: Theme.space-2;
     Button {
-        text: RollState.export-busy ? "Exporting..." : "Export frames...";
-        kind: ButtonKind.primary;
+        text: RollState.export-busy ? "Exporting\u{2026}"
+            : RollState.used-count == 1 ? "Export 1 frame\u{2026}" : "Export " + RollState.used-count + " frames\u{2026}";
+        kind: ButtonKind.outline;
+        large: true;
         enabled: RollState.has-roll;
         clicked => { root.open(); }
     }
@@ -1246,68 +1284,264 @@ export component ExportBar inherits Section {
     }
 }
 
-// The export dialog's body: file types, colour, frames, folder, then Export (the dialog stays open
-// to show progress; Close leaves the export running).
+// A file-type tile of the export dialog: name in mono, a note under it; amber when chosen.
+component FileTypeTile inherits Rectangle {
+    in property <string> name;
+    in property <string> note;
+    in-out property <bool> on;
+    in property <bool> enabled: true;
+    callback toggled();
+    height: 58px;
+    horizontal-stretch: 1;
+    border-radius: Theme.radius;
+    border-width: Theme.border-width;
+    border-color: root.on ? Theme.accent : ta.has-hover && root.enabled ? Theme.text-secondary : Theme.border;
+    background: root.on ? #2a2117 : transparent;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: checkbox;
+    accessible-label: root.name + ", " + root.note;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => { if (root.enabled) { root.on = !root.on; root.toggled(); } }
+    VerticalLayout {
+        padding-left: Theme.space-3;
+        padding-right: Theme.space-3;
+        alignment: center;
+        spacing: 2px;
+        Text {
+            text: root.name;
+            color: root.on ? Theme.accent : Theme.text;
+            font-family: Theme.font-mono;
+            font-size: Theme.font-body;
+            font-weight: Theme.weight-strong;
+        }
+        Text {
+            text: root.note;
+            color: Theme.text-secondary;
+            font-size: Theme.font-small;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            root.on = !root.on;
+            root.toggled();
+        }
+    }
+}
+
+// A variable chip under the file-name field: a click adds it to the pattern.
+component VarChip inherits Rectangle {
+    in property <string> text;
+    in property <string> help;
+    callback clicked();
+    height: 24px;
+    min-width: t.preferred-width + 16px;
+    border-radius: 12px;
+    border-width: Theme.border-width;
+    border-color: ta.has-hover ? Theme.accent : Theme.border;
+    background: Theme.raised;
+    accessible-role: button;
+    accessible-label: "Add " + root.text + ": " + root.help;
+    accessible-action-default => { root.clicked(); }
+    t := Text {
+        text: root.text;
+        color: Theme.accent;
+        font-family: Theme.font-mono;
+        font-size: Theme.font-small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The export dialog's body: file types, colour, frames, file names, folder, then Export (the
+// dialog stays open to show progress; Close leaves the export running).
 export component ExportForm inherits VerticalLayout {
     callback close();
-    padding: Theme.space-4;
-    spacing: Theme.space-3;
-    FormField {
-        label: "File types";
-        Check {
-            text: "TIFF, 16 bit (plain colour)";
-            checked <=> RollState.export-tiff;
-            enabled: !RollState.export-busy;
+    property <bool> eight: RollState.export-jpeg || RollState.export-png;
+    property <int> count: RollState.export-selected ? (RollState.has-selection ? 1 : 0) : RollState.used-count;
+    init => { RollState.export-refresh(); }
+    spacing: Theme.space-5;
+    VerticalLayout {
+        spacing: 10px;
+        Caption { text: "FILE TYPES"; }
+        HorizontalLayout {
+            spacing: Theme.space-2;
+            FileTypeTile {
+                name: "JPEG";
+                note: "8 bit";
+                on <=> RollState.export-jpeg;
+                enabled: !RollState.export-busy;
+                toggled => { RollState.export-refresh(); }
+            }
+            FileTypeTile {
+                name: "TIFF";
+                note: "16 bit, plain colour";
+                on <=> RollState.export-tiff;
+                enabled: !RollState.export-busy;
+                toggled => { RollState.export-refresh(); }
+            }
+            FileTypeTile {
+                name: "PNG";
+                note: "8 bit";
+                on <=> RollState.export-png;
+                enabled: !RollState.export-busy;
+                toggled => { RollState.export-refresh(); }
+            }
         }
-        Check {
-            text: "JPEG";
-            checked <=> RollState.export-jpeg;
-            enabled: !RollState.export-busy;
-        }
-        Check {
-            text: "PNG";
-            checked <=> RollState.export-png;
+        if RollState.export-jpeg: SliderRow {
+            label: "JPEG quality";
+            minimum: 1;
+            maximum: 100;
+            default-value: 90;
+            signed: false;
+            fill: false;
+            value <=> RollState.export-quality;
             enabled: !RollState.export-busy;
         }
     }
-    if RollState.export-jpeg: SliderRow {
-        label: "JPEG quality";
-        minimum: 1;
-        maximum: 100;
-        default-value: 90;
-        value <=> RollState.export-quality;
-        enabled: !RollState.export-busy;
-    }
-    if RollState.export-jpeg || RollState.export-png: FormField {
-        label: "Colour of JPEG and PNG files";
-        Segmented {
-            items: ["Kodak", "Plain"];
-            current: RollState.export-plain8 || !RollState.kodak-available ? 1 : 0;
-            enabled: RollState.kodak-available && !RollState.export-busy;
-            selected(i) => { RollState.export-plain8 = i == 1; }
+    HorizontalLayout {
+        spacing: Theme.space-4;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: Theme.space-2;
+            Caption { text: "COLOUR (JPEG, PNG)"; }
+            Segmented {
+                items: ["Kodak", "Plain"];
+                current: RollState.export-plain8 || !RollState.kodak-available ? 1 : 0;
+                enabled: root.eight && RollState.kodak-available && !RollState.export-busy;
+                selected(i) => {
+                    RollState.export-plain8 = i == 1;
+                    RollState.export-refresh();
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: Theme.space-2;
+            Caption { text: "FRAMES"; }
+            Segmented {
+                items: ["Used \u{b7} " + RollState.used-count, "Selected \u{b7} " + (RollState.has-selection ? 1 : 0)];
+                current: RollState.export-selected ? 1 : 0;
+                enabled: !RollState.export-busy;
+                selected(i) => { RollState.export-selected = i == 1; }
+            }
         }
     }
-    FormField {
-        label: "Frames";
-        Segmented {
-            items: ["Marked Use", "Selected"];
-            current: RollState.export-selected ? 1 : 0;
-            enabled: !RollState.export-busy;
-            selected(i) => { RollState.export-selected = i == 1; }
+    VerticalLayout {
+        spacing: Theme.space-2;
+        HorizontalLayout {
+            Caption {
+                text: "FILE NAMES";
+                horizontal-stretch: 1;
+            }
+            if RollState.export-pattern != "" && RollState.export-pattern != "frame_%frame%": Text {
+                text: "RESET TO DEFAULT";
+                color: reset-ta.has-hover ? Theme.accent : Theme.text-secondary;
+                font-family: Theme.font-mono;
+                font-size: Theme.font-caption;
+                letter-spacing: 0.8px;
+                vertical-alignment: center;
+                reset-ta := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => {
+                        RollState.export-pattern = "";
+                        RollState.export-refresh();
+                    }
+                }
+            }
         }
-    }
-    FormField {
-        label: "Folder";
-        help: "Files that already exist are never replaced.";
         TextField {
-            text <=> RollState.export-dest;
+            text <=> RollState.export-pattern;
+            placeholder-text: "frame_%frame%";
+            font-family: Theme.font-mono;
             enabled: !RollState.export-busy;
+            edited => { RollState.export-refresh(); }
         }
-        Button {
-            text: "Choose folder...";
-            kind: ButtonKind.quiet;
-            enabled: !RollState.export-busy;
-            clicked => { RollState.export-browse(); }
+        // Chips add the variable at the end of the pattern (the default text first when empty).
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            for v in [
+                {t: "%frame%", h: "Film edge number, or place in the roll"},
+                {t: "%no%", h: "Place in the export, 01, 02, ..."},
+                {t: "%roll%", h: "Roll name, e.g. 2026-12-11_1815"},
+                {t: "%film%", h: "Film name"},
+                {t: "%iso%", h: "Film speed, e.g. 200"},
+                {t: "%date%", h: "Scan date, e.g. 2026-12-11"},
+                {t: "%colour%", h: "kodak or plain"},
+            ]: VarChip {
+                text: v.t;
+                help: v.h;
+                clicked => {
+                    RollState.export-pattern = (RollState.export-pattern == "" ? "frame_%frame%" : RollState.export-pattern) + "_" + v.t;
+                    RollState.export-refresh();
+                }
+            }
+        }
+        Text {
+            text: RollState.export-pattern-note != "" ? RollState.export-pattern-note
+                : "%frame% is the number on the film edge, or the frame's place in the roll when there is none.";
+            color: RollState.export-pattern-note != "" ? Theme.warning : Theme.text-secondary;
+            font-size: Theme.font-small + 1px;
+            wrap: word-wrap;
+        }
+        if RollState.export-preview != "": Rectangle {
+            background: #15110e;
+            border-radius: Theme.radius;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: Theme.space-2;
+                padding-bottom: Theme.space-2;
+                spacing: Theme.space-3;
+                Text {
+                    text: "PREVIEW";
+                    color: #8c7e70;
+                    font-family: Theme.font-mono;
+                    font-size: Theme.font-caption;
+                    letter-spacing: 1.4px;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: RollState.export-preview;
+                    color: Theme.text-label;
+                    font-family: Theme.font-mono;
+                    font-size: Theme.font-small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+    }
+    VerticalLayout {
+        spacing: Theme.space-2;
+        Caption { text: "FOLDER"; }
+        HorizontalLayout {
+            spacing: Theme.space-2;
+            TextField {
+                text <=> RollState.export-dest;
+                font-family: Theme.font-mono;
+                enabled: !RollState.export-busy;
+                horizontal-stretch: 1;
+            }
+            Button {
+                text: "Choose\u{2026}";
+                enabled: !RollState.export-busy;
+                clicked => { RollState.export-browse(); }
+            }
+        }
+        Text {
+            text: "Film name, ISO and frame number go into every file. If some files already exist, you are asked before they are replaced.";
+            color: Theme.text-secondary;
+            font-size: Theme.font-small + 1px;
+            wrap: word-wrap;
         }
     }
     if RollState.export-progress >= 0: ProgressBar {
@@ -1319,10 +1553,9 @@ export component ExportForm inherits VerticalLayout {
     }
     HorizontalLayout {
         alignment: end;
-        spacing: Theme.space-2;
+        spacing: 10px;
         Button {
             text: "Close";
-            kind: ButtonKind.quiet;
             clicked => { root.close(); }
         }
         if RollState.export-busy: Button {
@@ -1330,10 +1563,74 @@ export component ExportForm inherits VerticalLayout {
             clicked => { RollState.export-cancel(); }
         }
         if !RollState.export-busy: Button {
-            text: "Export";
+            text: root.count == 1 ? "Export 1 frame" : "Export " + root.count + " frames";
             kind: ButtonKind.primary;
-            enabled: RollState.has-roll;
+            enabled: RollState.has-roll && root.count > 0;
             clicked => { RollState.export-start(); }
+        }
+    }
+}
+
+// "Files already exist": replace them, skip them, or cancel the whole export (nothing written).
+export component ExportReplaceForm inherits VerticalLayout {
+    spacing: Theme.space-4;
+    VerticalLayout {
+        spacing: Theme.space-2;
+        Caption {
+            text: "FILES ALREADY EXIST";
+            color: Theme.warning;
+        }
+        Text {
+            text: RollState.export-clash-text;
+            color: Theme.text;
+            font-size: Theme.font-title;
+            font-weight: Theme.weight-medium;
+            wrap: word-wrap;
+        }
+    }
+    Rectangle {
+        background: #15110e;
+        border-radius: Theme.radius;
+        VerticalLayout {
+            padding: Theme.space-3;
+            spacing: Theme.space-1;
+            Text {
+                text: RollState.export-clash-folder;
+                color: Theme.text-secondary;
+                font-family: Theme.font-mono;
+                font-size: Theme.font-small;
+                overflow: elide;
+            }
+            Text {
+                text: RollState.export-clash-names;
+                color: Theme.text-label;
+                font-family: Theme.font-mono;
+                font-size: Theme.font-small;
+            }
+        }
+    }
+    Text {
+        text: "Replace writes over them with this export. Skip existing writes only the new files and leaves the others as they are. Cancel export writes nothing.";
+        color: Theme.text-secondary;
+        font-size: Theme.font-small + 1px;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 10px;
+        Button {
+            text: "Cancel export";
+            kind: ButtonKind.quiet;
+            clicked => { RollState.export-clash(0); }
+        }
+        Button {
+            text: "Skip existing";
+            clicked => { RollState.export-clash(1); }
+        }
+        Button {
+            text: RollState.export-clash-count == 1 ? "Replace 1 file" : "Replace " + RollState.export-clash-count + " files";
+            kind: ButtonKind.primary;
+            clicked => { RollState.export-clash(2); }
         }
     }
 }

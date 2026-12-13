@@ -5,6 +5,8 @@ pub const LICENCE: &str = "Repak Lab is open source, licensed MIT OR Apache-2.0.
 affiliated with Kodak.\n\n\
 The user interface is built with Slint, used under the Slint Royalty-free Desktop, Mobile and Web \
 Applications License 2.0 (https://slint.dev).\n\n\
+The fonts are IBM Plex Sans and IBM Plex Mono, © 2017 IBM Corp., licensed under the SIL Open Font \
+License 1.1.\n\n\
 The film codes in the film list come from The Big Film Database (dxdatabase), © 2018 Dxdatabase, \
 licensed CC BY-SA 4.0 (github.com/dxdatabase/Open-source-film-database); a selection, with shortened \
 names. The list is shared under the same licence.";

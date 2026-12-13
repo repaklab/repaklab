@@ -470,7 +470,7 @@ A roll is one packed file (session.md §11.13; roll folders are gone since 2026-
 format = "repak-lab edits"
 version = 1
 roll_orient = { quarter_turns = 2, mirror = true }
-order = "film"                        film | reversed | manual (§4.8)
+order = "film"                        film | reversed | manual | scanned (§4.8)
 picture_format = "auto"               auto | full | half | xpan (frame-geometry.md §1)
 even_light = true                     (frame-geometry.md §3)
 ir_clean = true                       (§7.7)
@@ -502,10 +502,32 @@ Dependencies: `png` (compressed PNG) and `jpeg-encoder` (pure Rust), in the libr
 Progress and Cancel in the dialog (cancel between frames).
 
 **File names and frame order (2026-12-09, docs/re/dx-framing.md §5-6).** Each frame is named after its DX
-frame number as Kodak labels it: `frame_17A.tif`, `frame_17A_kodak.png`, …; a frame without a number keeps
-`frame_NN` (its place in strip order); a repeated name gets `_2`, `_3`, …; files already in the folder are
-left alone. The names come from `dxframes::naming` over all boxes (`RollView::stems`), recomputed from the
-current boxes. Thumbnails read "N · film 17A" and the frame view "Frame N of M (film 17A)". When the roll was
+frame number as Kodak labels it: `frame_17A.tif`, `frame_17A.png`, …; a frame without a number keeps
+`frame_NN` (its place in the shown order); a repeated name gets `_2`, `_3`, …. The frame labels come from
+`dxframes::naming` over all boxes (`RollView::stems`, `export::frame_labels`), recomputed from the current
+boxes.
+
+**User name pattern (2026-12-13).** The file name is built from a pattern (setting `export_name`, empty = the
+default `frame_%frame%`, which gives exactly the names above). Variables, case-insensitive: `%frame%` (DX label,
+else the 2-digit place in the shown order), `%no%` (2-digit place in the export order), `%roll%` (the roll
+file's name without `.fx35`), `%film%` and `%iso%` (from the DX code or the user's film choice; empty when
+unknown), `%date%` (scan date; scan.toml holds no time, so it is the date the roll file's name starts with,
+`YYYY-MM-DD_HHMM.fx35`, else the file's modification date), `%colour%` (`kodak` or `plain`: the rendering that
+file got; the 16-bit TIFF is always `plain`). An unknown `%word%` stays as typed. The result is made safe for
+every OS (`export::clean_name`: `<>:"/\|?*` and control characters become `_`, trailing dots and spaces go,
+Windows device names such as CON or LPT1 get a leading `_`); an empty pattern or result falls back to the
+default; equal names get `_2`, `_3`. Kodak and plain 8-bit files no longer differ by a `_kodak` suffix. The
+label stored inside the files (EXIF/XMP frame) stays the `%frame%` value, whatever the file name. The
+form's live preview uses `export::preview_names` and `export::pattern_note`.
+
+**Existing files (2026-12-13).** Before a job starts, `export::existing_targets` lists the target files that are
+already there (every format) so the dialog can say "N of M files already exist" and offer Replace, Skip existing
+or Cancel (not starting). `ExportJob::existing` is `Existing::Replace` (write `.part`, then move it over the old
+file; if the system refuses, the old file is moved aside and put back on failure) or `Existing::Skip` (existing
+files are left alone and counted as skipped). The result reads "38 files written (31 replaced)" and "7 already
+there, skipped"; export.txt names the policy and says written / replaced / skipped per file. The automatic
+export after a scan always replaces (Scan more re-exports the whole roll). Default formats of the form: JPEG on,
+TIFF and PNG off. Thumbnails read "N · film 17A" and the frame view "Frame N of M (film 17A)". When the roll was
 read backward (DX numbers falling along the strip) the frame list, the frame view's order and the export run
 in film order (reverse strip order), and so does the strip overview above the frame view: it is drawn
 mirrored left-right (strip end at the left; `boxes::Axis`, 2026-12-09). Every pointer and key action on
@@ -569,10 +591,13 @@ it; in film / reversed order the loader sorts as before). *Film order* (header) 
 own order goes next to its neighbour along the strip; "Reset frames to automatic" and a format change go
 back to film order. Order is presentation only: each frame's Use, orientation and adjustments live in its
 box (`FrameBox`), never in a list position, and the roll balance always gets the boxes in strip order.
-**Export** writes the frames in the shown order. **File names**: DX-labelled frames stay
+*Scanned order* (`order = "scanned"`, 2026-12-13): the exact order the frames were scanned in, boxes sorted by
+first line and pixel with nothing reversed, neither for a backward roll nor for cut strips read against the
+roll (roll lines are in feed order); "Reverse order" on it makes an own order. **Export** writes the frames in
+the shown order. **File names**: DX-labelled frames stay
 `frame_<label>`; a frame without a label is `frame_NN` with **NN = its place in the shown order, from 1**
 (the number the frame list and the sheet show), a stem met again further down the order gets `_2`, `_3`
-(`dxframes::stems_shown`, `export::stems_shown`). In film order of a forward roll, and of every roll without
+(`export::frame_labels` and the pattern above). In film order of a forward roll, and of every roll without
 DX, this is exactly the old rule (NN = scan order) and the CLI's `dxframes::naming`; it differs on a backward
 roll's unlabelled frames (now numbered in film order) and in reversed / own orders. Changed 2026-12-10;
 before, NN was always the scan order.
@@ -665,6 +690,18 @@ over long idle periods (milestone 10); Kodak render time per frame on typical ma
 debounce and priorities); the Windows PnP query's exact API (milestone 6, read-only).
 
 ## 7. Visual design system
+
+**Repak Lab "Darkroom" (user decision 2026-12-13; supersedes the neutral-grey palette below where they differ).**
+The app is named Repak Lab. Chrome is warm near-black (`#17130f` window, `#1b1612` panels) with one amber accent
+(`#f0a640`, text on it `#1a1208`); group labels are IBM Plex Mono capitals in amber-brown (`#b98a4a`); text is IBM
+Plex Sans. Both fonts are bundled (`ui/fonts/`, SIL OFL 1.1). Everything behind an image stays neutral
+(`#121110`, reel and sheet `#0b0908`), so colour judgement is not biased. The film reel and the contact sheet's
+rows are drawn as negative strips (sprocket holes along both edges, the edge print, number and Use, above each
+frame). The header holds the mark and name (a click goes to the start view), SCAN | ROLL tabs, the scanner state
+in mono capitals ("No scanner detected" when none), and "?" (help, with About) and settings buttons. The start
+view asks "What are we doing today?" with Start scan and Open roll cards and the recent rolls (`recent.toml`
+beside settings.toml, `src/recent.rs`). Advance film sits under Stop. The approved mock-ups are the design
+canvas "Repak Lab: screen designs". Token values: `ui/theme.slint` (the table in §7.1 is the older palette).
 
 One design system for the whole GUI (2026-12-07). Decisions from the user: a **neutral dark theme** (a photo tool:
 neutral greys so the interface does not bias colour judgement, chrome recedes behind the images) and **compact
@@ -1008,7 +1045,7 @@ export.txt's adjustments line lists them the same way.
   terms (FX2, EEPROM, LED currents, 0x83, F135, edits.toml, lines) anywhere in the window; those go to the log
   (stderr). "Scanner program" not "firmware" in settings; "lamp" not "LEDs".
 - **One source of truth for the scanner state**: the top-bar chip (`State::label`, `state.rs`). Nothing else
-  restates it (the old "Firmware: ..." line is gone). Labels: Scanner off or not found, Driver needed, Not
+  restates it (the old "Firmware: ..." line is gone). Labels: No scanner detected, Driver needed, Not
   started, Starting scanner..., Not connected, Connecting..., Ready, Calibrating..., Scanning, Turning lamp
   off..., Stopping..., Problem: restart scanner. Tones: neutral (off / not connected), busy (accent: anything
   in progress), ready (green), needs attention (amber: driver, not started), problem (red fill).

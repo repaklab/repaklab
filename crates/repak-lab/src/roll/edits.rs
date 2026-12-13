@@ -243,6 +243,10 @@ pub enum Order {
     Reversed,
     /// The boxes in the order of [`Edits::boxes`], as the user arranged them.
     Manual,
+    /// The exact order the frames were scanned in: by first line and pixel of the roll, with
+    /// nothing reversed (roll lines are in feed/time order, also for cut strips read against the
+    /// roll).
+    Scanned,
 }
 
 impl Order {
@@ -254,6 +258,9 @@ impl Order {
             return v;
         }
         v.sort_by_key(|&i| (boxes[i].first_line, boxes[i].first_px));
+        if self == Order::Scanned {
+            return v;
+        }
         // A strip read against the roll's direction: its frames run the other way.
         for &(a, z) in &dirs.against {
             let inside = |i: &usize| (a..z).contains(&boxes[*i].first_line);
@@ -391,6 +398,7 @@ impl Edits {
                 Order::Film => "film",
                 Order::Reversed => "reversed",
                 Order::Manual => "manual",
+                Order::Scanned => "scanned",
             },
             self.format.name(),
             self.even_light,
@@ -438,6 +446,7 @@ impl Edits {
             None | Some("film") => Order::Film,
             Some("reversed") => Order::Reversed,
             Some("manual") => Order::Manual,
+            Some("scanned") => Order::Scanned,
             Some(x) => return Err(format!("order {x:?}")),
         };
         if let Some(f) = s("picture_format") {
@@ -735,6 +744,10 @@ mod tests {
         assert_eq!(Order::Film.apply(&mixed, &d), [0, 1, 3, 2, 4]);
         let d = Directions { backward: true, against: vec![(6000, 12000)] };
         assert_eq!(Order::Film.apply(&mixed, &d), [4, 2, 3, 1, 0]);
+        // Scanned: the feed order, nothing turned around whatever the directions.
+        assert_eq!(Order::Scanned.apply(&mixed, &d), [0, 1, 2, 3, 4]);
+        let sc = Edits { order: Order::Scanned, ..Edits::default() };
+        assert!(sc.to_toml().contains("order = \"scanned\"\n") && Edits::from_toml(&sc.to_toml()).unwrap().order == Order::Scanned);
         assert_eq!(d.default_orient(&mixed[2], Orient::STANDARD_BACKWARD), Orient::STANDARD);
         assert_eq!(d.default_orient(&mixed[0], Orient::STANDARD_BACKWARD), Orient::STANDARD_BACKWARD);
 

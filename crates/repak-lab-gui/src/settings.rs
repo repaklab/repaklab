@@ -43,6 +43,9 @@ pub struct Settings {
     pub window_max: bool,
     /// The contact sheet's thumbnail size (cell width, px; its Size slider).
     pub sheet_cell: u32,
+    /// The export file-name pattern (`frame_%frame%`; empty = that default). See
+    /// `export::name_pattern`.
+    pub export_name: String,
 }
 
 /// Defaults: IR and raw DX on (user decision 2026-12-09: read IR and DX by default).
@@ -64,6 +67,7 @@ impl Default for Settings {
             window: None,
             window_max: false,
             sheet_cell: SHEET_CELL,
+            export_name: String::new(),
         }
     }
 }
@@ -127,6 +131,7 @@ impl Settings {
                     }
                 }
                 "window_max" => s.window_max = v == "1",
+                "export_name" => s.export_name = v.clone(),
                 "sheet_cell" => {
                     if let Some(c) = v.parse::<u32>().ok().filter(|c| SHEET_CELL_RANGE.contains(c)) {
                         s.sheet_cell = c;
@@ -142,7 +147,7 @@ impl Settings {
         let q = |s: &str| toml::Value::String(s.to_string()).to_string();
         format!(
             "# repak-lab GUI settings (Settings dialog, Scan screen choices, window place).\n\
-             firmware = {}\noutput_root = {}\nfilm = {}  # 0 colour C-41, 1 slide, 2 B&W\nbw_c41 = {}\nres = {}  # 0 Base 16, 1 Base 8, 2 Base 4\ndx_raw = {}\nir_clean = {}\ncut_strips = {}\nhot_start = {}\nbatch = {}\nauto_export = {}\ndebug_log = {}\nsheet_cell = {}\n",
+             firmware = {}\noutput_root = {}\nfilm = {}  # 0 colour C-41, 1 slide, 2 B&W\nbw_c41 = {}\nres = {}  # 0 Base 16, 1 Base 8, 2 Base 4\ndx_raw = {}\nir_clean = {}\ncut_strips = {}\nhot_start = {}\nbatch = {}\nauto_export = {}\ndebug_log = {}\nsheet_cell = {}\nexport_name = {}\n",
             q(&self.firmware),
             q(&self.output_root),
             self.film,
@@ -155,8 +160,9 @@ impl Settings {
             self.batch,
             self.auto_export,
             self.debug_log,
-            self.sheet_cell
-        ) + &match self.window {
+            self.sheet_cell,
+            q(&self.export_name)
+        ) +&match self.window {
             Some((x, y, w, h)) => format!("window = [{x}, {y}, {w}, {h}]  # x, y, width, height (px)\nwindow_max = {}\n", self.window_max),
             None => String::new(),
         }
@@ -253,6 +259,7 @@ mod tests {
             window: Some((-1200, 40, 1400, 900)),
             window_max: true,
             sheet_cell: 320,
+            export_name: "%roll%_%no%_%frame%".into(),
         };
         // Missing file: the defaults; a saved file reads back as saved.
         assert_eq!(Settings::load(&dir).res, 0);

@@ -5,12 +5,345 @@
 //   status line
 // All scanner traffic goes through Rust callbacks to the worker. Built only from components.slint.
 import { AboutSlint, Palette, TextEdit } from "std-widgets.slint";
-import { Button, ButtonKind, Canvas, Check,Dialog, DialogFooter, EmptyState, FormField, Label, MessageLine, PanelHandle, ProgressBar, Section, Segmented, SidePanel, SliderRow, StatusChip, TextField, Theme, Tone, Toolbar } from "components.slint";
-import { AdjustSection, BoxItem, ExportBar, ExportForm, FilmReel, FrameItem, FrameSection, MainFrameView, RenderingSection, RollSection, RollState, TileItem } from "roll.slint";
+import { Button, ButtonKind, Canvas, Caption, Check, Dialog, MonoText, Toggle, DialogFooter, EmptyState, FormField, Label, MessageLine, PanelHandle, ProgressBar, Section, Segmented, SidePanel, SliderRow, StatusChip, TextField, Theme, Tone, Toolbar } from "components.slint";
+import { AdjustSection, BoxItem, ExportBar, ExportForm, ExportReplaceForm, FilmReel, FrameItem, FrameSection, MainFrameView, RenderingSection, RollSection, RollState, TileItem } from "roll.slint";
 export { RollState, TileItem, BoxItem, FrameItem }
 
+// The app's mark (a film frame with sprocket holes) and name; a click goes home (the start view).
+component Brand inherits Rectangle {
+    in property <bool> enabled: true;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: "Repak Lab: start";
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 22px;
+                height: 16px;
+                Path {
+                    width: 22px;
+                    height: 16px;
+                    viewbox-width: 22;
+                    viewbox-height: 16;
+                    commands: "M 1 0.5 L 21 0.5 Q 21.5 0.5 21.5 1 L 21.5 15 Q 21.5 15.5 21 15.5 L 1 15.5 Q 0.5 15.5 0.5 15 L 0.5 1 Q 0.5 0.5 1 0.5 Z";
+                    stroke: Theme.accent;
+                    stroke-width: 1px;
+                    fill: transparent;
+                }
+                for p in [{x: 3px, y: 2.5px}, {x: 9.75px, y: 2.5px}, {x: 16.5px, y: 2.5px}, {x: 3px, y: 11.5px}, {x: 9.75px, y: 11.5px}, {x: 16.5px, y: 11.5px}]: Rectangle {
+                    x: p.x;
+                    y: p.y;
+                    width: 2.5px;
+                    height: 2px;
+                    background: Theme.accent;
+                }
+            }
+        }
+        Text {
+            text: "REPAK LAB";
+            color: ta.has-hover && root.enabled ? Theme.accent : Theme.text;
+            font-family: Theme.font-mono;
+            font-size: 13px;
+            font-weight: Theme.weight-strong;
+            letter-spacing: 2.3px;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A header tab (SCAN, ROLL): mono capitals, an amber line under the current one.
+component NavTab inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    in property <bool> enabled: true;
+    callback clicked();
+    min-width: t.preferred-width + 28px;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selected: root.on;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    t := Text {
+        text: root.text.to-uppercase();
+        color: !root.enabled && !root.on ? Theme.text-disabled : root.on || ta.has-hover ? Theme.text : Theme.text-secondary;
+        font-family: Theme.font-mono;
+        font-size: 12px;
+        letter-spacing: 1.7px;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+    if root.on: Rectangle {
+        x: 0;
+        y: parent.height - 2px;
+        height: 2px;
+        background: Theme.accent;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The header's square buttons: help ("?") and settings (a gear).
+component HeaderIcon inherits Rectangle {
+    in property <bool> help;
+    callback clicked();
+    width: 32px;
+    height: 32px;
+    border-radius: Theme.radius;
+    border-width: Theme.border-width;
+    border-color: Theme.border;
+    background: ta.pressed ? Theme.raised-pressed : ta.has-hover ? Theme.raised : transparent;
+    accessible-role: button;
+    accessible-label: root.help ? "Help" : "Settings";
+    accessible-action-default => { root.clicked(); }
+    if root.help: Text {
+        text: "?";
+        color: Theme.text-label;
+        font-family: Theme.font-mono;
+        font-size: 14px;
+        font-weight: Theme.weight-medium;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if !root.help: Path {
+        width: 16px;
+        height: 16px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 10.2 8 A 2.2 2.2 0 1 1 5.8 8 A 2.2 2.2 0 1 1 10.2 8 Z M 8 1.5 L 8 3.5 M 8 12.5 L 8 14.5 M 1.5 8 L 3.5 8 M 12.5 8 L 14.5 8 M 3.4 3.4 L 4.8 4.8 M 11.2 11.2 L 12.6 12.6 M 3.4 12.6 L 4.8 11.2 M 11.2 4.8 L 12.6 3.4";
+        stroke: Theme.text-label;
+        stroke-width: 1.3px;
+        fill: transparent;
+    }
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// One recent roll on the start view: when it was scanned, the film, frames and resolution.
+export struct RecentItem {
+    date: string,
+    film: string,
+    frames: string,
+    base: string,
+}
+
+// A large choice card on the start view (Start scan amber, Open roll dark).
+component StartCard inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> primary;
+    in property <bool> folder;
+    in property <bool> enabled: true;
+    callback clicked();
+    width: 320px;
+    height: 176px;
+    border-radius: Theme.radius-large;
+    property <color> ink: root.primary ? Theme.text-on-accent : Theme.accent;
+    background: root.primary ? (ta.pressed ? Theme.accent-pressed : ta.has-hover ? Theme.accent-hover : Theme.accent)
+        : (ta.pressed ? Theme.raised-pressed : ta.has-hover ? Theme.raised : Theme.panel);
+    border-width: root.primary ? 0 : Theme.border-width;
+    border-color: ta.has-hover ? Theme.accent : Theme.border;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    VerticalLayout {
+        padding: 22px;
+        HorizontalLayout {
+            alignment: start;
+            if !root.folder: Rectangle {
+                width: 40px;
+                height: 28px;
+                Path {
+                    width: 40px;
+                    height: 28px;
+                    viewbox-width: 22;
+                    viewbox-height: 16;
+                    commands: "M 1 0.5 L 21 0.5 L 21.5 1 L 21.5 15 L 21 15.5 L 1 15.5 L 0.5 15 L 0.5 1 Z";
+                    stroke: root.ink;
+                    stroke-width: 1px;
+                    fill: transparent;
+                }
+                for p in [{x: 3, y: 2.5}, {x: 9.75, y: 2.5}, {x: 16.5, y: 2.5}, {x: 3, y: 11.5}, {x: 9.75, y: 11.5}, {x: 16.5, y: 11.5}]: Rectangle {
+                    x: p.x * 40px / 22;
+                    y: p.y * 28px / 16;
+                    width: 2.5 * 40px / 22;
+                    height: 2 * 28px / 16;
+                    background: root.ink;
+                }
+            }
+            if root.folder: Path {
+                width: 34px;
+                height: 28px;
+                viewbox-width: 17;
+                viewbox-height: 14;
+                commands: "M 1 2.5 L 6 2.5 L 7.5 4 L 16 4 L 16 13 L 1 13 Z";
+                stroke: root.ink;
+                stroke-width: 1.1px;
+                fill: transparent;
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
+        Text {
+            text: root.title;
+            color: root.primary ? Theme.text-on-accent : Theme.text;
+            font-size: 20px;
+            font-weight: Theme.weight-strong;
+        }
+        Rectangle { height: 6px; }
+        Text {
+            text: root.detail.to-uppercase();
+            color: root.primary ? Theme.text-on-accent : Theme.text-secondary;
+            font-family: Theme.font-mono;
+            font-size: Theme.font-small;
+            letter-spacing: 0.7px;
+            wrap: word-wrap;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Home: what to do (start a scan or open a roll) and the rolls opened lately.
+component StartView inherits Rectangle {
+    in property <bool> can-scan;
+    in property <bool> connected;
+    in property <string> scan-note;
+    in property <string> model: "Kodak Pakon F-135 Plus";
+    in property <string> scan-summary;
+    in property <[RecentItem]> recent;
+    callback start-scan();
+    callback open-roll();
+    callback open-recent(int);
+    background: Theme.canvas;
+    VerticalLayout {
+        alignment: center;
+        spacing: 40px;
+        VerticalLayout {
+            spacing: 10px;
+            Text {
+                text: root.model.to-uppercase();
+                color: Theme.caption;
+                font-family: Theme.font-mono;
+                font-size: Theme.font-small;
+                letter-spacing: 3.3px;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: "What are we doing today?";
+                color: Theme.text;
+                font-size: 30px;
+                font-weight: Theme.weight-medium;
+                horizontal-alignment: center;
+            }
+        }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 20px;
+            StartCard {
+                title: "Start scan";
+                detail: root.scan-summary;
+                primary: true;
+                clicked => { root.start-scan(); }
+            }
+            StartCard {
+                title: "Open roll\u{2026}";
+                detail: "A .fx35 file from any folder";
+                folder: true;
+                clicked => { root.open-roll(); }
+            }
+        }
+        if !root.connected && root.scan-note != "": Text {
+            text: root.scan-note;
+            color: Theme.text-secondary;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        if root.recent.length > 0: HorizontalLayout {
+            alignment: center;
+            VerticalLayout {
+                width: 660px;
+                Rectangle {
+                    height: 26px;
+                    Caption {
+                        x: 0;
+                        y: 0;
+                        height: 18px;
+                        text: "RECENT ROLLS";
+                    }
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: Theme.divider;
+                    }
+                }
+                for r[i] in root.recent: Rectangle {
+                    height: 40px;
+                    background: row-ta.has-hover ? Theme.raised : transparent;
+                    accessible-role: button;
+                    accessible-label: "Open the roll of " + r.date;
+                    accessible-action-default => { root.open-recent(i); }
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        MonoText {
+                            text: r.date;
+                            secondary: false;
+                            font-size: 12px;
+                            width: 170px;
+                        }
+                        MonoText {
+                            text: r.film;
+                            color: Theme.text-label;
+                            font-size: 12px;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        MonoText {
+                            text: r.frames;
+                            font-size: 12px;
+                            width: 120px;
+                        }
+                        MonoText {
+                            text: r.base;
+                            font-size: 12px;
+                            width: 90px;
+                            horizontal-alignment: right;
+                        }
+                    }
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: #241e18;
+                    }
+                    row-ta := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => { root.open-recent(i); }
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
-    title: "Pakon F-X35";
+    title: "Repak Lab";
+    default-font-family: Theme.font-sans;
     min-width: 900px;
     min-height: 560px;
     preferred-width: 1100px;
@@ -104,7 +437,10 @@ export component AppWindow inherits Window {
     in-out property <int> overlay: 0;
     // The context the user chose: 0 scan, 1 roll (2, the former Export screen, is the roll
     // context; export lives in its right panel).
-    in-out property <int> screen: 0;
+    in-out property <int> screen: 2;
+    // The start view's recent rolls (newest first).
+    in property <[RecentItem]> recent;
+    callback open-recent(int);
     // Side panels the user hid with their edge handles, per context.
     in-out property <bool> scan-left-open: true;
     in-out property <bool> roll-left-open: true;
@@ -126,7 +462,8 @@ export component AppWindow inherits Window {
 
     // The context decides what the panels hold: a running scan or calibration is always the scan
     // context.
-    property <int> context: root.can-stop ? 0 : root.screen == 0 ? 0 : 1;
+    // 0 scan, 1 roll, 2 the start view (home: start a scan, open a roll, recent rolls).
+    property <int> context: root.can-stop ? 0 : root.screen == 0 ? 0 : root.screen == 2 ? 2 : 1;
     property <bool> left-open: context == 0 ? scan-left-open : roll-left-open;
     property <Tone> state-tone: state-kind == 1 ? Tone.busy : state-kind == 2 ? Tone.success
         : state-kind == 3 ? Tone.warning : state-kind == 4 ? Tone.danger : Tone.neutral;
@@ -142,62 +479,80 @@ export component AppWindow inherits Window {
     }
 
     VerticalLayout {
-        // ---- top bar ----
-        Toolbar {
-            StatusChip {
-                text: root.state-label;
-                tone: root.state-tone;
-            }
-            Label {
-                text: root.model-text;
-                secondary: true;
-                wrap: TextWrap.no-wrap;
-                overflow: TextOverflow.elide;
-                min-width: 0;
-                horizontal-stretch: 1;
-            }
-            Segmented {
-                items: ["Scan", "Roll"];
-                current: root.context;
-                enabled: !root.can-stop;
-                selected(i) => { root.screen = i; }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            if root.can-done: Button {
-                text: "Done \u{2014} finish roll";
-                kind: ButtonKind.primary;
-                clicked => { root.done-roll(); }
-            }
-            if root.action-text != "": Button {
-                text: root.action-text;
-                kind: root.can-stop ? ButtonKind.danger : root.can-disconnect ? ButtonKind.quiet : ButtonKind.secondary;
-                clicked => {
-                    if (root.can-stop) { root.stop(); }
-                    else if (root.can-load) { root.load-firmware(); }
-                    else if (root.can-connect) { root.connect(); }
-                    else if (root.can-disconnect) { root.disconnect(); }
+        // ---- header: the name (home), Scan | Roll, the scanner's state, help and settings ----
+        Rectangle {
+            height: Theme.bar-height;
+            background: Theme.background;
+            HorizontalLayout {
+                padding-left: Theme.space-4;
+                padding-right: Theme.space-4;
+                spacing: Theme.space-6;
+                Brand {
+                    width: Theme.left-panel-width - Theme.space-4;
+                    enabled: !root.can-stop;
+                    clicked => { root.screen = 2; }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-1;
+                    NavTab {
+                        text: "Scan";
+                        on: root.context == 0;
+                        enabled: !root.can-stop;
+                        clicked => { root.screen = 0; }
+                    }
+                    NavTab {
+                        text: "Roll";
+                        on: root.context == 1;
+                        enabled: !root.can-stop;
+                        clicked => { root.screen = 1; }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                HorizontalLayout {
+                    alignment: end;
+                    horizontal-stretch: 0;
+                    spacing: Theme.space-2;
+                    padding-top: (Theme.bar-height - Theme.control-height) / 2;
+                    padding-bottom: (Theme.bar-height - Theme.control-height) / 2;
+                    StatusChip {
+                        text: (root.connected && root.model-text != "" ? root.model-text + " \u{b7} " : "") + root.state-label;
+                        tone: root.state-tone;
+                    }
+                    if root.can-done: Button {
+                        text: "Done \u{2014} finish roll";
+                        kind: ButtonKind.primary;
+                        clicked => { root.done-roll(); }
+                    }
+                    if root.action-text != "": Button {
+                        text: root.action-text;
+                        kind: root.can-stop ? ButtonKind.danger : root.can-disconnect ? ButtonKind.quiet : ButtonKind.secondary;
+                        clicked => {
+                            if (root.can-stop) { root.stop(); }
+                            else if (root.can-load) { root.load-firmware(); }
+                            else if (root.can-connect) { root.connect(); }
+                            else if (root.can-disconnect) { root.disconnect(); }
+                        }
+                    }
+                    if root.connected && !root.can-stop: Button {
+                        text: "Lamp off";
+                        kind: ButtonKind.quiet;
+                        enabled: root.can-lamp-off;
+                        clicked => { root.lamp-off(); }
+                    }
+                    HeaderIcon {
+                        help: true;
+                        clicked => { root.overlay = 2; }
+                    }
+                    HeaderIcon {
+                        help: false;
+                        clicked => { root.overlay = 1; }
+                    }
                 }
             }
-            if root.connected && !root.can-stop: Button {
-                text: "Lamp off";
-                kind: ButtonKind.danger;
-                enabled: root.can-lamp-off;
-                clicked => { root.lamp-off(); }
-            }
-            Button {
-                text: "Settings";
-                kind: ButtonKind.quiet;
-                clicked => { root.overlay = 1; }
-            }
-            Button {
-                text: "Help";
-                kind: ButtonKind.quiet;
-                clicked => { root.overlay = 2; }
-            }
-            Button {
-                text: "About";
-                kind: ButtonKind.quiet;
-                clicked => { root.overlay = 3; }
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.divider;
             }
         }
 
@@ -230,16 +585,6 @@ export component AppWindow inherits Window {
                             kind: ButtonKind.quiet;
                             clicked => { root.disconnect(); }
                         }
-                    }
-                    if root.connected: Button {
-                        text: "Advance film";
-                        enabled: root.can-advance;
-                        clicked => { root.advance(); }
-                    }
-                    if root.connected: Label {
-                        text: "Moves film out of the scanner (forward only, up to 30 s). Press Stop when it is out.";
-                        secondary: true;
-                        small: true;
                     }
                 }
                 Section {
@@ -286,7 +631,7 @@ export component AppWindow inherits Window {
                         secondary: true;
                         small: true;
                     }
-                    Check {
+                    Toggle {
                         text: "Keep warm between rolls";
                         checked <=> root.hot-start;
                         enabled: !root.can-stop;
@@ -297,7 +642,7 @@ export component AppWindow inherits Window {
                         secondary: true;
                         small: true;
                     }
-                    Check {
+                    Toggle {
                         text: "Batch: rolls into one folder";
                         checked <=> root.batch;
                         enabled: !root.can-stop;
@@ -308,7 +653,7 @@ export component AppWindow inherits Window {
                         secondary: true;
                         small: true;
                     }
-                    Check {
+                    Toggle {
                         text: "Export each roll automatically";
                         checked <=> root.auto-export;
                         toggled => { root.scan-settings-changed(); }
@@ -320,18 +665,18 @@ export component AppWindow inherits Window {
                     }
                     // Infrared dust and scratch removal: Base 4 always scans infrared (shown
                     // ticked, fixed); at Base 8 / 16 the user's choice, colour negative only.
-                    if root.res-index == 2: Check {
+                    if root.res-index == 2: Toggle {
                         text: "Infrared dust and scratch removal";
                         checked: true;
                         enabled: false;
                     }
-                    if root.res-index != 2 && (root.film-index == 0 || root.film-index == 3): Check {
+                    if root.res-index != 2 && (root.film-index == 0 || root.film-index == 3): Toggle {
                         text: "Infrared dust and scratch removal";
                         checked <=> root.ir-clean;
                         enabled: !root.can-stop;
                         toggled => { root.scan-settings-changed(); }
                     }
-                    if root.res-index != 2 && root.film-index != 0 && root.film-index != 3: Check {
+                    if root.res-index != 2 && root.film-index != 0 && root.film-index != 3: Toggle {
                         text: "Infrared dust and scratch removal";
                         checked: false;
                         enabled: false;
@@ -351,7 +696,30 @@ export component AppWindow inherits Window {
                 RenderingSection { }
                 FrameSection { }
             }
-            PanelHandle {
+            if root.context == 2: StartView {
+                horizontal-stretch: 1;
+                can-scan: root.can-scan;
+                connected: root.connected;
+                scan-note: root.connected ? "" : "No scanner detected: switch it on to connect. Rolls scanned before can be opened any time.";
+                recent: root.recent;
+                scan-summary: (root.film-index == 0 ? "C-41" : root.film-index == 1 ? "Slide" : "B&W")
+                    + " \u{b7} " + (root.res-index == 0 ? "Base 16" : root.res-index == 1 ? "Base 8" : "Base 4")
+                    + " \u{b7} " + (root.cut-strips ? "Cut strips" : "Uncut roll")
+                    + (root.res-index == 2 || (root.ir-clean && root.film-index == 0) ? " \u{b7} IR" : "");
+                start-scan => {
+                    root.screen = 0;
+                    if (root.can-scan) { root.start-scan(); }
+                }
+                open-roll => {
+                    root.screen = 1;
+                    RollState.browse();
+                }
+                open-recent(i) => {
+                    root.screen = 1;
+                    root.open-recent(i);
+                }
+            }
+            if root.context != 2: PanelHandle {
                 left: true;
                 open: root.left-open;
                 toggled => {
@@ -430,7 +798,7 @@ export component AppWindow inherits Window {
                 horizontal-stretch: 1;
             }
 
-            PanelHandle {
+            if root.context != 2: PanelHandle {
                 left: false;
                 open: root.right-open;
                 toggled => { root.right-open = !root.right-open; }
@@ -473,6 +841,12 @@ export component AppWindow inherits Window {
                         enabled: root.can-stop;
                         clicked => { root.stop(); }
                     }
+                    // Moves film out of the scanner (forward only, up to 30 s; Stop ends it).
+                    if root.connected: Button {
+                        text: "Advance film";
+                        enabled: root.can-advance;
+                        clicked => { root.advance(); }
+                    }
                     // The steps of a scan; the current one strong, done ones dim.
                     if root.scan-phase >= 0: VerticalLayout {
                         spacing: 2px;
@@ -485,8 +859,8 @@ export component AppWindow inherits Window {
                         text: root.progress-text;
                         small: true;
                     }
-                    Label {
-                        text: root.can-stop ? root.activity : root.scan-note != "" ? root.scan-note : "Stop turns the lamp off and stops the film at any time during a scan.";
+                    if root.can-stop || root.scan-note != "": Label {
+                        text: root.can-stop ? root.activity : root.scan-note;
                         secondary: true;
                         small: true;
                     }
@@ -561,17 +935,28 @@ export component AppWindow inherits Window {
                 }
             }
             // roll context, right: export, then the adjustments
-            if root.context == 1 && root.right-open: SidePanel {
-                panel-width: Theme.right-panel-width;
-                ExportBar {
-                    open => { root.overlay = 4; }
+            if root.context == 1 && root.right-open: Rectangle {
+                width: Theme.right-panel-width;
+                background: Theme.panel;
+                VerticalLayout {
+                    SidePanel {
+                        panel-width: Theme.right-panel-width;
+                        vertical-stretch: 1;
+                        AdjustSection { }
+                    }
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.divider;
+                    }
+                    ExportBar {
+                        open => { root.overlay = 4; }
+                    }
                 }
-                AdjustSection { }
             }
         }
 
         // ---- film reel ----
-        FilmReel { }
+        if root.context != 2: FilmReel { }
 
         // ---- status line ----
         Rectangle {
@@ -674,13 +1059,32 @@ export component AppWindow inherits Window {
             close => { root.overlay = 0; }
         }
     }
+    // An export found files already in its folder: replace, skip them, or cancel the export.
+    if RollState.export-clash-text != "": Dialog {
+        title: "Export frames";
+        warning: true;
+        close => { RollState.export-clash(0); }
+        ExportReplaceForm { }
+    }
     if root.overlay == 2: Dialog {
-        title: "Connecting the scanner";
+        title: "Help";
         close => { root.overlay = 0; }
+        Caption { text: "CONNECTING THE SCANNER"; }
         Label { text: root.driver-help; }
+        DialogFooter {
+            Button {
+                text: "About Repak Lab";
+                kind: ButtonKind.quiet;
+                clicked => { root.overlay = 3; }
+            }
+            Button {
+                text: "Close";
+                clicked => { root.overlay = 0; }
+            }
+        }
     }
     if root.overlay == 3: Dialog {
-        title: "About Pakon F-X35";
+        title: "About Repak Lab";
         close => { root.overlay = 0; }
         Label { text: root.licence-text; }
         HorizontalLayout {

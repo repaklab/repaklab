@@ -25,10 +25,10 @@ pub enum Msg {
 }
 
 /// Export `dir` on a new thread; progress and the result go to `tx`.
-pub fn spawn(dir: PathBuf, tx: Sender<Msg>) -> std::io::Result<()> {
+pub fn spawn(dir: PathBuf, pattern: String, tx: Sender<Msg>) -> std::io::Result<()> {
     std::thread::Builder::new().name("auto-export".into()).spawn(move || {
         let cancel = AtomicBool::new(false);
-        let r = run(&dir, &cancel, |t| {
+        let r = run(&dir, &pattern, &cancel, |t| {
             let _ = tx.send(Msg::Line(t));
         });
         let _ = tx.send(Msg::Done(dir, r));
@@ -37,7 +37,7 @@ pub fn spawn(dir: PathBuf, tx: Sender<Msg>) -> std::io::Result<()> {
 }
 
 /// The export of one packed roll (see the module text).
-pub fn run(dir: &Path, cancel: &AtomicBool, mut line: impl FnMut(String)) -> Result<ExportResult, String> {
+pub fn run(dir: &Path, pattern: &str, cancel: &AtomicBool, mut line: impl FnMut(String)) -> Result<ExportResult, String> {
     let saved = roll::read_edits(dir).map_err(|e| e.to_string())?;
     let (format, even_light) = saved.as_ref().map_or((Choice::Auto, true), |e| (e.format, e.even_light));
     let opts = OpenOpts { format, no_flatten: !even_light, ..OpenOpts::default() };
@@ -63,7 +63,10 @@ pub fn run(dir: &Path, cancel: &AtomicBool, mut line: impl FnMut(String)) -> Res
     let kd = Kd::new(&roll, &a.render).and_then(Result::ok);
     let ir: Option<Cleaner> = Cleaner::open(&roll).ok().flatten();
     let job = ExportJob {
-        names: Vec::new(),
+        labels: Vec::new(),
+        pattern: pattern.to_string(),
+        // Scan more re-exports the whole roll: the files of the last export are replaced.
+        existing: export::Existing::Replace,
         // <stem>_export beside the roll file.
         dir: repak_lab::pack::beside(dir, "export"),
         tiff: false,

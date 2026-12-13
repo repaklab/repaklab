@@ -5,7 +5,9 @@ import { LineEdit, ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 export { Theme }
 
-export enum ButtonKind { primary, secondary, quiet, danger }
+// primary: amber fill; outline: amber outline (the roll's Export); secondary: raised with a border;
+// quiet: no fill until hovered; danger: red fill.
+export enum ButtonKind { primary, secondary, quiet, danger, outline }
 
 // Tone of a chip, message or help text.
 export enum Tone { neutral, busy, success, warning, danger }
@@ -21,6 +23,26 @@ global Tones {
 }
 
 // ---- text ----
+
+// The upper-case mono label over a group (ROLL, FORMAT, ADJUST), amber-brown.
+export component Caption inherits Text {
+    font-family: Theme.font-mono;
+    font-size: Theme.font-caption;
+    font-weight: Theme.weight-medium;
+    letter-spacing: Theme.caps-spacing;
+    color: Theme.caption;
+    vertical-alignment: center;
+}
+
+// Mono text for numbers and short facts (FUJI C200 · ISO 200), upper case by the caller.
+export component MonoText inherits Text {
+    in property <bool> secondary: true;
+    font-family: Theme.font-mono;
+    font-size: Theme.font-small;
+    letter-spacing: Theme.caps-spacing-tight;
+    color: secondary ? Theme.text-secondary : Theme.text;
+    vertical-alignment: center;
+}
 
 // Plain text on a panel. `secondary` for supporting text, `small` for captions.
 export component Label inherits Text {
@@ -83,23 +105,29 @@ export component Button inherits Rectangle {
     height: large ? Theme.control-large : Theme.control-height;
     min-width: lay.preferred-width;
     horizontal-stretch: 0;
-    border-radius: Theme.radius-small;
-    background: !enabled ? (fill ? Theme.raised : (kind == ButtonKind.quiet ? transparent : Theme.raised))
+    border-radius: Theme.radius;
+    background: !enabled ? (kind == ButtonKind.quiet || kind == ButtonKind.outline ? transparent : Theme.raised)
         : kind == ButtonKind.primary ? (down ? Theme.accent-pressed : hover ? Theme.accent-hover : Theme.accent)
         : kind == ButtonKind.danger ? (down ? Theme.danger-fill-pressed : hover ? Theme.danger-fill-hover : Theme.danger-fill)
         : kind == ButtonKind.quiet ? (down ? Theme.raised-pressed : hover ? Theme.raised : transparent)
+        : kind == ButtonKind.outline ? (down ? Theme.raised-pressed : hover ? Theme.accent-subtle : transparent)
         : (down ? Theme.raised-pressed : hover ? Theme.raised-hover : Theme.raised);
-    border-width: fs.has-focus ? Theme.focus-width : 0;
-    border-color: Theme.focus;
+    border-width: fs.has-focus ? Theme.focus-width
+        : kind == ButtonKind.secondary || kind == ButtonKind.outline ? Theme.border-width : 0;
+    border-color: fs.has-focus ? Theme.focus
+        : kind == ButtonKind.outline ? (enabled ? Theme.accent : Theme.border) : Theme.border;
 
     lay := HorizontalLayout {
         padding-left: Theme.space-3;
         padding-right: Theme.space-3;
         Text {
             text: root.text;
-            color: !root.enabled ? Theme.text-disabled : root.fill ? Theme.text-on-fill : Theme.text;
+            color: !root.enabled ? Theme.text-disabled
+                : root.kind == ButtonKind.primary ? Theme.text-on-accent
+                : root.kind == ButtonKind.danger ? Theme.text-on-fill
+                : root.kind == ButtonKind.outline ? Theme.accent : Theme.text;
             font-size: root.large ? Theme.font-strong : Theme.font-body;
-            font-weight: root.fill || root.large ? Theme.weight-strong : Theme.weight-normal;
+            font-weight: root.fill || root.large || root.kind == ButtonKind.outline ? Theme.weight-strong : Theme.weight-normal;
             horizontal-alignment: center;
             vertical-alignment: center;
             accessible-role: none;
@@ -137,30 +165,34 @@ export component Segmented inherits Rectangle {
     in property <bool> enabled: true;
     // Items from this index on are shown but cannot be chosen (e.g. "Base 4", not available yet).
     in property <int> enabled-count: 1000;
+    // Smaller, for a bar (Frame / Sheet, This frame / Whole roll).
+    in property <bool> compact;
     callback selected(int);
-    height: Theme.control-height;
+    height: compact ? 24px : Theme.control-height;
     min-width: row.preferred-width;
     horizontal-stretch: 0;
     border-radius: Theme.radius;
-    background: Theme.raised-pressed;
+    background: transparent;
     border-width: Theme.border-width;
     border-color: Theme.border;
     row := HorizontalLayout {
-        padding: 2px;
-        spacing: 2px;
+        padding: 1px;
+        spacing: 0px;
         for it[i] in root.items: Rectangle {
             horizontal-stretch: 1;
-            min-width: t.preferred-width + 2 * Theme.space-3;
+            min-width: t.preferred-width + 2 * (root.compact ? Theme.space-2 : Theme.space-3);
             border-radius: Theme.radius-small;
-            background: i == root.current ? (root.enabled ? Theme.raised-hover : Theme.raised) : s-ta.has-hover && root.enabled && i < root.enabled-count ? Theme.raised : transparent;
+            background: i == root.current ? (root.enabled ? Theme.accent-subtle : Theme.raised) : s-ta.has-hover && root.enabled && i < root.enabled-count ? Theme.raised : transparent;
             accessible-role: tab;
             accessible-label: it;
             accessible-item-selected: i == root.current;
             t := Text {
-                text: it;
-                font-size: Theme.font-body;
-                font-weight: i == root.current ? Theme.weight-strong : Theme.weight-normal;
-                color: !root.enabled || i >= root.enabled-count ? Theme.text-disabled : i == root.current ? Theme.text : Theme.text-secondary;
+                text: it.to-uppercase();
+                font-family: Theme.font-mono;
+                font-size: root.compact ? Theme.font-caption : Theme.font-small;
+                letter-spacing: Theme.caps-spacing-tight;
+                font-weight: i == root.current ? Theme.weight-medium : Theme.weight-normal;
+                color: !root.enabled || i >= root.enabled-count ? Theme.text-disabled : i == root.current ? Theme.accent : Theme.text-secondary;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -203,13 +235,10 @@ export component StatusChip inherits Rectangle {
     height: Theme.control-height;
     min-width: row.preferred-width;
     max-width: row.preferred-width;
-    border-radius: Theme.control-height / 2;
-    background: tone == Tone.danger ? Theme.danger-fill : Theme.raised;
+    background: transparent;
     accessible-role: AccessibleRole.text;
     accessible-label: "Scanner: " + root.text;
     row := HorizontalLayout {
-        padding-left: Theme.space-3;
-        padding-right: Theme.space-3;
         spacing: Theme.space-2;
         VerticalLayout {
             alignment: center;
@@ -217,14 +246,15 @@ export component StatusChip inherits Rectangle {
                 width: 8px;
                 height: 8px;
                 border-radius: 4px;
-                background: root.tone == Tone.danger ? Theme.text-on-fill : Tones.color(root.tone);
+                background: root.tone == Tone.neutral ? Theme.text-disabled : Tones.color(root.tone);
             }
         }
         Text {
-            text: root.text;
-            color: root.tone == Tone.danger ? Theme.text-on-fill : Theme.text;
-            font-size: Theme.font-body;
-            font-weight: Theme.weight-strong;
+            text: root.text.to-uppercase();
+            color: root.tone == Tone.danger ? Theme.danger : Theme.text-secondary;
+            font-family: Theme.font-mono;
+            font-size: Theme.font-small;
+            letter-spacing: Theme.caps-spacing-tight;
             vertical-alignment: center;
         }
     }
@@ -237,53 +267,59 @@ export component Section inherits VerticalLayout {
     in property <string> badge;
     in property <bool> collapsible: true;
     in-out property <bool> expanded: true;
+    // Section headers are the mono group labels of the design: no bar, the title in amber-brown
+    // capitals, a small chevron at the right end when the section can be folded.
     Rectangle {
         height: Theme.section-header;
-        background: h-ta.has-hover && root.collapsible ? Theme.raised : Theme.header;
+        background: transparent;
         accessible-role: button;
         accessible-label: root.title;
         accessible-expanded: root.expanded;
         accessible-expandable: root.collapsible;
         accessible-action-expand => { root.expanded = !root.expanded; }
         HorizontalLayout {
-            padding-left: Theme.space-2;
-            padding-right: Theme.space-3;
-            spacing: Theme.space-1;
-            // chevron: down when open, right when closed
-            Rectangle {
-                width: 12px;
-                if root.collapsible && root.expanded: Path {
-                    width: 8px;
-                    height: 5px;
-                    viewbox-width: 8;
-                    viewbox-height: 5;
-                    commands: "M 0.5 0.5 L 4 4.5 L 7.5 0.5";
-                    stroke: Theme.text-secondary;
-                    stroke-width: 1.5px;
-                }
-                if root.collapsible && !root.expanded: Path {
-                    width: 5px;
-                    height: 8px;
-                    viewbox-width: 5;
-                    viewbox-height: 8;
-                    commands: "M 0.5 0.5 L 4.5 4 L 0.5 7.5";
-                    stroke: Theme.text-secondary;
-                    stroke-width: 1.5px;
-                }
-            }
-            Text {
-                text: root.title;
-                color: Theme.text;
-                font-size: Theme.font-body;
-                font-weight: Theme.weight-strong;
-                vertical-alignment: center;
+            padding-left: Theme.space-4;
+            padding-right: Theme.space-4;
+            padding-top: Theme.space-2;
+            spacing: Theme.space-2;
+            Caption {
+                text: root.title.to-uppercase();
+                color: h-ta.has-hover && root.collapsible ? Theme.accent : Theme.caption;
                 horizontal-stretch: 1;
             }
             Text {
                 text: root.badge;
-                color: Theme.text-secondary;
+                color: Theme.accent;
+                font-family: Theme.font-mono;
                 font-size: Theme.font-small;
+                letter-spacing: Theme.caps-spacing-tight;
                 vertical-alignment: center;
+            }
+            // chevron: down when open, right when closed
+            if root.collapsible: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 10px;
+                    height: 10px;
+                    if root.expanded: Path {
+                        width: 8px;
+                        height: 5px;
+                        viewbox-width: 8;
+                        viewbox-height: 5;
+                        commands: "M 0.5 0.5 L 4 4.5 L 7.5 0.5";
+                        stroke: Theme.text-disabled;
+                        stroke-width: 1.2px;
+                    }
+                    if !root.expanded: Path {
+                        width: 5px;
+                        height: 8px;
+                        viewbox-width: 5;
+                        viewbox-height: 8;
+                        commands: "M 0.5 0.5 L 4.5 4 L 0.5 7.5";
+                        stroke: Theme.text-disabled;
+                        stroke-width: 1.2px;
+                    }
+                }
             }
         }
         h-ta := TouchArea {
@@ -299,14 +335,13 @@ export component Section inherits VerticalLayout {
         body := VerticalLayout {
             y: 0;
             height: self.preferred-height;
-            padding: Theme.space-3;
+            padding-left: Theme.space-4;
+            padding-right: Theme.space-4;
+            padding-top: Theme.space-2;
+            padding-bottom: Theme.space-4;
             spacing: Theme.space-2;
             @children
         }
-    }
-    Rectangle {
-        height: 1px;
-        background: Theme.divider;
     }
 }
 
@@ -319,6 +354,8 @@ export component SidePanel inherits Rectangle {
         col := VerticalLayout {
             width: sv.visible-width;
             alignment: start;
+            padding-top: Theme.space-2;
+            padding-bottom: Theme.space-2;
             @children
         }
     }
@@ -331,7 +368,13 @@ export component PanelHandle inherits Rectangle {
     in property <bool> left;
     callback toggled();
     width: Theme.panel-handle;
-    background: ta.has-hover ? Theme.raised : Theme.background;
+    background: ta.has-hover ? Theme.raised : Theme.panel;
+    border-width: 0;
+    Rectangle {
+        x: root.left ? parent.width - 1px : 0;
+        width: 1px;
+        background: Theme.divider;
+    }
     accessible-role: button;
     accessible-label: open ? "Hide panel" : "Show panel";
     accessible-action-default => { toggled(); }
@@ -363,8 +406,9 @@ export component EmptyState inherits VerticalLayout {
     padding: Theme.space-6;
     Text {
         text: root.title;
-        color: Theme.text-secondary;
+        color: Theme.text-label;
         font-size: Theme.font-title;
+        font-weight: Theme.weight-medium;
         horizontal-alignment: center;
     }
     Text {
@@ -429,7 +473,7 @@ export component Picker inherits Rectangle {
 
     height: Theme.control-height;
     horizontal-stretch: 1;
-    border-radius: Theme.radius-small;
+    border-radius: Theme.radius;
     background: !enabled ? Theme.raised : ta.pressed ? Theme.raised-pressed : ta.has-hover ? Theme.raised-hover : Theme.raised;
     border-width: Theme.border-width;
     border-color: Theme.border;
@@ -449,11 +493,17 @@ export component Picker inherits Rectangle {
             overflow: elide;
             horizontal-stretch: 1;
         }
-        Text {
-            text: "v";
-            color: Theme.text-secondary;
-            font-size: Theme.font-small;
-            vertical-alignment: center;
+        VerticalLayout {
+            alignment: center;
+            Path {
+                width: 8px;
+                height: 5px;
+                viewbox-width: 8;
+                viewbox-height: 5;
+                commands: "M 0.5 0.5 L 4 4.5 L 7.5 0.5";
+                stroke: Theme.text-secondary;
+                stroke-width: 1.2px;
+            }
         }
     }
     ta := TouchArea {
@@ -544,13 +594,15 @@ export component Check inherits Rectangle {
                 background: root.checked ? (root.enabled ? Theme.accent : Theme.raised-hover) : Theme.raised-pressed;
                 border-width: root.checked ? 0 : Theme.border-width;
                 border-color: ta.has-hover ? Theme.text-secondary : Theme.border;
-                Text {
-                    text: root.checked ? "\u{2713}" : "";
-                    color: Theme.text-on-fill;
-                    font-size: Theme.font-small;
-                    font-weight: Theme.weight-strong;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                if root.checked: Path {
+                    width: 10px;
+                    height: 8px;
+                    viewbox-width: 10;
+                    viewbox-height: 8;
+                    commands: "M 1 4 L 3.8 6.8 L 9 1.2";
+                    stroke: Theme.text-on-accent;
+                    stroke-width: 1.8px;
+                    fill: transparent;
                 }
             }
         }
@@ -570,6 +622,60 @@ export component Check inherits Rectangle {
     }
 }
 
+// An on/off switch with its label on the left, filling the row (panel options).
+export component Toggle inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    min-height: max(22px, lbl.preferred-height);
+    accessible-role: checkbox;
+    accessible-label: text;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (enabled) { checked = !checked; toggled(checked); } }
+    HorizontalLayout {
+        spacing: Theme.space-3;
+        lbl := Text {
+            text: root.text;
+            color: root.enabled ? Theme.text : Theme.text-disabled;
+            font-size: Theme.font-body;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 34px;
+                height: 18px;
+                border-radius: 9px;
+                background: root.checked ? (root.enabled ? Theme.accent : Theme.raised-hover) : Theme.raised;
+                border-width: root.checked ? 0 : Theme.border-width;
+                border-color: ta.has-hover && root.enabled ? Theme.text-secondary : Theme.border;
+                Rectangle {
+                    x: root.checked ? parent.width - 16px : 2px;
+                    y: 2px;
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 7px;
+                    background: root.checked ? Theme.text-on-accent : (root.enabled ? Theme.text-secondary : Theme.text-disabled);
+                    animate x { duration: 120ms; easing: ease-out; }
+                }
+            }
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
 // A compact horizontal slider. Double-click resets to `default-value`.
 export component Slider inherits Rectangle {
     in property <float> minimum: -100;
@@ -579,8 +685,8 @@ export component Slider inherits Rectangle {
     in property <bool> enabled: true;
     // The track (a gradient for hue / colour sliders) and whether the default..value span is
     // filled with the accent.
-    in property <brush> track: Theme.raised-hover;
-    in property <length> track-height: 3px;
+    in property <brush> track: Theme.border;
+    in property <length> track-height: 2px;
     in property <bool> fill: true;
     callback changed(float);
     // The pointer let go (or a double-click reset): the value is final.
@@ -604,34 +710,42 @@ export component Slider inherits Rectangle {
         background: root.track;
         opacity: root.enabled ? 1 : 0.4;
     }
+    // the default's tick (controls centred on a default inside the range)
+    if root.fill && root.base > 0.001 && root.base < 0.999: Rectangle {
+        x: root.base * (parent.width - 12px) + 6px;
+        y: (parent.height - 8px) / 2;
+        width: 1px;
+        height: 8px;
+        background: #5a4b3c;
+    }
     // fill from the default to the value
     if root.fill: Rectangle {
-        y: (parent.height - 3px) / 2;
-        height: 3px;
-        x: min(root.frac, root.base) * (parent.width - 10px) + 5px;
-        width: abs(root.frac - root.base) * (parent.width - 10px);
+        y: (parent.height - 2px) / 2;
+        height: 2px;
+        x: min(root.frac, root.base) * (parent.width - 12px) + 6px;
+        width: abs(root.frac - root.base) * (parent.width - 12px);
         background: root.enabled ? Theme.accent : Theme.text-disabled;
     }
     // knob
     Rectangle {
-        x: root.frac * (parent.width - 10px);
-        y: (parent.height - 10px) / 2;
-        width: 10px;
-        height: 10px;
-        border-radius: 5px;
-        background: !root.enabled ? Theme.raised-hover : ta.pressed || ta.has-hover ? Theme.text : Theme.text-secondary;
+        x: root.frac * (parent.width - 12px);
+        y: (parent.height - 12px) / 2;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: !root.enabled ? Theme.raised-hover : ta.pressed || ta.has-hover ? #ffffff : Theme.text;
     }
     ta := TouchArea {
         enabled: root.enabled;
         moved => {
             if (self.pressed) {
-                root.value = clamp(root.minimum + (self.mouse-x - 5px) / (self.width - 10px) * (root.maximum - root.minimum), root.minimum, root.maximum);
+                root.value = clamp(root.minimum + (self.mouse-x - 6px) / (self.width - 12px) * (root.maximum - root.minimum), root.minimum, root.maximum);
                 root.changed(root.value);
             }
         }
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                root.value = clamp(root.minimum + (self.mouse-x - 5px) / (self.width - 10px) * (root.maximum - root.minimum), root.minimum, root.maximum);
+                root.value = clamp(root.minimum + (self.mouse-x - 6px) / (self.width - 12px) * (root.maximum - root.minimum), root.minimum, root.maximum);
                 root.changed(root.value);
             }
             if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
@@ -658,24 +772,25 @@ export component SliderRow inherits VerticalLayout {
     in property <bool> signed: true;
     // After the value (e.g. a degree sign); the slider's track and fill (see Slider).
     in property <string> suffix;
-    in property <brush> track: Theme.raised-hover;
-    in property <length> track-height: 3px;
+    in property <brush> track: Theme.border;
+    in property <length> track-height: 2px;
     in property <bool> fill: true;
     // The value differs from the default: the label is drawn in the main text colour.
     property <bool> moved: round(root.value) != round(root.default-value);
     callback changed(float);
     callback released(float);
-    spacing: 2px;
+    spacing: 4px;
     HorizontalLayout {
         Text {
             text: root.label;
-            color: !root.enabled ? Theme.text-disabled : root.moved ? Theme.text : Theme.text-secondary;
-            font-size: Theme.font-small;
+            color: !root.enabled ? Theme.text-disabled : root.moved ? Theme.text : Theme.text-label;
+            font-size: Theme.font-body - 1px;
             horizontal-stretch: 1;
         }
         Text {
             text: (root.signed && root.value > 0 ? "+" : "") + round(root.value) + root.suffix;
-            color: root.enabled ? Theme.text : Theme.text-disabled;
+            color: root.enabled ? (root.moved ? Theme.accent : Theme.text) : Theme.text-disabled;
+            font-family: Theme.font-mono;
             font-size: Theme.font-small;
             horizontal-alignment: right;
         }
@@ -838,7 +953,42 @@ export component ProgressBar inherits Rectangle {
 
 // ---- images ----
 
-// A frame thumbnail in the film reel: image, number, "Use" check, selection ring.
+// A row of film sprocket holes (the reel's and the contact sheet's edges), `width` long.
+export component Sprockets inherits Rectangle {
+    // Pitch of the holes and their size.
+    property <length> pitch: 22px;
+    height: Theme.sprocket-band;
+    clip: true;
+    for i in ceil(root.width / root.pitch): Rectangle {
+        x: i * root.pitch + 7px;
+        y: (root.height - 8px) / 2;
+        width: 8px;
+        height: 8px;
+        border-radius: 1.5px;
+        background: Theme.sprocket;
+    }
+}
+
+// The edge print over a frame: its number in bold amber mono (the film edge's "17"), the rest of
+// the label smaller ("A" of "17A"); `extra` at the right end.
+export component EdgeLabel inherits HorizontalLayout {
+    in property <string> label;
+    in property <bool> dim;
+    spacing: 1px;
+    Text {
+        text: root.label;
+        color: Theme.accent;
+        opacity: root.dim ? 0.55 : 1;
+        font-family: Theme.font-mono;
+        font-size: Theme.font-small;
+        font-weight: Theme.weight-strong;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// A frame thumbnail in the film reel, drawn as a frame on the negative: the edge print above
+// (number, then "Use"), the picture, an amber ring when selected; unused frames are dimmed.
 export component Tile inherits Rectangle {
     in property <image> image;
     in property <bool> has-image;
@@ -848,58 +998,54 @@ export component Tile inherits Rectangle {
     callback clicked();
     callback include-toggled(bool);
     width: Theme.tile-width;
-    border-radius: Theme.radius;
-    background: selected ? Theme.accent-subtle : ta.has-hover ? Theme.raised : Theme.panel;
-    border-width: selected ? Theme.select-width : Theme.border-width;
-    border-color: selected ? Theme.accent : Theme.border;
+    background: transparent;
     accessible-role: list-item;
     accessible-label: "Frame " + label;
     accessible-item-selected: selected;
     accessible-action-default => { clicked(); }
     VerticalLayout {
-        padding: Theme.space-1;
         spacing: Theme.space-1;
-        Rectangle {
-            vertical-stretch: 1;
-            background: Theme.canvas;
-            Image {
-                width: parent.width;
-                height: parent.height;
-                source: root.image;
-                image-fit: contain;
-                opacity: root.include ? 1 : 0.35;
-            }
-            ta := TouchArea {
-                clicked => { root.clicked(); }
-            }
-        }
         HorizontalLayout {
             height: 16px;
             padding-left: 2px;
-            HorizontalLayout {
-                alignment: start;
+            EdgeLabel {
+                label: root.label;
+                dim: !root.include;
                 horizontal-stretch: 1;
-                Rectangle {
-                    background: root.selected ? Theme.accent : transparent;
-                    border-radius: 3px;
-                    HorizontalLayout {
-                        padding-left: 4px;
-                        padding-right: 4px;
-                        Text {
-                            text: root.label;
-                            color: root.selected ? Theme.text-on-fill : Theme.text-secondary;
-                            font-size: Theme.font-small;
-                            font-weight: root.selected ? Theme.weight-strong : Theme.weight-normal;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
             }
             Check {
-                text: "Use";
+                text: "";
                 height: 16px;
                 checked: root.include;
+                accessible-label: "Use frame " + root.label;
                 toggled(on) => { root.include-toggled(on); }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            // The selection ring sits 2 px outside the picture.
+            Rectangle {
+                x: -4px;
+                y: -4px;
+                width: parent.width + 8px;
+                height: parent.height + 8px;
+                border-radius: 2px;
+                border-width: root.selected ? Theme.select-width : ta.has-hover ? 1px : 0;
+                border-color: root.selected ? Theme.accent : Theme.border;
+            }
+            Rectangle {
+                background: Theme.canvas;
+                clip: true;
+                Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.image;
+                    image-fit: contain;
+                    opacity: root.include ? 1 : 0.35;
+                }
+            }
+            ta := TouchArea {
+                clicked => { root.clicked(); }
             }
         }
     }
@@ -914,6 +1060,8 @@ export component Dialog inherits Rectangle {
     in property <string> title;
     in property <bool> closable: true;
     in property <bool> danger;
+    // A question that can lose work (replace files): a warning-coloured frame.
+    in property <bool> warning;
     in property <length> max-card-width: 560px;
     callback close();
     background: Theme.scrim;
@@ -932,7 +1080,7 @@ export component Dialog inherits Rectangle {
             background: Theme.overlay;
             border-radius: Theme.radius-large;
             border-width: Theme.border-width;
-            border-color: root.danger ? Theme.danger : Theme.border;
+            border-color: root.danger ? Theme.danger : root.warning ? Theme.warning : Theme.border;
             clip: true;
             accessible-role: groupbox;
             accessible-label: root.title;
@@ -949,7 +1097,7 @@ export component Dialog inherits Rectangle {
                             text: root.title;
                             color: root.danger ? Theme.danger : Theme.text;
                             font-size: Theme.font-title;
-                            font-weight: Theme.weight-strong;
+                            font-weight: Theme.weight-medium;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
                         }

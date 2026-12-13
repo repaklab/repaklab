@@ -3960,6 +3960,7 @@ dependencies = [
  "jpeg-encoder",
  "repak-lab",
  "rfd",
+ "serde",
  "slint",
  "slint-build",
  "toml",

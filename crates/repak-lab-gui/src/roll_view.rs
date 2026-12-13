@@ -618,6 +618,8 @@ pub struct RollUi {
     script: Vec<String>,
     export_cancel: Arc<AtomicBool>,
     exporting: bool,
+    /// An export waiting for the answer to "files already exist".
+    pending_export: Option<ExportJob>,
     /// Edits not saved yet (Save button, the prompt before leaving the roll).
     dirty: bool,
     /// The action waiting for the unsaved-edits prompt.
@@ -699,6 +701,7 @@ impl RollUi {
             script: Vec::new(),
             export_cancel: Arc::new(AtomicBool::new(false)),
             exporting: false,
+            pending_export: None,
             dirty: false,
             leave: None,
         };
@@ -993,19 +996,26 @@ impl RollUi {
             let (w, h) = (l.cols as f32 * OV_SCALE, l.rows as f32 * OV_SCALE);
             g.set_ov_width(w);
             g.set_ov_height(h);
-            let name = l.dir.file_name().map_or_else(|| l.dir.display().to_string(), |n| n.to_string_lossy().into_owned());
             let n = l.entries.len();
-            g.set_info(
+            // The panel's head: when the roll was scanned, then its facts in mono capitals.
+            g.set_roll_title(crate::recent::date_label(&l.dir).into());
+            let film = l.ctx.kd.as_ref().and_then(|k| k.film_meta(l.film)).map(|(f, iso)| format!("{f} \u{b7} ISO {iso}\n"));
+            g.set_roll_facts(
                 format!(
-                    "{name}\n{}, {n} frame{}, {} marked Use\nFormat: {}\n{}\nRoll: {}",
+                    "{}{} \u{b7} {n} FRAME{} \u{b7} {} USED",
+                    film.unwrap_or_default(),
                     l.ctx.roll.mode.res.name(),
-                    if n == 1 { "" } else { "s" },
+                    if n == 1 { "" } else { "S" },
                     l.entries.iter().filter(|e| e.bx.include).count(),
-                    l.formats,
-                    l.note,
-                    orient_text(l.roll_orient, l.ctx.standard()),
                 )
+                .to_uppercase()
                 .into(),
+            );
+            g.set_info(
+                format!("Format: {}\n{}\nRoll: {}", l.formats, l.note, orient_text(l.roll_orient, l.ctx.standard()))
+                    .trim()
+                    .replace("\n\n", "\n")
+                    .into(),
             );
             g.set_format_current(match l.format {
                 Choice::Auto => 0,
@@ -1026,12 +1036,15 @@ impl RollUi {
                 Order::Film => 0,
                 Order::Reversed => 1,
                 Order::Manual => 2,
+                Order::Scanned => 3,
             });
             g.set_marked_count(l.marked.len() as i32);
+            g.set_used_count(l.entries.iter().filter(|e| e.bx.include).count() as i32);
             g.set_selected_index(l.selected.map_or(-1, |i| i as i32));
         } else {
             g.set_info("".into());
             g.set_marked_count(0);
+            g.set_used_count(0);
         }
     }
 
@@ -1578,11 +1591,11 @@ impl RollUi {
         l.selected = sel.and_then(|u| l.entries.iter().position(|e| e.uid == u));
     }
 
-    /// File stem of every entry (display order): `frame_<DX label>`, else `frame_NN` with NN the
-    /// place in the shown order, a counter on repeats (export::stems_shown, gui.md §4.8).
+    /// Frame label of every entry (display order): the DX label, else NN with NN the place in the
+    /// shown order (export::frame_labels, gui.md §4.8).
     fn stems(l: &Loaded) -> Vec<String> {
         let boxes: Vec<FrameBox> = l.entries.iter().map(|e| e.bx).collect();
-        export::stems_shown(l.ctx.dx.as_deref(), &boxes)
+        export::frame_labels(l.ctx.dx.as_deref(), &boxes)
     }
 
     fn select(&mut self, i: Option<usize>) {
@@ -1952,12 +1965,32 @@ impl RollUi {
         match l.order {
             Order::Film => l.order = Order::Reversed,
             Order::Reversed => l.order = Order::Film,
-            Order::Manual => {
+            Order::Manual | Order::Scanned => {
+                // Scanned order turned around is a list of the user's own (no sort rule gives it).
+                l.order = Order::Manual;
                 let sel = l.selected.map(|i| l.entries[i].uid);
                 l.entries.reverse();
                 l.selected = sel.and_then(|u| l.entries.iter().position(|e| e.uid == u));
             }
         }
+        Self::film_sort(l);
+        self.mark_dirty();
+        self.refresh_all();
+    }
+
+    /// The sheet's Order choice: 0 film, 1 reversed, 3 as scanned (`order_mode` codes); an own
+    /// order is replaced.
+    fn set_order(&mut self, mode: i32) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        let o = match mode {
+            1 => Order::Reversed,
+            3 => Order::Scanned,
+            _ => Order::Film,
+        };
+        if l.order == o {
+            return;
+        }
+        l.order = o;
         Self::film_sort(l);
         self.mark_dirty();
         self.refresh_all();
@@ -2052,7 +2085,9 @@ impl RollUi {
         // The roll balance sees the frames in scan order whatever the display order.
         included.sort_by_key(|b| (b.first_line, b.first_px));
         let job = ExportJob {
-            names,
+            labels: names,
+            pattern: g.get_export_pattern().to_string(),
+            existing: export::Existing::Replace,
             dir: PathBuf::from(dest.trim()),
             tiff,
             jpeg,
@@ -2065,6 +2100,70 @@ impl RollUi {
             ir_clean: Self::want_ir(l),
             roll_adjust: l.roll_adjust,
         };
+        // Files that are already there: ask first (Replace / Skip existing / Cancel export), so
+        // a cancel leaves the folder untouched.
+        let (existing, total) = export::existing_targets(&job, &l.ctx.roll, l.ctx.kd.as_deref());
+        if !existing.is_empty() {
+            let mut names: Vec<String> =
+                existing.iter().take(4).filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+            if existing.len() > 4 {
+                names.push(format!("and {} more", existing.len() - 4));
+            }
+            g.set_export_clash_text(
+                format!("{} of the {} files {} already in this folder", existing.len(), total, if existing.len() == 1 { "is" } else { "are" }).into(),
+            );
+            g.set_export_clash_folder(dest.trim().into());
+            g.set_export_clash_names(names.join("\n").into());
+            g.set_export_clash_count(existing.len() as i32);
+            self.pending_export = Some(job);
+            return;
+        }
+        self.launch_export(job);
+    }
+
+    /// The answer to "files already exist": 0 cancel the export, 1 skip existing, 2 replace.
+    fn export_clash(&mut self, answer: i32) {
+        let Some(win) = self.win.upgrade() else { return };
+        let g = win.global::<RollState>();
+        g.set_export_clash_text("".into());
+        let Some(mut job) = self.pending_export.take() else { return };
+        match answer {
+            1 => job.existing = export::Existing::Skip,
+            2 => job.existing = export::Existing::Replace,
+            _ => {
+                g.set_export_failed(false);
+                g.set_export_text("Export cancelled; nothing was written.".into());
+                return;
+            }
+        }
+        self.launch_export(job);
+    }
+
+    /// The export dialog's file-name preview: the first names the pattern gives, and a note on
+    /// unknown variables.
+    fn export_preview(&mut self) {
+        let Some(win) = self.win.upgrade() else { return };
+        let g = win.global::<RollState>();
+        let Some(l) = self.loaded.as_ref() else {
+            g.set_export_preview("".into());
+            return;
+        };
+        let pattern = g.get_export_pattern().to_string();
+        let ctx = export::NameCtx::of(&l.ctx.roll, l.ctx.kd.as_deref(), l.film);
+        let stems = Self::stems(l);
+        let labels: Vec<String> =
+            l.entries.iter().enumerate().filter(|(_, e)| e.bx.include).map(|(i, _)| stems[i].clone()).collect();
+        let kodak = !g.get_export_plain8() && l.ctx.kd.is_some() && (g.get_export_jpeg() || g.get_export_png());
+        let ext = if g.get_export_jpeg() { "jpg" } else if g.get_export_png() { "png" } else { "tif" };
+        let names = export::preview_names(&pattern, &ctx, &labels, if kodak { "kodak" } else { "plain" }, ext, 3);
+        g.set_export_preview(names.join("   ").into());
+        g.set_export_pattern_note(export::pattern_note(&pattern).unwrap_or_default().into());
+    }
+
+    fn launch_export(&mut self, job: ExportJob) {
+        let Some(win) = self.win.upgrade() else { return };
+        let g = win.global::<RollState>();
+        let Some(l) = self.loaded.as_ref() else { return };
         let (ctx, tx, epoch) = (l.ctx.clone(), self.tx.clone(), self.epoch);
         let cancel = Arc::new(AtomicBool::new(false));
         self.export_cancel = cancel.clone();
@@ -2288,8 +2387,19 @@ impl RollUi {
         for i in 0..l.entries.len() {
             Self::queue(&mut l, epoch, i, Level::Thumb);
         }
+        // The start view's recent rolls: this one first.
+        let recent = crate::recent::Recent {
+            path: l.dir.to_string_lossy().into_owned(),
+            date: crate::recent::date_label(&l.dir),
+            film: l.ctx.kd.as_ref().and_then(|k| k.film_meta(l.film)).map_or_else(String::new, |(n, iso)| format!("{n} \u{b7} ISO {iso}")),
+            frames: l.entries.len(),
+            base: l.ctx.roll.mode.res.name().to_string(),
+        };
         self.loaded = Some(l);
         if let Some(win) = self.win.upgrade() {
+            if let Some(d) = crate::settings::config_dir() {
+                win.set_recent(crate::recent::to_model(&crate::recent::add(&d, recent)));
+            }
             let g = win.global::<RollState>();
             g.set_export_dest(self.loaded.as_ref().map_or_else(String::new, |l| repak_lab::pack::beside(&l.dir, "export").to_string_lossy().into_owned()).into());
             g.set_export_text("".into());
@@ -2297,6 +2407,7 @@ impl RollUi {
         self.queue_view();
         self.refresh_all();
         self.publish_adjust();
+        self.export_preview();
         self.run_script();
     }
 
@@ -2817,10 +2928,13 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
     hook!(on_sheet_move, |r, before| r.sheet_move(before.max(0) as usize));
     hook!(on_reverse_order, |r| r.reverse_order());
     hook!(on_reset_order, |r| r.reset_order());
+    hook!(on_set_order, |r, m| r.set_order(m));
     hook!(on_set_format, |r, k| r.set_format(k.max(0) as usize));
     hook!(on_set_even_light, |r, on| r.set_even_light(on));
     hook!(on_export_start, |r| r.start_export());
     hook!(on_export_cancel, |r| r.cancel_export());
+    hook!(on_export_clash, |r, a| r.export_clash(a));
+    hook!(on_export_refresh, |r| r.export_preview());
     {
         // Export folder: the system folder picker, as Open roll...
         let g2 = win.as_weak();

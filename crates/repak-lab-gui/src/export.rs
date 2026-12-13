@@ -318,24 +318,197 @@ pub struct ExportJob {
     pub ir_clean: bool,
     /// The roll's adjustments, for frames without their own (`FrameBox::adjust`).
     pub roll_adjust: Adjust,
-    /// File stem per entry of `frames` (`frame_17A`, `frame_03`, `frame_17A_2`); empty = derive
-    /// them from the boxes of `frames` and the roll's DX codes ([`stems_of`]).
-    pub names: Vec<String>,
+    /// Frame label per entry of `frames` (the DX label on the film edge, else the 2-digit place
+    /// in the shown order; the `%frame%` value and the label inside the files); empty = derive
+    /// them from the boxes of `frames` and the roll's DX codes ([`labels_of`]).
+    pub labels: Vec<String>,
+    /// The file-name pattern ([`DEFAULT_PATTERN`] when empty), see [`expand`].
+    pub pattern: String,
+    /// What to do with a target file that is already there.
+    pub existing: Existing,
 }
 
-/// File stems of `frames` (in the order shown) from the roll's DX codes: see [`stems_shown`].
-pub fn stems_of(roll: &Roll, frames: &[(usize, FrameBox, Orient)]) -> Vec<String> {
+/// What an export does with a file that already exists (the UI asks first, see
+/// [`existing_targets`]; "Cancel" is the UI not starting the job).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Existing {
+    /// Write the new file through `.part`, then put it in place of the old one.
+    #[default]
+    Replace,
+    /// Leave existing files alone (counted as skipped).
+    Skip,
+}
+
+/// The default file-name pattern: `frame_<DX label>`, else `frame_NN`.
+pub const DEFAULT_PATTERN: &str = "frame_%frame%";
+
+/// The roll-wide values a pattern can use.
+#[derive(Debug, Clone, Default)]
+pub struct NameCtx {
+    pub roll: String,
+    pub film: String,
+    pub iso: String,
+    pub date: String,
+}
+
+impl NameCtx {
+    /// The roll file's stem, the film name and ISO (from `kd`, for the user's film choice) and the
+    /// scan date. The scan time is not stored in scan.toml: the date is the one the roll file's
+    /// name starts with (new rolls are named `YYYY-MM-DD_HHMM.fx35`), else the roll file's
+    /// modification date, else empty.
+    pub fn of(roll: &Roll, kd: Option<&Kd>, film: FilmChoice) -> NameCtx {
+        let (name, iso) = kd.and_then(|k| k.film_meta(film)).map_or((String::new(), String::new()), |(n, i)| (n, i.to_string()));
+        NameCtx { roll: roll_stem(&roll.dir), film: name, iso, date: roll_date(&roll.dir) }
+    }
+}
+
+fn roll_stem(dir: &Path) -> String {
+    dir.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn roll_date(dir: &Path) -> String {
+    let stem = roll_stem(dir);
+    let b = stem.as_bytes();
+    let dated = b.len() >= 10 && b[..10].iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
+    if dated {
+        return stem[..10].to_string();
+    }
+    std::fs::metadata(dir).and_then(|m| m.modified()).map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d").to_string()).unwrap_or_default()
+}
+
+/// The pattern with its variables replaced (case-insensitive; an unknown `%word%` stays as
+/// typed). `frame`: the frame's label, `no`: its 1-based place in the export order, `colour`:
+/// `kodak` or `plain`. Not yet cleaned for file systems ([`clean_name`]).
+pub fn expand(pattern: &str, ctx: &NameCtx, frame: &str, no: usize, colour: &str) -> String {
+    let mut out = String::new();
+    let mut rest = pattern;
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let known = after.find('%').and_then(|j| {
+            let v = match after[..j].to_ascii_lowercase().as_str() {
+                "frame" => frame.to_string(),
+                "no" => format!("{no:02}"),
+                "roll" => ctx.roll.clone(),
+                "film" => ctx.film.clone(),
+                "iso" => ctx.iso.clone(),
+                "date" => ctx.date.clone(),
+                "colour" => colour.to_string(),
+                _ => return None,
+            };
+            Some((v, j))
+        });
+        match known {
+            Some((v, j)) => {
+                out.push_str(&v);
+                rest = &after[j + 1..];
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A file-name stem that is valid on Windows, macOS and Linux: `<>:"/\|?*` and control characters
+/// become `_`, trailing dots and spaces go, a Windows reserved device name (CON, PRN, AUX, NUL,
+/// COM1-9, LPT1-9, also followed by `.something`) gets a leading `_`, the length is capped.
+/// May return an empty string.
+pub fn clean_name(s: &str) -> String {
+    let mut t: String = s.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+    t = t.chars().take(150).collect();
+    let t = t.trim_end_matches(['.', ' ']).trim_start();
+    let head = t.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(head.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (head.len() == 4 && (head.starts_with("COM") || head.starts_with("LPT")) && head.as_bytes()[3].is_ascii_digit() && head.as_bytes()[3] != b'0');
+    if reserved { format!("_{t}") } else { t.to_string() }
+}
+
+/// The cleaned stem of one file; an empty pattern or an empty result gives the default pattern's.
+fn stem_of(pattern: &str, ctx: &NameCtx, frame: &str, no: usize, colour: &str) -> String {
+    let p = if pattern.trim().is_empty() { DEFAULT_PATTERN } else { pattern };
+    let s = clean_name(&expand(p, ctx, frame, no, colour));
+    if s.is_empty() { clean_name(&expand(DEFAULT_PATTERN, ctx, frame, no, colour)) } else { s }
+}
+
+/// Gives each frame its file stems: one for the 16-bit TIFF (always `plain`) and one for the 8-bit
+/// files (`kodak8[i]`: Kodak's rendering). Two frames with the same name: `_2`, `_3`, ...
+fn plan_names(pattern: &str, ctx: &NameCtx, labels: &[String], kodak8: &[bool]) -> Vec<(String, String)> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let (a, b) = (stem_of(pattern, ctx, l, i + 1, "plain"), stem_of(pattern, ctx, l, i + 1, if kodak8[i] { "kodak" } else { "plain" }));
+            let mut c = 1;
+            loop {
+                let sfx = if c == 1 { String::new() } else { format!("_{c}") };
+                let (x, y) = (format!("{a}{sfx}"), format!("{b}{sfx}"));
+                if !seen.contains(&x.to_lowercase()) && !seen.contains(&y.to_lowercase()) {
+                    seen.insert(x.to_lowercase());
+                    seen.insert(y.to_lowercase());
+                    return (x, y);
+                }
+                c += 1;
+            }
+        })
+        .collect()
+}
+
+/// The first `n` file names (with `ext`, e.g. `jpg`) the pattern gives for `labels` (the frames'
+/// labels in export order), for the live preview of the pattern field. `colour`: `kodak` or
+/// `plain`.
+pub fn preview_names(pattern: &str, ctx: &NameCtx, labels: &[String], colour: &str, ext: &str, n: usize) -> Vec<String> {
+    let kodak = vec![colour == "kodak"; labels.len()];
+    plan_names(pattern, ctx, labels, &kodak).into_iter().take(n).map(|(_, s)| format!("{s}.{ext}")).collect()
+}
+
+/// A hint on a pattern for the field's note, `None` when nothing is worth saying: unknown
+/// `%words%` (they stay as typed) and a pattern that gives every frame the same name.
+pub fn pattern_note(pattern: &str) -> Option<String> {
+    let mut unknown = Vec::new();
+    let mut known = false;
+    let mut rest = pattern;
+    while let Some(i) = rest.find('%') {
+        let after = &rest[i + 1..];
+        match after.find('%') {
+            Some(j) => {
+                let w = after[..j].to_ascii_lowercase();
+                if matches!(w.as_str(), "frame" | "no") {
+                    known = true;
+                }
+                if matches!(w.as_str(), "frame" | "no" | "roll" | "film" | "iso" | "date" | "colour") {
+                    rest = &after[j + 1..];
+                } else {
+                    unknown.push(format!("%{}%", &after[..j]));
+                    rest = after;
+                }
+            }
+            None => break,
+        }
+    }
+    if !unknown.is_empty() {
+        return Some(format!("Not a variable, kept as typed: {}", unknown.join(" ")));
+    }
+    (!pattern.trim().is_empty() && !known).then(|| "No %frame% or %no%: frames get _2, _3, ... after the first.".to_string())
+}
+
+/// The frame labels of `frames` (in the order shown) from the roll's DX codes: see
+/// [`frame_labels`].
+pub fn labels_of(roll: &Roll, frames: &[(usize, FrameBox, Orient)]) -> Vec<String> {
     // The roll's DX list (a cut-strips roll: every strip's, joined in feed order).
     let dx = roll.dx_list();
     let boxes: Vec<FrameBox> = frames.iter().map(|f| f.1).collect();
-    stems_shown(dx.as_deref(), &boxes)
+    frame_labels(dx.as_deref(), &boxes)
 }
 
-/// File stems of `boxes` given in the order shown (docs/design/gui.md §4.8): the labels from
-/// `dxframes::naming` over the boxes in scan order, `frame_<label>`; a frame without a label is
-/// `frame_NN` with NN its place in the shown order (`dxframes::stems_shown`), a counter on repeats.
-/// Returned in the order given.
-pub fn stems_shown(dx: Option<&[repak_lab::dxframes::Entry]>, boxes: &[FrameBox]) -> Vec<String> {
+/// Frame labels of `boxes` given in the order shown (docs/design/gui.md §4.8): the labels from
+/// `dxframes::naming` over the boxes in scan order (the DX number on the film edge); a frame
+/// without one gets NN, its 2-digit place in the shown order. Returned in the order given.
+pub fn frame_labels(dx: Option<&[repak_lab::dxframes::Entry]>, boxes: &[FrameBox]) -> Vec<String> {
     use repak_lab::dxframes;
     let mut scan: Vec<usize> = (0..boxes.len()).collect();
     scan.sort_by_key(|&i| (boxes[i].first_line, boxes[i].first_px));
@@ -346,13 +519,54 @@ pub fn stems_shown(dx: Option<&[repak_lab::dxframes::Entry]>, boxes: &[FrameBox]
     for (k, &i) in scan.iter().enumerate() {
         rank[i] = k;
     }
-    let st = dxframes::stems_shown(&n.labels, &rank);
-    rank.iter().map(|&k| st[k].clone()).collect()
+    rank.iter().enumerate().map(|(pos, &k)| n.labels[k].clone().unwrap_or_else(|| format!("{:02}", pos + 1))).collect()
+}
+
+/// Whether frame `b` will get Kodak's rendering in its 8-bit files, as far as it can be told
+/// before the roll balance is made (the balance can still fail: then the file is plain).
+fn predicts_kodak(job: &ExportJob, kd: Option<&Kd>, b: &FrameBox) -> bool {
+    job.kodak8 && (job.jpeg || job.png) && kd.is_some() && job.included.iter().any(|x| geom(x) == geom(b))
+}
+
+/// The files the job would write: `(path, exists now)`, every format. The names are those of
+/// [`run_export`] (with `%colour%` as predicted before the balance is made).
+pub fn target_files(job: &ExportJob, roll: &Roll, kd: Option<&Kd>) -> Vec<(PathBuf, bool)> {
+    let kodak: Vec<bool> = job.frames.iter().map(|f| predicts_kodak(job, kd, &f.1)).collect();
+    let names = job_names(job, roll, kd, &kodak);
+    let mut v = Vec::new();
+    for (t, e) in &names {
+        for (on, stem, ext) in [(job.tiff, t, "tif"), (job.png, e, "png"), (job.jpeg, e, "jpg")] {
+            if on {
+                let p = job.dir.join(format!("{stem}.{ext}"));
+                let ex = p.exists();
+                v.push((p, ex));
+            }
+        }
+    }
+    v
+}
+
+/// "N of M files already exist": the files of the job that are there now, and how many it
+/// writes in all. Ask the user (Replace / Skip existing / Cancel) before starting a job when the
+/// first is not empty.
+pub fn existing_targets(job: &ExportJob, roll: &Roll, kd: Option<&Kd>) -> (Vec<PathBuf>, usize) {
+    let all = target_files(job, roll, kd);
+    let total = all.len();
+    (all.into_iter().filter(|f| f.1).map(|f| f.0).collect(), total)
+}
+
+fn job_names(job: &ExportJob, roll: &Roll, kd: Option<&Kd>, kodak: &[bool]) -> Vec<(String, String)> {
+    let labels = if job.labels.len() == job.frames.len() { job.labels.clone() } else { labels_of(roll, &job.frames) };
+    plan_names(&job.pattern, &NameCtx::of(roll, kd, job.film), &labels, kodak)
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct ExportResult {
+    /// Files written, new and replaced ones.
     pub written: usize,
+    /// Of `written`: files that replaced an older one.
+    pub replaced: usize,
+    /// Files left alone ([`Existing::Skip`]).
     pub skipped: usize,
     pub failed: Vec<String>,
     pub cancelled: bool,
@@ -362,37 +576,80 @@ pub struct ExportResult {
 
 impl ExportResult {
     pub fn text(&self) -> String {
-        let mut t = format!("Export finished: {} file{} written", self.written, if self.written == 1 { "" } else { "s" });
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        let mut t = format!("Export finished: {} file{} written", self.written, s(self.written));
+        if self.replaced > 0 {
+            t.push_str(&format!(" ({} replaced)", self.replaced));
+        }
         if self.skipped > 0 {
-            t.push_str(&format!(", {} already there and left alone", self.skipped));
+            t.push_str(&format!(", {} already there, skipped", self.skipped));
         }
         if !self.failed.is_empty() {
             t.push_str(&format!(", {} failed ({})", self.failed.len(), self.failed[0]));
         }
         if self.cancelled {
-            t = format!("Export cancelled: {} file{} written", self.written, if self.written == 1 { "" } else { "s" });
+            t = format!("Export cancelled: {} file{} written", self.written, s(self.written));
         }
         t
     }
 }
 
-/// Writes `path` through `.part` and renames it; an existing `path` is never replaced.
-/// Returns `Ok(false)` if the file was already there.
-fn publish(path: &Path, make: impl FnOnce(&Path) -> Result<(), String>) -> Result<bool, String> {
-    if path.exists() {
-        return Ok(false);
+/// What [`publish`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wrote {
+    New,
+    Replaced,
+    Skipped,
+}
+
+/// Writes `path` through `.part`, then puts it in place. An existing `path` is replaced
+/// ([`Existing::Replace`]) or left alone ([`Existing::Skip`]).
+fn publish(path: &Path, existing: Existing, make: impl FnOnce(&Path) -> Result<(), String>) -> Result<Wrote, String> {
+    let there = path.exists();
+    if there && existing == Existing::Skip {
+        return Ok(Wrote::Skipped);
     }
     let part = PathBuf::from(format!("{}.part", path.display()));
     if let Err(e) = make(&part) {
         let _ = std::fs::remove_file(&part);
         return Err(e);
     }
-    if path.exists() {
+    if there {
+        if let Err(e) = replace_file(&part, path) {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+        return Ok(Wrote::Replaced);
+    }
+    if path.exists() && existing == Existing::Skip {
+        // Appeared while we wrote.
         let _ = std::fs::remove_file(&part);
-        return Ok(false);
+        return Ok(Wrote::Skipped);
     }
     std::fs::rename(&part, path).map_err(|e| e.to_string())?;
-    Ok(true)
+    Ok(Wrote::New)
+}
+
+/// Moves `part` over the existing `path`. A plain rename replaces on every OS we ship for; if
+/// the system refuses, the old file is moved aside first and put back if the new one cannot be
+/// placed, so a failure never loses the old file.
+fn replace_file(part: &Path, path: &Path) -> Result<(), String> {
+    if std::fs::rename(part, path).is_ok() {
+        return Ok(());
+    }
+    let old = PathBuf::from(format!("{}.old", path.display()));
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(path, &old).map_err(|e| format!("cannot replace the old file: {e}"))?;
+    match std::fs::rename(part, path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&old);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::rename(&old, path);
+            Err(format!("cannot replace the old file: {e}"))
+        }
+    }
 }
 
 /// A name for `export.txt` that does not exist yet.
@@ -452,8 +709,20 @@ pub fn run_export(
         ));
     }
     let total = job.frames.len();
-    // File names from the DX frame numbers (docs/re/dx-framing.md §6): frame_17A, else frame_NN.
-    let names = if job.names.len() == job.frames.len() { job.names.clone() } else { stems_of(roll, &job.frames) };
+    log.push_str(&format!(
+        "file names: pattern {}; files that are already there: {}\n",
+        if job.pattern.trim().is_empty() { DEFAULT_PATTERN } else { job.pattern.trim() },
+        if job.existing == Existing::Replace { "replaced" } else { "left alone (skipped)" }
+    ));
+    // Frame labels from the DX frame numbers (docs/re/dx-framing.md §6), else the place NN; the
+    // file names come from the pattern (docs/design/gui.md §4.8).
+    let labels = if job.labels.len() == job.frames.len() { job.labels.clone() } else { labels_of(roll, &job.frames) };
+    let kodak_frame: Vec<bool> = job
+        .frames
+        .iter()
+        .map(|f| job.kodak8 && eight && matches!((&bal, kd), (Some(Ok(bl)), Some(_)) if bl.index_of(&f.1).is_some()))
+        .collect();
+    let names = plan_names(&job.pattern, &NameCtx::of(roll, kd, job.film), &labels, &kodak_frame);
     // The film's name and ISO for every file's metadata (the DX code or the user's choice).
     let (film, iso) = kd.and_then(|k| k.film_meta(job.film)).map_or((None, None), |(n, i)| (Some(n), Some(i)));
     if let Some(f) = &film {
@@ -464,23 +733,31 @@ pub fn run_export(
             res.cancelled = true;
             break;
         }
-        let name = names[n].clone();
-        let meta = wr::ImageMeta {
-            film: film.clone(),
-            iso,
-            frame: Some(name.strip_prefix("frame_").unwrap_or(&name).to_string()),
-        };
+        let (tif_stem, stem) = names[n].clone();
+        let name = stem.clone();
+        let meta = wr::ImageMeta { film: film.clone(), iso, frame: Some(labels[n].clone()) };
         let adj = b.adjust.unwrap_or(job.roll_adjust);
         progress(n, total, format!("Frame {}", pos + 1));
         log.push_str(&format!("{name}: adjustments {}\n", adj.describe()));
-        let step = |what: &str, r: Result<bool, String>, res: &mut ExportResult, log: &mut String| match r {
-            Ok(true) => {
+        let step = |what: &str, r: Result<Wrote, String>, res: &mut ExportResult, log: &mut String| match r {
+            Ok(w @ (Wrote::New | Wrote::Replaced)) => {
                 res.written += 1;
-                log.push_str(&format!("{what}: written (box lines {}..{} px {}..{}, {})\n", b.first_line, b.last_line, b.first_px, b.last_px, orient_name(*orient)));
+                if w == Wrote::Replaced {
+                    res.replaced += 1;
+                }
+                log.push_str(&format!(
+                    "{what}: {} (box lines {}..{} px {}..{}, {})\n",
+                    if w == Wrote::Replaced { "replaced" } else { "written" },
+                    b.first_line,
+                    b.last_line,
+                    b.first_px,
+                    b.last_px,
+                    orient_name(*orient)
+                ));
             }
-            Ok(false) => {
+            Ok(Wrote::Skipped) => {
                 res.skipped += 1;
-                log.push_str(&format!("{what}: already there, left alone\n"));
+                log.push_str(&format!("{what}: already there, skipped\n"));
             }
             Err(e) => {
                 res.failed.push(format!("{what}: {e}"));
@@ -491,14 +768,14 @@ pub fn run_export(
         let pc: std::cell::OnceCell<Result<Option<Arc<Patch>>, String>> = std::cell::OnceCell::new();
         let patch = || pc.get_or_init(|| ir_patch(roll, ir, b)).clone();
         if job.tiff {
-            let file = format!("{name}.tif");
+            let file = format!("{tif_stem}.tif");
             let path = job.dir.join(&file);
-            let r = if path.exists() {
-                Ok(false)
+            let r = if job.existing == Existing::Skip && path.exists() {
+                Ok(Wrote::Skipped)
             } else {
                 patch().and_then(|p| plain16(roll, render, b, p.as_deref(), &adj)).and_then(|(w, h, d)| {
                     let (w, h, d) = orient.apply(&d, w, h);
-                    publish(&path, |part| wr::tiff16(part, w, h, &d, roll.fmt.pixels, &meta).map_err(|e| e.to_string()))
+                    publish(&path, job.existing, |part| wr::tiff16(part, w, h, &d, roll.fmt.pixels, &meta).map_err(|e| e.to_string()))
                 })
             };
             step(&file, r, &mut res, &mut log);
@@ -514,9 +791,10 @@ pub fn run_export(
                     _ => res.notes.push(format!("frame {}: plain (Kodak-style rendering not available for this film)", pos + 1)),
                 }
             }
-            let stem = if kodak_here { format!("{name}_kodak") } else { name.clone() };
+            debug_assert_eq!(kodak_here, kodak_frame[n]);
             let (png_path, jpg_path) = (job.dir.join(format!("{stem}.png")), job.dir.join(format!("{stem}.jpg")));
-            if !(job.png && png_path.exists() || !job.png) || !(job.jpeg && jpg_path.exists() || !job.jpeg) {
+            let kept = |on: bool, p: &Path| !on || (job.existing == Existing::Skip && p.exists());
+            if !(kept(job.png, &png_path) && kept(job.jpeg, &jpg_path)) {
                 let img = patch().and_then(|p| {
                     if kodak_here {
                         match (&bal, kd) {
@@ -530,14 +808,14 @@ pub fn run_export(
                 match img {
                     Ok(img) => {
                         if job.png {
-                            let r = publish(&png_path, |part| {
+                            let r = publish(&png_path, job.existing, |part| {
                                 let f = std::fs::File::create_new(part).map_err(|e| e.to_string())?;
                                 wr::png8(f, img.w, img.h, &img.rgb, Some(&meta)).map_err(|e| e.to_string())
                             });
                             step(&format!("{stem}.png"), r, &mut res, &mut log);
                         }
                         if job.jpeg {
-                            let r = publish(&jpg_path, |part| {
+                            let r = publish(&jpg_path, job.existing, |part| {
                                 let f = std::fs::File::create_new(part).map_err(|e| e.to_string())?;
                                 let mut enc = jpeg_encoder::Encoder::new(std::io::BufWriter::new(f), job.quality.clamp(1, 100));
                                 for seg in wr::jpeg_app1(&meta) {
@@ -555,10 +833,10 @@ pub fn run_export(
                 }
             } else {
                 if job.png {
-                    step(&format!("{stem}.png"), Ok(false), &mut res, &mut log);
+                    step(&format!("{stem}.png"), Ok(Wrote::Skipped), &mut res, &mut log);
                 }
                 if job.jpeg {
-                    step(&format!("{stem}.jpg"), Ok(false), &mut res, &mut log);
+                    step(&format!("{stem}.jpg"), Ok(Wrote::Skipped), &mut res, &mut log);
                 }
             }
         }
@@ -601,15 +879,46 @@ mod tests {
     }
 
     #[test]
-    fn existing_files_are_never_replaced() {
+    fn existing_files_are_replaced_or_skipped() {
         let dir = root().join("target/test-gui-m8-publish");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("a.bin");
-        assert!(publish(&f, |p| std::fs::write(p, b"one").map_err(|e| e.to_string())).unwrap());
-        assert!(!publish(&f, |p| std::fs::write(p, b"two").map_err(|e| e.to_string())).unwrap());
+        let w = |s: &'static [u8]| move |p: &Path| std::fs::write(p, s).map_err(|e| e.to_string());
+        assert_eq!(publish(&f, Existing::Replace, w(b"one")).unwrap(), Wrote::New);
+        assert_eq!(publish(&f, Existing::Skip, w(b"two")).unwrap(), Wrote::Skipped);
         assert_eq!(std::fs::read(&f).unwrap(), b"one");
-        assert!(!dir.join("a.bin.part").exists());
+        assert_eq!(publish(&f, Existing::Replace, w(b"three")).unwrap(), Wrote::Replaced);
+        assert_eq!(std::fs::read(&f).unwrap(), b"three");
+        // A failed write keeps the old file and leaves no .part behind.
+        assert!(publish(&f, Existing::Replace, |_| Err("no".into())).is_err());
+        assert_eq!(std::fs::read(&f).unwrap(), b"three");
+        assert!(!dir.join("a.bin.part").exists() && !dir.join("a.bin.old").exists());
+    }
+
+    /// The default pattern gives today's names; variables, cleaning and repeats.
+    #[test]
+    fn name_patterns() {
+        let ctx = NameCtx { roll: "2026-12-11_1815".into(), film: "KODAK GOLD 400".into(), iso: "400".into(), date: "2026-12-11".into() };
+        let labels: Vec<String> = ["17A", "02", "17A"].iter().map(|s| s.to_string()).collect();
+        let k = [false; 3];
+        let names = |p: &str| plan_names(p, &ctx, &labels, &k).into_iter().map(|x| x.1).collect::<Vec<_>>();
+        assert_eq!(names(""), ["frame_17A", "frame_02", "frame_17A_2"]);
+        assert_eq!(names("frame_%FRAME%"), names(DEFAULT_PATTERN));
+        assert_eq!(names("%roll%_%no%_%iso%_%colour%_%nope%")[1], "2026-12-11_1815_02_400_plain_%nope%");
+        assert_eq!(expand("%film% %date%", &ctx, "x", 1, "kodak"), "KODAK GOLD 400 2026-12-11");
+        // Cleaning: forbidden characters, trailing dots, reserved device names, empty result.
+        assert_eq!(clean_name("a<b>:\"/\\|?*c\u{1}"), "a_b________c_");
+        assert_eq!(clean_name("name. . "), "name");
+        assert_eq!(clean_name("con"), "_con");
+        assert_eq!(clean_name("Lpt3.final"), "_Lpt3.final");
+        assert_eq!(clean_name("com0"), "com0");
+        assert_eq!(names("%film%x")[0], "KODAK GOLD 400x");
+        let none = NameCtx::default();
+        assert_eq!(plan_names("%film%", &none, &labels[..1], &[false])[0].0, "frame_17A", "empty result: default pattern");
+        // Kodak and plain files share a name; the frame label is unchanged by the pattern.
+        assert_eq!(preview_names("%no%_%colour%", &ctx, &labels, "kodak", "jpg", 2), ["01_kodak.jpg", "02_kodak.jpg"]);
+        assert!(pattern_note("%foo%").is_some() && pattern_note(DEFAULT_PATTERN).is_none());
     }
 
     /// The real path on a stored scan: plain TIFFs are byte-identical to the CLI's `frames`
@@ -641,33 +950,40 @@ mod tests {
             frames: boxes.iter().enumerate().map(|(i, b)| (i, *b, Orient::default())).collect(),
             included: boxes.clone(),
             ir_clean: true,
-            names: Vec::new(),
+            labels: Vec::new(),
+            pattern: String::new(),
+            existing: Existing::Replace,
             roll_adjust: Adjust::NONE,
         };
         let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
-        assert!(r.failed.is_empty() && r.skipped == 0, "{r:?}");
+        assert!(r.failed.is_empty() && r.skipped == 0 && r.replaced == 0, "{r:?}");
         // The GUI's names follow the DX rule (this scan has no DX: frame_NN, as the CLI output).
-        let names = stems_of(&roll, &job.frames);
+        let names: Vec<String> = labels_of(&roll, &job.frames).iter().map(|l| format!("frame_{l}")).collect();
+        assert_eq!(existing_targets(&job, &roll, Some(&kd)).0.len(), boxes.len() * 3);
         for k in 1..=boxes.len() {
             let n = &names[k - 1];
             // The same pictures (the GUI's files also carry metadata the CLI's do not).
             assert_eq!(tiff_pixels(&out.join(format!("{n}.tif"))), tiff_pixels(&cli.join(format!("frame_{k:02}.tif"))), "tif {k}");
             assert_eq!(
-                png_idat(&out.join(format!("{n}_kodak.png"))),
+                png_idat(&out.join(format!("{n}.png"))),
                 png_idat(&cli.join(format!("frame_{k:02}_kodak.png"))),
                 "kodak png {k}"
             );
-            let jpg = std::fs::read(out.join(format!("{n}_kodak.jpg"))).unwrap();
+            let jpg = std::fs::read(out.join(format!("{n}.jpg"))).unwrap();
             assert!(jpg.len() > 1000);
             // EXIF and XMP in the JPEG: the frame's label in the description.
             assert!(jpg.windows(6).any(|w| w == b"Exif\0\0"));
             assert!(jpg.windows(n.len() - 6).any(|w| w == &n.as_bytes()[6..]));
             assert!(jpg.windows(28).any(|w| w == b"http://ns.adobe.com/xap/1.0/"));
         }
-        // A second run leaves every file alone.
-        let r2 = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
+        // A second run with Skip leaves every file alone; with Replace it replaces them all.
+        let skip = ExportJob { existing: Existing::Skip, ..job.clone() };
+        let r2 = run_export(&skip, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
         assert_eq!(r2.written, 0);
         assert!(r2.skipped >= boxes.len() * 3, "{r2:?}");
+        let r3 = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
+        assert!(r3.failed.is_empty() && r3.replaced == r3.written && r3.written >= boxes.len() * 3, "{r3:?}");
+        assert!(r3.text().contains("replaced"));
     }
 
     /// The film chosen in the picker reaches the roll correction: the export with product 96
@@ -699,13 +1015,15 @@ mod tests {
                 frames: vec![(0, boxes[0], Orient::default())],
                 included: boxes.clone(),
                 ir_clean: false,
-                names: Vec::new(),
+                labels: Vec::new(),
+                pattern: String::new(),
+                existing: Existing::Replace,
                 roll_adjust: Adjust::NONE,
             };
             let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
             assert!(r.failed.is_empty(), "{r:?}");
-            let png = std::fs::read(out.join("frame_01_kodak.png")).unwrap();
-            (png_idat(&out.join("frame_01_kodak.png")), std::fs::read_to_string(out.join("export.txt")).unwrap(), png)
+            let png = std::fs::read(out.join("frame_01.png")).unwrap();
+            (png_idat(&out.join("frame_01.png")), std::fs::read_to_string(out.join("export.txt")).unwrap(), png)
         };
         let (chosen, log, file) = run(FilmChoice::Code(96, 1), "test-film-chosen");
         assert_eq!(chosen, png_idat(&cli.join("frame_01_kodak.png")));
@@ -772,12 +1090,14 @@ mod tests {
                 frames: vec![(0, b, Orient::default())],
                 included: boxes.clone(),
                 ir_clean: false,
-                names: vec!["f".into()],
+                labels: vec!["f".into()],
+                pattern: "%frame%".into(),
+                existing: Existing::Replace,
                 roll_adjust: Adjust::NONE,
             };
             let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
             assert!(r.failed.is_empty(), "{r:?}");
-            let png = if kodak8 { "f_kodak.png" } else { "f.png" };
+            let png = "f.png";
             let got = (std::fs::read(out.join(png)).unwrap(), std::fs::read(out.join("f.tif")).unwrap_or_default());
             let log = std::fs::read_to_string(out.join("export.txt")).unwrap();
             let _ = std::fs::remove_dir_all(&out);
@@ -847,7 +1167,9 @@ mod tests {
                 frames: vec![(0, b, Orient::default())],
                 included: vec![b],
                 ir_clean: on,
-                names: vec!["frame_01".into()],
+                labels: vec!["01".into()],
+                pattern: String::new(),
+                existing: Existing::Replace,
                 roll_adjust: Adjust::NONE,
             };
             let r = run_export(&job, &roll, &a.render, None, Some(&ir), &AtomicBool::new(false), |_, _, _| {});

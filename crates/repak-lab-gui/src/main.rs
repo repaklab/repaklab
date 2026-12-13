@@ -15,6 +15,7 @@ mod export;
 mod films;
 mod help;
 mod live;
+mod recent;
 mod roll_view;
 mod settings;
 mod state;
@@ -344,6 +345,8 @@ fn settings_from_window(win: &AppWindow) -> Settings {
         window: None,
         window_max: false,
         sheet_cell: settings::SHEET_CELL,
+        // Kept by the caller until the UI has an export-name field.
+        export_name: String::new(),
     }
 }
 
@@ -352,6 +355,7 @@ fn settings_from_window(win: &AppWindow) -> Settings {
 /// last normal size and place.
 fn remember_window(win: &AppWindow, a: &mut App) {
     a.settings.sheet_cell = win.global::<RollState>().get_sheet_cell().round().clamp(100.0, 480.0) as u32;
+    a.settings.export_name = win.global::<RollState>().get_export_pattern().trim().to_string();
     let w = win.window();
     a.settings.window_max = w.is_maximized();
     if !w.is_maximized() && !w.is_minimized() {
@@ -469,8 +473,8 @@ fn parse_args() -> Result<Args, String> {
                     _ => return Err("--show settings|help|about|stop-failed|export".into()),
                 }
             }
-            "-h" | "--help" => return Err("usage: repak-lab-gui".into()),
-            other => return Err(format!("unknown argument {other:?}; usage: repak-lab-gui")),
+            "-h" | "--help" => return Err("usage: repak-lab".into()),
+            other => return Err(format!("unknown argument {other:?}; usage: repak-lab")),
         }
     }
     // Never press buttons by script on a real scanner.
@@ -563,6 +567,21 @@ fn main() {
     win.set_auto_export(loaded.auto_export);
     win.set_debug_log(loaded.debug_log);
     win.global::<RollState>().set_sheet_cell(loaded.sheet_cell as f32);
+    win.global::<RollState>().set_export_pattern(loaded.export_name.clone().into());
+    // The start view's recent rolls; a click opens one (after the unsaved-edits prompt).
+    if let Some(d) = settings::config_dir() {
+        win.set_recent(recent::to_model(&recent::load(&d)));
+    }
+    {
+        let weak = win.as_weak();
+        win.on_open_recent(move |i| {
+            let Some(win) = weak.upgrade() else { return };
+            let Some(d) = settings::config_dir() else { return };
+            if let Some(r) = usize::try_from(i).ok().and_then(|i| recent::load(&d).into_iter().nth(i)) {
+                win.global::<RollState>().invoke_open(r.path.into());
+            }
+        });
+    }
     win.set_driver_help(help::driver_help().into());
     win.set_licence_text(help::LICENCE.into());
     refresh_settings_checks(&win, &loaded);
@@ -901,6 +920,7 @@ fn main() {
                 window: a.settings.window,
                 window_max: a.settings.window_max,
                 sheet_cell: a.settings.sheet_cell,
+                export_name: a.settings.export_name.clone(),
                 ..settings_from_window(&win)
             };
             a.state.firmware_path = a.settings.firmware_path();
@@ -975,7 +995,9 @@ fn main() {
             if let Some(dir) = a.state.take_finished_roll()
                 && win.get_auto_export()
             {
-                match autoexport::spawn(dir.clone(), a.export_tx.clone()) {
+                // The export dialog's file-name pattern as it stands now.
+                let pattern = win.global::<RollState>().get_export_pattern().trim().to_string();
+                match autoexport::spawn(dir.clone(), pattern, a.export_tx.clone()) {
                     Ok(()) => {
                         a.exports += 1;
                         a.state.log_line(&format!("auto-export started: {}", dir.display()));

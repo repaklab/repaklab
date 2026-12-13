@@ -1,91 +1,124 @@
 // Design tokens (docs/design/gui.md "Visual design system"). Every colour, size and spacing value
 // a screen uses comes from here; components.slint is the only file that turns them into controls.
 //
-// Neutral dark theme: the greys carry no tint, so the interface does not bias colour judgement of
-// the frames; the chrome stays darker and quieter than any image. One accent colour; the semantic
-// colours are muted so they inform without shouting.
+// "Darkroom" (user's choice, 2026-12-13): warm near-black chrome, one amber accent, IBM Plex Sans
+// for text and IBM Plex Mono for the upper-case labels and numbers. The chrome is warm, but
+// everything behind an image (main frame, reel, sheet) is a neutral near-black, so the interface
+// does not bias the colour judgement of the frames.
+//
+// Fonts: IBM Plex Sans and Mono (SIL Open Font License 1.1, ui/fonts/OFL.txt), bundled.
+import "fonts/IBMPlexSans-Regular.ttf";
+import "fonts/IBMPlexSans-Medium.ttf";
+import "fonts/IBMPlexSans-SemiBold.ttf";
+import "fonts/IBMPlexMono-Regular.ttf";
+import "fonts/IBMPlexMono-Medium.ttf";
+import "fonts/IBMPlexMono-SemiBold.ttf";
 
 export global Theme {
+    // ---- fonts ----
+    out property <string> font-sans: "IBM Plex Sans";
+    out property <string> font-mono: "IBM Plex Mono";
+
     // ---- surfaces, darkest to lightest ----
-    // Behind images (main frame, strip, film reel): the darkest neutral.
-    out property <color> canvas: #161616;
-    // Window background and gaps between panels.
-    out property <color> background: #1e1e1e;
-    // Side panels, top bar, status line.
-    out property <color> panel: #262626;
+    // Behind images (main frame): a neutral near-black.
+    out property <color> canvas: #121110;
+    // Behind the film reel and the contact sheet's strips: darker still, like a light table off.
+    out property <color> film-base: #0b0908;
+    // The film's sprocket holes on the reel and sheet.
+    out property <color> sprocket: #3b3128;
+    // Window background (header, gaps).
+    out property <color> background: #17130f;
+    // Side panels.
+    out property <color> panel: #1b1612;
     // Controls resting on a panel (buttons, segments, tiles, inputs).
-    out property <color> raised: #333333;
-    out property <color> raised-hover: #3c3c3c;
-    out property <color> raised-pressed: #2c2c2c;
-    // Section headers inside a panel.
-    out property <color> header: #2c2c2c;
+    out property <color> raised: #231d17;
+    out property <color> raised-hover: #2a231c;
+    out property <color> raised-pressed: #1f1914;
+    // Section headers inside a panel (flat: the panel itself).
+    out property <color> header: #1b1612;
     // Dialogs.
-    out property <color> overlay: #2a2a2a;
+    out property <color> overlay: #1f1a15;
     // Behind a dialog.
-    out property <color> scrim: #000000b0;
+    out property <color> scrim: #000000b8;
 
     // ---- lines ----
-    out property <color> border: #3a3a3a;
-    out property <color> divider: #303030;
+    out property <color> border: #3a3027;
+    out property <color> divider: #2e261e;
     out property <length> border-width: 1px;
 
     // ---- text ----
-    out property <color> text: #e3e3e3;
-    out property <color> text-secondary: #a3a3a3;
-    out property <color> text-disabled: #646464;
-    // Text on the accent and on danger fills.
-    out property <color> text-on-fill: #ffffff;
+    out property <color> text: #eee3d4;
+    out property <color> text-secondary: #a8998a;
+    // Slider and field labels: between text and secondary.
+    out property <color> text-label: #cbbca9;
+    out property <color> text-disabled: #64584c;
+    // The upper-case mono labels over each group (ROLL, FORMAT, ADJUST).
+    out property <color> caption: #b98a4a;
+    // Text on the accent fill.
+    out property <color> text-on-accent: #1a1208;
+    // Text on danger fills.
+    out property <color> text-on-fill: #fff4ea;
 
     // ---- the one accent (selection, primary action, focus, progress) ----
-    out property <color> accent: #4c8bd0;
-    out property <color> accent-hover: #5b98dc;
-    out property <color> accent-pressed: #3f7abd;
-    out property <color> accent-subtle: #4c8bd033;
+    out property <color> accent: #f0a640;
+    out property <color> accent-hover: #ffb75a;
+    out property <color> accent-pressed: #d89133;
+    // The chosen segment's fill (its text is the accent).
+    out property <color> accent-subtle: #3a2e20;
 
     // ---- semantic (muted) ----
-    out property <color> success: #6aa874;
+    out property <color> success: #7fae6e;
     out property <color> warning: #c8a050;
     out property <color> danger: #d0645c;
     // Fills for danger buttons and the danger chip; text on them is text-on-fill.
-    out property <color> danger-fill: #a5433c;
-    out property <color> danger-fill-hover: #b54d45;
-    out property <color> danger-fill-pressed: #933a34;
+    out property <color> danger-fill: #c4503f;
+    out property <color> danger-fill-hover: #d25d4b;
+    out property <color> danger-fill-pressed: #ab4536;
 
-    // ---- type: one font (the system UI font), four sizes ----
-    out property <length> font-small: 11px;   // captions, help text, tile labels
-    out property <length> font-body: 12px;    // everything else
-    out property <length> font-strong: 13px;  // section headers, dialog body emphasis
-    out property <length> font-title: 15px;   // dialog titles
+    // ---- type: Plex Sans for text, Plex Mono for captions and numbers ----
+    out property <length> font-caption: 10px;  // the mono group labels (letter-spaced)
+    out property <length> font-small: 11px;    // captions, help text, tile labels
+    out property <length> font-body: 13px;     // everything else
+    out property <length> font-strong: 14px;   // large buttons, dialog body emphasis
+    out property <length> font-title: 18px;    // dialog and view titles
+    out property <length> font-display: 26px;  // the start view's question
     out property <int> weight-normal: 400;
+    out property <int> weight-medium: 500;
     out property <int> weight-strong: 600;
+    // Letter spacing of the mono labels (upper case).
+    out property <length> caps-spacing: 2px;
+    out property <length> caps-spacing-tight: 1px;
 
     // ---- spacing: 4 px grid ----
     out property <length> space-1: 4px;
     out property <length> space-2: 8px;
     out property <length> space-3: 12px;
     out property <length> space-4: 16px;
+    out property <length> space-5: 20px;
     out property <length> space-6: 24px;
 
     // ---- sizes ----
-    out property <length> control-height: 26px;   // buttons, segments, inputs
-    out property <length> control-large: 36px;    // the panel's main action (Stop)
-    out property <length> bar-height: 40px;       // top bar
+    out property <length> control-height: 30px;   // buttons, segments, inputs
+    out property <length> control-large: 40px;    // the panel's main action (Start scan, Stop)
+    out property <length> bar-height: 48px;       // the header
+    out property <length> view-bar: 44px;         // the bar over the main frame
     out property <length> status-height: 24px;    // status line
-    out property <length> section-header: 28px;
-    out property <length> left-panel-width: 232px;
-    out property <length> right-panel-width: 264px;
-    out property <length> panel-handle: 12px;
-    out property <length> reel-height: 112px;
-    out property <length> tile-width: 116px;
+    out property <length> section-header: 30px;
+    out property <length> left-panel-width: 264px;
+    out property <length> right-panel-width: 288px;
+    out property <length> panel-handle: 10px;
+    out property <length> reel-height: 158px;
+    out property <length> tile-width: 132px;
+    out property <length> sprocket-band: 14px;
 
     // ---- radii ----
-    out property <length> radius-small: 3px;  // buttons, inputs, chips' inner parts
-    out property <length> radius: 4px;        // tiles, segments
-    out property <length> radius-large: 6px;  // dialogs
+    out property <length> radius-small: 3px;  // segments' inner parts, chips
+    out property <length> radius: 4px;        // buttons, inputs, tiles
+    out property <length> radius-large: 6px;  // dialogs, start cards
 
     // ---- focus ring ----
-    out property <color> focus: #7fb0e6;
+    out property <color> focus: #ffc06a;
     out property <length> focus-width: 2px;
-    // The selected frame (reel tile, sheet cell, strip box): a thick accent ring and label bar.
-    out property <length> select-width: 3px;
+    // The selected frame (reel tile, sheet cell, strip box): an accent ring.
+    out property <length> select-width: 2px;
 }

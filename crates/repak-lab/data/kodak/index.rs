@@ -1,0 +1,21 @@
+// Written by `repak-lab-cli kodak-data`. Kodak's data files (see NOTICE.md), embedded in the library.
+pub static BUNDLE: &[(&str, &[u8])] = &[
+    ("Config/ColorCorrection/rpd.pf", include_bytes!("Config/ColorCorrection/rpd.pf")),
+    ("Config/ColorCorrection/srgb.pf", include_bytes!("Config/ColorCorrection/srgb.pf")),
+    ("dataPathItems/SCPLut/SCPLut-scanner-prod-gen-default-default-default.dpi", include_bytes!("dataPathItems/SCPLut/SCPLut-scanner-prod-gen-default-default-default.dpi")),
+    ("dataPathItems/cna/ansel-cna-default-default.dpi", include_bytes!("dataPathItems/cna/ansel-cna-default-default.dpi")),
+    ("dataPathItems/common/common-ProdCodeTable.dpi", include_bytes!("dataPathItems/common/common-ProdCodeTable.dpi")),
+    ("dataPathItems/contrast/contrast-CNEnhanced.dpi", include_bytes!("dataPathItems/contrast/contrast-CNEnhanced.dpi")),
+    ("dataPathItems/dra/ansel-dra-default-default.dpi", include_bytes!("dataPathItems/dra/ansel-dra-default-default.dpi")),
+    ("dataPathItems/dra/highNormal.ttc", include_bytes!("dataPathItems/dra/highNormal.ttc")),
+    ("dataPathItems/dra/lowNormal.ttc", include_bytes!("dataPathItems/dra/lowNormal.ttc")),
+    ("dataPathItems/falloff/falloff-srcType-SUC-NEGATIVE_35-NO.dpi", include_bytes!("dataPathItems/falloff/falloff-srcType-SUC-NEGATIVE_35-NO.dpi")),
+    ("dataPathItems/flesh/CondProbTables/condProbTbl-l.tbl", include_bytes!("dataPathItems/flesh/CondProbTables/condProbTbl-l.tbl")),
+    ("dataPathItems/flesh/CondProbTables/condProbTbl-s.tbl", include_bytes!("dataPathItems/flesh/CondProbTables/condProbTbl-s.tbl")),
+    ("dataPathItems/flesh/CondProbTables/condProbTbl-t.tbl", include_bytes!("dataPathItems/flesh/CondProbTables/condProbTbl-t.tbl")),
+    ("dataPathItems/flesh/FleshDPI/flesh-srcType-metric-default-default.dpi", include_bytes!("dataPathItems/flesh/FleshDPI/flesh-srcType-metric-default-default.dpi")),
+    ("dataPathItems/sba/Pcode/pcode-dls_1.7", include_bytes!("dataPathItems/sba/Pcode/pcode-dls_1.7")),
+    ("dataPathItems/sba/SbaDPI/sba-CN-default.dpi", include_bytes!("dataPathItems/sba/SbaDPI/sba-CN-default.dpi")),
+    ("dataPathItems/sba/Sfs/sfsTable35", include_bytes!("dataPathItems/sba/Sfs/sfsTable35")),
+    ("pakonimau.tables", include_bytes!("pakonimau.tables")),
+];

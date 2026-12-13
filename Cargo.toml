@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pakon-fx35", "crates/pakon-fx35-cli", "crates/pakon-fx35-gui"]
+members = ["crates/repak-lab", "crates/repak-lab-cli", "crates/repak-lab-gui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.85"
 
 [workspace.dependencies]
-pakon-fx35 = { path = "crates/pakon-fx35" }
+repak-lab = { path = "crates/repak-lab" }
 nusb = "0.2.9"
 thiserror = "2.0.21"
 sha2 = "0.11.3"

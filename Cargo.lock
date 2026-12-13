@@ -3396,43 +3396,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pakon-fx35"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "crc32fast",
- "nusb",
- "serde",
- "sha2",
- "thiserror 2.0.21",
- "toml",
- "zstd",
-]
-
-[[package]]
-name = "pakon-fx35-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "ctrlc",
- "pakon-fx35",
-]
-
-[[package]]
-name = "pakon-fx35-gui"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "jpeg-encoder",
- "pakon-fx35",
- "rfd",
- "slint",
- "slint-build",
- "toml",
-]
-
-[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3964,6 +3927,43 @@ name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
+
+[[package]]
+name = "repak-lab"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "crc32fast",
+ "nusb",
+ "serde",
+ "sha2",
+ "thiserror 2.0.21",
+ "toml",
+ "zstd",
+]
+
+[[package]]
+name = "repak-lab-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ctrlc",
+ "repak-lab",
+]
+
+[[package]]
+name = "repak-lab-gui"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "jpeg-encoder",
+ "repak-lab",
+ "rfd",
+ "slint",
+ "slint-build",
+ "toml",
+]
 
 [[package]]
 name = "resvg"

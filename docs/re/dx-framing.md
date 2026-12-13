@@ -1,7 +1,7 @@
 # DX edge code and frame numbers (TLB)
 
 How Kodak's TLB.dll uses the DX codes read during a 135 scan, and how we reproduce it
-(`crates/pakon-fx35/src/dxframes.rs`). Labels: **[C]** read from the decompiled code (static analysis
+(`crates/repak-lab/src/dxframes.rs`). Labels: **[C]** read from the decompiled code (static analysis
 only), **[V]** verified on our captures, **[I]** inferred. The record format and the PIC's reader are in
 `pic-firmware.md` §10 and `docs/design/session.md` §11.10; the decode of the 21-bit code in
 `work/reports/dx-read.txt`.

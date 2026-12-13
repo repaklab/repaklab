@@ -3,7 +3,7 @@
 Scope: the first traffic our driver sends to a scanner whose FX2 runs Pakon7 (`0F05:F135`):
 how one command ("PPB") transaction travels from TLB.dll through `F135usb2.sys` to the FX2
 and on to the PICs, and a probe made only of reads that TLB itself sends. Implementation:
-`crates/pakon-fx35/src/session.rs`, command `pakon-fx35 probe [--dry-run]`.
+`crates/repak-lab/src/session.rs`, command `repak-lab-cli probe [--dry-run]`.
 
 **[Added 2026-12-05]** Captures of the original software now exist: `docs/re/capture-xp.md` (init sequence as sent,
 diff against ours in its §3: PicM 0x97 = 1, FX2 0x8F = 0, PicL 0xD0/0xD1 are sent by TLB on every start; the `0x82`
@@ -195,7 +195,7 @@ no host init at all.
 
 ## 6. Stage 2: minimal init
 
-Implementation: `crates/pakon-fx35/src/session/init.rs`, command `pakon-fx35 init [--dry-run]`. Only the steps
+Implementation: `crates/repak-lab/src/session/init.rs`, command `repak-lab-cli init [--dry-run]`. Only the steps
 the PIC firmware disassembly classes as safe (pic-firmware.md §5, §3 verdicts above), in TLB's order, then the
 stage-1 probe again. Run on hardware: §6.6.
 
@@ -288,7 +288,7 @@ Every write answered `07 02 addr 00`; every STATUS poll was clear on the first t
 
 ## 7. Stage 3: non-motion set-up, lamp, poll loop
 
-Implementation: `crates/pakon-fx35/src/session/lamp.rs`, command `pakon-fx35 lamp-test [--seconds N] [--dry-run]`
+Implementation: `crates/repak-lab/src/session/lamp.rs`, command `repak-lab-cli lamp-test [--seconds N] [--dry-run]`
 (N = 1..120, default 20). It runs the stage-2 init (§6, with its probe), the set-up below, the lamp on, the poll
 loop for N seconds, the lamp off (always, also after an error or an early stop) and the stage-1 probe. No film motion.
 Not yet run on hardware.
@@ -522,8 +522,8 @@ sequence in this section is confirmed; `lamp-off` is the emergency command.
 
 ## 8. Stage 4: dark read
 
-Implementation: `crates/pakon-fx35/src/session/capture.rs`, command
-`pakon-fx35 dark-read [--lines N] [--out <file>] [--dry-run]` (N = 1..1000, default 32). It runs the stage-2 init, the
+Implementation: `crates/repak-lab/src/session/capture.rs`, command
+`repak-lab-cli dark-read [--lines N] [--out <file>] [--dry-run]` (N = 1..1000, default 32). It runs the stage-2 init, the
 stage-3 set-up **without** the lamp-on pair, TLB's dark data flow, reads N lines from EP 0x86, cleans up, polls once and
 runs the stage-1 probe. The LEDs are never enabled, nothing moves. Not yet run on hardware.
 
@@ -662,7 +662,7 @@ bootloader addresses). EP 0x86 is only ever read.
 
 ## 9. Stage 5: dark calibration
 
-Implementation: `crates/pakon-fx35/src/session/darkcal.rs`, command `pakon-fx35 dark-cal [--out <dir>] [--dry-run]`.
+Implementation: `crates/repak-lab/src/session/darkcal.rs`, command `repak-lab-cli dark-cal [--out <dir>] [--dry-run]`.
 It runs the stage-2 init, the stage-4 dark set-up and data flow start, then TLB's dark-offset search and its
 fixed-pattern dark passes, cleans up, polls once and runs the stage-1 probe. LEDs never enabled, nothing moves. The
 read loop is stage 4's (`capture::read_flushed`, §8.3). Not yet run on hardware.
@@ -839,7 +839,7 @@ the reg-6 acknowledge stays with `init::ack_request`. A `const` assertion covers
 > ms), init order and extras (FX2 0x8F, PicM 0x97, PicL 0xD0/0xD1; ResetFifos before the limits; motor stop after
 > AFE), no window restore. The 2455-based numbers below (on-times 1763/978/474, ≤ 5 ms) are **superseded**.
 
-Implementation: `crates/pakon-fx35/src/session/ledcal.rs`, command `pakon-fx35 led-cal [--out <dir>] [--dry-run]`.
+Implementation: `crates/repak-lab/src/session/ledcal.rs`, command `repak-lab-cli led-cal [--out <dir>] [--dry-run]`.
 It runs the stage-2 init, TLB's lamp-ready wait, the whole stage-5 dark calibration (§9, shared code), then the LED
 part of `bCalibrateLEDs` 10020dc0: the current search, the duty-cycle rounds and the bright fixed-pattern pass; then the
 LEDs off, stage 5's clean-up, a poll tick and the stage-1 probe. No film motion, nothing in the film path. Not yet run
@@ -1054,7 +1054,7 @@ after the acknowledge the first 0x90 byte 3 reads 0x00 instead of 0x30.
 
 ## 11. Stage 7: film scan (`scan`, v1)
 
-`pakon-fx35 scan --out <dir> [--res 16|8] [--film neg|pos|bw|bw-c41] [--max-seconds N] [--dry-run]`, module
+`repak-lab-cli scan --out <dir> [--res 16|8] [--film neg|pos|bw|bw-c41] [--max-seconds N] [--dry-run]`, module
 `session/scan.rs`. Version 1 covered one case: colour negative, Base 16 (2000 px across the frame), one strip, F-135
 Plus (the scan was captured only on that model; another model stops after the init). §11.1-§11.8 describe that case;
 §11.9 the other resolutions and film colours (phase A of the modes task). Everything sent is either in the run-5 capture of the original's scans
@@ -1158,11 +1158,11 @@ the scan then runs the framing below on the roll it has just written (a framing 
 
 ### 11.6a Frames (`frames <roll.fx35>`, offline)
 
-`crates/pakon-fx35/src/frames.rs` implements TLB's post-scan framing (rules: `docs/re/capture-scan.md` §10); the
-CLI side (`crates/pakon-fx35-cli/src/frames.rs`) only reads the roll and writes files, so it runs on any packed roll
+`crates/repak-lab/src/frames.rs` implements TLB's post-scan framing (rules: `docs/re/capture-scan.md` §10); the
+CLI side (`crates/repak-lab-cli/src/frames.rs`) only reads the roll and writes files, so it runs on any packed roll
 without a scanner.
 
-`pakon-fx35 frames <dir> [--tables <led-cal dir>] [--eeprom <eeprom-backup dir>] [--out <dir>] [--kodak12]`.
+`repak-lab-cli frames <dir> [--tables <led-cal dir>] [--eeprom <eeprom-backup dir>] [--out <dir>] [--kodak12]`.
 
 1. Tables: the scan's own if present, else `--tables <led-cal dir>`, else per-pixel gains from the strip's film base
    (99.5th percentile of every 8th line, no dark subtraction). NegMatrix: `--eeprom <dir>` (section A from an
@@ -1192,7 +1192,7 @@ without a scanner.
 - Watch: the motor starts only after the corrections; the LEDs go dark and the motor stops at the end (also after
   Enter); the progress lines show `markers ok`; scan.toml's end reason.
 
-### 11.8 Colour: TLB's part and ours (`crates/pakon-fx35/src/colour.rs`)
+### 11.8 Colour: TLB's part and ours (`crates/repak-lab/src/colour.rs`)
 
 `strip.raw` is never altered: it holds exactly what the scanner delivered. The positive in the GUI and in
 `frames` follows TLB's own colour-negative path (docs/re/scanner-control.md §9.5) as far as it is decoded, then one
@@ -1585,7 +1585,7 @@ One file per roll (GUI; CLI `scan --out X.fx35`). User decision 2026-12-11: the 
 folder rolls are gone (no folder writer, no folder reader, no converter: every stored roll, e.g.
 `work/captures/scan5.fx35`, `rolls/2026-12-11_1815.fx35`, was packed once and checked byte for byte). Anything but a
 `.fx35` file is refused where a roll is opened (`roll::strip_dirs`, `roll::read_mode`) or written
-(`job::ScanFiles::create_for`). Code: `crates/pakon-fx35/src/pack.rs` (+ `pack/zip.rs`, `pack/seekable.rs`,
+(`job::ScanFiles::create_for`). Code: `crates/repak-lab/src/pack.rs` (+ `pack/zip.rs`, `pack/seekable.rs`,
 `pack/scan.rs`).
 
 **Container.** A ZIP archive (PKWARE APPNOTE 6.3), so any zip tool opens it after renaming to `.zip`:
@@ -1681,7 +1681,7 @@ one-off converter removed).
 | `frames.toml` | CLI `frames` (in `<stem>_frames/` beside the roll) | `roll::read_frames` / `read_frames_in` |
 | `settings.toml` (GUI) | GUI `Settings::save` | `Settings::load` |
 
-**scan.toml** (`meta::ScanDoc`): `format = "pakon-fx35 scan"`, `version = 1`, then tables: `[scanner]` model;
+**scan.toml** (`meta::ScanDoc`): `format = "repak-lab scan"`, `version = 1`, then tables: `[scanner]` model;
 `[mode]` resolution (16/8/4), film (`scan --film` word), ir; `[eeprom]` offset, motor_speed, motor_adjust;
 `[window]` entry, reg4, reg5, four_line, pixels, period, integration, film, light_config, density, detect_white /
 detect_film; `[corrections]` offsets, gains, currents, open_gate_duties, film_duties, converged (failed);
@@ -1699,12 +1699,12 @@ is kept for people and never parsed. A table that is missing means "unknown" (no
 corrections: `None`), except `[mode]`: a scan.toml without it is an error (`ScanMeta::mode`, `roll::read_mode`),
 never a default mode.
 
-**roll.toml**: `format = "pakon-fx35 roll"`, `version = 1`, `strips = ["strip_01", ...]` in feed order. Scan more
+**roll.toml**: `format = "repak-lab roll"`, `version = 1`, `strips = ["strip_01", ...]` in feed order. Scan more
 (`ScanPack::finish`) writes the whole list into roll.toml and the merged roll-level
 scan.toml (`meta::merge_more`: the old file's tables kept, the new `[[strip]]` tables and a `scan more: ...` line
 plus the new log appended). Saved edits are set aside as `edits-before-more.toml`.
 
-**edits.toml** (`Edits::to_toml` / `from_toml`): `format = "pakon-fx35 edits"`, `version = 1`, `roll_orient =
+**edits.toml** (`Edits::to_toml` / `from_toml`): `format = "repak-lab edits"`, `version = 1`, `roll_orient =
 { quarter_turns, mirror }`, `order` (film / reversed / manual), `picture_format` (auto / full / half / xpan),
 `even_light`, `ir_clean`, `film` (scan / unknown / other / code with `film_code = [product, generation]`), `roll_adjust = { ... }`, then one `[[box]]` per box in the order shown: `lines = [first, last]`,
 `pixels = [first, last]`, `origin` (auto / user), `include`, `orient = { ... }` (absent: the roll's), `adjust = {
@@ -1725,10 +1725,10 @@ Three renderings of the same TLB 12-bit planes (§11.8 steps 1-3), kept apart:
 |---|---|---|
 | `frame_NN.tif` / `.png` | TLB steps 1-3, then **our display step** (§11.8) | film base removed, one common span; no balance |
 | `frame_NN.tif` with `--kodak12` | **TLB** | the 12-bit planes × 16, exactly what TLB hands to Ansel |
-| `frame_NN_kodak.png` with `--kodak` (or `--kodak-install <dir>`) | **Kodak's Ansel rules, our implementation** (`crates/pakon-fx35/src/render/`) | 8-bit sRGB as the original software would save it, within the gaps below |
+| `frame_NN_kodak.png` with `--kodak` (or `--kodak-install <dir>`) | **Kodak's Ansel rules, our implementation** (`crates/repak-lab/src/render/`) | 8-bit sRGB as the original software would save it, within the gaps below |
 
 `--kodak` (on `frames` and `scan`) turns it on with Kodak's data as bundled with the program
-(`crates/pakon-fx35/data/kodak/`, Kodak's data files, see its NOTICE.md; data only, never code): the Ansel data files
+(`crates/repak-lab/data/kodak/`, Kodak's data files, see its NOTICE.md; data only, never code): the Ansel data files
 (SBA model, SFS table, dpi files, flesh tables, TTC curves, `rpd.pf`, `srgb.pf`, the DX product-code table) and the
 few integer tables taken from `PakonIMAu.dll` (saved as the text file `pakonimau.tables`). `--kodak-install` names the
 user's own install (e.g. `original/iso/fx35install`) and reads the same data from there instead (the DLL is refused

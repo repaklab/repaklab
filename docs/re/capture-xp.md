@@ -413,7 +413,7 @@ TLXClientDemo list maps "Base 16" to that entry or Light Correction calibrates i
 
 `led-cal` now sends, as captured: the init order of §8.1 (plus our `81` zeros after `87`, and the stage-1 probe),
 the window of §8.2, the data-flow start, gains, offsets and the offset-search decisions; the replay test
-(`crates/pakon-fx35/src/session/replay.rs`, data from `work/`) checks the first 76 comparable writes byte for byte.
+(`crates/repak-lab/src/session/replay.rs`, data from `work/`) checks the first 76 comparable writes byte for byte.
 Deliberate differences: no PicL `91`/`92` (DX start; `92` is forbidden), no FPGA reg 9 LED writes, the lamp-off is
 §7.9's (`81` zeros, `82` zeros, `80 00`, `83` check) before acquire off, and no EEPROM reads (the window uses this
 unit's offset 82 as a constant).

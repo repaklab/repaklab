@@ -7,11 +7,11 @@ sys.path.insert(0, os.path.dirname(__file__))
 from shell_guard import check  # noqa: E402
 
 BLOCKED = [
-    "cat > crates/pakon-fx35/src/foo.rs <<'EOF'\nfn x() {}\nEOF",
+    "cat > crates/repak-lab/src/foo.rs <<'EOF'\nfn x() {}\nEOF",
     "cat <<EOF > work/x.py\nprint(1)\nEOF",
     "python - < work/x.py",
     "echo 'print(1)' | python",
-    "sed -i 's/a/b/' crates/pakon-fx35/src/fx2.rs",
+    "sed -i 's/a/b/' crates/repak-lab/src/fx2.rs",
     "sed -E -i.bak 's/a/b/' docs/re/host-stack.md",
     "perl -pi -e 's/a/b/' README.md",
     "echo hi > docs/re/x.md",
@@ -30,7 +30,7 @@ ALLOWED = [
     "cargo test 2>/dev/null",
     "cargo build > target/build.log 2>&1",
     "git commit -m \"a -> b: fix > compare\"",
-    "grep -n \"=>\\|->\" crates/pakon-fx35/src/fx2.rs",
+    "grep -n \"=>\\|->\" crates/repak-lab/src/fx2.rs",
     "python -c \"import json; print(json.load(open('work/x.json'))['n'])\"",
     "ls -la > /tmp/listing.txt",
     "echo x > C:/Users/someone/AppData/Local/Temp/claude/scratch.txt",
@@ -38,7 +38,7 @@ ALLOWED = [
     "Get-Content README.md -TotalCount 5",
     "cmd /c dir > $null",
     "Out-File -FilePath work\\log.txt",
-    "target\\debug\\pakon-fx35.exe fw-info x.hex | Out-File -FilePath \"work\\fwinfo.txt\"",
+    "target\\debug\\repak-lab-cli.exe fw-info x.hex | Out-File -FilePath \"work\\fwinfo.txt\"",
     "grep -n \"Set-Content\" CLAUDE.md",
     "for i in $(seq 36); do grep -q X work/log && break; sleep 5; done",
 ]

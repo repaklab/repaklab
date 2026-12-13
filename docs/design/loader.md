@@ -1,8 +1,8 @@
 # Firmware loader design
 
-How `pakon-fx35 load-firmware` brings a Pakon F-135 / F-135 Plus from its boot-ROM identity
+How `repak-lab-cli load-firmware` brings a Pakon F-135 / F-135 Plus from its boot-ROM identity
 (0F05:F235, bcdDevice 0xAA07) to the running scanner firmware (0F05:F135). Status: implemented
-(`crates/pakon-fx35/src/loader.rs`, `stage1.rs`, CLI `load-firmware`), checked in tests and in the
+(`crates/repak-lab/src/loader.rs`, `stage1.rs`, CLI `load-firmware`), checked in tests and in the
 8051 emulator, **not yet run on hardware**.
 
 Principle: send the same transfers as Kodak's loader `F235Ldr.sys`, in the same order and the same
@@ -35,7 +35,7 @@ All transfers are `bmRequestType 0x40` (vendor, OUT, device), wIndex 0.
 | 8 | Start | `Reset(1)`, `Reset(0)` | same |
 
 For the F135Driver `Pakon7.hex` this is 750 transfers: 4 + 10 + 2 + 709 + 2 + 19 + 4. The complete list
-is printed by `pakon-fx35 load-firmware --firmware Pakon7.hex --dry-run` and checked transfer by
+is printed by `repak-lab-cli load-firmware --firmware Pakon7.hex --dry-run` and checked transfer by
 transfer in the test `loader::tests::plan_for_pakon7` (skipped when `original/` is absent).
 
 ### 1.1 Why we keep the `0x7F92` writes [V for the original, I for the effect]
@@ -230,5 +230,5 @@ although the load worked; the arrival check needs a Windows device-list query.
 * `stage1`: hand-assembled bytes with listing; `stage1::to_hex()` (hidden CLI `stage1-hex`) feeds the
   emulator. Cross-checked against ASEM-51 V1.3 assembling the same listing (identical hex).
 * `loader::plan` (pure), `loader::execute` (any `Control`), `loader::select`.
-* CLI: `pakon-fx35 load-firmware --firmware <hex> [--dry-run] [--verify]`; the nusb `Control` lives in the
+* CLI: `repak-lab-cli load-firmware --firmware <hex> [--dry-run] [--verify]`; the nusb `Control` lives in the
   CLI (control transfers through claimed interface 0, which WinUSB requires).

@@ -3,7 +3,7 @@
 usage: python -I firmware/test/test_stages.py
 
 1. build.py --stage hw1/hw2 twice each (different scratch dirs) -> byte-identical, equal to the committed
-   firmware/pakon-fx35-fw-hw1.hex / -hw2.hex; image range checks; the full image is unchanged
+   firmware/repak-lab-fw-hw1.hex / -hw2.hex; image range checks; the full image is unchanged
 2. hw1 in the emulator, with every register write logged (XDATA 0xE400-0xE6FF and SFRs): enumerates as 0F05:F135
    with bcdDevice 0x01F1; answers the FX2-node STATUS and version packets (design 16 row HW-1); a relay to a PIC
    gets 07 02 addr 02; 0x84/0x8F are unknown opcodes; vendor A4 STALLs; and through all of it: no I2C register
@@ -130,7 +130,7 @@ def main():
                 raise SystemExit("build failed")
             outs.append((out, obj))
         built[stage] = outs[0]
-        committed = os.path.join(T.FW, "pakon-fx35-fw-%s.hex" % stage)
+        committed = os.path.join(T.FW, "repak-lab-fw-%s.hex" % stage)
         T.check(T.read_bytes(outs[0][0]) == T.read_bytes(outs[1][0]), "%s: two builds byte-identical" % stage)
         T.check(os.path.exists(committed) and T.read_bytes(committed) == T.read_bytes(outs[0][0]),
                 "%s: committed %s equals a fresh build" % (stage, os.path.basename(committed)))
@@ -138,8 +138,8 @@ def main():
         T.check(max(mem) < 0x1B40 and 0x1F92 not in mem and 0x3F92 not in mem,
                 "%s: image inside 0x0000-0x1B3F, nothing at 0x1F92/0x3F92 (%d bytes)" % (stage, len(mem)))
     full = T.build(tmp, "full")
-    T.check(T.read_bytes(full[0]) == T.read_bytes(os.path.join(T.FW, "pakon-fx35-fw.hex")),
-            "full: committed firmware/pakon-fx35-fw.hex equals a fresh build (unchanged by the stage switch)")
+    T.check(T.read_bytes(full[0]) == T.read_bytes(os.path.join(T.FW, "repak-lab-fw.hex")),
+            "full: committed firmware/repak-lab-fw.hex equals a fresh build (unchanged by the stage switch)")
     T.check(T.parse_hex_strict(built["hw1"][0])[0x53] == 0x32, "hw1: INT4 vector is a bare RETI")
 
     mods = T.load_emulator()

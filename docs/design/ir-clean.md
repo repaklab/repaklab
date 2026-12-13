@@ -1,15 +1,15 @@
 # IR dust and scratch cleaning
 
 **Superseded 2026-12-09 (ice-port):** the cleaning is now Kodak's Digital ICE, reimplemented
-from our description in `docs/re/ice.md` (`crates/pakon-fx35/src/ice.rs`, driven by
-`crates/pakon-fx35/src/ir.rs` on each frame rectangle; same entry points: `ir`,
+from our description in `docs/re/ice.md` (`crates/repak-lab/src/ice.rs`, driven by
+`crates/repak-lab/src/ir.rs` on each frame rectangle; same entry points: `ir`,
 `frames --ir-clean`, the GUI's Roll view and export). The mask + directional fill described
 below has been removed from the code; this text is kept as the record of our IR measurements
 (film-base levels, registration). Input as TLB builds it: R, G, B through TLB's 14-bit
 correction, IR through the same correction with its own tables, IR line j = R line j.
 
-Original status 2026-12-09: library `crates/pakon-fx35/src/ir.rs`, CLI `ir <scan dir>` and `frames <scan dir> --ir-clean`
-(`crates/pakon-fx35-cli/src/ir.rs`). Offline only; no GUI yet. Our own algorithm in the spirit of Digital ICE, not
+Original status 2026-12-09: library `crates/repak-lab/src/ir.rs`, CLI `ir <scan dir>` and `frames <scan dir> --ir-clean`
+(`crates/repak-lab-cli/src/ir.rs`). Offline only; no GUI yet. Our own algorithm in the spirit of Digital ICE, not
 Kodak's (nothing of TLB's or the PakonIma DLLs' cleaning was consulted). Scans: Base 4 + IR only (the only IR mode
 built, docs/design/session.md §11.9a).
 
@@ -32,7 +32,7 @@ Faithful-raw rule: `strip.raw` and `strip-ir.raw` are only read. `frames --ir-cl
 
 Measurement scripts: work/ir-clean/analyse.py, analyse2.py, proto_mask.py.
 
-## Algorithm (`pakon_fx35::ir`)
+## Algorithm (`repak_lab::ir`)
 
 1. Correction: `IrFile::corrected` = `scan::correct(raw, dark_ir, bright_ir)` per sample (16 bits, open gate 64000).
 2. Registration: registered line j uses IR strip line j + `IR_LINE_OFFSET` (0).

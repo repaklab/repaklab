@@ -2,7 +2,7 @@
 
 Goal (user decision 2026-12-07): replace Kodak's FX2 firmware `Pakon7.hex` with our own clean-room firmware, so the
 application ships without any Kodak firmware. Our loader (`docs/design/loader.md`) RAM-loads it exactly as it loads
-Pakon7 today; the scanner then re-enumerates as `0F05:F135`, and our host driver (`crates/pakon-fx35`) talks to it
+Pakon7 today; the scanner then re-enumerates as `0F05:F135`, and our host driver (`crates/repak-lab`) talks to it
 unchanged. Nothing is ever written to the FX2 boot EEPROM, the calibration EEPROM or the PIC flash.
 
 Status: milestones F1-F4 implemented in `firmware/` and verified in the emulator only (`firmware/test/`: enumeration,
@@ -14,7 +14,7 @@ hardware.
 Sources: `docs/re/fx2-firmware.md` (Pakon7 analysis), `docs/re/host-stack.md` (TLB, the forbidden list §7),
 `docs/re/pic-firmware.md` §2 (the PICs' I2C slave), `docs/re/capture-xp.md` (captures of the original),
 `docs/design/session.md` and `docs/design/loader.md` (what our host sends and expects), the host code in
-`crates/pakon-fx35/src`, and, for the hardware facts in §6 and §7 only, the reassembled Pakon7 listing in
+`crates/repak-lab/src`, and, for the hardware facts in §6 and §7 only, the reassembled Pakon7 listing in
 `work/decomp/firmware/asm/` (described here in our own words as register values and state tables).
 
 Tags: **[C]** read from code (decompiled firmware, TLB, our host code); **[V]** verified on a capture or on our
@@ -606,7 +606,7 @@ inherent to enumeration (I7, I8, I10), which the host detects from the descripto
 
 **Reproducibility.** The build (`firmware/build.py`, Python 3 standard library only) runs SDCC with fixed flags,
 packs the `.ihx` into standard Intel HEX (16-byte records, address order), and compares the result with the
-committed `firmware/pakon-fx35-fw.hex`: two builds with the pinned SDCC must give byte-identical files (whole-file
+committed `firmware/repak-lab-fw.hex`: two builds with the pinned SDCC must give byte-identical files (whole-file
 compare). The `.ihx` carries no timestamps. `cargo` never needs SDCC: the committed `.hex` is what the crate embeds.
 
 **Image form.** Standard Intel HEX: type-00 records and one type-01 end record, no extended-address records, valid
@@ -617,7 +617,7 @@ the loader holds the 8051 in reset during the whole `A0` pass, so the reset vect
 
 ## 13. Host integration
 
-- `firmware.rs`: a new `KnownFirmware` entry `{ name: "pakon-fx35-fw", bcd_device: 0xAA07, digest, note: "our own
+- `firmware.rs`: a new `KnownFirmware` entry `{ name: "repak-lab-fw", bcd_device: 0xAA07, digest, note: "our own
   firmware" }`, where `digest` is `Image::digest()` of the committed hex (segment-based, independent of the record
   layout [C]); and `pub const OWN: &str = include_str!(...)` so no user file is needed. A unit test parses `OWN`, checks
   its digest against the table, that every byte lies in 0x0000-0x1B3F and that 0x1F92/0x3F92 are not in the image.
@@ -627,8 +627,8 @@ the loader holds the 8051 in reset during the whole `A0` pass, so the reset vect
 
 **As built (F5)** [C ours; tests]:
 - `firmware.rs`: `KnownFirmware` gained `bring_up: bool`. Three entries for our images, all for the board's boot-ROM
-  rev `AA07`: `pakon-fx35-fw` (release), `pakon-fx35-fw-hw1` and `pakon-fx35-fw-hw2` (bring-up only, §16).
-  `OWN`, `OWN_HW1`, `OWN_HW2` are `include_str!` of `firmware/pakon-fx35-fw.hex`, `-hw1.hex`, `-hw2.hex`;
+  rev `AA07`: `repak-lab-fw` (release), `repak-lab-fw-hw1` and `repak-lab-fw-hw2` (bring-up only, §16).
+  `OWN`, `OWN_HW1`, `OWN_HW2` are `include_str!` of `firmware/repak-lab-fw.hex`, `-hw1.hex`, `-hw2.hex`;
   `OwnStage::{Full, Hw1, Hw2}` gives each image's text, file name and the bcdDevice it arrives with (`0x0101`,
   `0x01F1`, `0x01F2`). Test `own_images_are_known_and_in_range`: each embedded image parses, its digest is in the
   table (for `AA07`), every segment lies in 0x0000-0x1B3F, 0x1F92/0x3F92 are not in it, and its load plan has only
@@ -749,9 +749,9 @@ existed (whole-file compare).
 
 | Build | File | bcdDevice | Contains | Left out |
 |---|---|---|---|---|
-| HW-1 | `firmware/pakon-fx35-fw-hw1.hex` (2254 B) | `0x01F1` | start-up with `CPUCS = 0x10` (the delays are calibrated for 48 MHz), endpoint configuration (REVCTL, EP1/EP2/4/8/EP6 CFG, FIFORESET), EP0 standard requests, renumeration, suspend, EP6 stall watchdog, EP1 engine, FX2 node 0x10 | I2C; PE4, port A, PE7; IFCONFIG; GPIF registers and WAVEDATA; EP6FIFOCFG, GPIFREADYCFG, EP6AUTOINLEN, EP6GPIFPFSTOP; INT4 (INTSETUP, GPIFIE, GPIFIRQ, EIE/EIP); the arm sequence |
-| HW-2 | `firmware/pakon-fx35-fw-hw2.hex` (3045 B) | `0x01F2` | HW-1 + everything of §6, §7 and §8.1 exactly as in the full image | I2C (`I2CTL` is not even written) |
-| full | `firmware/pakon-fx35-fw.hex` | `0x0101` | everything | |
+| HW-1 | `firmware/repak-lab-fw-hw1.hex` (2254 B) | `0x01F1` | start-up with `CPUCS = 0x10` (the delays are calibrated for 48 MHz), endpoint configuration (REVCTL, EP1/EP2/4/8/EP6 CFG, FIFORESET), EP0 standard requests, renumeration, suspend, EP6 stall watchdog, EP1 engine, FX2 node 0x10 | I2C; PE4, port A, PE7; IFCONFIG; GPIF registers and WAVEDATA; EP6FIFOCFG, GPIFREADYCFG, EP6AUTOINLEN, EP6GPIFPFSTOP; INT4 (INTSETUP, GPIFIE, GPIFIRQ, EIE/EIP); the arm sequence |
+| HW-2 | `firmware/repak-lab-fw-hw2.hex` (3045 B) | `0x01F2` | HW-1 + everything of §6, §7 and §8.1 exactly as in the full image | I2C (`I2CTL` is not even written) |
+| full | `firmware/repak-lab-fw.hex` | `0x0101` | everything | |
 
 Behaviour of the stage builds where they differ from the full image:
 - **Relays** (any address other than 0x10, every type) get the §5.6 refusal **`07 02 addr 02`** (code 2), with
@@ -762,7 +762,7 @@ Behaviour of the stage builds where they differ from the full image:
   (HW-1); in HW-2 byte 6 is PA2's boot level, the §18 q1 observation.
 - Op `0x02` identity: `pakon-fx35-fw 0.2 hw1` / `... hw2`.
 
-Load: `pakon-fx35 load-firmware --own --stage hw1` (or `hw2`), `--dry-run` first (§13). Both images are in the
+Load: `repak-lab-cli load-firmware --own --stage hw1` (or `hw2`), `--dry-run` first (§13). Both images are in the
 host's allow-list marked bring-up only (`KnownFirmware.bring_up`).
 
 Proof (`firmware/test/test_stages.py`, emulator, [V emulator]): two builds per stage byte-identical and equal to the

@@ -3,7 +3,7 @@
 What the original software does to TLB's 12-bit colour-negative planes (`scanner-control.md` §9.5)
 before it saves an 8-bit picture, as decoded statically from `PakonIMAu.dll` and the Ansel data
 files in the install (`F-X35 COM SERVER/anselinstalldir/dataPathItems/`). Our own description;
-the implementation written from it is `crates/pakon-fx35/src/render/` (overview and what is ours:
+the implementation written from it is `crates/repak-lab/src/render/` (overview and what is ours:
 `docs/design/session.md` §12). Labels: [C] from code, [D] from the install's data files, [V]
 checked on our scan data, [I] inferred.
 
@@ -379,7 +379,7 @@ evaluation (per-pixel Newton), compared with our 12-bit image before the tone st
 ## 14. The user's colour settings (step 5, and the effect profiles of step 6) [C]
 
 What the client's per-picture settings do (TLB and `PakonIMAu.dll`, static reading, 2026-12-09); our
-adjustments built on it are `crates/pakon-fx35/src/adjust.rs`, docs/design/gui.md §7.8.
+adjustments built on it are `crates/repak-lab/src/adjust.rs`, docs/design/gui.md §7.8.
 
 - COM (TLA typelib): `PutPictureColorSettings(index, Red, Green, Blue, Brightness, Contrast,
   Sharpness)` and `...Differential` (adds to the current values); `ISavePictures2.PutPictureSaturation

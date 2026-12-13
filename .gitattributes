@@ -1,5 +1,5 @@
 # Kodak's colour data ships byte for byte (checksums in data/kodak/NOTICE.md; the renderer embeds the
 # files): never convert line endings.
-crates/pakon-fx35/data/** binary
+crates/repak-lab/data/** binary
 # Our firmware images: build.py compares them whole-file and the crate embeds them; keep the bytes.
 firmware/*.hex binary

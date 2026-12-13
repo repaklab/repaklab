@@ -1,0 +1,43 @@
+[package]
+name = "repak-lab-gui"
+description = "Repak Lab: desktop app for Kodak Pakon F-X35 film scanners (F-135, F-135 Plus)"
+version.workspace = true
+edition.workspace = true
+# Our code is MIT OR Apache-2.0; Slint is used under its Royalty-free 2.0 licence (About dialog:
+# AboutSlint, docs/design/gui.md §5.4).
+license.workspace = true
+# Slint 1.19's MSRV.
+rust-version = "1.95"
+build = "build.rs"
+
+[[bin]]
+name = "repak-lab"
+path = "src/main.rs"
+
+[features]
+# Development only: the hidden `--simulate <roll.fx35>` option (the library's simulated scanner,
+# no USB access). Off by default.
+sim = ["repak-lab/sim"]
+
+[dependencies]
+repak-lab.workspace = true
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-femtovg",
+    "renderer-software",
+    "accessibility",
+    "compat-1-2",
+] }
+# The system's own folder picker (Open roll...), cross-platform.
+rfd = "0.15"
+# JPEG export (pure Rust; PNG and TIFF come from the library's writers).
+jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
+# Local date and time for new roll file names (already in the tree through Slint).
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+# settings.toml (settings.rs).
+toml = "1.2"
+
+[build-dependencies]
+slint-build = "1.19"

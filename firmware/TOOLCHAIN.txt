@@ -19,10 +19,10 @@ Where build.py looks: environment variable PAKON_SDCC (the install directory hol
 D:\Tools\sdcc-4.5.0. It refuses any compiler whose version line does not contain "4.5.0 #15242".
 
 Build:      python -I firmware/build.py [--stage hw1|hw2|full] [--out FILE] [--obj DIR]   (Python 3 standard library only)
-  --stage (default full) selects the bring-up builds firmware/pakon-fx35-fw-hw1.hex / -hw2.hex (design section 16.1:
+  --stage (default full) selects the bring-up builds firmware/repak-lab-fw-hw1.hex / -hw2.hex (design section 16.1:
   -DFW_STAGE=1/2, gpif.c/i2c.c left out of the link, crt0.asm through a generated wrapper defining FW_NO_GPIF for hw1).
   The full build uses exactly the commands below; firmware/test/test_stages.py checks the stage builds.
-  Output firmware/pakon-fx35-fw.hex: standard Intel HEX, 16-byte records in address order, one end record. The build copies
+  Output firmware/repak-lab-fw.hex: standard Intel HEX, 16-byte records in address order, one end record. The build copies
   src/ and include/ into the scratch directory (default firmware/build/obj, wiped first), assembles src/crt0.asm with
   sdas8051, compiles the C files with
       sdcc -mmcs51 --model-small -Iinclude -c <file>
@@ -37,4 +37,4 @@ Known assembler behaviour (sdas8051 in this build): ".org" inside a relocatable 
 0xC0000028, no message); vectors and start-up therefore sit in an ABS area (crt0.asm).
 
 Reproducibility proof: firmware/test/test_enum.py builds twice into different scratch directories and compares the two
-hex files whole-file, then compares with the committed firmware/pakon-fx35-fw.hex (test_ep1.py does the same).
+hex files whole-file, then compares with the committed firmware/repak-lab-fw.hex (test_ep1.py does the same).

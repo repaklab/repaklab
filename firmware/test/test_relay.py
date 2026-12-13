@@ -175,9 +175,9 @@ def main():
     tmp = T.tempfile.mkdtemp(prefix="fwtest_")
     h1, obj1 = T.build(tmp, "a")
     h2, _ = T.build(tmp, "b")
-    committed = os.path.join(T.FW, "pakon-fx35-fw.hex")
+    committed = os.path.join(T.FW, "repak-lab-fw.hex")
     T.check(T.read_bytes(h1) == T.read_bytes(h2), "two builds are byte-identical (whole-file compare)")
-    T.check(T.read_bytes(committed) == T.read_bytes(h1), "committed firmware/pakon-fx35-fw.hex equals a fresh build")
+    T.check(T.read_bytes(committed) == T.read_bytes(h1), "committed firmware/repak-lab-fw.hex equals a fresh build")
     mods = T.load_emulator()
     if mods is None:
         return 1 if T.fails else 0

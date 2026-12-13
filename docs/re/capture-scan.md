@@ -412,7 +412,7 @@ The scan-line reader (`uiGetScanLines_5` 1002f550) decides from the image, not f
 ## 10. Frame finding after the scan (framing task) [C unless tagged]
 
 TLB frames a strip once the scan has ended (`bAfterScan` → `CiBufferStrip::iFramePictures` 100079c0 →
-`iFramePicturesSub` 100072c0 → `iFramingFindPictures` 10006e70). Our implementation: `crates/pakon-fx35/src/frames.rs`.
+`iFramePicturesSub` 100072c0 → `iFramingFindPictures` 10006e70). Our implementation: `crates/repak-lab/src/frames.rs`.
 
 ### 10.1 Inputs and constants
 

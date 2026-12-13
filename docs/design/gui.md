@@ -38,7 +38,7 @@ the live preview); the fault latch has no reset for "scanner was power-cycled".
 ### 2.1 Layers
 
 ```
-pakon-fx35 (lib)
+repak-lab (lib)
   session/*        protocol, unchanged in behaviour (allow-lists, replays)          [no new packets]
   usb              nusb transports + enumerate/open/load, moved from the CLI         feature "usb" (default)
   roll             offline: packed roll, strip reader, framing, frame images, edits, export (no USB)
@@ -46,8 +46,8 @@ pakon-fx35 (lib)
                    lamp_off, poll; report through Event; cancel through StopToken     feature "usb"
   worker           one thread that owns the Link and runs jobs + idle polling        feature "usb"
   sim              simulated scanner replaying a strip.raw (GUI/worker dev, tests)    feature "sim" (off)
-pakon-fx35-cli     thin client: calls job::* on the main thread, prints Events
-pakon-fx35-gui     Slint app: talks to worker::Worker only, roll::* on its render pool
+repak-lab-cli     thin client: calls job::* on the main thread, prints Events
+repak-lab-gui     Slint app: talks to worker::Worker only, roll::* on its render pool
 ```
 
 Rule: only `job` calls into `session`; only `usb` and `sim` implement `Channel`/`DataChannel`/`Bus`/`Control`, and
@@ -367,8 +367,8 @@ upload each image as one texture, so no image may exceed 4096 px on a side (safe
 ### 4.1 Crate
 
 ```
-crates/pakon-fx35-gui/            license MIT OR Apache-2.0, rust-version 1.95 (Slint 1.19's MSRV)
-  Cargo.toml                       pakon-fx35 (features usb, sim optional), slint, slint-build
+crates/repak-lab-gui/            license MIT OR Apache-2.0, rust-version 1.95 (Slint 1.19's MSRV)
+  Cargo.toml                       repak-lab (features usb, sim optional), slint, slint-build
   build.rs                         slint_build::compile("ui/app.slint")
   ui/theme.slint                   design tokens (global Theme), §7
   ui/components.slint              the fixed component set, §7
@@ -446,8 +446,8 @@ queue in it and coalesces `Status`/`ScanProgress` to the latest.
 ### 4.5 Settings
 
 `settings.toml` (TOML, booleans `true`/`false`, `window = [x, y, w, h]`; the older `settings.txt` is no longer
-read) in the per-user config dir: `%APPDATA%\pakon-fx35\` (Windows),
-`$XDG_CONFIG_HOME/pakon-fx35/` (Linux), `~/Library/Application Support/pakon-fx35/` (macOS). Keys: `firmware`,
+read) in the per-user config dir: `%APPDATA%\repak-lab\` (Windows),
+`$XDG_CONFIG_HOME/repak-lab/` (Linux), `~/Library/Application Support/repak-lab/` (macOS). Keys: `firmware`,
 `kodak_install`, `output_root`, `mode`, `film`, `export_tiff`, `export_jpeg`, `jpeg_quality`, `export_png`,
 `export_rendering` (`kodak` | `plain`). Nothing Kodak is copied; paths only.
 
@@ -457,7 +457,7 @@ A roll is one packed file (session.md §11.13; roll folders are gone since 2026-
 
 ```
 <output_root>/<roll name>.fx35       default name YYYY-MM-DD_HHMM, _2, _3 ... when taken; never overwritten
-  strip.raw.zst scan.toml dark_*.u16 bright_*.u32 negmatrix.txt dx-raw.csv   as `pakon-fx35 scan` (an uncut roll)
+  strip.raw.zst scan.toml dark_*.u16 bright_*.u32 negmatrix.txt dx-raw.csv   as `repak-lab-cli scan` (an uncut roll)
   (cut strips: roll.toml, scan.toml, activity.txt at the root, one strip_NN/ per strip as above)
   edits.toml                                                    user boxes + orientation (below), GUI Save
 <output_root>/<roll name>_export/    frame_17A.tif frame_17A.jpg|png export.txt (export-2.txt, ... on a re-export)
@@ -467,7 +467,7 @@ A roll is one packed file (session.md §11.13; roll folders are gone since 2026-
 `edits.toml` (since 2026-12-11; stored into the roll by an append-update of the archive; layout in session.md §11.14):
 
 ```
-format = "pakon-fx35 edits"
+format = "repak-lab edits"
 version = 1
 roll_orient = { quarter_turns = 2, mirror = true }
 order = "film"                        film | reversed | manual (§4.8)
@@ -605,7 +605,7 @@ one, other formats mixed in with their counts (Auto: full frames with XPan), and
 
 ### 5.2 Linux
 
-udev rule shipped as `packaging/linux/70-pakon-fx35.rules`, installed by the user (`sudo cp`, `udevadm control
+udev rule shipped as `packaging/linux/70-repak-lab.rules`, installed by the user (`sudo cp`, `udevadm control
 --reload`, replug):
 
 ```
@@ -849,7 +849,7 @@ Sharpness (each -1000..1000, one click 25), Saturation (-5..+5, ICC effect profi
 printing-density values, contrast a slope about 1550, sharpness an unsharp mask with a 3-tap kernel,
 all after the scene balance and before the ICC transform.
 
-**Our set** (library `pakon_fx35::adjust`, `Adjust`, `CONTROLS`; integer steps):
+**Our set** (library `repak_lab::adjust`, `Adjust`, `CONTROLS`; integer steps):
 
 | Control | Range | What it does | Kodak |
 |---|---|---|---|
@@ -1015,5 +1015,5 @@ export.txt's adjustments line lists them the same way.
   `state_words_are_plain` (state.rs test) checks the labels and readings for technical terms.
 - Activity and results go to the status line; the stop-failed text is the only modal that stays until
   dismissed.
-- Screenshots for review: `pakon-fx35-gui --roll <roll.fx35> [--roll-select N] [--size WxH] --shot <png> <s>`,
+- Screenshots for review: `repak-lab --roll <roll.fx35> [--roll-select N] [--size WxH] --shot <png> <s>`,
   `--show settings|help|about|stop-failed`; check 1100 x 860 (default) and 900 x 560 (minimum).

@@ -2,7 +2,7 @@
 
 usage: python -I firmware/test/test_enum.py
 
-1. build.py twice (different scratch dirs) -> byte-identical hex, and equal to the committed firmware/pakon-fx35-fw.hex
+1. build.py twice (different scratch dirs) -> byte-identical hex, and equal to the committed firmware/repak-lab-fw.hex
 2. image checks: record layout, everything inside 0x0000-0x1B3F, nothing at 0x1F92/0x3F92
 3. the image runs in our 8051/FX2 emulator: start-up registers, ~3 s DISCON/RENUM renumeration, then the host
    enumerates it: descriptor fetch (parsed and checked), SET_CONFIGURATION, status/halt/interface requests, STALL for
@@ -194,10 +194,10 @@ def main():
     tmp = tempfile.mkdtemp(prefix="fwtest_")
     h1, obj1 = build(tmp, "a")
     h2, _ = build(tmp, "b")
-    committed = os.path.join(FW, "pakon-fx35-fw.hex")
+    committed = os.path.join(FW, "repak-lab-fw.hex")
     check(read_bytes(h1) == read_bytes(h2), "two builds are byte-identical (whole-file compare)")
     check(os.path.exists(committed) and read_bytes(committed) == read_bytes(h1),
-          "committed firmware/pakon-fx35-fw.hex equals a fresh build")
+          "committed firmware/repak-lab-fw.hex equals a fresh build")
 
     mem = parse_hex_strict(h1)
     check(max(mem) < 0x1B40 and 0x1F92 not in mem and 0x3F92 not in mem,

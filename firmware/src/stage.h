@@ -5,7 +5,7 @@
  *   hw1  "local only": enumeration, EP0, the EP1 engine, the FX2 node 0x10. No I2C, no pin set-up, no IFCLK, no
  *        GPIF/FIFO interface set-up: the board stays as the boot ROM left it.
  *   hw2  hw1 + pins, IFCLK, GPIF and the arm sequence (design 6, 7), still no I2C.
- *   full everything (the release image, firmware/pakon-fx35-fw.hex).
+ *   full everything (the release image, firmware/repak-lab-fw.hex).
  *
  * Without I2C every relay (any address other than 0x10) is refused with 07 02 addr 02 (code 2, the design 5.6
  * refusal), and the vendor requests A4/A9 STALL. Each stage build enumerates with its own bcdDevice. */

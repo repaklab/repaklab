@@ -3,12 +3,12 @@
 usage: python -I firmware/build.py [--stage hw1|hw2|full] [--out FILE] [--obj DIR]
 
   --stage which image (design section 16; default full):
-            full  the release image, firmware/pakon-fx35-fw.hex
+            full  the release image, firmware/repak-lab-fw.hex
             hw1   bring-up "local only": enumeration, EP0, EP1 engine, FX2 node 0x10; no I2C, no pins, no IFCLK, no
                   GPIF (C: -DFW_STAGE=1, gpif.c and i2c.c not linked; crt0.asm with FW_NO_GPIF), bcdDevice 0x01F1,
-                  firmware/pakon-fx35-fw-hw1.hex
+                  firmware/repak-lab-fw-hw1.hex
             hw2   hw1 + pins, IFCLK, GPIF and the arm sequence; no I2C (-DFW_STAGE=2, i2c.c not linked),
-                  bcdDevice 0x01F2, firmware/pakon-fx35-fw-hw2.hex
+                  bcdDevice 0x01F2, firmware/repak-lab-fw-hw2.hex
           The full build passes no define and is built exactly as before the stages existed.
   --out   output Intel HEX (default: the stage's committed image named above; design section 12/13)
   --obj   scratch directory for objects/map (default firmware/build/obj, or obj-hw1 / obj-hw2; wiped first)
@@ -29,7 +29,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_SDCC = r"D:\Tools\sdcc-4.5.0"
 REQUIRED_VERSION = "4.5.0 #15242"
-OUT_NAME = "pakon-fx35-fw.hex"       # committed output, next to build.py
+OUT_NAME = "repak-lab-fw.hex"       # committed output, next to build.py
 CODE_LIMIT =0x1B40                  # image lives in 0x0000-0x1B3F (design section 2)
 FORBIDDEN_ADDRS = (0x1F92, 0x3F92)   # where the loader's CPUCS write may alias (loader.md 1.1)
 
@@ -39,8 +39,8 @@ SOURCE_ASM = "src/crt0.asm"
 # stage -> (output name, C defines, C sources left out, assembler symbols defined ahead of crt0.asm)
 STAGES = {
     "full": (OUT_NAME, [], [], []),
-    "hw1": ("pakon-fx35-fw-hw1.hex", ["-DFW_STAGE=1"], ["src/i2c.c", "src/gpif.c"], ["FW_NO_GPIF"]),
-    "hw2": ("pakon-fx35-fw-hw2.hex", ["-DFW_STAGE=2"], ["src/i2c.c"], []),
+    "hw1": ("repak-lab-fw-hw1.hex", ["-DFW_STAGE=1"], ["src/i2c.c", "src/gpif.c"], ["FW_NO_GPIF"]),
+    "hw2": ("repak-lab-fw-hw2.hex", ["-DFW_STAGE=2"], ["src/i2c.c"], []),
 }
 
 

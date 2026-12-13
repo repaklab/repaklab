@@ -1,7 +1,7 @@
 # Frame geometry: picture formats, skew, even light (ours)
 
 Three image-geometry features beyond the original's framing (docs/re/capture-scan.md §10). Code:
-`crates/pakon-fx35/src/frames.rs` (`Kind`, `Choice`, `find_layout`), `crates/pakon-fx35/src/flat.rs`,
+`crates/repak-lab/src/frames.rs` (`Kind`, `Choice`, `find_layout`), `crates/repak-lab/src/flat.rs`,
 `roll/analysis.rs` (`OpenOpts::format` / `no_flatten`), CLI `frames --format ... --no-flatten`.
 Measurements: work/reports/frame-geometry.txt (scripts under work/agent_frame-geometry/).
 Tags: [V] measured on our scans, [I] inferred / our choice, [C] read in Kodak's code.

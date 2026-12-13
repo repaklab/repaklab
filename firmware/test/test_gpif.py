@@ -112,9 +112,9 @@ def main():
     tmp = T.tempfile.mkdtemp(prefix="fwtest_")
     h1, obj1 = T.build(tmp, "a")
     h2, _ = T.build(tmp, "b")
-    committed = os.path.join(T.FW, "pakon-fx35-fw.hex")
+    committed = os.path.join(T.FW, "repak-lab-fw.hex")
     T.check(T.read_bytes(h1) == T.read_bytes(h2), "two builds are byte-identical (whole-file compare)")
-    T.check(T.read_bytes(committed) == T.read_bytes(h1), "committed firmware/pakon-fx35-fw.hex equals a fresh build")
+    T.check(T.read_bytes(committed) == T.read_bytes(h1), "committed firmware/repak-lab-fw.hex equals a fresh build")
     mem = T.parse_hex_strict(h1)
     T.check(max(mem) < 0x1B40 and 0x1F92 not in mem and 0x3F92 not in mem,
             "image inside 0x0000-0x1B3F, nothing at 0x1F92/0x3F92 (%d bytes, top %04X)" % (len(mem), max(mem)))

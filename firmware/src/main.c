@@ -1,4 +1,4 @@
-/* pakon-fx35 own FX2 firmware: start-up in the order of design section 8, endpoint configuration, EP0 standard
+/* Repak Lab's own FX2 firmware: start-up in the order of design section 8, endpoint configuration, EP0 standard
  * and vendor requests, renumeration, suspend, the EP6 stall watchdog and the main loop. Written from
  * docs/design/firmware.md (sections 3, 4, 6, 7, 8).
  *

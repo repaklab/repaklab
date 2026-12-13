@@ -1,0 +1,29 @@
+[package]
+name = "repak-lab"
+description = "User-space driver for Kodak Pakon F-X35 film scanners (F-135, F-135 Plus)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["usb"]
+# The nusb transports (`usb` module). Without it the library has no USB dependency.
+usb = ["dep:nusb"]
+# The simulated scanner (`session::sim`): replays a stored scan, for tests and GUI development.
+# Never touches USB; `job` is built with it so the simulator runs under the job layer.
+sim = ["usb"]
+
+[dependencies]
+thiserror.workspace = true
+sha2.workspace = true
+nusb = { workspace = true, optional = true }
+# Local wall-clock time of the activity log (job::activity); already in the GUI's tree.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Packed rolls (.fx35, pack.rs): the raw planes as seekable zstd frames (C libzstd), CRC-32 of
+# the zip entries.
+zstd = { version = "0.13", default-features = false }
+crc32fast = "1.4"
+# Our metadata files (scan.toml, edits.toml, roll.toml, frames.toml; meta.rs).
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"

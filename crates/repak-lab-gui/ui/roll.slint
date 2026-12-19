@@ -1545,7 +1545,9 @@ component PrintPanel inherits VerticalLayout {
 component ExportMain inherits VerticalLayout {
     callback close();
     property <bool> eight: RollState.export-jpeg || RollState.export-png || RollState.export-print;
-    property <int> count: RollState.export-selected ? (RollState.has-selection ? 1 : 0) : RollState.used-count;
+    // Selected: the frames marked in the contact sheet when two or more are, else the selected one.
+    property <int> selected-count: RollState.marked-count > 1 ? RollState.marked-count : RollState.has-selection ? 1 : 0;
+    property <int> count: RollState.export-selected ? root.selected-count : RollState.used-count;
     init => { RollState.export-refresh(); }
     spacing: Theme.space-5;
     // Beside a taller print panel: packed at the top, not stretched.
@@ -1616,7 +1618,7 @@ component ExportMain inherits VerticalLayout {
             spacing: Theme.space-2;
             Caption { text: "FRAMES"; }
             Segmented {
-                items: ["Used \u{b7} " + RollState.used-count, "Selected \u{b7} " + (RollState.has-selection ? 1 : 0)];
+                items: ["Used \u{b7} " + RollState.used-count, "Selected \u{b7} " + root.selected-count];
                 current: RollState.export-selected ? 1 : 0;
                 enabled: !RollState.export-busy;
                 selected(i) => {

@@ -2184,13 +2184,19 @@ impl RollUi {
         Self::print_preview(&g, l);
     }
 
-    /// The frames an export writes: the selected one, or every frame marked Use, in the shown
-    /// order (roll position, box, orientation).
+    /// The frames an export writes, in the shown order (roll position, box, orientation): every
+    /// frame marked Use, or with `selected_only` the frames marked in the contact sheet when two
+    /// or more are (as its "N selected"), else the selected frame.
     fn export_frames(l: &Loaded, selected_only: bool) -> Vec<(usize, FrameBox, Orient)> {
+        let marked = l.marked.len() > 1;
         l.entries
             .iter()
             .enumerate()
-            .filter(|(i, e)| if selected_only { l.selected == Some(*i) } else { e.bx.include })
+            .filter(|(i, e)| match (selected_only, marked) {
+                (false, _) => e.bx.include,
+                (true, true) => l.marked.contains(&e.uid),
+                (true, false) => l.selected == Some(*i),
+            })
             .map(|(i, e)| (i, e.bx, Self::orient_of(l, i)))
             .collect()
     }

@@ -115,6 +115,9 @@ not part of the first step.
   - the caption pattern;
   - frames across for an index sheet, 3 to 10;
   - a preview of page 1 with the page count, size and the plan's notes (amber when there are any).
+- **Frames.** The dialog's Frames choice applies to every export, files and pages alike. Selected means
+  the frames marked in the contact sheet when two or more are marked, else the selected frame (changed
+  2026-12-19; before, it was always the one selected frame). The previews follow the choice.
 - **Paper defaults.** Picking a paper sets the bleed to the paper's preset. SELPHY L also switches to Fit.
 - **Preview.** Drawn by `print::compose` at about 480 px from the film reel's thumbnails. A frame whose
   thumbnail is not made yet shows grey.

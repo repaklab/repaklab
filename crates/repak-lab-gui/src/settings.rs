@@ -46,6 +46,32 @@ pub struct Settings {
     /// The export file-name pattern (`frame_%frame%`; empty = that default). See
     /// `export::name_pattern`.
     pub export_name: String,
+    /// The export dialog's print-ready pages (docs/design/print.md §3), as `print_*` keys.
+    pub print: PrintSettings,
+}
+
+/// The print panel's choices (the RollState `print-*` properties).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrintSettings {
+    /// A paper id of `repak_lab::print::PAPERS`.
+    pub paper: String,
+    /// 0 one per page, 1 grid, 2 index.
+    pub layout: i32,
+    /// 0 Fill, 1 Fit.
+    pub fit: i32,
+    pub border_mm: u32,
+    pub bleed_mm: u32,
+    /// Grid print size: index into `roll_view::PRINT_CELLS`.
+    pub cell: i32,
+    pub cols: u32,
+    pub copies: u32,
+    pub caption: String,
+}
+
+impl Default for PrintSettings {
+    fn default() -> Self {
+        PrintSettings { paper: "4x6".into(), layout: 0, fit: 0, border_mm: 0, bleed_mm: 0, cell: 1, cols: 6, copies: 1, caption: String::new() }
+    }
 }
 
 /// Defaults: IR and raw DX on (user decision 2026-12-09: read IR and DX by default).
@@ -68,6 +94,7 @@ impl Default for Settings {
             window_max: false,
             sheet_cell: SHEET_CELL,
             export_name: String::new(),
+            print: PrintSettings::default(),
         }
     }
 }
@@ -132,6 +159,16 @@ impl Settings {
                 }
                 "window_max" => s.window_max = v == "1",
                 "export_name" => s.export_name = v.clone(),
+                // Print panel: values outside the controls' ranges keep the default.
+                "print_paper" if repak_lab::print::paper(&v).is_some() => s.print.paper = v.to_lowercase(),
+                "print_layout" => s.print.layout = choice(2).unwrap_or(0),
+                "print_fit" => s.print.fit = choice(1).unwrap_or(0),
+                "print_cell" => s.print.cell = choice(3).unwrap_or(1),
+                "print_border" => s.print.border_mm = v.parse().ok().filter(|n| *n <= 20).unwrap_or(0),
+                "print_bleed" => s.print.bleed_mm = v.parse().ok().filter(|n| *n <= 5).unwrap_or(0),
+                "print_cols" => s.print.cols = v.parse().ok().filter(|n| (3..=10).contains(n)).unwrap_or(6),
+                "print_copies" => s.print.copies = v.parse().ok().filter(|n| (1..=10).contains(n)).unwrap_or(1),
+                "print_caption" => s.print.caption = v.clone(),
                 "sheet_cell" => {
                     if let Some(c) = v.parse::<u32>().ok().filter(|c| SHEET_CELL_RANGE.contains(c)) {
                         s.sheet_cell = c;
@@ -162,7 +199,18 @@ impl Settings {
             self.debug_log,
             self.sheet_cell,
             q(&self.export_name)
-        ) +&match self.window {
+        ) + &format!(
+            "print_paper = {}\nprint_layout = {}  # 0 one per page, 1 grid, 2 index\nprint_fit = {}  # 0 fill, 1 fit\nprint_border = {}\nprint_bleed = {}\nprint_cell = {}  # grid print size: 0 3.5x5, 1 4x6, 2 5x7, 3 SELPHY card\nprint_cols = {}\nprint_copies = {}\nprint_caption = {}\n",
+            q(&self.print.paper),
+            self.print.layout,
+            self.print.fit,
+            self.print.border_mm,
+            self.print.bleed_mm,
+            self.print.cell,
+            self.print.cols,
+            self.print.copies,
+            q(&self.print.caption)
+        ) + &match self.window {
             Some((x, y, w, h)) => format!("window = [{x}, {y}, {w}, {h}]  # x, y, width, height (px)\nwindow_max = {}\n", self.window_max),
             None => String::new(),
         }
@@ -260,6 +308,17 @@ mod tests {
             window_max: true,
             sheet_cell: 320,
             export_name: "%roll%_%no%_%frame%".into(),
+            print: PrintSettings {
+                paper: "selphy-postcard".into(),
+                layout: 2,
+                fit: 1,
+                border_mm: 4,
+                bleed_mm: 2,
+                cell: 3,
+                cols: 8,
+                copies: 3,
+                caption: "%roll% %frame%".into(),
+            },
         };
         // Missing file: the defaults; a saved file reads back as saved.
         assert_eq!(Settings::load(&dir).res, 0);

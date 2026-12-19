@@ -106,6 +106,7 @@ pub struct Analysis {
 }
 
 /// A decoded 8-bit RGB image, rows top to bottom.
+#[derive(Clone)]
 pub struct Rgb8 {
     pub w: usize,
     pub h: usize,

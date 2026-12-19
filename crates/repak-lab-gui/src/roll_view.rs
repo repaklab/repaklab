@@ -41,6 +41,9 @@ const GRAB_PX: f64 = 6.0;
 /// Messages handled per timer tick, and the result queue's size.
 const MSGS_PER_TICK: usize = 64;
 const QUEUE: usize = 256;
+/// The grid print sizes of the export dialog's print panel (`RollState.print-cells`, same order),
+/// as paper ids of `repak_lab::print::PAPERS`.
+pub const PRINT_CELLS: [&str; 4] = ["3.5x5", "4x6", "5x7", "selphy-card"];
 
 /// How much of a frame is rendered: 1/8 (thumbnail), 1/2 (fit to the window), 1/1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -886,6 +889,24 @@ impl RollUi {
                         },
                     },
                 },
+                // print:LAYOUT:PAPER[:CAPTION]: the export dialog's PRINT on, layout 0-2, a
+                // paper id (screenshots of the print panel).
+                "print" => {
+                    if let Some(w) = self.win.upgrade() {
+                        let g = w.global::<RollState>();
+                        g.set_export_print(true);
+                        g.set_print_layout(num(1) as i32);
+                        if let Some(p) = p.get(2).and_then(|id| repak_lab::print::paper(id)) {
+                            g.set_print_paper(p.id.into());
+                            g.set_print_bleed(p.bleed_mm as f32);
+                        }
+                        if let Some(c) = p.get(3) {
+                            g.set_print_caption((*c).into());
+                            g.set_print_border(6.0);
+                        }
+                    }
+                    self.export_preview();
+                }
                 "export" => {
                     // export:DEST:tiff,jpeg,png,plain,selected (DEST without a colon)
                     if let Some(w) = self.win.upgrade() {
@@ -2061,7 +2082,8 @@ impl RollUi {
             return;
         }
         let (tiff, jpeg, png) = (g.get_export_tiff(), g.get_export_jpeg(), g.get_export_png());
-        if !(tiff || jpeg || png) {
+        let print = if g.get_export_print() { Some(Self::print_job(&g)) } else { None };
+        if !(tiff || jpeg || png || print.is_some()) {
             return say("Choose at least one file type.", true);
         }
         let dest = g.get_export_dest().to_string();
@@ -2069,13 +2091,7 @@ impl RollUi {
             return say("Choose a folder for the files.", true);
         }
         let selected_only = g.get_export_selected();
-        let frames: Vec<(usize, FrameBox, Orient)> = l
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(i, e)| if selected_only { l.selected == Some(*i) } else { e.bx.include })
-            .map(|(i, e)| (i, e.bx, Self::orient_of(l, i)))
-            .collect();
+        let frames = Self::export_frames(l, selected_only);
         if frames.is_empty() {
             return say(if selected_only { "Select a frame first." } else { "No frame is marked Use." }, true);
         }
@@ -2088,6 +2104,7 @@ impl RollUi {
             labels: names,
             pattern: g.get_export_pattern().to_string(),
             existing: export::Existing::Replace,
+            print,
             dir: PathBuf::from(dest.trim()),
             tiff,
             jpeg,
@@ -2158,6 +2175,145 @@ impl RollUi {
         let names = export::preview_names(&pattern, &ctx, &labels, if kodak { "kodak" } else { "plain" }, ext, 3);
         g.set_export_preview(names.join("   ").into());
         g.set_export_pattern_note(export::pattern_note(&pattern).unwrap_or_default().into());
+        Self::print_preview(&g, l);
+    }
+
+    /// The frames an export writes: the selected one, or every frame marked Use, in the shown
+    /// order (roll position, box, orientation).
+    fn export_frames(l: &Loaded, selected_only: bool) -> Vec<(usize, FrameBox, Orient)> {
+        l.entries
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| if selected_only { l.selected == Some(*i) } else { e.bx.include })
+            .map(|(i, e)| (i, e.bx, Self::orient_of(l, i)))
+            .collect()
+    }
+
+    /// The print-ready pages chosen in the export dialog (docs/design/print.md §3).
+    fn print_job(g: &RollState<'_>) -> export::PrintJob {
+        use repak_lab::print::{self, Fit, Layout};
+        let paper = print::paper(&g.get_print_paper()).unwrap_or(print::PAPERS[0]);
+        let index = g.get_print_layout() == 2;
+        let layout = match g.get_print_layout() {
+            1 => {
+                let id = PRINT_CELLS[g.get_print_cell().clamp(0, PRINT_CELLS.len() as i32 - 1) as usize];
+                let c = print::paper(id).unwrap_or(print::PAPERS[0]);
+                Layout::Grid { cell_w_mm: c.w_mm, cell_h_mm: c.h_mm, gap_mm: 0.0 }
+            }
+            2 => Layout::Index { cols: g.get_print_cols().round().clamp(1.0, 20.0) as usize },
+            _ => Layout::Single,
+        };
+        let mut sheet = print::Sheet::new(paper, layout);
+        sheet.fit = if g.get_print_fit() == 1 { Fit::Fit } else { Fit::Fill };
+        sheet.border_mm = g.get_print_border().round().max(0.0) as f64;
+        sheet.bleed_mm = g.get_print_bleed().round().max(0.0) as f64;
+        export::PrintJob {
+            sheet,
+            copies: if index { 1 } else { g.get_print_copies().round().clamp(1.0, 99.0) as usize },
+            caption: if index { String::new() } else { g.get_print_caption().to_string() },
+        }
+    }
+
+    /// The paper presets whose name or id holds `q` (case ignored).
+    fn papers_matching(q: &str) -> Vec<repak_lab::print::Paper> {
+        let q = q.trim().to_lowercase();
+        repak_lab::print::PAPERS.iter().copied().filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q) || p.id.contains(&q)).collect()
+    }
+
+    fn print_paper_filter(&mut self, q: &str) {
+        let Some(win) = self.win.upgrade() else { return };
+        let g = win.global::<RollState>();
+        Self::print_paper_list(&g, q);
+    }
+
+    /// The paper picker's rows for filter `q`, with the chosen paper marked.
+    fn print_paper_list(g: &RollState<'_>, q: &str) {
+        let list = Self::papers_matching(q);
+        let id = g.get_print_paper();
+        let names: Vec<SharedString> = list.iter().map(|p| p.name.into()).collect();
+        g.set_print_paper_current(list.iter().position(|p| p.id == id.as_str()).map_or(-1, |i| i as i32));
+        g.set_print_paper_items(ModelRc::new(VecModel::from(names)));
+    }
+
+    /// A paper picked: its bleed and its usual fit come with it (SELPHY L: Fit).
+    fn print_paper_pick(&mut self, i: usize) {
+        let Some(win) = self.win.upgrade() else { return };
+        let g = win.global::<RollState>();
+        let Some(p) = Self::papers_matching(&g.get_print_paper_query()).get(i).copied() else { return };
+        g.set_print_paper(p.id.into());
+        g.set_print_bleed(p.bleed_mm as f32);
+        let fit = repak_lab::print::Sheet::new(p, repak_lab::print::Layout::Single).fit;
+        g.set_print_fit(if fit == repak_lab::print::Fit::Fit { 1 } else { 0 });
+        g.set_print_paper_query("".into());
+        self.export_preview();
+    }
+
+    /// The film reel's thumbnail of entry `i` as RGB (Kodak's when the view shows Kodak colour).
+    fn thumb_rgb(l: &Loaded, i: usize) -> Option<roll::Rgb8> {
+        let e = &l.entries[i];
+        let img = match (Self::want_kodak(l), &e.thumb_k) {
+            (true, Some((_, k))) => k.clone(),
+            _ => e.thumb_p.clone()?,
+        };
+        let b = img.to_rgb8()?;
+        Some(roll::Rgb8 { w: b.width() as usize, h: b.height() as usize, rgb: b.as_bytes().to_vec() })
+    }
+
+    /// The print panel's preview: page 1 drawn from the film reel's thumbnails (grey until one
+    /// arrives), the number of pages and the plan's notes.
+    fn print_preview(g: &RollState<'_>, l: &Loaded) {
+        if !g.get_export_print() {
+            return;
+        }
+        let pj = Self::print_job(g);
+        g.set_print_paper_text(pj.sheet.paper.name.into());
+        Self::print_paper_list(g, &g.get_print_paper_query());
+        let say = |t: String, warn: bool| {
+            g.set_print_preview_text(t.into());
+            g.set_print_preview_warn(warn);
+        };
+        let frames = Self::export_frames(l, g.get_export_selected());
+        if frames.is_empty() {
+            g.set_print_preview(Image::default());
+            return say("No frames to print: mark frames Use, or select one.".into(), true);
+        }
+        let stems = Self::stems(l);
+        let labels: Vec<String> = frames.iter().map(|f| stems[f.0].clone()).collect();
+        let ctx = export::NameCtx::of(&l.ctx.roll, l.ctx.kd.as_deref(), l.film);
+        let kodak = vec![!g.get_export_plain8() && l.ctx.kd.is_some(); frames.len()];
+        let plan = match export::print_plan(&pj, &frames, &labels, &ctx, &kodak, None) {
+            Ok(p) => p,
+            Err(e) => {
+                g.set_print_preview(Image::default());
+                return say(format!("{e}."), true);
+            }
+        };
+        let p0 = &plan.pages[0];
+        // About 480 px along the page's long side.
+        let dpi = ((480.0 * pj.sheet.dpi as f64 / p0.w.max(p0.h) as f64).round() as u32).max(1);
+        if let Ok(small) = export::print_plan(&pj, &frames, &labels, &ctx, &kodak, Some(dpi))
+            && let Some(page) = small.pages.first()
+            && let Ok(img) = repak_lab::print::compose(page, |cell| {
+                Ok(Self::thumb_rgb(l, frames[cell.frame].0).unwrap_or(roll::Rgb8 { w: 1, h: 1, rgb: vec![90, 84, 78] }))
+            })
+        {
+            let buf = SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(&img.rgb, img.w as u32, img.h as u32);
+            g.set_print_preview(Image::from_rgb8(buf));
+            g.set_print_preview_aspect(img.w as f32 / img.h.max(1) as f32);
+        }
+        let n = plan.pages.len();
+        let mut t = format!(
+            "{n} page{} \u{b7} {} \u{b7} {} \u{d7} {} px at {} dpi",
+            if n == 1 { "" } else { "s" },
+            pj.sheet.paper.name,
+            p0.w,
+            p0.h,
+            pj.sheet.dpi
+        );
+        for note in &plan.notes {
+            t.push_str(&format!(". {}{}", note[..1].to_uppercase(), &note[1..]));
+        }
+        say(t, !plan.notes.is_empty());
     }
 
     fn launch_export(&mut self, job: ExportJob) {
@@ -2935,6 +3091,8 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
     hook!(on_export_cancel, |r| r.cancel_export());
     hook!(on_export_clash, |r, a| r.export_clash(a));
     hook!(on_export_refresh, |r| r.export_preview());
+    hook!(on_print_paper_filter, |r, q| r.print_paper_filter(&q));
+    hook!(on_print_paper_pick, |r, i| r.print_paper_pick(i.max(0) as usize));
     {
         // Export folder: the system folder picker, as Open roll...
         let g2 = win.as_weak();

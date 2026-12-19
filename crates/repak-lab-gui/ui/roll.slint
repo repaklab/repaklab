@@ -139,6 +139,32 @@ export global RollState {
     in property <float> export-progress: -1;
     in property <string> export-text;
     in property <bool> export-failed;
+    // Print-ready pages (docs/design/print.md §3): on with the PRINT tile; paper (an id from
+    // repak_lab::print::PAPERS, the picker's text, listed rows after the filter, chosen row),
+    // layout 0 one per page / 1 grid / 2 index, fit 0 Fill / 1 Fit, border and bleed (mm), grid
+    // print size (index into print-cells), index columns, copies, caption pattern. print-preview:
+    // page 1 drawn small, with a line on the pages and notes.
+    in-out property <bool> export-print: false;
+    in-out property <string> print-paper: "4x6";
+    in property <string> print-paper-text: "4 x 6 in";
+    in property <[string]> print-paper-items;
+    in property <int> print-paper-current: -1;
+    in-out property <string> print-paper-query;
+    callback print-paper-filter(string);
+    callback print-paper-pick(int);
+    in-out property <int> print-layout: 0;
+    in-out property <int> print-fit: 0;
+    in-out property <float> print-border: 0;
+    in-out property <float> print-bleed: 0;
+    in property <[string]> print-cells: ["3.5x5", "4x6", "5x7", "Card"];
+    in-out property <int> print-cell: 1;
+    in-out property <float> print-cols: 6;
+    in-out property <float> print-copies: 1;
+    in-out property <string> print-caption;
+    in property <image> print-preview;
+    in property <float> print-preview-aspect: 1.5;
+    in property <string> print-preview-text;
+    in property <bool> print-preview-warn;
 
     // Adjustments (docs/design/gui.md §7.8): the values the sliders show (the selected frame's or
     // the roll's, set from Rust; a slider writes its own), where a change applies, before/after,
@@ -1359,14 +1385,171 @@ component VarChip inherits Rectangle {
     }
 }
 
-// The export dialog's body: file types, colour, frames, file names, folder, then Export (the
-// dialog stays open to show progress; Close leaves the export running).
-export component ExportForm inherits VerticalLayout {
+// Print-ready pages (docs/design/print.md §3): paper, layout, fit, border, bleed, copies, caption
+// and a preview of the first page.
+component PrintPanel inherits VerticalLayout {
+    property <bool> index: RollState.print-layout == 2;
+    property <bool> busy: RollState.export-busy;
+    spacing: Theme.space-3;
+    alignment: start;
+    Caption { text: "PRINT-READY PAGES"; }
+    HorizontalLayout {
+        spacing: Theme.space-2;
+        Text {
+            text: "Paper";
+            color: Theme.text-label;
+            font-size: Theme.font-body - 1px;
+            vertical-alignment: center;
+            width: 64px;
+        }
+        Picker {
+            text: RollState.print-paper-text;
+            items: RollState.print-paper-items;
+            current: RollState.print-paper-current;
+            query <=> RollState.print-paper-query;
+            placeholder: "Type to filter, e.g. selphy";
+            enabled: !root.busy;
+            query-edited(t) => { RollState.print-paper-filter(t); }
+            picked(i) => { RollState.print-paper-pick(i); }
+        }
+    }
+    Segmented {
+        items: ["One per page", "Grid", "Index"];
+        current: RollState.print-layout;
+        enabled: !root.busy;
+        selected(i) => {
+            RollState.print-layout = i;
+            RollState.export-refresh();
+        }
+    }
+    if RollState.print-layout == 1: HorizontalLayout {
+        spacing: Theme.space-2;
+        Text {
+            text: "Print size";
+            color: Theme.text-label;
+            font-size: Theme.font-body - 1px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Segmented {
+            items: RollState.print-cells;
+            current: RollState.print-cell;
+            enabled: !root.busy;
+            selected(i) => {
+                RollState.print-cell = i;
+                RollState.export-refresh();
+            }
+        }
+    }
+    if !root.index: HorizontalLayout {
+        spacing: Theme.space-2;
+        Text {
+            text: RollState.print-fit == 0 ? "Fill: crop to the edge" : "Fit: whole frame, white around";
+            color: Theme.text-label;
+            font-size: Theme.font-body - 1px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Segmented {
+            items: ["Fill", "Fit"];
+            current: RollState.print-fit;
+            enabled: !root.busy;
+            selected(i) => {
+                RollState.print-fit = i;
+                RollState.export-refresh();
+            }
+        }
+    }
+    if root.index: SliderRow {
+        label: "Frames across";
+        minimum: 3;
+        maximum: 10;
+        default-value: 6;
+        signed: false;
+        fill: false;
+        value <=> RollState.print-cols;
+        enabled: !root.busy;
+        changed => { RollState.export-refresh(); }
+    }
+    SliderRow {
+        label: RollState.print-layout == 0 ? "White border" : "Margin";
+        minimum: 0;
+        maximum: 20;
+        default-value: 0;
+        signed: false;
+        fill: false;
+        suffix: " mm";
+        value <=> RollState.print-border;
+        enabled: !root.busy;
+        changed => { RollState.export-refresh(); }
+    }
+    SliderRow {
+        label: "Bleed past the paper edge";
+        minimum: 0;
+        maximum: 5;
+        default-value: 0;
+        signed: false;
+        fill: false;
+        suffix: " mm";
+        value <=> RollState.print-bleed;
+        enabled: !root.busy;
+        changed => { RollState.export-refresh(); }
+    }
+    if !root.index: SliderRow {
+        label: "Copies of each frame";
+        minimum: 1;
+        maximum: 10;
+        default-value: 1;
+        signed: false;
+        fill: false;
+        value <=> RollState.print-copies;
+        enabled: !root.busy;
+        changed => { RollState.export-refresh(); }
+    }
+    if !root.index: TextField {
+        text <=> RollState.print-caption;
+        placeholder-text: "Caption under each print, e.g. %frame%";
+        font-family: Theme.font-mono;
+        enabled: !root.busy;
+        edited => { RollState.export-refresh(); }
+    }
+    Rectangle {
+        height: 236px;
+        background: #15110e;
+        border-radius: Theme.radius;
+        HorizontalLayout {
+            alignment: center;
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    source: RollState.print-preview;
+                    width: min(380px, 212px * RollState.print-preview-aspect);
+                    height: self.width / RollState.print-preview-aspect;
+                    image-fit: contain;
+                    accessible-role: image;
+                    accessible-label: "Preview of the first print page";
+                }
+            }
+        }
+    }
+    Text {
+        text: RollState.print-preview-text;
+        color: RollState.print-preview-warn ? Theme.warning : Theme.text-secondary;
+        font-size: Theme.font-small + 1px;
+        wrap: word-wrap;
+    }
+}
+
+// The export form: file types, colour, frames, file names, folder, then Export (the dialog stays
+// open to show progress; Close leaves the export running).
+component ExportMain inherits VerticalLayout {
     callback close();
-    property <bool> eight: RollState.export-jpeg || RollState.export-png;
+    property <bool> eight: RollState.export-jpeg || RollState.export-png || RollState.export-print;
     property <int> count: RollState.export-selected ? (RollState.has-selection ? 1 : 0) : RollState.used-count;
     init => { RollState.export-refresh(); }
     spacing: Theme.space-5;
+    // Beside a taller print panel: packed at the top, not stretched.
+    alignment: start;
     VerticalLayout {
         spacing: 10px;
         Caption { text: "FILE TYPES"; }
@@ -1393,6 +1576,13 @@ export component ExportForm inherits VerticalLayout {
                 enabled: !RollState.export-busy;
                 toggled => { RollState.export-refresh(); }
             }
+            FileTypeTile {
+                name: "PRINT";
+                note: "pages, 300 dpi";
+                on <=> RollState.export-print;
+                enabled: !RollState.export-busy;
+                toggled => { RollState.export-refresh(); }
+            }
         }
         if RollState.export-jpeg: SliderRow {
             label: "JPEG quality";
@@ -1410,7 +1600,7 @@ export component ExportForm inherits VerticalLayout {
         VerticalLayout {
             horizontal-stretch: 1;
             spacing: Theme.space-2;
-            Caption { text: "COLOUR (JPEG, PNG)"; }
+            Caption { text: "COLOUR (JPEG, PNG, PRINT)"; }
             Segmented {
                 items: ["Kodak", "Plain"];
                 current: RollState.export-plain8 || !RollState.kodak-available ? 1 : 0;
@@ -1568,6 +1758,20 @@ export component ExportForm inherits VerticalLayout {
             enabled: RollState.has-roll && root.count > 0;
             clicked => { RollState.export-start(); }
         }
+    }
+}
+
+// The export dialog's body: the form, and the print-ready pages' settings beside it when PRINT is
+// chosen.
+export component ExportForm inherits HorizontalLayout {
+    callback close();
+    spacing: Theme.space-5;
+    ExportMain {
+        width: 528px;
+        close => { root.close(); }
+    }
+    if RollState.export-print: PrintPanel {
+        width: 400px;
     }
 }
 

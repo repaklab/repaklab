@@ -347,6 +347,8 @@ fn settings_from_window(win: &AppWindow) -> Settings {
         sheet_cell: settings::SHEET_CELL,
         // Kept by the caller until the UI has an export-name field.
         export_name: String::new(),
+        // Kept by the caller (remember_window reads the print panel at close).
+        print: settings::PrintSettings::default(),
     }
 }
 
@@ -356,6 +358,20 @@ fn settings_from_window(win: &AppWindow) -> Settings {
 fn remember_window(win: &AppWindow, a: &mut App) {
     a.settings.sheet_cell = win.global::<RollState>().get_sheet_cell().round().clamp(100.0, 480.0) as u32;
     a.settings.export_name = win.global::<RollState>().get_export_pattern().trim().to_string();
+    {
+        let g = win.global::<RollState>();
+        a.settings.print = settings::PrintSettings {
+            paper: g.get_print_paper().to_string(),
+            layout: g.get_print_layout().clamp(0, 2),
+            fit: g.get_print_fit().clamp(0, 1),
+            border_mm: g.get_print_border().round().clamp(0.0, 20.0) as u32,
+            bleed_mm: g.get_print_bleed().round().clamp(0.0, 5.0) as u32,
+            cell: g.get_print_cell().clamp(0, 3),
+            cols: g.get_print_cols().round().clamp(3.0, 10.0) as u32,
+            copies: g.get_print_copies().round().clamp(1.0, 10.0) as u32,
+            caption: g.get_print_caption().to_string(),
+        };
+    }
     let w = win.window();
     a.settings.window_max = w.is_maximized();
     if !w.is_maximized() && !w.is_minimized() {
@@ -568,6 +584,18 @@ fn main() {
     win.set_debug_log(loaded.debug_log);
     win.global::<RollState>().set_sheet_cell(loaded.sheet_cell as f32);
     win.global::<RollState>().set_export_pattern(loaded.export_name.clone().into());
+    {
+        let (g, p) = (win.global::<RollState>(), &loaded.print);
+        g.set_print_paper(p.paper.clone().into());
+        g.set_print_layout(p.layout);
+        g.set_print_fit(p.fit);
+        g.set_print_border(p.border_mm as f32);
+        g.set_print_bleed(p.bleed_mm as f32);
+        g.set_print_cell(p.cell);
+        g.set_print_cols(p.cols as f32);
+        g.set_print_copies(p.copies as f32);
+        g.set_print_caption(p.caption.clone().into());
+    }
     // The start view's recent rolls; a click opens one (after the unsaved-edits prompt).
     if let Some(d) = settings::config_dir() {
         win.set_recent(recent::to_model(&recent::load(&d)));
@@ -921,6 +949,7 @@ fn main() {
                 window_max: a.settings.window_max,
                 sheet_cell: a.settings.sheet_cell,
                 export_name: a.settings.export_name.clone(),
+                print: a.settings.print.clone(),
                 ..settings_from_window(&win)
             };
             a.state.firmware_path = a.settings.firmware_path();

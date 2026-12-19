@@ -1,6 +1,6 @@
 # Print-ready export
 
-Status, 2026-12-19: R1 is built (library `print`, CLI `print-sheets`). R2 and R3 are open.
+Status, 2026-12-19: R1 (library `print`, CLI `print-sheets`) and R2 (Export dialog) are built. R3 is open.
 
 User decision, 2026-12-19: Repak Lab does not drive printers. It has no system print queues, no IPP and no
 direct SELPHY mode. Instead, Export gains a **print-ready** option. It writes JPEG files already laid out
@@ -89,17 +89,49 @@ chosen:
 
 The files go into the export folder:
 
-- Single: names from the usual pattern, plus `_print`.
-- Grid: `sheet_NN_print.jpg`.
-- Index: `index_NN.jpg`.
+- Single: names from the usual pattern, plus `_print` (`_print_2`, … for copies).
+- Grid: `<roll>_sheet_NN.jpg`.
+- Index: `<roll>_index_NN.jpg`.
 
 Each file is a JPEG at quality 95 with 300 dpi in the JFIF header. It is written as `.part` and renamed,
 under the same Replace/Skip rule as other exports. `export.txt` lists the sheet settings. Settings are saved
-in `settings.toml` under `[print]`.
+in `settings.toml` as flat `print_*` keys.
 
 After an export that wrote print-ready files, the result line offers **Open folder**. Opening the files in
 the OS's own print dialog (Windows `print` verb, macOS `open`, Linux `xdg-open`) is a small optional extra,
 not part of the first step.
+
+### 3.1 As built (R2)
+
+- **Panel.** The PRINT tile (pages, 300 dpi) sits beside JPEG, TIFF and PNG. Turning it on widens the
+  dialog to 1000 px and shows the print panel on the right (`PrintPanel` in ui/roll.slint). The panel has:
+  - the paper, picked from a list that can be filtered by typing, e.g. "selphy";
+  - the layout: One per page, Grid or Index;
+  - the grid print size: 3.5x5, 4x6, 5x7 or SELPHY Card;
+  - Fill or Fit;
+  - the white border (Margin for grid and index sheets), 0 to 20 mm;
+  - the bleed, 0 to 5 mm;
+  - the copies of each frame, 1 to 10;
+  - the caption pattern;
+  - frames across for an index sheet, 3 to 10;
+  - a preview of page 1 with the page count, size and the plan's notes (amber when there are any).
+- **Paper defaults.** Picking a paper sets the bleed to the paper's preset. SELPHY L also switches to Fit.
+- **Preview.** Drawn by `print::compose` at about 480 px from the film reel's thumbnails. A frame whose
+  thumbnail is not made yet shows grey.
+- **Export job.** `ExportJob::print` (`export::PrintJob`) holds the job. The pages are written after the
+  frame files, in the same run and on the same progress bar ("Print page k of N").
+- **Rendering.** Each frame uses the rendering its 8-bit files get: Kodak where the roll balance holds it,
+  else plain. It also gets the IR clean-up, the frame's adjustments and its orientation. Each cell is
+  rendered at the export scale nearest above the cell's size. Copies reuse the frame just rendered.
+- **Metadata.** Every page carries the film's name and ISO. A single print also carries its frame label.
+- **Existing files.** `existing_targets` lists the print pages too, so the Replace / Skip existing question
+  covers them.
+- **Settings.** Saved at close: `print_paper`, `print_layout`, `print_fit`, `print_border`,
+  `print_bleed`, `print_cell`, `print_cols`, `print_copies`, `print_caption`. The PRINT tile itself is not
+  remembered, like the other file types.
+- **Not covered.** The automatic export after a scan writes no print pages, and Open folder is not built.
+- **Development.** The script action `print:LAYOUT:PAPER[:CAPTION]` turns the panel on, for screenshots
+  with `--simulate`.
 
 ## 4. CLI
 
@@ -144,5 +176,5 @@ for the whole command (release build).
 | | What | Evidence of done |
 |---|---|---|
 | R1 (done 2026-12-19) | Library `print`: presets, `plan`, `compose`, captions, cut marks, index header, bleed; CLI `print-sheets` | Unit tests on `plan` (counts, rotation, crop maths, grid and index paging); pages viewed at 100 % |
-| R2 | Export dialog: Print-ready JPEG with preview, settings saved | Screenshots with `--simulate` |
+| R2 (done 2026-12-19) | Export dialog: Print-ready JPEG with preview, settings saved | Screenshots with `--simulate` |
 | R3 | SELPHY check by the user: a Postcard single print and an index print through the OS print dialog / AirPrint at "actual size"; measure the overscan and set the SELPHY bleed preset from it | Two prints; preset updated in this doc |

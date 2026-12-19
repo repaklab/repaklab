@@ -1054,6 +1054,7 @@ export component AppWindow inherits Window {
     }
     if root.overlay == 4: Dialog {
         title: "Export frames";
+        max-card-width: RollState.export-print ? 1000px : 560px;
         close => { root.overlay = 0; }
         ExportForm {
             close => { root.overlay = 0; }

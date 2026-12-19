@@ -67,6 +67,8 @@ pub fn run(dir: &Path, pattern: &str, cancel: &AtomicBool, mut line: impl FnMut(
         pattern: pattern.to_string(),
         // Scan more re-exports the whole roll: the files of the last export are replaced.
         existing: export::Existing::Replace,
+        // Print-ready pages are made from the Export dialog only.
+        print: None,
         // <stem>_export beside the roll file.
         dir: repak_lab::pack::beside(dir, "export"),
         tiff: false,

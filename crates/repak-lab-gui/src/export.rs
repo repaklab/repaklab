@@ -15,6 +15,7 @@ use repak_lab::adjust::{Adjust, Domain};
 use repak_lab::colour::{Path as ColourPath, Render};
 use repak_lab::render::{FrameStats, Image12, Kodak, RollBalance, ScpLut};
 use repak_lab::ir::{Cleaner, Patch};
+use repak_lab::print;
 use repak_lab::roll::{FilmChoice, FrameBox, Orient, Rgb8, Roll, export as wr};
 use repak_lab::session::dx::ProdTable;
 
@@ -326,6 +327,95 @@ pub struct ExportJob {
     pub pattern: String,
     /// What to do with a target file that is already there.
     pub existing: Existing,
+    /// Also write print-ready pages (docs/design/print.md).
+    pub print: Option<PrintJob>,
+}
+
+/// Print-ready pages of an export (docs/design/print.md §3): JPEGs laid out on a paper size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrintJob {
+    pub sheet: print::Sheet,
+    /// Prints of each frame (single and grid pages).
+    pub copies: usize,
+    /// Caption pattern under each print (`%var%` as in file names); empty for none.
+    pub caption: String,
+}
+
+/// JPEG quality of print pages.
+const PRINT_QUALITY: u8 = 95;
+
+/// The frames of an export as the print planner sees them: full-size picture after orientation,
+/// label, caption.
+fn print_frames(pj: &PrintJob, frames: &[(usize, FrameBox, Orient)], labels: &[String], ctx: &NameCtx, kodak: &[bool]) -> Vec<print::Frame> {
+    frames
+        .iter()
+        .enumerate()
+        .map(|(n, (_, b, o))| {
+            let (w, h) = if o.quarter_turns % 2 == 1 { (b.pixels(), b.lines()) } else { (b.lines(), b.pixels()) };
+            let colour = if kodak.get(n).copied().unwrap_or(false) { "kodak" } else { "plain" };
+            let caption = if pj.caption.trim().is_empty() { String::new() } else { expand(&pj.caption, ctx, &labels[n], n + 1, colour) };
+            print::Frame { w, h, label: labels[n].clone(), caption, copies: pj.copies.max(1) }
+        })
+        .collect()
+}
+
+/// The pages of `pj` for `frames` (`dpi`: a different resolution, for a preview).
+pub fn print_plan(
+    pj: &PrintJob,
+    frames: &[(usize, FrameBox, Orient)],
+    labels: &[String],
+    ctx: &NameCtx,
+    kodak: &[bool],
+    dpi: Option<u32>,
+) -> Result<print::Plan, String> {
+    let mut sheet = pj.sheet.clone();
+    if let Some(d) = dpi {
+        sheet.dpi = d;
+    }
+    let pf = print_frames(pj, frames, labels, ctx, kodak);
+    let mut header = ctx.roll.clone();
+    if !ctx.film.is_empty() {
+        header.push_str(&format!("  \u{b7}  {}", ctx.film));
+    }
+    header.push_str(&format!("  \u{b7}  {} frame{}", pf.len(), if pf.len() == 1 { "" } else { "s" }));
+    print::plan(&sheet, &pf, &header)
+}
+
+/// The file names of the planned pages: one print per page `<8-bit stem>_print.jpg` (`_2`, ...
+/// for copies), grid sheets `<roll>_sheet_NN.jpg`, index sheets `<roll>_index_NN.jpg`.
+fn print_names(pj: &PrintJob, plan: &print::Plan, names: &[(String, String)], ctx: &NameCtx) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let roll = clean_name(&ctx.roll);
+    plan.pages
+        .iter()
+        .enumerate()
+        .map(|(k, page)| {
+            let base = match pj.sheet.layout {
+                print::Layout::Single => format!("{}_print", names[page.cells[0].frame].1),
+                print::Layout::Grid { .. } => format!("{roll}_sheet_{:02}", k + 1),
+                print::Layout::Index { .. } => format!("{roll}_index_{:02}", k + 1),
+            };
+            let mut name = format!("{base}.jpg");
+            let mut c = 2;
+            while !seen.insert(name.to_lowercase()) {
+                name = format!("{base}_{c}.jpg");
+                c += 1;
+            }
+            name
+        })
+        .collect()
+}
+
+/// A print page as a JPEG with its density and the export's metadata.
+fn write_print_jpeg(path: &Path, img: &Rgb8, dpi: u32, meta: &wr::ImageMeta) -> Result<(), String> {
+    let f = std::fs::File::create_new(path).map_err(|e| e.to_string())?;
+    let mut enc = jpeg_encoder::Encoder::new(std::io::BufWriter::new(f), PRINT_QUALITY);
+    enc.set_density(jpeg_encoder::PixelDensity::dpi(dpi.min(u16::MAX as u32) as u16));
+    for seg in wr::jpeg_app1(meta) {
+        enc.add_app_segment(1, seg).map_err(|e| e.to_string())?;
+    }
+    let (w, h) = (u16::try_from(img.w).map_err(|_| "page too wide for JPEG")?, u16::try_from(img.h).map_err(|_| "page too tall for JPEG")?);
+    enc.encode(&img.rgb, w, h, jpeg_encoder::ColorType::Rgb).map_err(|e| e.to_string())
 }
 
 /// What an export does with a file that already exists (the UI asks first, see
@@ -513,7 +603,7 @@ pub fn frame_labels(dx: Option<&[repak_lab::dxframes::Entry]>, boxes: &[FrameBox
 /// Whether frame `b` will get Kodak's rendering in its 8-bit files, as far as it can be told
 /// before the roll balance is made (the balance can still fail: then the file is plain).
 fn predicts_kodak(job: &ExportJob, kd: Option<&Kd>, b: &FrameBox) -> bool {
-    job.kodak8 && (job.jpeg || job.png) && kd.is_some() && job.included.iter().any(|x| geom(x) == geom(b))
+    job.kodak8 && (job.jpeg || job.png || job.print.is_some()) && kd.is_some() && job.included.iter().any(|x| geom(x) == geom(b))
 }
 
 /// The files the job would write: `(path, exists now)`, every format. The names are those of
@@ -522,6 +612,17 @@ pub fn target_files(job: &ExportJob, roll: &Roll, kd: Option<&Kd>) -> Vec<(PathB
     let kodak: Vec<bool> = job.frames.iter().map(|f| predicts_kodak(job, kd, &f.1)).collect();
     let names = job_names(job, roll, kd, &kodak);
     let mut v = Vec::new();
+    if let Some(pj) = &job.print {
+        let labels = if job.labels.len() == job.frames.len() { job.labels.clone() } else { labels_of(roll, &job.frames) };
+        let ctx = NameCtx::of(roll, kd, job.film);
+        if let Ok(plan) = print_plan(pj, &job.frames, &labels, &ctx, &kodak, None) {
+            for n in print_names(pj, &plan, &names, &ctx) {
+                let p = job.dir.join(n);
+                let ex = p.exists();
+                v.push((p, ex));
+            }
+        }
+    }
     for (t, e) in &names {
         for (on, stem, ext) in [(job.tiff, t, "tif"), (job.png, e, "png"), (job.jpeg, e, "jpg")] {
             if on {
@@ -669,9 +770,11 @@ pub fn run_export(
         return res;
     }
     let eight = job.jpeg || job.png;
+    // 8-bit pictures of any kind: files or print pages.
+    let want8 = eight || job.print.is_some();
     // The balance is made once, over every frame marked Use (as the CLI does over all frames).
     let bal: Option<Result<Bal, String>> = match kd {
-        Some(kd) if job.kodak8 && eight && !job.included.is_empty() => {
+        Some(kd) if job.kodak8 && want8 && !job.included.is_empty() => {
             progress(0, job.frames.len(), "Balancing the roll...".into());
             Some(kd.balance(roll, render, &job.included, kd.resolve(job.film).0))
         }
@@ -708,9 +811,17 @@ pub fn run_export(
     let kodak_frame: Vec<bool> = job
         .frames
         .iter()
-        .map(|f| job.kodak8 && eight && matches!((&bal, kd), (Some(Ok(bl)), Some(_)) if bl.index_of(&f.1).is_some()))
+        .map(|f| job.kodak8 && want8 && matches!((&bal, kd), (Some(Ok(bl)), Some(_)) if bl.index_of(&f.1).is_some()))
         .collect();
-    let names = plan_names(&job.pattern, &NameCtx::of(roll, kd, job.film), &labels, &kodak_frame);
+    let ctx = NameCtx::of(roll, kd, job.film);
+    let names = plan_names(&job.pattern, &ctx, &labels, &kodak_frame);
+    // The print pages, planned before any file is written (their count joins the progress).
+    let print_plan = job.print.as_ref().map(|pj| print_plan(pj, &job.frames, &labels, &ctx, &kodak_frame, None));
+    let pages = match &print_plan {
+        Some(Ok(p)) => p.pages.len(),
+        _ => 0,
+    };
+    let total = total + pages;
     // The film's name and ISO for every file's metadata (the DX code or the user's choice).
     let (film, iso) = kd.and_then(|k| k.film_meta(job.film)).map_or((None, None), |(n, i)| (Some(n), Some(i)));
     if let Some(f) = &film {
@@ -840,6 +951,22 @@ pub fn run_export(
         }
         progress(n + 1, total, format!("Frame {}", pos + 1));
     }
+    if let (Some(pj), Some(plan)) = (&job.print, print_plan) {
+        let ctx = PrintCtx { job, roll, render, kd, ir, bal: bal.as_ref().and_then(|b| b.as_ref().ok()), kodak: &kodak_frame, film: film.clone(), iso };
+        match plan {
+            Ok(plan) if !res.cancelled => {
+                let names = print_names(pj, &plan, &names, &NameCtx::of(roll, kd, job.film));
+                print_pages(&ctx, pj, &plan, &names, &labels, cancel, &mut res, &mut log, &mut |k| {
+                    progress(job.frames.len() + k, total, format!("Print page {} of {}", k + 1, pages));
+                });
+            }
+            Ok(_) => {}
+            Err(e) => {
+                res.failed.push(format!("print pages: {e}"));
+                log.push_str(&format!("print pages: FAILED {e}\n"));
+            }
+        }
+    }
     for n in &res.notes {
         log.push_str(&format!("{n}\n"));
     }
@@ -851,6 +978,120 @@ pub fn run_export(
         res.failed.push(format!("export.txt: {e}"));
     }
     res
+}
+
+/// A frame's IR clean-up patch as [`ir_patch`] gives it.
+type PatchResult = Result<Option<Arc<Patch>>, String>;
+
+/// What the print pages of an export render with.
+struct PrintCtx<'a> {
+    job: &'a ExportJob,
+    roll: &'a Roll,
+    render: &'a Render,
+    kd: Option<&'a Kd>,
+    ir: Option<&'a Cleaner>,
+    bal: Option<&'a Bal>,
+    /// Per export frame: Kodak's rendering (as its 8-bit files).
+    kodak: &'a [bool],
+    film: Option<String>,
+    iso: Option<u32>,
+}
+
+/// Writes the planned print pages (`names` per page), each frame rendered at the export scale
+/// nearest above its cell, Kodak or plain as its 8-bit files. `progress(k)` before page `k`.
+#[allow(clippy::too_many_arguments)]
+fn print_pages(
+    c: &PrintCtx,
+    pj: &PrintJob,
+    plan: &print::Plan,
+    names: &[String],
+    labels: &[String],
+    cancel: &AtomicBool,
+    res: &mut ExportResult,
+    log: &mut String,
+    progress: &mut dyn FnMut(usize),
+) {
+    let job = c.job;
+    let s = &pj.sheet;
+    log.push_str(&format!(
+        "print pages: {} on {} at {} dpi, {:?}, {:?}, border {} mm, bleed {} mm, copies {}, caption {:?}\n",
+        plan.pages.len(),
+        s.paper.name,
+        s.dpi,
+        s.layout,
+        s.fit,
+        s.border_mm,
+        s.bleed_mm,
+        pj.copies,
+        pj.caption
+    ));
+    for n in &plan.notes {
+        log.push_str(&format!("print: {n}\n"));
+        res.notes.push(format!("print: {n}"));
+    }
+    // The frame rendered last (copies follow each other) and its IR patch.
+    let mut last: Option<((usize, usize), Rgb8)> = None;
+    let mut patch: Option<(usize, PatchResult)> = None;
+    for (k, page) in plan.pages.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            res.cancelled = true;
+            break;
+        }
+        progress(k);
+        let single = s.layout == print::Layout::Single;
+        let meta = wr::ImageMeta { film: c.film.clone(), iso: c.iso, frame: single.then(|| labels[page.cells[0].frame].clone()) };
+        let r = publish(&job.dir.join(&names[k]), job.existing, |part| {
+            let img = print::compose(page, |cell| {
+                let n = cell.frame;
+                let (_, b, orient) = &job.frames[n];
+                let (fw, fh) = if orient.quarter_turns % 2 == 1 { (b.pixels(), b.lines()) } else { (b.lines(), b.pixels()) };
+                let (nw, nh) = cell.need();
+                let scale = (fw / nw.max(1)).min(fh / nh.max(1)).max(1);
+                if let Some((key, img)) = &last
+                    && *key == (n, scale)
+                {
+                    return Ok(img.clone());
+                }
+                if patch.as_ref().is_none_or(|p| p.0 != n) {
+                    patch = Some((n, ir_patch(c.roll, c.ir, b)));
+                }
+                let p = patch.as_ref().map_or(Ok(None), |p| p.1.clone())?;
+                let adj = b.adjust.unwrap_or(job.roll_adjust);
+                let img = match (c.kodak[n], c.kd, c.bal) {
+                    (true, Some(kd), Some(bl)) => kd.render(c.roll, c.render, bl, b, scale, *orient, p.as_deref(), &adj)?,
+                    _ => c.roll.frame_rgb8_adjusted(b, c.render, scale, *orient, p.as_deref(), &adj).map_err(|e| e.to_string())?,
+                };
+                last = Some(((n, scale), img.clone()));
+                Ok(img)
+            })?;
+            write_print_jpeg(part, &img, s.dpi, &meta)
+        });
+        let on: Vec<&str> = page.cells.iter().map(|c| labels[c.frame].as_str()).collect();
+        match r {
+            Ok(w @ (Wrote::New | Wrote::Replaced)) => {
+                res.written += 1;
+                if w == Wrote::Replaced {
+                    res.replaced += 1;
+                }
+                log.push_str(&format!(
+                    "{}: {} ({} x {} px; frames {})\n",
+                    names[k],
+                    if w == Wrote::Replaced { "replaced" } else { "written" },
+                    page.w,
+                    page.h,
+                    on.join(" ")
+                ));
+            }
+            Ok(Wrote::Skipped) => {
+                res.skipped += 1;
+                log.push_str(&format!("{}: already there, skipped\n", names[k]));
+            }
+            Err(e) => {
+                res.failed.push(format!("{}: {e}", names[k]));
+                log.push_str(&format!("{}: FAILED {e}\n", names[k]));
+            }
+        }
+    }
 }
 
 fn orient_name(o: Orient) -> String {
@@ -941,6 +1182,7 @@ mod tests {
             labels: Vec::new(),
             pattern: String::new(),
             existing: Existing::Replace,
+                print: None,
             roll_adjust: Adjust::NONE,
         };
         let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
@@ -1006,6 +1248,7 @@ mod tests {
                 labels: Vec::new(),
                 pattern: String::new(),
                 existing: Existing::Replace,
+                print: None,
                 roll_adjust: Adjust::NONE,
             };
             let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
@@ -1020,6 +1263,73 @@ mod tests {
         assert!(file.windows(23).any(|w| w == b"<rdf:li>ISO 400</rdf:li"), "no ISO keyword");
         let (unknown, _, _) = run(FilmChoice::Unknown, "test-film-unknown");
         assert_ne!(chosen, unknown);
+    }
+
+    /// A JPEG's size from its SOF0 marker and its JFIF density (dpi).
+    fn jpeg_info(p: &Path) -> (u16, u16, u16) {
+        let b = std::fs::read(p).unwrap();
+        let at = b.windows(2).position(|w| w == [0xFF, 0xC0]).expect("SOF0");
+        let be = |i: usize| u16::from_be_bytes([b[i], b[i + 1]]);
+        // JFIF APP0: "JFIF\0", version, units, Xdensity.
+        let j = b.windows(5).position(|w| w == b"JFIF\0").expect("JFIF");
+        (be(at + 7), be(at + 5), be(j + 8))
+    }
+
+    /// Print-ready pages from the export: one print per page with copies (Kodak colour, the
+    /// names `<stem>_print.jpg`, `_2`), then an index sheet; 300 dpi in the files, existing
+    /// pages found before a second run, export.txt names the pages.
+    #[test]
+    fn print_pages_from_the_export() {
+        let path = root().join("work/captures/rolls/2026-12-10_2245.fx35");
+        if !path.exists() {
+            eprintln!("skipping: no test roll");
+            return;
+        }
+        let roll = Roll::open(&path, &OpenOpts::default()).unwrap();
+        let a = roll.analyse(None).unwrap();
+        let boxes = Edits::from_framing(&a.framing).boxes;
+        let kd = Kd::new(&roll, &a.render).and_then(|k| k.ok());
+        let frames: Vec<(usize, FrameBox, Orient)> = boxes.iter().take(3).enumerate().map(|(i, b)| (i, *b, Orient::default())).collect();
+        let run = |layout: print::Layout, copies: usize, name: &str| {
+            let out = root().join("target").join(name);
+            let _ = std::fs::remove_dir_all(&out);
+            let mut sheet = print::Sheet::new(print::paper("4x6").unwrap(), layout);
+            sheet.border_mm = 5.0;
+            let job = ExportJob {
+                dir: out.clone(),
+                tiff: false,
+                jpeg: false,
+                png: false,
+                quality: 90,
+                kodak8: true,
+                film: FilmChoice::FromScan,
+                frames: frames.clone(),
+                included: boxes.clone(),
+                ir_clean: false,
+                labels: vec!["1".into(), "2".into(), "3".into()],
+                pattern: String::new(),
+                existing: Existing::Replace,
+                print: Some(PrintJob { sheet, copies, caption: "%frame%".into() }),
+                roll_adjust: Adjust::NONE,
+            };
+            let r = run_export(&job, &roll, &a.render, kd.as_ref(), None, &AtomicBool::new(false), |_, _, _| {});
+            assert!(r.failed.is_empty(), "{r:?}");
+            (out, r, job)
+        };
+        let (out, r, job) = run(print::Layout::Single, 2, "test-print-single");
+        assert_eq!(r.written, 6, "3 frames x 2 copies");
+        let first = out.join("frame_1_print.jpg");
+        assert!(first.exists() && out.join("frame_1_print_2.jpg").exists());
+        let (w, h, dpi) = jpeg_info(&first);
+        assert_eq!((w.max(h), w.min(h), dpi), (1800, 1200, 300));
+        assert!(std::fs::read_to_string(out.join("export.txt")).unwrap().contains("print pages: 6 on 4 x 6 in"));
+        // A second run finds every page already there.
+        assert_eq!(existing_targets(&job, &roll, kd.as_ref()).0.len(), 6);
+
+        let (out, r, _) = run(print::Layout::Index { cols: 6 }, 1, "test-print-index");
+        assert_eq!(r.written, 1);
+        let (w, h, _) = jpeg_info(&out.join("2026-12-10_2245_index_01.jpg"));
+        assert_eq!((w, h), (1800, 1200));
     }
 
     /// A TIFF's pixel data: from StripOffsets (one strip) to the end of the file.
@@ -1081,6 +1391,7 @@ mod tests {
                 labels: vec!["f".into()],
                 pattern: "%frame%".into(),
                 existing: Existing::Replace,
+                print: None,
                 roll_adjust: Adjust::NONE,
             };
             let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
@@ -1158,6 +1469,7 @@ mod tests {
                 labels: vec!["01".into()],
                 pattern: String::new(),
                 existing: Existing::Replace,
+                print: None,
                 roll_adjust: Adjust::NONE,
             };
             let r = run_export(&job, &roll, &a.render, None, Some(&ir), &AtomicBool::new(false), |_, _, _| {});

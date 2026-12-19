@@ -1619,7 +1619,10 @@ component ExportMain inherits VerticalLayout {
                 items: ["Used \u{b7} " + RollState.used-count, "Selected \u{b7} " + (RollState.has-selection ? 1 : 0)];
                 current: RollState.export-selected ? 1 : 0;
                 enabled: !RollState.export-busy;
-                selected(i) => { RollState.export-selected = i == 1; }
+                selected(i) => {
+                    RollState.export-selected = i == 1;
+                    RollState.export-refresh();
+                }
             }
         }
     }

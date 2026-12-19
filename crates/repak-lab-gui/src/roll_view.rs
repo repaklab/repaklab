@@ -907,6 +907,13 @@ impl RollUi {
                     }
                     self.export_preview();
                 }
+                // exportsel:0|1: the export dialog's Frames choice, Used or Selected.
+                "exportsel" => {
+                    if let Some(w) = self.win.upgrade() {
+                        w.global::<RollState>().set_export_selected(num(1) as i32 == 1);
+                    }
+                    self.export_preview();
+                }
                 "export" => {
                     // export:DEST:tiff,jpeg,png,plain,selected (DEST without a colon)
                     if let Some(w) = self.win.upgrade() {
@@ -2168,8 +2175,7 @@ impl RollUi {
         let pattern = g.get_export_pattern().to_string();
         let ctx = export::NameCtx::of(&l.ctx.roll, l.ctx.kd.as_deref(), l.film);
         let stems = Self::stems(l);
-        let labels: Vec<String> =
-            l.entries.iter().enumerate().filter(|(_, e)| e.bx.include).map(|(i, _)| stems[i].clone()).collect();
+        let labels: Vec<String> = Self::export_frames(l, g.get_export_selected()).iter().map(|f| stems[f.0].clone()).collect();
         let kodak = !g.get_export_plain8() && l.ctx.kd.is_some() && (g.get_export_jpeg() || g.get_export_png());
         let ext = if g.get_export_jpeg() { "jpg" } else if g.get_export_png() { "png" } else { "tif" };
         let names = export::preview_names(&pattern, &ctx, &labels, if kodak { "kodak" } else { "plain" }, ext, 3);

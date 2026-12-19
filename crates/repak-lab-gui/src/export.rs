@@ -505,21 +505,9 @@ pub fn labels_of(roll: &Roll, frames: &[(usize, FrameBox, Orient)]) -> Vec<Strin
     frame_labels(dx.as_deref(), &boxes)
 }
 
-/// Frame labels of `boxes` given in the order shown (docs/design/gui.md §4.8): the labels from
-/// `dxframes::naming` over the boxes in scan order (the DX number on the film edge); a frame
-/// without one gets NN, its 2-digit place in the shown order. Returned in the order given.
+/// Frame labels of `boxes` given in the order shown: [`repak_lab::roll::frame_labels`].
 pub fn frame_labels(dx: Option<&[repak_lab::dxframes::Entry]>, boxes: &[FrameBox]) -> Vec<String> {
-    use repak_lab::dxframes;
-    let mut scan: Vec<usize> = (0..boxes.len()).collect();
-    scan.sort_by_key(|&i| (boxes[i].first_line, boxes[i].first_px));
-    let spans: Vec<(usize, usize)> = scan.iter().map(|&i| (boxes[i].first_line, boxes[i].last_line)).collect();
-    let n = dxframes::naming(dx, &spans);
-    // rank[i]: scan-order index of shown entry i.
-    let mut rank = vec![0; boxes.len()];
-    for (k, &i) in scan.iter().enumerate() {
-        rank[i] = k;
-    }
-    rank.iter().enumerate().map(|(pos, &k)| n.labels[k].clone().unwrap_or_else(|| format!("{:02}", pos + 1))).collect()
+    repak_lab::roll::frame_labels(dx, boxes)
 }
 
 /// Whether frame `b` will get Kodak's rendering in its 8-bit files, as far as it can be told

@@ -15,6 +15,7 @@ mod dx_decode;
 mod frames;
 mod ir;
 mod kodak_data;
+mod print_sheets;
 
 #[derive(Parser)]
 #[command(version, about = "Kodak Pakon F-X35 (F-135) film scanner tool")]
@@ -383,6 +384,59 @@ enum Command {
         #[arg(long)]
         codes: bool,
     },
+    /// Print-ready JPEG pages of a packed roll at 300 dpi (docs/design/print.md), offline, no
+    /// USB: one print per page, a grid of prints per sheet with cut marks, or an index sheet.
+    /// Frames, order, orientation and adjustments from edits.toml; plain colour.
+    PrintSheets {
+        /// The packed roll (`.fx35`).
+        roll: PathBuf,
+        /// Paper: 4x6, 5x7, 8x10, 3.5x5, a6, a5, a4, letter, selphy-postcard, selphy-l,
+        /// selphy-card, selphy-square.
+        #[arg(long, default_value = "4x6")]
+        paper: String,
+        /// single, grid or index.
+        #[arg(long, default_value = "single")]
+        layout: String,
+        /// Grid: the print size, a paper name (e.g. 4x6).
+        #[arg(long, default_value = "4x6")]
+        cell: String,
+        /// Index: frames across.
+        #[arg(long, default_value_t = 6)]
+        cols: usize,
+        /// fill (crop to the edge) or fit (whole frame); default fill, fit on selphy-l.
+        #[arg(long)]
+        fit: Option<String>,
+        /// White border (single) or outer margin (grid, index), mm.
+        #[arg(long, default_value_t = 0.0)]
+        border: f64,
+        /// Bleed past the paper edge, mm (default: the paper's, 2 on SELPHY sizes).
+        #[arg(long)]
+        bleed: Option<f64>,
+        /// auto, portrait or landscape.
+        #[arg(long, default_value = "auto")]
+        orientation: String,
+        /// Never turn a frame to fit its print.
+        #[arg(long)]
+        no_rotate: bool,
+        /// No cut marks on grid sheets.
+        #[arg(long)]
+        no_cut_marks: bool,
+        /// Caption under each print (needs a border or gap): %frame%, %no%, %roll%.
+        #[arg(long, default_value = "")]
+        caption: String,
+        /// Prints of each frame (single, grid).
+        #[arg(long, default_value_t = 1)]
+        copies: usize,
+        /// Every frame, not only those marked Use.
+        #[arg(long)]
+        all: bool,
+        /// JPEG quality.
+        #[arg(long, default_value_t = 95)]
+        quality: u8,
+        /// Output directory (default <stem>_print beside the roll).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Write the Kodak data bundle (crates/repak-lab/data/kodak) from a Kodak install:
     /// the data files the renderer and the DX table read, plus the numbers taken from
     /// PakonIMAu.dll as a text file, index.rs and NOTICE.md. Development only; offline.
@@ -548,6 +602,43 @@ fn main() -> Result<()> {
         ),
         Command::Ir { dir, out } => ir::ir(&dir, out.as_deref()),
         Command::DxDecode { path, levels, codes } => dx_decode::run(&path, levels.as_deref(), codes),
+        Command::PrintSheets {
+            roll,
+            paper,
+            layout,
+            cell,
+            cols,
+            fit,
+            border,
+            bleed,
+            orientation,
+            no_rotate,
+            no_cut_marks,
+            caption,
+            copies,
+            all,
+            quality,
+            out,
+        } => print_sheets::run(
+            &roll,
+            &print_sheets::Opts {
+                paper,
+                layout,
+                cell,
+                cols,
+                fit,
+                border,
+                bleed,
+                orientation,
+                no_rotate,
+                no_cut_marks,
+                caption,
+                copies,
+                all,
+                quality,
+                out,
+            },
+        ),
         Command::KodakData { install, out } => kodak_data::kodak_data(&install, &out),
         Command::Stage1Hex => {
             print!("{}", repak_lab::stage1::to_hex());

@@ -27,3 +27,7 @@ crc32fast = "1.4"
 # Our metadata files (scan.toml, edits.toml, roll.toml, frames.toml; meta.rs).
 serde = { version = "1", features = ["derive"] }
 toml = "1.2"
+# Print-ready pages (print.rs, docs/design/print.md): captions in IBM Plex Mono (pure Rust
+# rasteriser) and the page JPEGs with their 300 dpi density (pure Rust encoder).
+ab_glyph = "0.2"
+jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }

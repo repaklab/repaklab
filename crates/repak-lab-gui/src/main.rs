@@ -1,4 +1,4 @@
-//! repak-lab-gui: the desktop GUI (docs/design/gui.md milestone 6: skeleton).
+//! repak-lab-gui: the desktop app, binary `repak-lab` (docs/design/gui.md).
 //!
 //! The GUI talks to the scanner only through the library's [`Worker`] (commands in, events out);
 //! it never builds a packet. The UI thread never blocks on the worker: a timer drains the event

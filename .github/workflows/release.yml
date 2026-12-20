@@ -1,0 +1,377 @@
+# Release builds of the Repak Lab app (docs/design/release.md).
+#
+# Tag vX.Y.Z (matching the workspace version in Cargo.toml) -> all platforms are built and a DRAFT
+# pre-release is made with the files below; it goes public only when someone publishes it by hand.
+# Run by hand (workflow_dispatch) -> the same builds, kept as workflow artefacts, no release.
+#
+#   RepakLab-Setup.exe               Windows 10/11, x64 and ARM64 in one installer (Inno Setup)
+#   RepakLab-macOS.dmg               macOS 11+, universal (Apple Silicon + Intel), drag to Applications
+#   RepakLab-linux-x86_64.tar.gz     Linux, portable
+#   RepakLab-linux-aarch64.tar.gz    Linux on ARM (Raspberry Pi 4/5 etc.), portable
+#   SHA256SUMS.txt
+#
+# Nothing is signed (project decision): no Authenticode, no Apple Developer ID. macOS gets an ad-hoc
+# signature, which Apple Silicon needs to run code at all.
+# The ARM runners (ubuntu-22.04-arm, windows-11-arm) are free for public repositories only.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned tools (bump together with their checksums).
+  INNO_VERSION: "7.1.1"
+  INNO_TAG: "is-7_1_1"
+  INNO_SHA256: "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0"
+  LIBWDI_TAG: "v1.5.1"
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: Read the version and check it against the tag
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "repak-lab-gui") | .version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Workspace version: $version"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v$version" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match the workspace version $version (Cargo.toml)"
+            exit 1
+          fi
+
+  docs:
+    name: Licences and notices
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+      - name: THIRD-PARTY.md
+        run: |
+          cargo about generate --locked -c packaging/about.toml -m crates/repak-lab-gui/Cargo.toml \
+            packaging/about.hbs -o THIRD-PARTY.md
+      - name: Collect
+        run: |
+          mkdir -p docs-out
+          cp LICENSE-MIT LICENSE-APACHE THIRD-PARTY.md docs-out/
+          cp crates/repak-lab/data/kodak/NOTICE.md docs-out/KODAK-DATA-NOTICE.md
+          cp crates/repak-lab-gui/ui/fonts/OFL.txt docs-out/OFL.txt
+          # Slint's licence text (cargo-about can't find it: it lives in the crate's LICENSES/).
+          slint_dir=$(cargo metadata --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "slint") | .manifest_path' | xargs dirname)
+          cp "$slint_dir/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md" docs-out/SLINT-LICENSE.md
+          ls -l docs-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docs
+          path: docs-out/
+          if-no-files-found: error
+
+  linux:
+    name: Linux ${{ matrix.arch }}
+    needs: [version, docs]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libgtk-3-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.arch }}
+      - name: Build
+        run: cargo build --release --locked -p repak-lab-gui
+      - uses: actions/download-artifact@v4
+        with:
+          name: docs
+          path: docs-in
+      - name: Package
+        run: |
+          dir="repak-lab-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}"
+          mkdir -p "$dir"
+          install -m 0755 target/release/repak-lab "$dir/repak-lab"
+          strip "$dir/repak-lab"
+          install -m 0755 packaging/linux/install-udev.sh "$dir/"
+          install -m 0644 packaging/linux/70-repak-lab.rules packaging/linux/README.txt \
+            packaging/linux/repak-lab.desktop "$dir/"
+          install -m 0644 packaging/icons/png/repak-lab-256.png "$dir/repak-lab.png"
+          install -m 0644 docs-in/* "$dir/"
+          # Report the newest glibc symbol the binary needs (the README promises 2.35).
+          objdump -T "$dir/repak-lab" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+          mkdir -p out
+          tar -czf "out/RepakLab-linux-${{ matrix.arch }}.tar.gz" "$dir"
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+
+  macos:
+    name: macOS (universal)
+    needs: [version, docs]
+    runs-on: macos-14
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos
+      - name: Build (Apple Silicon)
+        run: cargo build --release --locked -p repak-lab-gui --target aarch64-apple-darwin
+      - name: Build (Intel)
+        run: cargo build --release --locked -p repak-lab-gui --target x86_64-apple-darwin
+      - uses: actions/download-artifact@v4
+        with:
+          name: docs
+          path: docs-in
+      - name: create-dmg
+        run: brew install create-dmg
+      - name: App and .dmg
+        run: |
+          bash packaging/macos/make-dmg.sh \
+            target/aarch64-apple-darwin/release/repak-lab \
+            target/x86_64-apple-darwin/release/repak-lab \
+            "${{ needs.version.outputs.version }}" docs-in out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: out/RepakLab-macOS.dmg
+          if-no-files-found: error
+
+  windows:
+    name: Windows ${{ matrix.arch }}
+    needs: [version]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2022
+            msbuild_platform: x64
+          - arch: arm64
+            runner: windows-11-arm
+            msbuild_platform: ARM64
+    runs-on: ${{ matrix.runner }}
+    env:
+      # No VC++ runtime to install: the CRT is linked in.
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        shell: pwsh
+        run: |
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $arch = if ("${{ matrix.arch }}" -eq "arm64") { "aarch64" } else { "x86_64" }
+            Invoke-WebRequest "https://static.rust-lang.org/rustup/dist/$arch-pc-windows-msvc/rustup-init.exe" -OutFile rustup-init.exe
+            .\rustup-init.exe -y --profile minimal --default-toolchain none
+            "$env:USERPROFILE\.cargo\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          }
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-${{ matrix.arch }}
+      - name: Build
+        run: cargo build --release --locked -p repak-lab-gui
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target\release\repak-lab.exe out\
+          Get-ChildItem out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+
+  # wdi-simple.exe, libwdi's driver installer, for the installer's driver step
+  # (packaging/windows/libwdi/NOTICE.md). One x64 build serves x64 and ARM64 PCs: it embeds libwdi's
+  # native ARM64 helper and runs under x64 emulation on ARM64 Windows.
+  libwdi:
+    name: libwdi (wdi-simple)
+    runs-on: windows-2022
+    env:
+      LIBWDI_COMMIT: "9b23b82a2dd1cbffc16d46c212f92c6bf8c0c602"
+      # Windows Driver Kit 8.0 redistributables (WinUSB co-installers), which libwdi embeds.
+      WDK_REDIST_URL: "https://go.microsoft.com/fwlink/p/?LinkID=253170"
+      WDK_REDIST_SHA256: "29314207814ce9d5d73695f7e9239539cf37c79e750b9d5ea5a5ef5487a583d6"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch libwdi ${{ env.LIBWDI_TAG }}
+        shell: pwsh
+        run: |
+          git -c core.autocrlf=false clone --depth 1 --branch $env:LIBWDI_TAG https://github.com/pbatard/libwdi libwdi
+          $head = git -C libwdi rev-parse HEAD
+          if ($head -ne $env:LIBWDI_COMMIT) { throw "libwdi $env:LIBWDI_TAG is $head, expected $env:LIBWDI_COMMIT" }
+          git -C libwdi apply --verbose "$env:GITHUB_WORKSPACE\packaging\windows\libwdi\winusb-only.patch"
+          if ($LASTEXITCODE -ne 0) { throw "patch failed" }
+          Copy-Item packaging\windows\libwdi\wdi-simple.slnf libwdi\
+      - name: Fetch the WDK redistributables
+        shell: pwsh
+        run: |
+          curl.exe -L --fail -o wdk-redist.msi $env:WDK_REDIST_URL
+          $hash = (Get-FileHash wdk-redist.msi -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:WDK_REDIST_SHA256) { throw "WDK redist checksum mismatch: $hash" }
+          $p = Start-Process msiexec -ArgumentList '/a','wdk-redist.msi','/qn',"TARGETDIR=$env:GITHUB_WORKSPACE\wdk" -PassThru
+          if (-not $p.WaitForExit(300000)) { throw "msiexec timed out" }
+          if ($p.ExitCode -ne 0) { throw "msiexec failed: $($p.ExitCode)" }
+          Get-ChildItem -Recurse "wdk\Windows Kits\8.0\redist\wdf" | Select-Object FullName
+      - name: Check for the ARM64 build tools
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $found = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if (-not $found) { throw "This runner has no MSVC ARM64 build tools (needed for libwdi's ARM64 helper)" }
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build
+        shell: cmd
+        working-directory: libwdi
+        run: |
+          set NoDefaultCurrentDirectoryInExePath=
+          set "WDK=%GITHUB_WORKSPACE:\=/%/wdk/Windows Kits/8.0"
+          msbuild wdi-simple.slnf /m /p:Configuration=Release /p:Platform=x64 "/p:BuildMacros=WDK_DIR=\"%WDK%\""
+      - name: Check and collect
+        shell: pwsh
+        run: |
+          $exe = "libwdi\x64\Release\examples\wdi-simple.exe"
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { throw "wdi-simple --help failed" }
+          # The ARM64 helper must be inside (libwdi embeds installer_<arch>.exe by name).
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe))
+          if (-not ([Text.Encoding]::ASCII.GetString($bytes).Contains("installer_arm64.exe"))) { throw "no ARM64 helper embedded" }
+          New-Item -ItemType Directory -Force out\driver, out\docs | Out-Null
+          Copy-Item $exe out\driver\
+          Copy-Item libwdi\COPYING-LGPL out\docs\LIBWDI-COPYING-LGPL.txt
+          Copy-Item libwdi\COPYING out\docs\LIBWDI-COPYING.txt
+          Copy-Item packaging\windows\libwdi\NOTICE.md out\docs\LIBWDI-NOTICE.md
+          Get-FileHash out\driver\wdi-simple.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libwdi
+          path: out/
+          if-no-files-found: error
+
+  windows-installer:
+    name: Windows installer
+    needs: [version, docs, windows, libwdi]
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+          path: stage/x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-arm64
+          path: stage/arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: docs
+          path: stage/docs
+      - uses: actions/download-artifact@v4
+        with:
+          name: libwdi
+          path: stage
+      - name: Inno Setup ${{ env.INNO_VERSION }}
+        shell: pwsh
+        run: |
+          $exe = "innosetup-$env:INNO_VERSION-x64.exe"
+          Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/$env:INNO_TAG/$exe" -OutFile $exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:INNO_SHA256) { throw "Inno Setup checksum mismatch: $hash" }
+          $p = Start-Process $exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/CURRENTUSER','/PORTABLE=1',"/DIR=$env:RUNNER_TEMP\inno",'/NOICONS' -PassThru
+          if (-not $p.WaitForExit(300000)) { throw "Inno Setup install timed out" }
+          if ($p.ExitCode -ne 0) { throw "Inno Setup install failed: $($p.ExitCode)" }
+      - name: Installer
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP\inno\ISCC.exe" /Q "/DAppVersion=${{ needs.version.outputs.version }}" "/DStageDir=$env:GITHUB_WORKSPACE\stage" "/O$env:GITHUB_WORKSPACE\out" packaging\windows\repak-lab.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          Get-ChildItem out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: out/RepakLab-Setup.exe
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    if: github.ref_type == 'tag'
+    needs: [version, linux, macos, windows-installer]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dl
+      - name: Collect and checksum
+        run: |
+          mkdir -p files
+          cp dl/linux-x86_64/*.tar.gz dl/linux-aarch64/*.tar.gz dl/macos/*.dmg dl/windows-installer/*.exe files/
+          cd files
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Draft pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          {
+            echo "Repak Lab $VERSION."
+            echo
+            echo "| Download | For |"
+            echo "|---|---|"
+            echo "| RepakLab-Setup.exe | Windows 10 and 11 (x64 and ARM64) |"
+            echo "| RepakLab-macOS.dmg | macOS 11 or newer (Apple Silicon and Intel) |"
+            echo "| RepakLab-linux-x86_64.tar.gz | Linux on most PCs |"
+            echo "| RepakLab-linux-aarch64.tar.gz | Linux on ARM (Raspberry Pi 4/5 and others) |"
+            echo
+            echo "These builds are not code-signed, so Windows and macOS warn the first time you open them."
+            echo "See https://repaklab.app/#download for how to get past the warning, and SHA256SUMS.txt to check the files."
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --prerelease \
+            --title "Repak Lab $VERSION" --notes-file notes.md files/*

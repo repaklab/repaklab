@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Repak Lab app icon: a strip of film in the Darkroom amber on warm black.
+       Drawn on Apple's 1024 grid (824 px body, 100 px margin) so the same art suits every OS. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#241d17"/>
+      <stop offset="1" stop-color="#14110d"/>
+    </linearGradient>
+    <linearGradient id="film" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f6b457"/>
+      <stop offset="1" stop-color="#e2922c"/>
+    </linearGradient>
+    <linearGradient id="win" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3a2c1f"/>
+      <stop offset="1" stop-color="#1b1612"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="100.5" y="100.5" width="823" height="823" rx="184.5" fill="none" stroke="#ffffff" stroke-opacity=".06" stroke-width="3"/>
+  <rect x="150" y="318" width="724" height="388" rx="22" fill="url(#film)"/>
+  <g fill="#17130f">
+    <rect x="196" y="342" width="62" height="42" rx="8"/>
+    <rect x="300" y="342" width="62" height="42" rx="8"/>
+    <rect x="404" y="342" width="62" height="42" rx="8"/>
+    <rect x="508" y="342" width="62" height="42" rx="8"/>
+    <rect x="612" y="342" width="62" height="42" rx="8"/>
+    <rect x="716" y="342" width="62" height="42" rx="8"/>
+    <rect x="196" y="640" width="62" height="42" rx="8"/>
+    <rect x="300" y="640" width="62" height="42" rx="8"/>
+    <rect x="404" y="640" width="62" height="42" rx="8"/>
+    <rect x="508" y="640" width="62" height="42" rx="8"/>
+    <rect x="612" y="640" width="62" height="42" rx="8"/>
+    <rect x="716" y="640" width="62" height="42" rx="8"/>
+  </g>
+  <rect x="244" y="410" width="536" height="204" rx="10" fill="url(#win)"/>
+  <!-- a low sun over a horizon, in the frame -->
+  <circle cx="600" cy="528" r="46" fill="#f0a640"/>
+  <rect x="244" y="540" width="536" height="74" fill="#1b1612" fill-opacity=".92"/>
+  <rect x="244" y="538" width="536" height="5" fill="#f0a640" fill-opacity=".55"/>
+</svg>

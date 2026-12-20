@@ -1,0 +1,5 @@
+# Repak Lab: let the logged-in user open Kodak Pakon F-X35 scanners without root.
+# 0f05:f235 is the scanner before its USB firmware is loaded, 0f05:f135 after.
+# Install: sudo ./install-udev.sh   (or copy this file to /etc/udev/rules.d/ and replug the scanner)
+SUBSYSTEM=="usb", ATTR{idVendor}=="0f05", ATTR{idProduct}=="f235", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0f05", ATTR{idProduct}=="f135", MODE="0660", TAG+="uaccess"

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Repak Lab
+GenericName=Film Scanner
+Comment=Scan film with a Kodak Pakon F-135
+Exec=repak-lab
+Icon=repak-lab
+Terminal=false
+Categories=Graphics;Scanning;Photography;
+StartupWMClass=repak-lab

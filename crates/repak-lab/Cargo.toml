@@ -4,6 +4,8 @@ description = "User-space driver for Kodak Pakon F-X35 film scanners (F-135, F-1
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# Not on crates.io (also keeps our own crates out of THIRD-PARTY.md, packaging/about.toml).
+publish = false
 rust-version.workspace = true
 
 [features]

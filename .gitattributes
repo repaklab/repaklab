@@ -3,3 +3,11 @@
 crates/repak-lab/data/** binary
 # Our firmware images: build.py compares them whole-file and the crate embeds them; keep the bytes.
 firmware/*.hex binary
+# Packaging files that run or are read on Linux/macOS: LF on every checkout.
+*.sh text eol=lf
+packaging/linux/* text eol=lf
+packaging/macos/Info.plist text eol=lf
+# Rendered icon and .dmg images (make_icons.py, make_dmg_background.py).
+*.png binary
+*.ico binary
+*.icns binary

@@ -716,7 +716,7 @@ One agent per milestone; "HW" milestones run in the main session with the user p
 | 9 | Live scan screen: LivePreview thread, Lines queue, phases, status panel, Stop UX, close-during-scan | escalation | sim scan end to end; queue-full drops do not touch strip.raw |
 | 10 | **HW**: device detection, firmware load, connect, idle poll for 10 min (temps, LEDs off confirmed, guide byte), Lamp off | main + user | log of ticks; no unexpected conditions |
 | 11 | **HW**: GUI scans Base 16 neg and Base 8 neg; Stop during corrections; Stop during film; window close during film | main + user | LEDs dark and motor stopped each time (status + eyes); scan.txt end reasons; strip.raw opens in `frames` |
-| 12 | Packaging: Windows zip, Linux udev + AppImage, macOS .app, THIRD-PARTY.md | worker | builds on CI per OS |
+| 12 | Packaging (replaced 2026-12-20 by docs/design/release.md: Windows installer x64+ARM64 with the WinUSB driver step, macOS universal .dmg, Linux portable tar.gz x86_64+aarch64, THIRD-PARTY.md) | main | builds on CI per OS |
 | 13 | **HW** on Linux and macOS (if the user has the machines) | main + user | connect, load, one scan |
 
 Open points carried into the milestones: whether TLB's idle poll at 200 ms with our every-tick lamp reads is fine

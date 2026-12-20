@@ -343,6 +343,8 @@ component StartView inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "Repak Lab";
+    // The app icon (packaging/icons, rendered by make_icons.py), for the title bar and task bar.
+    icon: @image-url("../../../packaging/icons/png/repak-lab-256.png");
     default-font-family: Theme.font-sans;
     min-width: 900px;
     min-height: 560px;

@@ -1,0 +1,20 @@
+diff --git a/msvc/config.h b/msvc/config.h
+--- a/msvc/config.h
++++ b/msvc/config.h
+@@ -36,14 +36,10 @@
+ #define X64_DIR "x64"
+
+ /* embed libusb0 driver files from the following location */
+-#ifndef LIBUSB0_DIR
+-#define LIBUSB0_DIR "D:/libusb-win32"
+-#endif
++/* WinUSB only: LIBUSB0_DIR not defined */
+
+ /* embed libusbK driver files from the following location */
+-#ifndef LIBUSBK_DIR
+-#define LIBUSBK_DIR "D:/libusbK/bin"
+-#endif
++/* WinUSB only: LIBUSBK_DIR not defined */
+
+ /* embed user defined driver files from the following location */
+ #ifndef USER_DIR

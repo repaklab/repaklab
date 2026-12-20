@@ -6,6 +6,7 @@ edition.workspace = true
 # Our code is MIT OR Apache-2.0; Slint is used under its Royalty-free 2.0 licence (About dialog:
 # AboutSlint, docs/design/gui.md §5.4).
 license.workspace = true
+publish = false
 # Slint 1.19's MSRV.
 rust-version = "1.95"
 build = "build.rs"
@@ -42,3 +43,5 @@ serde = { version = "1", features = ["derive"] }
 
 [build-dependencies]
 slint-build = "1.19"
+# The exe's icon and version information on Windows (build.rs; does nothing for other targets).
+winresource = "0.1"

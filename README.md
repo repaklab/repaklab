@@ -32,4 +32,6 @@ The app is one file: the fonts (IBM Plex, OFL) and Kodak's colour data are built
 
 ## Legal
 
+Repak Lab is licensed under either of the MIT licence (`LICENSE-MIT`) or the Apache License 2.0 (`LICENSE-APACHE`), at your option. Release builds also list the libraries they are built from in `THIRD-PARTY.md` (docs/design/release.md).
+
 This project contains no Kodak or Pakon code or firmware; the USB-controller firmware is our own. Kodak's colour-processing data (parameter files, tables, profiles) ships as data only in `crates/repak-lab/data/kodak/`, which is Kodak's and not under this project's licence (see the NOTICE there). A Kodak firmware file can still be loaded explicitly (`load-firmware --firmware <hex>`) from your own copy of the original driver.

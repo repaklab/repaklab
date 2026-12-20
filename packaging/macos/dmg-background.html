@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<!-- The .dmg window's background (660 x 400). Rendered to dmg-background.png and @2x by
+     make_dmg_background.py; the icons are placed on top by create-dmg (make-dmg.sh: app at 170,190,
+     Applications at 490,190). -->
+<html><head><meta charset="utf-8"><style>
+@font-face { font-family: Plex; src: url(../../crates/repak-lab-gui/ui/fonts/IBMPlexSans-Medium.ttf); }
+@font-face { font-family: PlexMono; src: url(../../crates/repak-lab-gui/ui/fonts/IBMPlexMono-Regular.ttf); }
+html, body { margin: 0; }
+body { width: 660px; height: 400px; overflow: hidden; position: relative;
+       background: radial-gradient(ellipse at 50% 30%, #2a2119 0%, #17130f 70%); color: #efe6da; }
+.title { position: absolute; top: 34px; width: 100%; text-align: center; font: 500 20px Plex, sans-serif; letter-spacing: .01em; }
+.sub { position: absolute; top: 66px; width: 100%; text-align: center; font: 400 12px PlexMono, monospace; color: #a8998a; letter-spacing: .06em; text-transform: uppercase; }
+.arrow { position: absolute; left: 262px; top: 172px; width: 136px; height: 36px; }
+.foot { position: absolute; bottom: 22px; width: 100%; text-align: center; font: 400 11px PlexMono, monospace; color: #6f6357; }
+.strip { position: absolute; left: 0; right: 0; bottom: 64px; height: 2px; background: #f0a640; opacity: .25; }
+</style></head><body>
+<div class="title">Drag Repak Lab to Applications</div>
+<div class="sub">Then open it from Applications</div>
+<svg class="arrow" viewBox="0 0 136 36"><path d="M4 18 H116" stroke="#f0a640" stroke-width="4" stroke-linecap="round"/><path d="M106 6 L128 18 L106 30" fill="none" stroke="#f0a640" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+<div class="strip"></div>
+<div class="foot">repaklab.app</div>
+</body></html>

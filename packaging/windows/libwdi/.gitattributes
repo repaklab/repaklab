@@ -1,0 +1,2 @@
+# The patch is applied to a clone made with core.autocrlf=false (LF files): keep it LF on every checkout.
+*.patch text eol=lf

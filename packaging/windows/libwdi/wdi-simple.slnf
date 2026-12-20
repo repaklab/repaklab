@@ -1,0 +1,15 @@
+{
+  "solution": {
+    "path": "libwdi.sln",
+    "projects": [
+      "examples\\.msvc\\wdi-simple.vcxproj",
+      "examples\\getopt\\.msvc\\getopt.vcxproj",
+      "libwdi\\.msvc\\libwdi_static.vcxproj",
+      "libwdi\\.msvc\\embedder.vcxproj",
+      "libwdi\\.msvc\\installer_x86.vcxproj",
+      "libwdi\\.msvc\\installer_x64.vcxproj",
+      "libwdi\\.msvc\\installer_arm64.vcxproj",
+      "libwdi\\.msvc\\detect_64build.vcxproj"
+    ]
+  }
+}

@@ -1,20 +1,24 @@
 diff --git a/msvc/config.h b/msvc/config.h
 --- a/msvc/config.h
 +++ b/msvc/config.h
-@@ -36,14 +36,10 @@
+@@ -36,14 +36,14 @@
  #define X64_DIR "x64"
 
  /* embed libusb0 driver files from the following location */
 -#ifndef LIBUSB0_DIR
 -#define LIBUSB0_DIR "D:/libusb-win32"
 -#endif
-+/* WinUSB only: LIBUSB0_DIR not defined */
++/* Repak Lab: WinUSB only, LIBUSB0_DIR not defined */
 
  /* embed libusbK driver files from the following location */
 -#ifndef LIBUSBK_DIR
 -#define LIBUSBK_DIR "D:/libusbK/bin"
 -#endif
-+/* WinUSB only: LIBUSBK_DIR not defined */
++/* Repak Lab: WinUSB only, LIBUSBK_DIR not defined */
++
++/* Repak Lab: WinUSB from the Windows inbox driver only (Windows 8 and later): embed no
++   WDK co-installers (embedder_files.h, winusb.inf.in, winusb.cat.in) */
++#define WINUSB_INBOX_ONLY
 
  /* embed user defined driver files from the following location */
  #ifndef USER_DIR

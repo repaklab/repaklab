@@ -1,0 +1,3 @@
+# List of the binaries referenced by the WinUSB inf
+# These are used to generate and self-sign a .cat file
+# Repak Lab: none, the inbox WinUSB driver is used (the .inf itself is always added)

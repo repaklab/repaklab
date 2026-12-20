@@ -129,15 +129,22 @@ end;
 procedure RemoveDrivers();
 var
   Find: TFindRec;
-  Text: AnsiString;
+  Raw: AnsiString;
+  Text: String;
   Rc: Integer;
 begin
   if FindFirst(ExpandConstant('{win}\INF\oem*.inf'), Find) then
   try
     repeat
-      // libwdi's .inf starts with "; <our inf name>" and names the vendor we passed.
-      if LoadStringFromFile(ExpandConstant('{win}\INF\') + Find.Name, Text) and
-         (Pos('repak_lab_f', String(Text)) > 0) and (Pos('"{#DriverVendor}"', String(Text)) > 0) then
+      // libwdi's .inf starts with "; <our inf name>" and names the vendor we passed. It is
+      // written as UTF-16: drop the zero bytes so the ASCII text can be searched.
+      if LoadStringFromFile(ExpandConstant('{win}\INF\') + Find.Name, Raw) then
+      begin
+        Text := String(Raw);
+        StringChangeEx(Text, #0, '', True);
+      end else
+        Text := '';
+      if (Pos('repak_lab_f', Text) > 0) and (Pos('"{#DriverVendor}"', Text) > 0) then
       begin
         Log('Removing driver package ' + Find.Name);
         Exec(ExpandConstant('{sys}\pnputil.exe'), '/delete-driver ' + Find.Name + ' /uninstall /force', '',

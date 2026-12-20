@@ -227,37 +227,30 @@ jobs:
           if-no-files-found: error
 
   # wdi-simple.exe, libwdi's driver installer, for the installer's driver step
-  # (packaging/windows/libwdi/NOTICE.md). One x64 build serves x64 and ARM64 PCs: it embeds libwdi's
-  # native ARM64 helper and runs under x64 emulation on ARM64 Windows.
+  # (packaging/windows/libwdi/NOTICE.md). Built for the Windows inbox WinUSB driver only: no
+  # libusb0/libusbK and no Microsoft WDF co-installers inside. One x64 build serves x64 and ARM64
+  # PCs: it embeds libwdi's native ARM64 helper and runs under x64 emulation on ARM64 Windows.
   libwdi:
     name: libwdi (wdi-simple)
     runs-on: windows-2022
     env:
       LIBWDI_COMMIT: "9b23b82a2dd1cbffc16d46c212f92c6bf8c0c602"
-      # Windows Driver Kit 8.0 redistributables (WinUSB co-installers), which libwdi embeds.
-      WDK_REDIST_URL: "https://go.microsoft.com/fwlink/p/?LinkID=253170"
-      WDK_REDIST_SHA256: "29314207814ce9d5d73695f7e9239539cf37c79e750b9d5ea5a5ef5487a583d6"
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch libwdi ${{ env.LIBWDI_TAG }}
+      - name: Fetch libwdi ${{ env.LIBWDI_TAG }} and apply our changes
         shell: pwsh
         run: |
           git -c core.autocrlf=false clone --depth 1 --branch $env:LIBWDI_TAG https://github.com/pbatard/libwdi libwdi
           $head = git -C libwdi rev-parse HEAD
           if ($head -ne $env:LIBWDI_COMMIT) { throw "libwdi $env:LIBWDI_TAG is $head, expected $env:LIBWDI_COMMIT" }
-          git -C libwdi apply --verbose "$env:GITHUB_WORKSPACE\packaging\windows\libwdi\winusb-only.patch"
-          if ($LASTEXITCODE -ne 0) { throw "patch failed" }
-          Copy-Item packaging\windows\libwdi\wdi-simple.slnf libwdi\
-      - name: Fetch the WDK redistributables
-        shell: pwsh
-        run: |
-          curl.exe -L --fail -o wdk-redist.msi $env:WDK_REDIST_URL
-          $hash = (Get-FileHash wdk-redist.msi -Algorithm SHA256).Hash.ToLower()
-          if ($hash -ne $env:WDK_REDIST_SHA256) { throw "WDK redist checksum mismatch: $hash" }
-          $p = Start-Process msiexec -ArgumentList '/a','wdk-redist.msi','/qn',"TARGETDIR=$env:GITHUB_WORKSPACE\wdk" -PassThru
-          if (-not $p.WaitForExit(300000)) { throw "msiexec timed out" }
-          if ($p.ExitCode -ne 0) { throw "msiexec failed: $($p.ExitCode)" }
-          Get-ChildItem -Recurse "wdk\Windows Kits\8.0\redist\wdf" | Select-Object FullName
+          $p = "$env:GITHUB_WORKSPACE\packaging\windows\libwdi"
+          git -C libwdi apply --verbose "$p\winusb-only.patch"
+          if ($LASTEXITCODE -ne 0) { throw "winusb-only.patch failed" }
+          git -C libwdi apply --verbose --unidiff-zero "$p\embedder-inbox.patch"
+          if ($LASTEXITCODE -ne 0) { throw "embedder-inbox.patch failed" }
+          Copy-Item "$p\winusb.inf.in", "$p\winusb.cat.in" libwdi\libwdi\
+          Copy-Item "$p\wdi-simple.slnf" libwdi\
+          git -C libwdi diff --stat
       - name: Check for the ARM64 build tools
         shell: pwsh
         run: |
@@ -270,8 +263,7 @@ jobs:
         working-directory: libwdi
         run: |
           set NoDefaultCurrentDirectoryInExePath=
-          set "WDK=%GITHUB_WORKSPACE:\=/%/wdk/Windows Kits/8.0"
-          msbuild wdi-simple.slnf /m /p:Configuration=Release /p:Platform=x64 "/p:BuildMacros=WDK_DIR=\"%WDK%\""
+          msbuild wdi-simple.slnf /m /p:Configuration=Release /p:Platform=x64
       - name: Check and collect
         shell: pwsh
         run: |
@@ -280,7 +272,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "wdi-simple --help failed" }
           # The ARM64 helper must be inside (libwdi embeds installer_<arch>.exe by name).
           $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe))
-          if (-not ([Text.Encoding]::ASCII.GetString($bytes).Contains("installer_arm64.exe"))) { throw "no ARM64 helper embedded" }
+          $text = [Text.Encoding]::ASCII.GetString($bytes)
+          if (-not $text.Contains("installer_arm64.exe")) { throw "no ARM64 helper embedded" }
+          # ...and no Microsoft co-installer (WINUSB_INBOX_ONLY). Only this name: libwdi's code
+          # itself names winusbcoinstaller2.dll in a string table.
+          if ($text.Contains("WdfCoInstaller01011.dll")) { throw "WDF co-installers embedded" }
           New-Item -ItemType Directory -Force out\driver, out\docs | Out-Null
           Copy-Item $exe out\driver\
           Copy-Item libwdi\COPYING-LGPL out\docs\LIBWDI-COPYING-LGPL.txt

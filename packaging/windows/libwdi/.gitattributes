@@ -1,2 +1,4 @@
-# The patch is applied to a clone made with core.autocrlf=false (LF files): keep it LF on every checkout.
+# The patches are applied to a clone made with core.autocrlf=false (LF files): keep them LF on every checkout.
 *.patch text eol=lf
+# Replacement libwdi templates: CRLF, as libwdi's own .inf.in files.
+*.in text eol=crlf

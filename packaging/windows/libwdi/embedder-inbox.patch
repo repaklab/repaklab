@@ -1,0 +1,6 @@
+diff --git a/libwdi/embedder_files.h b/libwdi/embedder_files.h
+--- a/libwdi/embedder_files.h
++++ b/libwdi/embedder_files.h
+@@ -45 +45 @@
+-#if defined(WDK_DIR)
++#if defined(WDK_DIR) && !defined(WINUSB_INBOX_ONLY)

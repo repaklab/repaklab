@@ -714,8 +714,9 @@ in mono capitals ("No scanner detected" when none), and "?" (help, with About) a
 view asks "What are we doing today?" with Start scan and Open roll cards and the recent rolls (`recent.toml`
 beside settings.toml, `src/recent.rs`). Eject sits under Stop (2026-12-20, user request; replaced Advance
 film): enabled only while the guide sensors read film (the idle poll adds one read-only PicL 0x93 reading,
-`DeviceStatus::film_in_guides`), it runs the film forward at full speed until guide channels 0 and 2 have read
-clear for 300 ms, then 1.5 s more to carry the tail out of the exit, at most 3 min (30 s was too short for a 38-frame roll) (`session::advance::eject`,
+`DeviceStatus::film_in_guides`), it runs the film forward at full speed until guide channel 0 or 2 has read
+clear for 300 ms (either, not both: the half-width leader tongue stays in the feed guide over one sensor once
+the drive lets go of it, hardware 2026-12-20), then 1.5 s more to carry the tail out of the exit, at most 3 min (30 s was too short for a 38-frame roll) (`session::advance::eject`,
 CLI `eject`). The approved mock-ups are the design
 canvas "Repak Lab: screen designs". Token values: `ui/theme.slint` (the table in §7.1 is the older palette).
 

@@ -1178,7 +1178,7 @@ fn eject_cmd(dry_run: bool) -> Result<()> {
         println!("      while running, every 20 ms:");
         print_request("", &session::dxdiag::live(m.pic_l()));
         println!(
-            "      until guide channels 0 and 2 read >= {} for {} ms, then {} ms more (at most {} ms)",
+            "      until guide channel 0 or 2 reads >= {} for {} ms, then {} ms more (at most {} ms)",
             session::dxdiag::EMPTY_MIN,
             advance::CLEAR_MS,
             advance::OUT_MS,

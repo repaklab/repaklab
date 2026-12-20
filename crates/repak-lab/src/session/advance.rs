@@ -53,8 +53,16 @@ pub fn film_in_guides(v: [u8; 4]) -> bool {
     v[0] < super::dxdiag::EMPTY_MIN || v[2] < super::dxdiag::EMPTY_MIN
 }
 
-/// Eject: the guide sensors must read clear this long in a row before the film counts as past
-/// them (a frame gap or a sprocket hole reads clear only briefly).
+/// Eject: the film's tail has reached the guide sensors once either guide channel reads clear.
+/// Full-width film covers both; the half-width leader tongue covers only one, and once the
+/// drive lets go of it the tongue lies in the feed guide over that sensor without moving
+/// (hardware, 2026-12-20: one channel clear, the other covered until the film was pulled out).
+pub fn tail_at_guides(v: [u8; 4]) -> bool {
+    v[0] >= super::dxdiag::EMPTY_MIN || v[2] >= super::dxdiag::EMPTY_MIN
+}
+
+/// Eject: a guide channel must read clear this long in a row before the tail counts as reached
+/// (a frame gap or a sprocket hole reads clear only briefly).
 pub const CLEAR_MS: u32 = 300;
 /// Eject: run on this long once the sensors are clear, to carry the tail through the gate and
 /// out of the exit. The sensors sit about 10 mm from the scan line (the film-found record comes
@@ -124,7 +132,8 @@ pub fn advance<C: Channel>(
 }
 
 /// Eject: run the transport forward at [`SPEED`] while reading the guide sensors (PicL 0x93,
-/// read-only), until they have read clear for [`CLEAR_MS`] and then [`OUT_MS`] more, or until
+/// read-only), until either guide channel has read clear for [`CLEAR_MS`] ([`tail_at_guides`])
+/// and then [`OUT_MS`] more, or until
 /// `max_ms` (clamped to [`EJECT_MAX_MS`]) or `stop()`. Only [`advance`]'s motor commands are sent
 /// besides the reads, and the motor stop on every path. A busy sensor reply counts as no
 /// reading (the clear run is not reset).
@@ -157,7 +166,7 @@ pub fn eject<C: Channel>(
             if out_at.is_none()
                 && let Some(v) = super::dxdiag::read_live(ch, model.pic_l(), report)?
             {
-                if film_in_guides(v) {
+                if !tail_at_guides(v) {
                     clear_since = None;
                 } else if ran_ms - *clear_since.get_or_insert(ran_ms) >= CLEAR_MS {
                     out_at = Some(ran_ms);
@@ -263,7 +272,7 @@ mod tests {
             self.next = match (b[0], b[2], b.get(4)) {
                 (1, a, Some(0x93)) if self.covered > 0 => {
                     self.covered -= 1;
-                    vec![1, 6, a, 0, 60, 150, 170, 140]
+                    vec![1, 6, a, 0, 60, 150, 60, 140]
                 }
                 (1, a, Some(0x93)) => vec![1, 6, a, 0, 160, 150, 170, 140],
                 (1, a, _) => vec![1, 2 + b[3], a, 0].into_iter().chain(std::iter::repeat_n(0, b[3] as usize)).collect(),
@@ -318,6 +327,8 @@ mod tests {
         assert_eq!(*sent.last().unwrap(), stop.packet.bytes());
         assert!(film_in_guides([60, 150, 170, 140]) && film_in_guides([160, 150, 60, 140]));
         assert!(!film_in_guides([160, 20, 170, 20]), "data channels do not count");
+        // The leader tongue over one guide sensor: still film, but the tail has arrived.
+        assert!(tail_at_guides([161, 243, 7, 4]) && !tail_at_guides([60, 243, 60, 243]));
         let mut f = Fake { sent: vec![], next: vec![], covered: usize::MAX };
         let done = eject(&mut f, 200, || false, |_| {}).unwrap();
         assert_eq!(done.out, Some(false));

@@ -9,12 +9,13 @@
 //! (run 5) or 3 000 ms (capture-xp). Speed 0x7FFE is the clamp maximum for PicM 0x44.
 //! work/reports/psi-capture.txt §4.
 //!
-//! Forward only: 0xA1 (reverse, Kodak's call for a negative speed) is never sent. The motor stop
+//! Forward by default; `reverse` sends 0xA1 instead of 0xA0 (Kodak's call for a negative speed,
+//! to back a stuck strip out of the entry side; CLI `advance --reverse` only). The motor stop
 //! (0xA2) is sent on every path once the run command may have gone out. Nothing else is touched
 //! (LEDs, FPGA).
 
 use super::init::{self, write};
-use super::scan::{motor_run_request, motor_speed_request};
+use super::scan::{motor_reverse_request, motor_run_request, motor_speed_request};
 use super::{Channel, Model, ProbeError, Step, find_picm};
 
 /// Transport speed: the PicM 0x44 clamp maximum, as Kodak's eject and Advance Film use.
@@ -48,10 +49,12 @@ pub enum AdvanceError<E: std::error::Error + 'static> {
     Stop(ProbeError<E>, String),
 }
 
-/// Advance film for `ms` (1..=[`MAX_MS`], clamped) or until `stop()` returns true.
+/// Advance film for `ms` (1..=[`MAX_MS`], clamped) or until `stop()` returns true; `reverse`
+/// runs the transport backwards (0xA1).
 pub fn advance<C: Channel>(
     ch: &mut C,
     ms: u32,
+    reverse: bool,
     mut stop: impl FnMut() -> bool,
     mut report: impl FnMut(&Step),
 ) -> Result<Advanced, AdvanceError<C::Error>> {
@@ -62,7 +65,8 @@ pub fn advance<C: Channel>(
     let mut stopped = false;
     let run = (|| {
         write(ch, model, &motor_speed_request(model, SPEED), report)?;
-        write(ch, model, &motor_run_request(model), report)?;
+        let go = if reverse { motor_reverse_request(model) } else { motor_run_request(model) };
+        write(ch, model, &go, report)?;
         while ran_ms < ms {
             if stop() {
                 stopped = true;

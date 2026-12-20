@@ -344,6 +344,17 @@ pub fn motor_run_request(model: Model) -> Request {
     )
 }
 
+/// PicM COMMAND 0xA1: motor run in reverse (Kodak's call for a negative speed, i.e. eject;
+/// scanner-control.md §6). The PicM handler is the one of 0xA0 with the direction bit set
+/// (pic-firmware.md: 0x107.4). Never captured; only `advance --reverse` sends it.
+pub fn motor_reverse_request(model: Model) -> Request {
+    checked(
+        "PicM motor run reverse (command 0xA1)",
+        Packet::command(model.pic_m(), 0xA1),
+        SRC_MOTOR,
+    )
+}
+
 /// FPGA reg 9 (front panel) with one of the captured values.
 pub fn led_request(model: Model, v: u16) -> Request {
     assert!(LEDS.contains(&v), "front LED value {v:#x}");

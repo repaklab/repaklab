@@ -594,7 +594,7 @@ impl Runner {
             }
             Command::Advance { ms } => {
                 pending = self.on_conn(JobKind::Advance, rx, move |c, stop, ev| {
-                    job::advance_film(c, ms, stop, ev).map(JobDone::Advanced)
+                    job::advance_film(c, ms, false, stop, ev).map(JobDone::Advanced)
                 })
             }
         }

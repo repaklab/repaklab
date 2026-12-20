@@ -525,15 +525,16 @@ where
 pub fn advance_film(
     c: &mut Connected,
     ms: u32,
+    reverse: bool,
     stop: &StopToken,
     ev: &mut dyn FnMut(Event),
 ) -> Result<advance::Advanced, JobError> {
     let mut report = |s: &Step| ev(Event::Step(s.clone()));
     let flag = || stop.is_requested();
     let r = match &mut c.backend {
-        Backend::Usb { ch, .. } => advance_core(ch, ms, flag, &mut report),
+        Backend::Usb { ch, .. } => advance_core(ch, ms, reverse, flag, &mut report),
         #[cfg(feature = "sim")]
-        Backend::Sim(s) => advance_core(&mut s.channel(), ms, flag, &mut report),
+        Backend::Sim(s) => advance_core(&mut s.channel(), ms, reverse, flag, &mut report),
     }?;
     c.model = Some(r.model);
     Ok(r)
@@ -542,13 +543,14 @@ pub fn advance_film(
 fn advance_core<C: Channel>(
     ch: &mut C,
     ms: u32,
+    reverse: bool,
     stop: impl FnMut() -> bool,
     report: &mut impl FnMut(&Step),
 ) -> Result<advance::Advanced, JobError>
 where
     C::Error: Send + Sync,
 {
-    match advance::advance(ch, ms, stop, report) {
+    match advance::advance(ch, ms, reverse, stop, report) {
         Ok(a) => Ok(a),
         Err(e @ advance::AdvanceError::Stop(..)) => Err(JobError::StopFailed(Box::new(e))),
         Err(e) => Err(JobError::Failed(Box::new(e))),

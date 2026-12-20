@@ -117,12 +117,16 @@ enum Command {
         dry_run: bool,
     },
     /// Advance the film: run the transport forward at full speed (Kodak's Advance Film / eject:
-    /// PicM A5 7FFE, A0, wait, A2; never reverse), to move a strip out of the scanner. Enter or
-    /// Ctrl-C stops it early; the motor stop always runs.
+    /// PicM A5 7FFE, A0, wait, A2), to move a strip out of the scanner; `--reverse` runs it
+    /// backwards (A1 instead of A0) to back a strip out of the entry side. Enter or Ctrl-C stops
+    /// it early; the motor stop always runs.
     Advance {
         /// How long to run, ms (1..=30000; PSI's eject is 500, TLX's button 30000).
         #[arg(long, default_value_t = 3000)]
         ms: u32,
+        /// Run the transport in reverse (PicM 0xA1).
+        #[arg(long)]
+        reverse: bool,
         /// Print the packets and exit; no USB access at all.
         #[arg(long)]
         dry_run: bool,
@@ -507,7 +511,7 @@ fn main() -> Result<()> {
         Command::Init { dry_run } => init(dry_run),
         Command::LampTest { seconds, dry_run } => lamp_test(seconds, dry_run),
         Command::LampOff { dry_run } => lamp_off_cmd(dry_run),
-        Command::Advance { ms, dry_run } => advance_cmd(ms, dry_run),
+        Command::Advance { ms, reverse, dry_run } => advance_cmd(ms, reverse, dry_run),
         Command::LampCheckOn { current, dry_run } => lamp_check_on_cmd(&current, dry_run),
         Command::DarkRead {
             lines,
@@ -1118,22 +1122,27 @@ fn lamp_cmd_dry_run(check_on: Option<[u32; 3]>) {
     );
 }
 
-fn advance_cmd(ms: u32, dry_run: bool) -> Result<()> {
+fn advance_cmd(ms: u32, reverse: bool, dry_run: bool) -> Result<()> {
     use session::advance;
     let ms = ms.clamp(1, advance::MAX_MS);
+    let way = if reverse { "reversing" } else { "advancing" };
     if dry_run {
         let m = session::Model::Plus;
         println!("dry run: no USB access. The PicM ping for the model (as init), then:");
         print_request("", &session::scan::motor_speed_request(m, advance::SPEED));
-        print_request("", &session::scan::motor_run_request(m));
+        if reverse {
+            print_request("", &session::scan::motor_reverse_request(m));
+        } else {
+            print_request("", &session::scan::motor_run_request(m));
+        }
         println!("      wait {ms} ms (20 ms steps; Enter or Ctrl-C ends it early)");
         println!("      04 03 44 00 A2             PicM motor stop (command 0xA2), on every path");
         return Ok(());
     }
     let stop = stop_flag()?;
-    println!("advancing the film for up to {ms} ms; press Enter or Ctrl-C to stop (the motor stop still runs)");
+    println!("{way} the film for up to {ms} ms; press Enter or Ctrl-C to stop (the motor stop still runs)");
     let mut c = job::open_loaded()?;
-    let result = job::advance_film(&mut c, ms, &stop, &mut |e| {
+    let result = job::advance_film(&mut c, ms, reverse, &stop, &mut |e| {
         if let Event::Step(s) = e {
             print_step(&s)
         }
@@ -1141,7 +1150,8 @@ fn advance_cmd(ms: u32, dry_run: bool) -> Result<()> {
     drop(c);
     let a = result?;
     println!(
-        "film advanced: {}, motor ran {} ms{}, motor stopped",
+        "film {}: {}, motor ran {} ms{}, motor stopped",
+        if reverse { "reversed" } else { "advanced" },
         a.model,
         a.ran_ms,
         if a.stopped { " (stopped early)" } else { "" }

@@ -359,12 +359,19 @@ impl Default for Edits {
 }
 
 impl Edits {
-    /// Boxes from the auto framing, all included, the roll in the standard orientation
-    /// ([`Orient::STANDARD`]).
+    /// Boxes from the auto framing, the roll in the standard orientation ([`Orient::STANDARD`]);
+    /// all included except frames in a strip end's skipped inch (`Found::Edge`: may be leader).
     pub fn from_framing(f: &Framing) -> Edits {
         Edits {
             roll_orient: Orient::STANDARD,
-            boxes: f.frames.iter().map(|fr| auto_box(fr.first_line, fr.last_line, fr.first_px, fr.last_px)).collect(),
+            boxes: f
+                .frames
+                .iter()
+                .map(|fr| FrameBox {
+                    include: fr.found != crate::frames::Found::Edge,
+                    ..auto_box(fr.first_line, fr.last_line, fr.first_px, fr.last_px)
+                })
+                .collect(),
             ..Edits::default()
         }
     }

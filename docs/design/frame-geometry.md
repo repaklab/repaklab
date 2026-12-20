@@ -15,13 +15,21 @@ are APS print formats (H, panoramic P, classic C crops of the APS frame), not 35
 `STRIP_MODE_000` is full roll or 4/5/6-frame strips. No half-frame or XPan support exists, so §1 is
 our own design. The DX frame labels (docs/re/dx-framing.md §4) already come in half-frame steps.
 
-One change to Kodak's framing itself (2026-12-20, `frames::OPAQUE`): framing lines with the
-statistic at 254 or above (the whole line passes under 0.8 % of the light) are never picture
-lines. On a B&W roll fed tail first, the fogged black leader at the strip start was exactly one
-frame long and became the first "picture"; the 15 frames filled in evenly between it and the first
-real one got a pitch of 3128 lines instead of the camera's 3208 and drifted up to a third of a
-frame. Without it, the frames before the first real one are placed back from it at the nominal
-pitch. The densest real frames seen (hw6-b16) reach 250.
+Changes to Kodak's framing itself (2026-12-20, two B&W rolls; `frames.rs`):
+- A picture run that touches the inch TLB skips at either end of a long strip is cut there and
+  is not taken as a picture (`find_pictures`, `cut`). On a roll fed tail first, the visible part
+  of the fogged black leader was one frame long and became the first "picture"; the 15 frames
+  filled in between it and the first real one got a pitch of 3128 lines instead of the camera's
+  3208 and drifted up to a third of a frame. (A first try, never counting near-opaque lines as
+  picture, was wrong: a dense real frame on the next roll read fully opaque too.)
+- TLB never frames into the skipped inch, so a first or last picture there was lost. While two
+  thirds of a frame fits beyond the outermost frame and at least half of it reads as picture,
+  one more frame goes there at the strip's median pitch (`extend_ends`, `Found::Edge`). The line
+  means cannot tell a dense end frame from a fogged leader or taped tail, so these boxes start
+  unticked (`Edits::from_framing`).
+- A frame of another format (a panorama among full frames, or the other way round) replaces at
+  most as many main-format frames as fit in its length plus one: a panorama-long run made of two
+  pictures and their gap swallowed three full frames.
 
 ## 1. Picture formats: full, half frame, XPan
 

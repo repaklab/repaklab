@@ -211,6 +211,9 @@ pub enum Found {
     Beginning = 3,
     /// Extrapolated towards the end of the strip.
     End = 4,
+    /// Ours: in the inch TLB skips at a strip end ([`extend_ends`]); may be leader, so its box
+    /// starts unticked.
+    Edge = 5,
     /// Placed blindly at the nominal pitch (nothing found).
     Blind = 9,
 }
@@ -375,14 +378,6 @@ fn content(runs: &[(usize, usize)], a: i64, b: i64, gap: i64) -> bool {
     }
 }
 
-/// Framing lines at or above this statistic are opaque (a fogged black leader, or no light) and
-/// never count as picture lines. Ours, not TLB's: on a 2026-12-20 B&W roll the black leader at
-/// the strip start (statistic 254 for 3200 lines, one frame length) was taken for a picture,
-/// and the 15 frames filled in between it and the first real one were squeezed to a short
-/// pitch. 254 = the whole line passes under 0.8 % of the light; the densest real frames seen
-/// (overexposed negatives on hw6-b16) reach 250, the leader reads 254-255.
-const OPAQUE: u8 = 254;
-
 /// Finds the frames of a strip of `lines` strip lines from its framing statistic `stat` (one
 /// value per framing line, see [`Statistic`]).
 pub fn find(stat: &[u8], lines: usize, fmt: &Format) -> Framing {
@@ -410,8 +405,7 @@ pub fn find(stat: &[u8], lines: usize, fmt: &Format) -> Framing {
             hist[v as usize] += 1;
         }
         let at = |t: i64| -> (Vec<bool>, Vec<(usize, usize)>, [usize; 3]) {
-            let ones: Vec<bool> =
-                (0..n).map(|i| s <= i && i <= e && stat[i] as i64 > t && stat[i] < OPAQUE).collect();
+            let ones: Vec<bool> = (0..n).map(|i| s <= i && i <= e && stat[i] as i64 > t).collect();
             let (runs, c) = runs_of(&ones, s, e, l);
             (ones, runs, c)
         };
@@ -454,7 +448,7 @@ pub fn find(stat: &[u8], lines: usize, fmt: &Format) -> Framing {
                 l,
                 slots: vec![None; nslots],
             };
-            find_pictures(&mut ctx, &runs, s as i64, e as i64);
+            find_pictures(&mut ctx, &runs, s as i64, e as i64, skip > 0);
             out.runs = runs;
             if ctx.slots.iter().any(Option::is_some) {
                 slots = Some(ctx.slots);
@@ -480,7 +474,58 @@ pub fn find(stat: &[u8], lines: usize, fmt: &Format) -> Framing {
             found: how,
         });
     }
+    if skip > 0
+        && let Some(t) = out.threshold
+    {
+        extend_ends(&mut out.frames, lines, fmt, |a, b| {
+            let (a, b) = (a / d, (b / d).min(n.saturating_sub(1)));
+            let ones = stat[a..=b].iter().filter(|&&v| v > t).count();
+            ones * 2 > b - a
+        });
+    }
     out
+}
+
+/// Ours, not TLB's: TLB never frames into the inch it skips at each end of a long strip, so a
+/// picture there is lost (2026-12-20, a roll's first and last frames). While at least two
+/// thirds of a frame fits between the outermost frame and the strip end, one more frame goes
+/// there at the strip's own pitch (median distance between its frames), cut at the strip end,
+/// if `content(first, last)` says at least half of it reads as picture at the strip's
+/// threshold. A fogged leader or taped tail reads so too (the line means cannot tell it from a
+/// dense end frame), so these frames are [`Found::Edge`] and their boxes start unticked: the
+/// picture is not lost, and a blank one is not exported.
+fn extend_ends(frames: &mut Vec<Frame>, lines: usize, fmt: &Format, content: impl Fn(usize, usize) -> bool) {
+    if frames.len() < 2 {
+        return;
+    }
+    let mut steps: Vec<usize> = frames.windows(2).map(|w| w[1].first_line - w[0].first_line).collect();
+    steps.sort_unstable();
+    let pitch = steps[steps.len() / 2] as i64;
+    let len = fmt.length as i64;
+    let (lines, need) = (lines as i64, len * 2 / 3);
+    let frame = |a: i64, how| Frame {
+        first_line: a.max(0) as usize,
+        last_line: (a + len - 1).min(lines - 1) as usize,
+        first_px: 0,
+        last_px: fmt.pixels - 1,
+        found: how,
+    };
+    for _ in 0..3 {
+        let a = frames[0].first_line as i64 - pitch;
+        let f = frame(a, Found::Edge);
+        if (a + len).min(lines) - a.max(0) < need || !content(f.first_line, f.last_line) {
+            break;
+        }
+        frames.insert(0, f);
+    }
+    for _ in 0..3 {
+        let a = frames[frames.len() - 1].first_line as i64 + pitch;
+        let f = frame(a, Found::Edge);
+        if a.max(0) + need > lines || !content(f.first_line, f.last_line) {
+            break;
+        }
+        frames.push(f);
+    }
 }
 
 /// Result of [`find_layout`]: the frames of every format, in strip order.
@@ -543,7 +588,7 @@ pub fn find_layout(stat: &[u8], lines: usize, fmt: &Format, choice: Choice) -> L
         }
     }
     let nominal_counts = tried.iter().map(|t| (t.0, t.3)).collect();
-    let (kind, _, framing, _) = tried[main].clone();
+    let (kind, main_fmt, framing, _) = tried[main].clone();
     let mut frames: Vec<(Frame, Kind)> = framing.frames.iter().map(|&f| (f, kind)).collect();
     // Mixed rolls: full frames among panoramas and the other way round.
     let other = match kind {
@@ -578,6 +623,13 @@ pub fn find_layout(stat: &[u8], lines: usize, fmt: &Format, choice: Choice) -> L
             if hits.is_empty() || hits.iter().any(|&i| frames[i].0.found != Found::Between) {
                 continue;
             }
+            // It cannot stand in for more frames than fit in its length plus one: a panorama
+            // (68 mm) replaces at most two full frames, a full frame one panorama. On a
+            // 2026-12-20 B&W roll two pictures and the gap between them made a panorama-long
+            // run that swallowed three frames.
+            if hits.len() * main_fmt.length > of.length + main_fmt.length {
+                continue;
+            }
             for &i in hits.iter().rev() {
                 frames.remove(i);
             }
@@ -606,13 +658,22 @@ pub fn find_layout(stat: &[u8], lines: usize, fmt: &Format, choice: Choice) -> L
 }
 
 /// `iFramingFindPictures`: nominal runs, then gaps between them, then both ends.
-fn find_pictures(ctx: &mut Ctx, runs: &[(usize, usize)], s: i64, e: i64) {
+///
+/// `cut` (ours, not TLB's): the strip's ends were skipped ([`Format::edge_skip`]), so a run that
+/// touches `s` or `e` is cut there and its length says nothing; it is not taken as a picture.
+/// On a 2026-12-20 roll fed tail first, the black leader ran into the skipped inch and its
+/// visible part was one picture long: as the first "picture" it squeezed the 15 frames filled in
+/// between it and the first real one to a short pitch.
+fn find_pictures(ctx: &mut Ctx, runs: &[(usize, usize)], s: i64, e: i64, cut: bool) {
     let (p, l) = (ctx.p, ctx.l);
     let (lo, hi) = (l * 95 / 100, l * 115 / 100);
     let clamp = |a: i64| if a <= s { s + 1 } else { a };
     let fit = |a: i64| if a + l < e { l } else { e - a - 1 };
     for &(start, len) in runs {
         let (start, len) = (start as i64, len as i64);
+        if cut && (start <= s || start + len > e) {
+            continue;
+        }
         if lo < len && len < hi {
             let a = clamp((len - l) / 3 + start);
             ctx.put(a, fit(a), Found::Picture);

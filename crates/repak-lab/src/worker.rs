@@ -87,6 +87,9 @@ pub enum Command {
     /// Advance the film forward for `ms` (Kodak's Advance Film); [`Worker::stop`] ends it early,
     /// the motor stop is sent on every path.
     Advance { ms: u32 },
+    /// Eject: run the film forward until the guide sensors read clear and the tail is out
+    /// (`job::eject_film`); a job of kind [`JobKind::Advance`], ended early by [`Worker::stop`].
+    Eject,
     /// End the thread (queued after a running job, like `Disconnect`).
     Shutdown,
 }
@@ -101,7 +104,7 @@ impl Command {
             Command::Scan { .. } => Some(JobKind::Scan),
             Command::Calibrate(_) => Some(JobKind::Calibrate),
             Command::LampOff => Some(JobKind::LampOff),
-            Command::Advance { .. } => Some(JobKind::Advance),
+            Command::Advance { .. } | Command::Eject => Some(JobKind::Advance),
             Command::Refresh | Command::Disconnect | Command::Shutdown => None,
         }
     }
@@ -595,6 +598,11 @@ impl Runner {
             Command::Advance { ms } => {
                 pending = self.on_conn(JobKind::Advance, rx, move |c, stop, ev| {
                     job::advance_film(c, ms, false, stop, ev).map(JobDone::Advanced)
+                })
+            }
+            Command::Eject => {
+                pending = self.on_conn(JobKind::Advance, rx, move |c, stop, ev| {
+                    job::eject_film(c, stop, ev).map(JobDone::Advanced)
                 })
             }
         }

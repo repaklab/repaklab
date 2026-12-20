@@ -540,6 +540,26 @@ pub fn advance_film(
     Ok(r)
 }
 
+/// `eject`: run the film forward until the guide sensors read clear and the tail is out
+/// (`session::advance::eject`, at most [`advance::MAX_MS`]), ending early on `stop`; the motor
+/// stop is sent on every path.
+pub fn eject_film(c: &mut Connected, stop: &StopToken, ev: &mut dyn FnMut(Event)) -> Result<advance::Advanced, JobError> {
+    let mut report = |s: &Step| ev(Event::Step(s.clone()));
+    let flag = || stop.is_requested();
+    let r = match &mut c.backend {
+        Backend::Usb { ch, .. } => advance::eject(ch, advance::MAX_MS, flag, &mut report),
+        #[cfg(feature = "sim")]
+        Backend::Sim(s) => advance::eject(&mut s.channel(), advance::MAX_MS, flag, &mut report),
+    };
+    let r = match r {
+        Ok(a) => a,
+        Err(e @ advance::AdvanceError::Stop(..)) => return Err(JobError::StopFailed(e.to_string().into())),
+        Err(e) => return Err(JobError::Failed(e.to_string().into())),
+    };
+    c.model = Some(r.model);
+    Ok(r)
+}
+
 fn advance_core<C: Channel>(
     ch: &mut C,
     ms: u32,
@@ -592,6 +612,9 @@ pub struct DeviceStatus {
     pub fault_latched: Option<String>,
     /// Hot start: the warm state (LEDs held lit between rolls), from [`poll_warm`].
     pub warm: Option<WarmInfo>,
+    /// [`poll_warm`]'s guide-sensor reading (PicL 0x93, read-only): film is in the guides
+    /// (`advance::film_in_guides`). `None`: not read, or the PIC answered busy.
+    pub film_in_guides: Option<bool>,
 }
 
 /// One poll tick (`session::lamp::poll_tick`: the same reads and acknowledges as every
@@ -620,7 +643,19 @@ fn status_of(t: &Tick) -> DeviceStatus {
         conditions: t.conditions.clone(),
         fault_latched: lamp::pic_fault_latched(),
         warm: None,
+        film_in_guides: None,
     }
+}
+
+/// One guide-sensor reading (PicL 0x93, read-only): `Some(true)` = film in the guides. A
+/// transport error or a busy reply is `None` (the next poll tick reports a dead link).
+fn guides(c: &mut Connected, model: Model) -> Option<bool> {
+    let v = match &mut c.backend {
+        Backend::Usb { ch, .. } => dxdiag::read_live(ch, model.pic_l(), &mut |_| {}).ok(),
+        #[cfg(feature = "sim")]
+        Backend::Sim(s) => dxdiag::read_live(&mut s.channel(), model.pic_l(), &mut |_| {}).ok(),
+    };
+    v.flatten().map(advance::film_in_guides)
 }
 
 /// End the warm state, if any: the lamp-off routine (0x81 currents 0, 0x82 on-times 0, 0x80 =
@@ -706,6 +741,7 @@ pub fn poll_warm(c: &mut Connected, n: u64, ev: &mut dyn FnMut(Event)) -> Result
     }
     let mut st = status_of(&t);
     st.warm = c.warm_info();
+    st.film_in_guides = guides(c, model);
     Ok(st)
 }
 

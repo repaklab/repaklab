@@ -47,7 +47,7 @@ pub enum State {
     Calibrating,
     Scanning,
     LampOff,
-    /// The film transport runs forward (Advance film).
+    /// The film transport runs forward (Eject).
     Advancing,
     /// A stop was requested; waiting for the job's `JobFinished`.
     Stopping,
@@ -70,7 +70,7 @@ impl State {
             State::Calibrating => "Calibrating...",
             State::Scanning => "Scanning",
             State::LampOff => "Turning lamp off...",
-            State::Advancing => "Advancing film...",
+            State::Advancing => "Ejecting film...",
             State::Stopping => "Stopping...",
             State::Fault => "Problem: restart scanner",
         }
@@ -357,9 +357,10 @@ impl AppState {
         self.activity = "Finishing the roll...".into();
         true
     }
-    /// Advance film: when ready (not during a job).
-    pub fn can_advance(&self) -> bool {
-        self.state() == State::Ready
+    /// Eject: when ready (not during a job) and the guide sensors read film (the idle poll's
+    /// last reading).
+    pub fn can_eject(&self) -> bool {
+        self.state() == State::Ready && self.status.as_ref().and_then(|s| s.film_in_guides) == Some(true)
     }
     pub fn can_scan(&self) -> bool {
         self.state() == State::Ready
@@ -412,15 +413,15 @@ impl AppState {
         Some(Command::LampOff)
     }
 
-    /// Advance film: run the transport forward for up to `ms` (Kodak's Advance Film); Stop ends
-    /// it early.
-    pub fn advance(&mut self, ms: u32) -> Option<Command> {
-        if !self.can_advance() {
+    /// Eject: run the film forward until the guide sensors read clear and the tail is out (at
+    /// most 30 s); Stop ends it early.
+    pub fn eject(&mut self) -> Option<Command> {
+        if !self.can_eject() {
             return None;
         }
-        self.begin(JobKind::Advance, "Advancing the film: press Stop when it is out.");
+        self.begin(JobKind::Advance, "Ejecting the film...");
         self.notice = None;
-        Some(Command::Advance { ms })
+        Some(Command::Eject)
     }
 
     pub fn dismiss_notice(&mut self) {
@@ -666,7 +667,9 @@ impl AppState {
                 None
             }
             Event::Status(s) => {
-                self.status = Some(s.clone());
+                // A busy sensor reply keeps the last film reading.
+                let film = s.film_in_guides.or(self.status.as_ref().and_then(|o| o.film_in_guides));
+                self.status = Some(DeviceStatus { film_in_guides: film, ..s.clone() });
                 None
             }
             Event::JobFinished(r) => {
@@ -714,7 +717,9 @@ impl AppState {
             // pauses then). The fault latch is the worker thread's: keep the last one reported.
             J::Tick(t) => {
                 let fault_latched = self.status.as_ref().and_then(|s| s.fault_latched.clone());
+                // The film has moved during the job: unknown until the next idle reading.
                 self.status = Some(DeviceStatus {
+                    film_in_guides: None,
                     fx2_status: t.fx2_status,
                     lamp: t.reading,
                     leds_off_confirmed: t.reading.status & repak_lab::session::lamp::LAMP_STATUS_CURRENTS_ZERO != 0,
@@ -803,11 +808,15 @@ impl AppState {
                 self.message = "Lamp off (confirmed by the scanner).".into();
             }
             JobDone::Advanced(a) => {
-                self.message = format!(
-                    "Film advanced for {:.1} s{}; the motor is stopped.",
-                    a.ran_ms as f64 / 1000.0,
-                    if a.stopped { " (stopped by you)" } else { "" }
-                );
+                let secs = a.ran_ms as f64 / 1000.0;
+                self.message = match (a.stopped, a.out) {
+                    (true, _) => format!("Eject stopped by you after {secs:.1} s; the motor is stopped."),
+                    (false, Some(true)) => format!("Film ejected ({secs:.1} s)."),
+                    (false, Some(false)) => format!(
+                        "The film still covers the sensors after {secs:.0} s; the motor is stopped. Check for a jam, or press Eject again."
+                    ),
+                    (false, None) => format!("Film advanced for {secs:.1} s; the motor is stopped."),
+                };
             }
             JobDone::Calibrated(_) => {
                 self.message = if was_stopping { "Calibration stopped; lamp off." } else { "Calibration done." }.into();
@@ -848,7 +857,7 @@ impl AppState {
                     self.notice = Some(format!(
                         "The scan ended early: {w}.\n\nWhat was scanned is saved as {name}.{}",
                         if film_left {
-                            "\n\nThe rest of the film may still be in the scanner: use Advance film to move it out."
+                            "\n\nThe rest of the film may still be in the scanner: use Eject to move it out."
                         } else {
                             ""
                         }
@@ -875,7 +884,7 @@ impl AppState {
             self.notice = Some(self.message.clone());
         }
         if kind == JobKind::Advance && !matches!(e, JobError::StopFailed(_)) {
-            self.notice = Some(format!("The film could not be advanced: {e}"));
+            self.notice = Some(format!("The film could not be ejected: {e}"));
         }
         // A failed load or connect is not retried by itself (no retry loop): the buttons stay.
         if matches!(kind, JobKind::LoadFirmware | JobKind::Connect) {
@@ -920,6 +929,7 @@ mod tests {
             conditions: Vec::new(),
             fault_latched: fault.map(String::from),
             warm: None,
+            film_in_guides: None,
         }
     }
 
@@ -1211,9 +1221,13 @@ mod tests {
             })),
         ));
         let n = s.notice.clone().expect("an early end is a notice");
-        assert!(n.contains("longer than") && n.contains("Advance film"), "{n}");
+        assert!(n.contains("longer than") && n.contains("Eject"), "{n}");
 
-        let Some(Command::Advance { ms: 30_000 }) = s.advance(30_000) else { panic!("advance command") };
+        // Eject only while the guide sensors read film; a busy reading keeps the last one.
+        assert!(s.eject().is_none(), "no film reading yet");
+        s.on_event(&Event::Status(DeviceStatus { film_in_guides: Some(true), ..status(None) }));
+        s.on_event(&Event::Status(status(None)));
+        let Some(Command::Eject) = s.eject() else { panic!("eject command") };
         assert!(s.notice.is_none() && s.state() == State::Advancing);
         assert!(!s.stop(), "not yet started at the worker");
         s.on_event(&Event::JobStarted(JobKind::Advance));
@@ -1221,7 +1235,12 @@ mod tests {
         assert_eq!(s.state(), State::Stopping);
         s.on_event(&finished(
             JobKind::Advance,
-            Ok(JobDone::Advanced(repak_lab::session::advance::Advanced { model: Model::Plus, ran_ms: 4200, stopped: true })),
+            Ok(JobDone::Advanced(repak_lab::session::advance::Advanced {
+                model: Model::Plus,
+                ran_ms: 4200,
+                stopped: true,
+                out: Some(false),
+            })),
         ));
         assert_eq!(s.state(), State::Ready);
         assert!(s.message.contains("4.2 s") && s.message.contains("stopped by you"), "{}", s.message);

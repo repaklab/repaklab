@@ -131,6 +131,14 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Eject: run the film forward at full speed while reading the guide sensors (PicL 0x93,
+    /// read-only) until they read clear and the tail is out (the GUI's Eject button; at most
+    /// 30 s). Enter or Ctrl-C stops it early; the motor stop always runs.
+    Eject {
+        /// Print the packets and exit; no USB access at all.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Hardware check for the lamp-off (docs/design/session.md §7.9): stage-2 init, then
     /// exactly TLB's first current-search packets (0x80 = 1, 0x81 currents 1/1/1, 0x82
     /// on-times), one lamp status read, and EXIT WITHOUT SWITCHING OFF. THE LIGHT STAYS ON
@@ -512,6 +520,7 @@ fn main() -> Result<()> {
         Command::LampTest { seconds, dry_run } => lamp_test(seconds, dry_run),
         Command::LampOff { dry_run } => lamp_off_cmd(dry_run),
         Command::Advance { ms, reverse, dry_run } => advance_cmd(ms, reverse, dry_run),
+        Command::Eject { dry_run } => eject_cmd(dry_run),
         Command::LampCheckOn { current, dry_run } => lamp_check_on_cmd(&current, dry_run),
         Command::DarkRead {
             lines,
@@ -1156,6 +1165,44 @@ fn advance_cmd(ms: u32, reverse: bool, dry_run: bool) -> Result<()> {
         a.ran_ms,
         if a.stopped { " (stopped early)" } else { "" }
     );
+    Ok(())
+}
+
+fn eject_cmd(dry_run: bool) -> Result<()> {
+    use session::advance;
+    if dry_run {
+        let m = session::Model::Plus;
+        println!("dry run: no USB access. The PicM ping for the model (as init), then:");
+        print_request("", &session::scan::motor_speed_request(m, advance::SPEED));
+        print_request("", &session::scan::motor_run_request(m));
+        println!("      while running, every 20 ms:");
+        print_request("", &session::dxdiag::live(m.pic_l()));
+        println!(
+            "      until guide channels 0 and 2 read >= {} for {} ms, then {} ms more (at most {} ms)",
+            session::dxdiag::EMPTY_MIN,
+            advance::CLEAR_MS,
+            advance::OUT_MS,
+            advance::MAX_MS
+        );
+        println!("      04 03 44 00 A2             PicM motor stop (command 0xA2), on every path");
+        return Ok(());
+    }
+    let stop = stop_flag()?;
+    println!("ejecting the film; press Enter or Ctrl-C to stop (the motor stop still runs)");
+    let mut c = job::open_loaded()?;
+    let result = job::eject_film(&mut c, &stop, &mut |e| {
+        if let Event::Step(s) = e {
+            print_step(&s)
+        }
+    });
+    drop(c);
+    let a = result?;
+    let how = match (a.stopped, a.out) {
+        (true, _) => "stopped early",
+        (false, Some(true)) => "guide sensors clear, film out",
+        _ => "TIME LIMIT: the guide sensors still read film",
+    };
+    println!("eject: {}, motor ran {} ms, {how}, motor stopped", a.model, a.ran_ms);
     Ok(())
 }
 

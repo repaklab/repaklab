@@ -364,7 +364,8 @@ export component AppWindow inherits Window {
     in property <bool> can-disconnect;
     in property <bool> can-lamp-off;
     in property <bool> can-stop;
-    in property <bool> can-advance;
+    // Eject: ready and the guide sensors read film.
+    in property <bool> can-eject;
     // A message the user must see (an early scan end), kept until dismissed.
     in property <string> notice-text;
     // job
@@ -457,7 +458,7 @@ export component AppWindow inherits Window {
     callback settings-edited();
     callback settings-save();
     callback dismiss-modal();
-    callback advance();
+    callback eject();
     callback dismiss-notice();
 
     // The context decides what the panels hold: a running scan or calibration is always the scan
@@ -910,11 +911,12 @@ export component AppWindow inherits Window {
                         enabled: root.can-stop;
                         clicked => { root.stop(); }
                     }
-                    // Moves film out of the scanner (forward only, up to 30 s; Stop ends it).
+                    // Runs the film out of the scanner (forward, until the guide sensors read
+                    // clear, at most 30 s; Stop ends it). Enabled while the sensors see film.
                     if root.connected: Button {
-                        text: "Advance film";
-                        enabled: root.can-advance;
-                        clicked => { root.advance(); }
+                        text: "Eject";
+                        enabled: root.can-eject;
+                        clicked => { root.eject(); }
                     }
                     // The steps of a scan; the current one strong, done ones dim.
                     if root.scan-phase >= 0: VerticalLayout {
@@ -1250,11 +1252,11 @@ export component AppWindow inherits Window {
         close => { root.dismiss-notice(); }
         Label { text: root.notice-text; }
         DialogFooter {
-            if root.can-advance: Button {
-                text: "Advance film";
+            if root.can-eject: Button {
+                text: "Eject";
                 clicked => {
                     root.dismiss-notice();
-                    root.advance();
+                    root.eject();
                 }
             }
             Button {

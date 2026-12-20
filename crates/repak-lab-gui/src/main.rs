@@ -263,7 +263,7 @@ fn refresh(win: &AppWindow, app: &App) {
     win.set_can_lamp_off(st.can_lamp_off());
     win.set_can_stop(st.can_stop());
     win.set_can_done(st.can_done());
-    win.set_can_advance(st.can_advance());
+    win.set_can_eject(st.can_eject());
     let mode_err = mode_from_window(win).err();
     let mode_ok = mode_err.is_none();
     // The library scans the F-135 Plus only (it would refuse the F-135 before sending anything).
@@ -902,11 +902,11 @@ fn main() {
     }
     {
         let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
-        win.on_advance(move || {
+        win.on_eject(move || {
             let Some(win) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();
-            // Kodak's Advance Film button: up to 30 s, Stop ends it early.
-            if let Some(c) = a.state.advance(repak_lab::session::advance::MAX_MS) {
+            // Until the guide sensors read clear and the tail is out (at most 30 s); Stop ends it.
+            if let Some(c) = a.state.eject() {
                 send(&worker, c);
             }
             refresh(&win, &a);

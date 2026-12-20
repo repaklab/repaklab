@@ -13,6 +13,10 @@
 //! to back a stuck strip out of the entry side; CLI `advance --reverse` only). The motor stop
 //! (0xA2) is sent on every path once the run command may have gone out. Nothing else is touched
 //! (LEDs, FPGA).
+//!
+//! [`eject`] (ours, the GUI's Eject button, user request 2026-12-20) is the same forward run
+//! that also reads the guide sensors (PicL 0x93, read-only) and stops once they have read clear
+//! and the tail has had time to leave the exit, instead of after a fixed time.
 
 use super::init::{self, write};
 use super::scan::{motor_reverse_request, motor_run_request, motor_speed_request};
@@ -34,7 +38,28 @@ pub struct Advanced {
     pub ran_ms: u32,
     /// The stop flag ended it early.
     pub stopped: bool,
+    /// [`eject`] only: the guide sensors read clear before the time limit (`Some(false)`: the
+    /// film was still in the guides when it ran out). `None` for a timed run.
+    pub out: Option<bool>,
 }
+
+/// Guide channels (0 and 2, the PicL's film-in-guide sensors) below this read covered: the
+/// empty-gate floor of the guide-threshold step ([`super::dxdiag::EMPTY_MIN`]; empty gate reads
+/// 140-175, film at most 76).
+pub fn film_in_guides(v: [u8; 4]) -> bool {
+    v[0] < super::dxdiag::EMPTY_MIN || v[2] < super::dxdiag::EMPTY_MIN
+}
+
+/// Eject: the guide sensors must read clear this long in a row before the film counts as past
+/// them (a frame gap or a sprocket hole reads clear only briefly).
+pub const CLEAR_MS: u32 = 300;
+/// Eject: run on this long once the sensors are clear, to carry the tail through the gate and
+/// out of the exit. The sensors sit about 10 mm from the scan line (the film-found record comes
+/// ~870 Base-16 lines after the image's film start, docs/re/dx-framing.md); PSI's eject after a
+/// scan runs 500 ms from the gate's film end. Three times that.
+pub const OUT_MS: u32 = 1_500;
+/// Eject: pause between sensor readings, ms.
+const EJECT_GAP_MS: u64 = 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AdvanceError<E: std::error::Error + 'static> {
@@ -85,7 +110,63 @@ pub fn advance<C: Channel>(
             model,
             ran_ms,
             stopped,
+            out: None,
         }),
+        (Err(e), Ok(())) => Err(AdvanceError::Run(e)),
+        (run, Err(e)) => Err(AdvanceError::Stop(
+            e,
+            run.err().map(|r| format!(" (after: {r})")).unwrap_or_default(),
+        )),
+    }
+}
+
+/// Eject: run the transport forward at [`SPEED`] while reading the guide sensors (PicL 0x93,
+/// read-only), until they have read clear for [`CLEAR_MS`] and then [`OUT_MS`] more, or until
+/// `max_ms` (clamped to [`MAX_MS`]) or `stop()`. Only [`advance`]'s motor commands are sent
+/// besides the reads, and the motor stop on every path. A busy sensor reply counts as no
+/// reading (the clear run is not reset).
+pub fn eject<C: Channel>(
+    ch: &mut C,
+    max_ms: u32,
+    mut stop: impl FnMut() -> bool,
+    mut report: impl FnMut(&Step),
+) -> Result<Advanced, AdvanceError<C::Error>> {
+    let report = &mut report;
+    let max_ms = max_ms.clamp(1, MAX_MS);
+    let model = find_picm(ch, report).map_err(AdvanceError::Probe)?;
+    let mut ran_ms = 0;
+    let mut stopped = false;
+    let mut out_at: Option<u32> = None;
+    let run = (|| {
+        write(ch, model, &motor_speed_request(model, SPEED), report)?;
+        write(ch, model, &motor_run_request(model), report)?;
+        let t0 = std::time::Instant::now();
+        let mut clear_since: Option<u32> = None;
+        loop {
+            ran_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            if ran_ms >= max_ms || out_at.is_some_and(|t| ran_ms >= t + OUT_MS) {
+                break;
+            }
+            if stop() {
+                stopped = true;
+                break;
+            }
+            if out_at.is_none()
+                && let Some(v) = super::dxdiag::read_live(ch, model.pic_l(), report)?
+            {
+                if film_in_guides(v) {
+                    clear_since = None;
+                } else if ran_ms - *clear_since.get_or_insert(ran_ms) >= CLEAR_MS {
+                    out_at = Some(ran_ms);
+                }
+            }
+            ch.delay(EJECT_GAP_MS);
+        }
+        Ok(())
+    })();
+    let halt = write(ch, model, &init::motor_stop(model.pic_m()), report);
+    match (run, halt) {
+        (Ok(()), Ok(())) => Ok(Advanced { model, ran_ms, stopped, out: Some(out_at.is_some()) }),
         (Err(e), Ok(())) => Err(AdvanceError::Run(e)),
         (run, Err(e)) => Err(AdvanceError::Stop(
             e,
@@ -148,7 +229,7 @@ pub fn advance_watching<C: Channel>(
     })();
     let halt = write(ch, model, &init::motor_stop(model.pic_m()), report);
     match (run, halt) {
-        (Ok(()), Ok(())) => Ok((Advanced { model, ran_ms, stopped }, samples)),
+        (Ok(()), Ok(())) => Ok((Advanced { model, ran_ms, stopped, out: None }, samples)),
         (Err(e), Ok(())) => Err(AdvanceError::Run(e)),
         (run, Err(e)) => Err(AdvanceError::Stop(
             e,
@@ -166,6 +247,8 @@ mod tests {
     struct Fake {
         sent: Vec<Vec<u8>>,
         next: Vec<u8>,
+        /// This many 0x93 replies read film on guide channel 0 first (then clear).
+        covered: usize,
     }
     #[derive(Debug, thiserror::Error)]
     #[error("fake")]
@@ -175,6 +258,10 @@ mod tests {
         fn send(&mut self, p: &crate::session::Packet) -> Result<(), FakeErr> {
             let b = p.bytes().to_vec();
             self.next = match (b[0], b[2], b.get(4)) {
+                (1, a, Some(0x93)) if self.covered > 0 => {
+                    self.covered -= 1;
+                    vec![1, 6, a, 0, 60, 150, 170, 140]
+                }
                 (1, a, Some(0x93)) => vec![1, 6, a, 0, 160, 150, 170, 140],
                 (1, a, _) => vec![1, 2 + b[3], a, 0].into_iter().chain(std::iter::repeat_n(0, b[3] as usize)).collect(),
                 (3, a, _) => vec![3, 2, a, 0],
@@ -195,7 +282,7 @@ mod tests {
     /// the stop flag ends it early and the stop is still sent.
     #[test]
     fn watching_run_reads_only_and_always_stops() {
-        let mut f = Fake { sent: vec![], next: vec![] };
+        let mut f = Fake { sent: vec![], next: vec![], covered: 0 };
         let (done, s) = advance_watching(&mut f, 60, WATCH_SPEED, || false, |_| {}).unwrap();
         assert!(!done.stopped && !s.is_empty());
         assert!(s.iter().all(|(_, v)| *v == [160, 150, 170, 140]));
@@ -207,9 +294,30 @@ mod tests {
         let stop = init::motor_stop(0x44);
         assert_eq!(*sent.last().unwrap(), stop.packet.bytes());
         assert!(sent[i + 2..sent.len() - 1].iter().all(|p| p.as_slice() == [1, 3, 0x40, 4, 0x93]), "only 0x93 reads while running");
-        let mut f = Fake { sent: vec![], next: vec![] };
+        let mut f = Fake { sent: vec![], next: vec![], covered: 0 };
         let (done, _) = advance_watching(&mut f, 30_000, WATCH_SPEED, || true, |_| {}).unwrap();
         assert!(done.stopped);
+        let sent: Vec<&Vec<u8>> = f.sent.iter().filter(|p| p[0] != 3).collect();
+        assert_eq!(*sent.last().unwrap(), stop.packet.bytes());
+    }
+
+    /// Eject: runs while the guides read film, stops CLEAR_MS + OUT_MS after they clear (a brief
+    /// clear reading does not count); film still in the guides at the limit is reported; the
+    /// motor stop is the last packet either way.
+    #[test]
+    fn eject_stops_after_the_guides_clear() {
+        let stop = init::motor_stop(0x44);
+        let mut f = Fake { sent: vec![], next: vec![], covered: 10 };
+        let done = eject(&mut f, MAX_MS, || false, |_| {}).unwrap();
+        assert_eq!(done.out, Some(true));
+        assert!((CLEAR_MS + OUT_MS..CLEAR_MS + OUT_MS + 1500).contains(&done.ran_ms), "{}", done.ran_ms);
+        let sent: Vec<&Vec<u8>> = f.sent.iter().filter(|p| p[0] != 3).collect();
+        assert_eq!(*sent.last().unwrap(), stop.packet.bytes());
+        assert!(film_in_guides([60, 150, 170, 140]) && film_in_guides([160, 150, 60, 140]));
+        assert!(!film_in_guides([160, 20, 170, 20]), "data channels do not count");
+        let mut f = Fake { sent: vec![], next: vec![], covered: usize::MAX };
+        let done = eject(&mut f, 200, || false, |_| {}).unwrap();
+        assert_eq!(done.out, Some(false));
         let sent: Vec<&Vec<u8>> = f.sent.iter().filter(|p| p[0] != 3).collect();
         assert_eq!(*sent.last().unwrap(), stop.packet.bytes());
     }

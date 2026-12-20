@@ -414,7 +414,7 @@ impl AppState {
     }
 
     /// Eject: run the film forward until the guide sensors read clear and the tail is out (at
-    /// most 30 s); Stop ends it early.
+    /// most 3 min); Stop ends it early.
     pub fn eject(&mut self) -> Option<Command> {
         if !self.can_eject() {
             return None;

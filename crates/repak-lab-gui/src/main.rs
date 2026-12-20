@@ -905,7 +905,7 @@ fn main() {
         win.on_eject(move || {
             let Some(win) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();
-            // Until the guide sensors read clear and the tail is out (at most 30 s); Stop ends it.
+            // Until the guide sensors read clear and the tail is out (at most 3 min); Stop ends it.
             if let Some(c) = a.state.eject() {
                 send(&worker, c);
             }

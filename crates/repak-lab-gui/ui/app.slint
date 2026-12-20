@@ -912,7 +912,7 @@ export component AppWindow inherits Window {
                         clicked => { root.stop(); }
                     }
                     // Runs the film out of the scanner (forward, until the guide sensors read
-                    // clear, at most 30 s; Stop ends it). Enabled while the sensors see film.
+                    // clear, at most 3 min; Stop ends it). Enabled while the sensors see film.
                     if root.connected: Button {
                         text: "Eject";
                         enabled: root.can-eject;

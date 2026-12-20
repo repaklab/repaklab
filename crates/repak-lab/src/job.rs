@@ -541,15 +541,15 @@ pub fn advance_film(
 }
 
 /// `eject`: run the film forward until the guide sensors read clear and the tail is out
-/// (`session::advance::eject`, at most [`advance::MAX_MS`]), ending early on `stop`; the motor
+/// (`session::advance::eject`, at most [`advance::EJECT_MAX_MS`]), ending early on `stop`; the motor
 /// stop is sent on every path.
 pub fn eject_film(c: &mut Connected, stop: &StopToken, ev: &mut dyn FnMut(Event)) -> Result<advance::Advanced, JobError> {
     let mut report = |s: &Step| ev(Event::Step(s.clone()));
     let flag = || stop.is_requested();
     let r = match &mut c.backend {
-        Backend::Usb { ch, .. } => advance::eject(ch, advance::MAX_MS, flag, &mut report),
+        Backend::Usb { ch, .. } => advance::eject(ch, advance::EJECT_MAX_MS, flag, &mut report),
         #[cfg(feature = "sim")]
-        Backend::Sim(s) => advance::eject(&mut s.channel(), advance::MAX_MS, flag, &mut report),
+        Backend::Sim(s) => advance::eject(&mut s.channel(), advance::EJECT_MAX_MS, flag, &mut report),
     };
     let r = match r {
         Ok(a) => a,

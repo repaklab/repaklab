@@ -27,6 +27,9 @@ pub const SPEED: u16 = 0x7FFE;
 // (PSI's eject after a scan runs 500 ms at this speed.)
 /// TLX's "Advance Film" button (run 5), and the longest run we allow.
 pub const MAX_MS: u32 = 30_000;
+/// Eject's own limit: a 38-frame roll still covered the sensors after 30 s at full speed
+/// (2026-12-20). The sensors end it; this only bounds a sensor that never clears.
+pub const EJECT_MAX_MS: u32 = 180_000;
 /// Wait step (Kodak's 20 ms).
 const STEP_MS: u32 = 20;
 
@@ -122,7 +125,7 @@ pub fn advance<C: Channel>(
 
 /// Eject: run the transport forward at [`SPEED`] while reading the guide sensors (PicL 0x93,
 /// read-only), until they have read clear for [`CLEAR_MS`] and then [`OUT_MS`] more, or until
-/// `max_ms` (clamped to [`MAX_MS`]) or `stop()`. Only [`advance`]'s motor commands are sent
+/// `max_ms` (clamped to [`EJECT_MAX_MS`]) or `stop()`. Only [`advance`]'s motor commands are sent
 /// besides the reads, and the motor stop on every path. A busy sensor reply counts as no
 /// reading (the clear run is not reset).
 pub fn eject<C: Channel>(
@@ -132,7 +135,7 @@ pub fn eject<C: Channel>(
     mut report: impl FnMut(&Step),
 ) -> Result<Advanced, AdvanceError<C::Error>> {
     let report = &mut report;
-    let max_ms = max_ms.clamp(1, MAX_MS);
+    let max_ms = max_ms.clamp(1, EJECT_MAX_MS);
     let model = find_picm(ch, report).map_err(AdvanceError::Probe)?;
     let mut ran_ms = 0;
     let mut stopped = false;

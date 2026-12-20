@@ -715,7 +715,7 @@ view asks "What are we doing today?" with Start scan and Open roll cards and the
 beside settings.toml, `src/recent.rs`). Eject sits under Stop (2026-12-20, user request; replaced Advance
 film): enabled only while the guide sensors read film (the idle poll adds one read-only PicL 0x93 reading,
 `DeviceStatus::film_in_guides`), it runs the film forward at full speed until guide channels 0 and 2 have read
-clear for 300 ms, then 1.5 s more to carry the tail out of the exit, at most 30 s (`session::advance::eject`,
+clear for 300 ms, then 1.5 s more to carry the tail out of the exit, at most 3 min (30 s was too short for a 38-frame roll) (`session::advance::eject`,
 CLI `eject`). The approved mock-ups are the design
 canvas "Repak Lab: screen designs". Token values: `ui/theme.slint` (the table in §7.1 is the older palette).
 

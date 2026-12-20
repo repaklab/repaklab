@@ -133,7 +133,7 @@ enum Command {
     },
     /// Eject: run the film forward at full speed while reading the guide sensors (PicL 0x93,
     /// read-only) until they read clear and the tail is out (the GUI's Eject button; at most
-    /// 30 s). Enter or Ctrl-C stops it early; the motor stop always runs.
+    /// 180 s). Enter or Ctrl-C stops it early; the motor stop always runs.
     Eject {
         /// Print the packets and exit; no USB access at all.
         #[arg(long)]
@@ -1182,7 +1182,7 @@ fn eject_cmd(dry_run: bool) -> Result<()> {
             session::dxdiag::EMPTY_MIN,
             advance::CLEAR_MS,
             advance::OUT_MS,
-            advance::MAX_MS
+            advance::EJECT_MAX_MS
         );
         println!("      04 03 44 00 A2             PicM motor stop (command 0xA2), on every path");
         return Ok(());

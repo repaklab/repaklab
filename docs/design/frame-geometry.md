@@ -15,6 +15,14 @@ are APS print formats (H, panoramic P, classic C crops of the APS frame), not 35
 `STRIP_MODE_000` is full roll or 4/5/6-frame strips. No half-frame or XPan support exists, so §1 is
 our own design. The DX frame labels (docs/re/dx-framing.md §4) already come in half-frame steps.
 
+One change to Kodak's framing itself (2026-12-20, `frames::OPAQUE`): framing lines with the
+statistic at 254 or above (the whole line passes under 0.8 % of the light) are never picture
+lines. On a B&W roll fed tail first, the fogged black leader at the strip start was exactly one
+frame long and became the first "picture"; the 15 frames filled in evenly between it and the first
+real one got a pitch of 3128 lines instead of the camera's 3208 and drifted up to a third of a
+frame. Without it, the frames before the first real one are placed back from it at the nominal
+pitch. The densest real frames seen (hw6-b16) reach 250.
+
 ## 1. Picture formats: full, half frame, XPan
 
 | format | picture along the film | pitch | Base 16 length / pitch (lines) |

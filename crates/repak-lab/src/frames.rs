@@ -375,6 +375,14 @@ fn content(runs: &[(usize, usize)], a: i64, b: i64, gap: i64) -> bool {
     }
 }
 
+/// Framing lines at or above this statistic are opaque (a fogged black leader, or no light) and
+/// never count as picture lines. Ours, not TLB's: on a 2026-12-20 B&W roll the black leader at
+/// the strip start (statistic 254 for 3200 lines, one frame length) was taken for a picture,
+/// and the 15 frames filled in between it and the first real one were squeezed to a short
+/// pitch. 254 = the whole line passes under 0.8 % of the light; the densest real frames seen
+/// (overexposed negatives on hw6-b16) reach 250, the leader reads 254-255.
+const OPAQUE: u8 = 254;
+
 /// Finds the frames of a strip of `lines` strip lines from its framing statistic `stat` (one
 /// value per framing line, see [`Statistic`]).
 pub fn find(stat: &[u8], lines: usize, fmt: &Format) -> Framing {
@@ -402,7 +410,8 @@ pub fn find(stat: &[u8], lines: usize, fmt: &Format) -> Framing {
             hist[v as usize] += 1;
         }
         let at = |t: i64| -> (Vec<bool>, Vec<(usize, usize)>, [usize; 3]) {
-            let ones: Vec<bool> = (0..n).map(|i| s <= i && i <= e && stat[i] as i64 > t).collect();
+            let ones: Vec<bool> =
+                (0..n).map(|i| s <= i && i <= e && stat[i] as i64 > t && stat[i] < OPAQUE).collect();
             let (runs, c) = runs_of(&ones, s, e, l);
             (ones, runs, c)
         };

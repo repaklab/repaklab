@@ -42,7 +42,7 @@ pub struct Control {
 /// The controls in panel order ([`Adjust::get`] / [`Adjust::set`] index). 9..=16 are the colour
 /// grading zones' hue and saturation (shadows, midtones, highlights, global), 17 and 18 its
 /// balance and blending ([`Grade`]).
-pub const CONTROLS: [Control; 19] = [
+pub const CONTROLS: [Control; 20] = [
     Control { key: "brightness", label: "Brightness", min: -40, max: 40 },
     Control { key: "contrast", label: "Contrast", min: -40, max: 40 },
     Control { key: "highlights", label: "Highlights", min: -100, max: 100 },
@@ -62,7 +62,12 @@ pub const CONTROLS: [Control; 19] = [
     Control { key: "global_sat", label: "Global saturation", min: 0, max: 100 },
     Control { key: "grade_balance", label: "Balance", min: -100, max: 100 },
     Control { key: "grade_blend", label: "Blending", min: -50, max: 50 },
+    Control { key: "grey_from", label: "Grey from", min: 0, max: 3 },
 ];
+
+/// B&W toning presets (the global grading zone's hue and saturation): name, hue, saturation.
+/// Neutral first (no tint).
+pub const TONES: [(&str, i16, i16); 5] = [("Neutral", 0, 0), ("Warm", 35, 15), ("Sepia", 28, 35), ("Selenium", 330, 15), ("Cool", 215, 15)];
 
 /// Curve channels: master (all three), red, green, blue; their keys in `edits.toml`.
 pub const CURVE_KEYS: [&str; 4] = ["curve_rgb", "curve_red", "curve_green", "curve_blue"];
@@ -103,8 +108,11 @@ pub struct Adjust {
     pub sharpness: i16,
     /// Tone curves: master, red, green, blue ([`CURVE_KEYS`]).
     pub curves: [Curve; 4],
-    /// Colour grading.
+    /// Colour grading (on B&W: the toning).
     pub grade: Grade,
+    /// B&W only ([`Path::Grey`]): the grey value from 0 the mean of R, G, B, 1 red, 2 green,
+    /// 3 blue (ours; the dye image of B&W C41 differs per channel).
+    pub grey_from: i16,
 }
 
 impl Adjust {
@@ -120,10 +128,40 @@ impl Adjust {
         sharpness: 0,
         curves: [Curve::IDENTITY; 4],
         grade: Grade { hue: [0; 4], sat: [0; 4], balance: 0, blend: 0 },
+        grey_from: 0,
     };
 
     pub fn is_none(&self) -> bool {
         *self == Adjust::NONE
+    }
+
+    /// What applies on a B&W frame: the colour controls (C-M-Y, saturation, the R/G/B curves)
+    /// are ignored, so settings made before a roll counted as B&W do not tint it; brightness,
+    /// contrast, highlights, shadows, the master curve, sharpness and the grading (toning) stay.
+    /// `grey_from` is used up by [`Self::grey_step`].
+    pub fn for_grey(&self) -> Adjust {
+        Adjust {
+            red: 0,
+            green: 0,
+            blue: 0,
+            saturation: 0,
+            curves: [self.curves[0], Curve::IDENTITY, Curve::IDENTITY, Curve::IDENTITY],
+            grey_from: 0,
+            ..*self
+        }
+    }
+
+    /// The grey value of a B&W rendering ([`Path::Grey`]; other paths unchanged): every pixel's
+    /// three display values become the mean, or the one channel `grey_from` names.
+    pub fn grey_step(&self, x: &mut [f32], render: &Render) {
+        if render.path != Path::Grey {
+            return;
+        }
+        let k = self.grey_from.clamp(0, 3) as usize;
+        for p in x.chunks_exact_mut(3) {
+            let v = if k == 0 { (p[0] + p[1] + p[2]) / 3.0 } else { p[k - 1] };
+            p.fill(v);
+        }
     }
 
     pub fn get(&self, k: usize) -> i16 {
@@ -141,6 +179,7 @@ impl Adjust {
             9..=16 => self.grade.sat[(k - 9) / 2],
             17 => self.grade.balance,
             18 => self.grade.blend,
+            19 => self.grey_from,
             _ => 0,
         }
     }
@@ -162,7 +201,8 @@ impl Adjust {
             9..=16 if k % 2 == 1 => self.grade.hue[(k - 9) / 2] = v,
             9..=16 => self.grade.sat[(k - 9) / 2] = v,
             17 => self.grade.balance = v,
-            _ => self.grade.blend = v,
+            18 => self.grade.blend = v,
+            _ => self.grey_from = v,
         }
     }
 
@@ -264,22 +304,26 @@ impl Adjust {
         }
     }
 
-    /// [`Self::apply`] on the plain rendering's display values 0..=1 (`colour::Render::x`), in
-    /// place, clamped to 0..=1.
+    /// [`Self::apply`] on the plain rendering's display values 0..=1 (`colour::Render::x_rgb`), in
+    /// place, clamped to 0..=1. A B&W rendering gets its grey value first ([`Self::grey_step`])
+    /// and only the controls of [`Self::for_grey`].
     pub fn apply_display(&self, x: &mut [f32], w: usize, h: usize, render: &Render, scale: usize) {
-        if self.is_none() {
+        let grey = render.path == Path::Grey;
+        self.grey_step(x, render);
+        let a = if grey { self.for_grey() } else { *self };
+        if a.is_none() {
             return;
         }
         let d = Domain::plain(render);
         match d.space {
             Space::Linear(span) => {
                 x.iter_mut().for_each(|v| *v *= span);
-                self.apply(x, w, h, &d, scale);
+                a.apply(x, w, h, &d, scale);
                 x.iter_mut().for_each(|v| *v = (*v / span).clamp(0.0, 1.0));
             }
             Space::Transmission => {
                 x.iter_mut().for_each(|v| *v = 1000.0 * v.max(1e-4).log10());
-                self.apply(x, w, h, &d, scale);
+                a.apply(x, w, h, &d, scale);
                 x.iter_mut().for_each(|v| *v = 10f32.powf(*v / 1000.0).clamp(0.0, 1.0));
             }
         }
@@ -410,7 +454,14 @@ impl Adjust {
     pub fn histogram_display(&self, x: &[f32], render: &Render) -> Histogram {
         let d = Domain::plain(render);
         let step = (x.len() / 3 / 200_000).max(1);
-        self.histogram_of(x.chunks_exact(3).step_by(step).map(|p| d.to_cv([p[0], p[1], p[2]])), &d)
+        let k = self.grey_from.clamp(0, 3) as usize;
+        let grey = |p: &[f32]| match (render.path, k) {
+            (Path::Grey, 0) => [(p[0] + p[1] + p[2]) / 3.0; 3],
+            (Path::Grey, k) => [p[k - 1]; 3],
+            _ => [p[0], p[1], p[2]],
+        };
+        let a = if render.path == Path::Grey { self.for_grey() } else { *self };
+        a.histogram_of(x.chunks_exact(3).step_by(step).map(|p| d.to_cv(grey(p))), &d)
     }
 }
 
@@ -506,6 +557,21 @@ mod tests {
 
     fn ramp(w: usize, h: usize) -> Vec<f32> {
         (0..w * h * 3).map(|i| 600.0 + ((i * 37) % 2400) as f32).collect()
+    }
+
+    /// On B&W only the tonal controls, the master curve, sharpness and the toning apply.
+    #[test]
+    fn grey_ignores_colour_controls() {
+        let mut a = Adjust { brightness: 3, red: 5, saturation: -40, grey_from: 2, ..Adjust::NONE };
+        a.curves[2] = Curve::from_points(&[(0, 0), (128, 200), (255, 255)]);
+        a.grade.sat[3] = 20;
+        let g = a.for_grey();
+        assert_eq!((g.brightness, g.red, g.saturation, g.grey_from, g.grade.sat[3]), (3, 0, 0, 0, 20));
+        assert!(g.curves[2].is_identity());
+        assert_eq!(CONTROLS[19].key, "grey_from");
+        let mut b = Adjust::NONE;
+        b.set(19, 9);
+        assert_eq!(b.get(19), 3);
     }
 
     #[test]

@@ -16,8 +16,8 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use repak_lab::adjust::{Adjust, CONTROLS, Curve, Domain, HIST_BINS, Histogram};
-use repak_lab::colour::Render;
+use repak_lab::adjust::{Adjust, CONTROLS, Curve, Domain, HIST_BINS, Histogram, TONES};
+use repak_lab::colour::{Path as ColourPath, Render};
 use repak_lab::frames::{Choice, Kind};
 use repak_lab::ir::Cleaner;
 use repak_lab::roll::edits::{Order, move_items};
@@ -303,7 +303,7 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
                     (Some((_, bal)), Some(kd)) => kd.prepared(&ctx.roll, &ctx.render, bal, &job.bx, scale, patch.as_deref()).map(Prep::Kodak),
                     _ => ctx
                         .roll
-                        .frame_x(&job.bx, &ctx.render, scale, patch.as_deref(), &Adjust::NONE)
+                        .frame_x_raw(&job.bx, &ctx.render, scale, patch.as_deref())
                         .map(|(w, h, x)| Prep::Plain(w, h, x))
                         .map_err(|e| e.to_string()),
                 };
@@ -893,6 +893,8 @@ impl RollUi {
                     Some(k) => self.set_adjust(k, num(2), true),
                     None => eprintln!("[roll] unknown adjustment {:?}", p.get(1)),
                 },
+                // tone:N: B&W toning preset N (adjust::TONES).
+                "tone" => self.tone_pick(num(1) as usize),
                 "adjmode" => {
                     if let Some(w) = self.win.upgrade() {
                         w.global::<RollState>().set_adj_this_only(p.get(1) != Some(&"roll"));
@@ -1032,6 +1034,11 @@ impl RollUi {
         }
     }
 
+    /// A B&W roll (B&W or B&W C41): grey rendering, the B&W adjustment panel.
+    fn is_bw(l: &Loaded) -> bool {
+        l.ctx.render.path == ColourPath::Grey
+    }
+
     fn publish_flags(&self) {
         let Some(win) = self.win.upgrade() else { return };
         let g = win.global::<RollState>();
@@ -1039,6 +1046,7 @@ impl RollUi {
         g.set_has_roll(l.is_some());
         g.set_has_selection(l.is_some_and(|l| l.selected.is_some()));
         g.set_kodak_available(l.is_some_and(|l| l.ctx.kd.is_some()));
+        g.set_is_bw(l.is_some_and(Self::is_bw));
         g.set_kodak_on(l.is_some_and(Self::want_kodak));
         g.set_kodak_note(l.map_or_else(String::new, Self::kodak_note).into());
         g.set_ir_available(l.is_some_and(|l| l.ctx.ir.is_some()));
@@ -2675,6 +2683,10 @@ impl RollUi {
             .map(|(n, s)| if s != 0 { format!("{n} \u{2022}").into() } else { (*n).into() })
             .collect();
         g.set_grade_zones(ModelRc::new(VecModel::from(zones)));
+        // B&W: toning (the global zone) as a preset and its strength, the grey's source.
+        g.set_tone_preset(Self::tone_preset_of(&a));
+        g.set_tone_strength(a.grade.sat[3] as f32);
+        g.set_adj_grey_from(a.grey_from as i32);
         g.set_adj_can_paste(l.is_some_and(|l| l.clip.is_some()));
         g.set_adj_before(l.is_some_and(|l| l.before));
         g.set_adj_picking(l.is_some_and(|l| l.picking));
@@ -2835,6 +2847,29 @@ impl RollUi {
             l.curve_drag = None;
         }
         self.publish_curve();
+    }
+
+    /// The toning preset (`adjust::TONES`) the global zone's tint is, by hue (Neutral without
+    /// tint); -1 for a hue of no preset.
+    fn tone_preset_of(a: &Adjust) -> i32 {
+        if a.grade.sat[3] == 0 {
+            return 0;
+        }
+        TONES.iter().skip(1).position(|t| t.1 == a.grade.hue[3]).map_or(-1, |i| i as i32 + 1)
+    }
+
+    /// A toning preset picked: its hue, with the preset's strength unless a tint is already set
+    /// (then the strength stays). Neutral takes the tint away.
+    fn tone_pick(&mut self, i: usize) {
+        let Some(&(_, hue, sat)) = TONES.get(i) else { return };
+        let keep = self.panel_adjust().grade.sat[3];
+        self.adjust_change(
+            |a| {
+                a.grade.hue[3] = hue;
+                a.grade.sat[3] = if sat == 0 { 0 } else if keep > 0 { keep } else { sat };
+            },
+            true,
+        );
     }
 
     fn grade_select(&mut self, z: usize) {
@@ -3137,6 +3172,7 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
     hook!(on_curve_double, |r, x, y| r.curve_double(x, y));
     hook!(on_curve_reset, |r| r.curve_reset());
     hook!(on_grade_select, |r, z| r.grade_select(z.max(0) as usize));
+    hook!(on_tone_pick, |r, i| r.tone_pick(i.max(0) as usize));
     hook!(on_film_filter, |r, q| r.film_filter(&q));
     hook!(on_film_pick, |r, i| r.film_pick(i.max(0) as usize));
     hook!(on_sheet_click, |r, i, ctrl, shift| r.sheet_click(i.max(0) as usize, ctrl, shift));

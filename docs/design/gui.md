@@ -959,7 +959,20 @@ are re-sorted. "Reset frames to automatic" makes new boxes (their own settings g
 **Export.** TIFF (plain 16-bit), PNG/JPEG (Kodak or plain) all apply the frame's settings;
 export.txt has a line per frame `NAME: adjustments none | brightness +6, red +2`.
 
-**Not done (follow-up):** B&W effect / toning, noise and grain reduction (Kodak's PNR is not
+**B&W rolls (2026-12-20, user decision).** A roll scanned as B&W or B&W C41 (`colour::Path::Grey`)
+gets its own panel: Light, the master curve only, **Toning** (presets None / Warm / Sepia /
+Selenium / Cool from `adjust::TONES` = the global grading zone's hue and saturation, plus a
+Strength slider), **Split toning** (shown on demand: hue and strength of the shadows / highlights
+zones, balance), **Grey from** (R+G+B, Red, Green, Blue; control 19 `grey_from`; the dye image of
+B&W C41 differs per channel, on silver film one channel can be cleaner), Detail. The colour
+controls (C-M-Y, saturation, R/G/B curves, neutral picker) are hidden and ignored on B&W
+(`Adjust::for_grey`), so settings saved earlier never tint a B&W roll. The grey value is made in
+the adjustment step (`Adjust::grey_step`; `Roll::frame_x_raw` / `Render::x_rgb` keep the three
+channels until then, so Grey from works on the cached view). Export: a B&W frame whose pixels are
+all neutral (no toning) is written greyscale (JPEG Luma, PNG colour type 0, TIFF BlackIsZero,
+`roll::export::neutral`); toned frames stay RGB. Script action `tone:N`.
+
+**Not done (follow-up):** noise and grain reduction (Kodak's PNR is not
 decoded), red-eye, crop/straighten beyond the frame box, an undo stack, vibrance. (The tone curve
 and colour grading came on 2026-12-11, §7.9.)
 

@@ -411,6 +411,15 @@ impl Roll {
     /// film travel along the width (not turned), with the even-light step ([`Roll::flat`]) and
     /// the adjustments applied.
     pub fn frame_x(&self, b: &FrameBox, render: &Render, scale: usize, patch: Option<&Patch>, adj: &Adjust) -> Result<(usize, usize, Vec<f32>), RollError> {
+        let (w, h, mut data) = self.frame_x_raw(b, render, scale, patch)?;
+        adj.apply_display(&mut data, w, h, render, scale);
+        Ok((w, h, data))
+    }
+
+    /// [`Self::frame_x`] before the adjustments, and on a B&W rendering before its grey step
+    /// (`colour::Render::x_rgb`): what the adjustments are applied to (the GUI keeps it for a
+    /// frame while its sliders move).
+    pub fn frame_x_raw(&self, b: &FrameBox, render: &Render, scale: usize, patch: Option<&Patch>) -> Result<(usize, usize, Vec<f32>), RollError> {
         let scale = scale.max(1);
         let (fw, fh) = (b.lines(), b.pixels());
         let (w, h) = ((fw / scale).max(1), (fh / scale).max(1));
@@ -425,7 +434,7 @@ impl Roll {
                 let n = scale.min(fh - y * scale).max(1);
                 for k in 0..n {
                     let i = y * scale + k;
-                    let v = render.x(self.flat.as_ref().map_or(line[i], |f| f.x14(b.first_px + i, line[i])));
+                    let v = render.x_rgb(self.flat.as_ref().map_or(line[i], |f| f.x14(b.first_px + i, line[i])));
                     for c in 0..3 {
                         acc[c] += v[c];
                     }
@@ -435,7 +444,6 @@ impl Roll {
                 }
             }
         })?;
-        adj.apply_display(&mut data, w, h, render, scale);
         Ok((w, h, data))
     }
 

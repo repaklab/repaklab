@@ -874,7 +874,15 @@ pub fn run_export(
             } else {
                 patch().and_then(|p| plain16(roll, render, b, p.as_deref(), &adj)).and_then(|(w, h, d)| {
                     let (w, h, d) = orient.apply(&d, w, h);
-                    publish(&path, job.existing, |part| wr::tiff16(part, w, h, &d, roll.fmt.pixels, &meta).map_err(|e| e.to_string()))
+                    // B&W without toning: greyscale.
+                    let grey = if render.path == ColourPath::Grey { wr::neutral(&d) } else { None };
+                    publish(&path, job.existing, |part| {
+                        match &grey {
+                            Some(g) => wr::tiff16_grey(part, w, h, g, roll.fmt.pixels, &meta),
+                            None => wr::tiff16(part, w, h, &d, roll.fmt.pixels, &meta),
+                        }
+                        .map_err(|e| e.to_string())
+                    })
                 })
             };
             step(&file, r, &mut res, &mut log);
@@ -906,10 +914,16 @@ pub fn run_export(
                 });
                 match img {
                     Ok(img) => {
+                        // B&W without toning: greyscale files.
+                        let grey = if !kodak_here && render.path == ColourPath::Grey { wr::neutral(&img.rgb) } else { None };
                         if job.png {
                             let r = publish(&png_path, job.existing, |part| {
                                 let f = std::fs::File::create_new(part).map_err(|e| e.to_string())?;
-                                wr::png8(f, img.w, img.h, &img.rgb, Some(&meta)).map_err(|e| e.to_string())
+                                match &grey {
+                                    Some(g) => wr::png8_grey(f, img.w, img.h, g, Some(&meta)),
+                                    None => wr::png8(f, img.w, img.h, &img.rgb, Some(&meta)),
+                                }
+                                .map_err(|e| e.to_string())
                             });
                             step(&format!("{stem}.png"), r, &mut res, &mut log);
                         }
@@ -920,7 +934,11 @@ pub fn run_export(
                                 for seg in wr::jpeg_app1(&meta) {
                                     enc.add_app_segment(1, seg).map_err(|e| e.to_string())?;
                                 }
-                                enc.encode(&img.rgb, img.w as u16, img.h as u16, jpeg_encoder::ColorType::Rgb).map_err(|e| e.to_string())
+                                match &grey {
+                                    Some(g) => enc.encode(g, img.w as u16, img.h as u16, jpeg_encoder::ColorType::Luma),
+                                    None => enc.encode(&img.rgb, img.w as u16, img.h as u16, jpeg_encoder::ColorType::Rgb),
+                                }
+                                .map_err(|e| e.to_string())
                             });
                             step(&format!("{stem}.jpg"), r, &mut res, &mut log);
                         }

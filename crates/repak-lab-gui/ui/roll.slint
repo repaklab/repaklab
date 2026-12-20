@@ -223,6 +223,14 @@ export global RollState {
     in-out property <float> grade-balance;
     in-out property <float> grade-blend;
     callback grade-select(int);
+    // B&W rolls (B&W or B&W C41): the B&W adjustment panel. Toning = the global grading zone
+    // (preset index into repak_lab::adjust::TONES, -1 a hue of no preset; strength = its
+    // saturation); split toning = the shadows / highlights zones; the grey from R+G+B, R, G or B.
+    in property <bool> is-bw;
+    in property <int> tone-preset;
+    in-out property <float> tone-strength;
+    in property <int> adj-grey-from;
+    callback tone-pick(int);
 
     callback set-kodak(bool);
     callback set-ir(bool);
@@ -1009,6 +1017,8 @@ component AdjGroup inherits Text {
 export component AdjustSection inherits Section {
     title: "Adjustments";
     property <bool> on: RollState.has-roll && (RollState.has-selection || !RollState.adj-this-only);
+    // B&W: split toning shown.
+    property <bool> split-open;
     HorizontalLayout {
         spacing: Theme.space-2;
         Label {
@@ -1074,7 +1084,8 @@ export component AdjustSection inherits Section {
             clicked => { RollState.curve-reset(); }
         }
     }
-    Segmented {
+    // B&W: the master curve only.
+    if !RollState.is-bw: Segmented {
         items: RollState.curve-channels;
         current: RollState.curve-channel;
         enabled: root.on;
@@ -1097,6 +1108,97 @@ export component AdjustSection inherits Section {
         release => { RollState.curve-release(); }
         double(x, y) => { RollState.curve-double(x, y); }
     }
+    // ---- B&W: toning, split toning, the grey's source ----
+    if RollState.is-bw: VerticalLayout {
+        spacing: Theme.space-2;
+        AdjGroup { text: "Toning"; }
+        Segmented {
+            // adjust::TONES, short enough for the panel ("Selenium", "Neutral").
+            items: ["None", "Warm", "Sepia", "Selen.", "Cool"];
+            compact: true;
+            current: RollState.tone-preset;
+            enabled: root.on;
+            selected(i) => { RollState.tone-pick(i); }
+        }
+        SliderRow {
+            label: "Strength";
+            minimum: 0;
+            maximum: 100;
+            signed: false;
+            enabled: root.on && RollState.tone-preset != 0;
+            value <=> RollState.tone-strength;
+            changed(v) => { RollState.adjust(16, v); }
+            released(v) => { RollState.adjust-done(16, v); }
+        }
+        HorizontalLayout {
+            spacing: Theme.space-2;
+            AdjGroup {
+                text: "Split toning";
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            Button {
+                text: root.split-open ? "Hide" : "Show";
+                kind: ButtonKind.quiet;
+                clicked => {
+                    root.split-open = !root.split-open;
+                    if (root.split-open && RollState.grade-zone != 0 && RollState.grade-zone != 2) {
+                        RollState.grade-select(0);
+                    }
+                }
+            }
+        }
+        if root.split-open: Segmented {
+            items: ["Shadows", "Highlights"];
+            current: RollState.grade-zone == 2 ? 1 : 0;
+            enabled: root.on;
+            selected(i) => { RollState.grade-select(2 * i); }
+        }
+        if root.split-open: SliderRow {
+            label: "Hue";
+            minimum: 0;
+            maximum: 359;
+            signed: false;
+            suffix: "\u{b0}";
+            fill: false;
+            track-height: 6px;
+            track: @linear-gradient(90deg, #c85a5a 0%, #c8c05a 16.7%, #5ac85a 33.3%, #5ac8c8 50%, #5a5ac8 66.7%, #c85ac8 83.3%, #c85a5a 100%);
+            enabled: root.on;
+            value <=> RollState.grade-hue;
+            changed(v) => { RollState.adjust(9 + 2 * RollState.grade-zone, v); }
+            released(v) => { RollState.adjust-done(9 + 2 * RollState.grade-zone, v); }
+        }
+        if root.split-open: SliderRow {
+            label: "Strength";
+            minimum: 0;
+            maximum: 100;
+            signed: false;
+            fill: false;
+            track-height: 6px;
+            track: @linear-gradient(90deg, #808080 0%, RollState.grade-color 100%);
+            enabled: root.on;
+            value <=> RollState.grade-sat;
+            changed(v) => { RollState.adjust(10 + 2 * RollState.grade-zone, v); }
+            released(v) => { RollState.adjust-done(10 + 2 * RollState.grade-zone, v); }
+        }
+        if root.split-open: SliderRow {
+            label: "Balance";
+            enabled: root.on;
+            value <=> RollState.grade-balance;
+            changed(v) => { RollState.adjust(17, v); }
+            released(v) => { RollState.adjust-done(17, v); }
+        }
+        AdjGroup { text: "Grey from"; }
+        Segmented {
+            items: ["R+G+B", "Red", "Green", "Blue"];
+            current: RollState.adj-grey-from;
+            enabled: root.on;
+            selected(i) => { RollState.adjust-done(19, i); }
+        }
+    }
+    // ---- colour rolls: colour balance, saturation, grading ----
+    if !RollState.is-bw: VerticalLayout {
+    spacing: Theme.space-2;
     AdjGroup { text: "Colour"; }
     SliderRow {
         label: "Cyan  \u{2013}  Red";
@@ -1191,6 +1293,7 @@ export component AdjustSection inherits Section {
         changed(v) => { RollState.adjust(18, v); }
         released(v) => { RollState.adjust-done(18, v); }
     }
+    } // colour rolls
     AdjGroup { text: "Detail"; }
     SliderRow {
         label: "Sharpness";

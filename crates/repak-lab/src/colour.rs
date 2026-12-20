@@ -281,6 +281,16 @@ impl Render {
         }
     }
 
+    /// [`Self::x`] before the grey step: on [`Path::Grey`] the three display values (the frame
+    /// renderer leaves the grey to `Adjust::grey_step`, which can take one channel); other paths
+    /// as [`Self::x`].
+    pub fn x_rgb(&self, x14: [u16; 3]) -> [f32; 3] {
+        match (&self.display, self.path) {
+            (Some(d), Path::Grey) => d.x(self.kodak.pixel(x14)),
+            _ => self.x(x14),
+        }
+    }
+
     /// Display value 0..=1 per channel of one pixel of 14-bit corrected values.
     pub fn x(&self, x14: [u16; 3]) -> [f32; 3] {
         match (&self.display, self.path) {

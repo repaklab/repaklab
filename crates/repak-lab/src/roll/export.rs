@@ -194,20 +194,29 @@ fn tiff_structure(mut ifd0: Vec<Entry>, exif: Vec<Entry>) -> (Vec<u8>, u32) {
 /// 23.7 mm line set the resolution tag; `meta` adds the description, software, XMP and the
 /// EXIF IFD with the ISO.
 pub fn tiff16(path: &Path, w: usize, h: usize, rgb: &[u16], px: usize, meta: &ImageMeta) -> std::io::Result<()> {
+    tiff16_n(path, w, h, rgb, 3, px, meta)
+}
+
+/// [`tiff16`] with one grey sample per pixel (BlackIsZero).
+pub fn tiff16_grey(path: &Path, w: usize, h: usize, grey: &[u16], px: usize, meta: &ImageMeta) -> std::io::Result<()> {
+    tiff16_n(path, w, h, grey, 1, px, meta)
+}
+
+fn tiff16_n(path: &Path, w: usize, h: usize, data: &[u16], n: usize, px: usize, meta: &ImageMeta) -> std::io::Result<()> {
     let f = std::fs::File::create(path)?;
     let mut o = BufWriter::with_capacity(1 << 20, f);
-    let data_len = (w * h * 6) as u32;
+    let data_len = (w * h * 2 * n) as u32;
     // Pixels per inch: 2143 at Base 16 (2000 px over 23.7 mm), 1607 at Base 8.
     let ppi = (px * 25_400 / fr::LINE_HEIGHT_UM) as u32;
     let (mut ifd0, exif) = meta.entries(true);
     ifd0.extend([
         Entry::long(256, w as u32),
         Entry::long(257, h as u32),
-        Entry::shorts(258, &[16, 16, 16]),
+        Entry::shorts(258, &[16, 16, 16][..n]),
         Entry::shorts(259, &[1]),
-        Entry::shorts(262, &[2]),
+        Entry::shorts(262, &[if n == 1 { 1 } else { 2 }]),
         Entry::long(273, 0),
-        Entry::shorts(277, &[3]),
+        Entry::shorts(277, &[n as u16]),
         Entry::long(278, h as u32),
         Entry::long(279, data_len),
         Entry::rational(282, ppi, 1),
@@ -216,7 +225,7 @@ pub fn tiff16(path: &Path, w: usize, h: usize, rgb: &[u16], px: usize, meta: &Im
     ]);
     let (hdr, _) = tiff_structure(ifd0, exif);
     o.write_all(&hdr)?;
-    o.write_all(&crate::bytes::u16s_to_le(rgb))?;
+    o.write_all(&crate::bytes::u16s_to_le(data))?;
     o.flush()?;
     Ok(())
 }
@@ -224,11 +233,26 @@ pub fn tiff16(path: &Path, w: usize, h: usize, rgb: &[u16], px: usize, meta: &Im
 /// An 8-bit RGB PNG with stored (uncompressed) deflate blocks; `meta` (if any) as an eXIf chunk,
 /// an XMP iTXt chunk and Description / Software text chunks.
 pub fn png8(f: impl Write, w: usize, h: usize, rgb: &[u8], meta: Option<&ImageMeta>) -> std::io::Result<()> {
+    png8_n(f, w, h, rgb, 3, meta)
+}
+
+/// [`png8`] with one grey sample per pixel (colour type 0).
+pub fn png8_grey(f: impl Write, w: usize, h: usize, grey: &[u8], meta: Option<&ImageMeta>) -> std::io::Result<()> {
+    png8_n(f, w, h, grey, 1, meta)
+}
+
+/// One sample per pixel when every pixel of interleaved RGB `rgb` is neutral (R = G = B), else
+/// `None`: a B&W frame without toning is written as greyscale.
+pub fn neutral<T: Copy + PartialEq>(rgb: &[T]) -> Option<Vec<T>> {
+    rgb.chunks_exact(3).all(|p| p[0] == p[1] && p[1] == p[2]).then(|| rgb.iter().step_by(3).copied().collect())
+}
+
+fn png8_n(f: impl Write, w: usize, h: usize, data: &[u8], n: usize, meta: Option<&ImageMeta>) -> std::io::Result<()> {
     let mut z = vec![0x78, 0x01];
-    let mut raw = Vec::with_capacity(h * (w * 3 + 1));
+    let mut raw = Vec::with_capacity(h * (w * n + 1));
     for y in 0..h {
         raw.push(0);
-        raw.extend_from_slice(&rgb[y * w * 3..(y + 1) * w * 3]);
+        raw.extend_from_slice(&data[y * w * n..(y + 1) * w * n]);
     }
     let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
     for (i, b) in blocks.iter().enumerate() {
@@ -256,7 +280,7 @@ pub fn png8(f: impl Write, w: usize, h: usize, rgb: &[u8], meta: Option<&ImageMe
     let mut ihdr = Vec::new();
     ihdr.extend((w as u32).to_be_bytes());
     ihdr.extend((h as u32).to_be_bytes());
-    ihdr.extend([8, 2, 0, 0, 0]);
+    ihdr.extend([8, if n == 1 { 0 } else { 2 }, 0, 0, 0]);
     chunk(b"IHDR", &ihdr)?;
     if let Some(m) = meta {
         chunk(b"eXIf", &m.exif())?;
@@ -320,6 +344,29 @@ mod tests {
         let n = u16::from_le_bytes([b[ifd], b[ifd + 1]]) as usize;
         let e = (0..n).map(|k| ifd + 2 + 12 * k).find(|&e| u16::from_le_bytes([b[e], b[e + 1]]) == tag).expect("tag");
         u32::from_le_bytes(b[e + 8..e + 12].try_into().unwrap())
+    }
+
+    /// A neutral image is written with one sample per pixel (TIFF BlackIsZero, PNG greyscale);
+    /// one tinted pixel keeps it RGB.
+    #[test]
+    fn neutral_images_written_grey() {
+        let dir = std::env::temp_dir().join(format!("pakon-grey-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rgb: Vec<u16> = [100u16, 100, 100, 7000, 7000, 7000].to_vec();
+        let g = neutral(&rgb).expect("neutral");
+        assert_eq!(g, [100, 7000]);
+        assert!(neutral(&[1u8, 1, 2]).is_none());
+        let t = dir.join("g.tif");
+        let meta = ImageMeta { film: None, iso: None, frame: None };
+        tiff16_grey(&t, 2, 1, &g, 2000, &meta).unwrap();
+        let b = std::fs::read(&t).unwrap();
+        assert_eq!((tag_value(&b, 262) & 0xFFFF, tag_value(&b, 277) & 0xFFFF, tag_value(&b, 279)), (1, 1, 4));
+        assert_eq!(&b[b.len() - 2..], &7000u16.to_le_bytes());
+        let mut p = Vec::new();
+        png8_grey(&mut p, 2, 1, &[10, 200], None).unwrap();
+        // IHDR: bit depth 8, colour type 0.
+        assert_eq!(&p[24..26], &[8, 0]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

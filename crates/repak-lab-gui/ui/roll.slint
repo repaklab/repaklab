@@ -91,8 +91,9 @@ export global RollState {
     in property <bool> has-roll;
     in property <bool> has-selection;
     in-out property <bool> this-only;
-    // UI only: the strip band with the frame boxes above the main frame.
-    in-out property <bool> show-strip: true;
+    // UI only: the strip band with the frame boxes above the main frame. Off by default: it is
+    // only needed to reframe, and the automatic frames rarely need it (user decision 2026-12-20).
+    in-out property <bool> show-strip: false;
     // Rendering: Kodak colour (colour negative) or plain.
     in property <bool> kodak-available;
     in property <bool> kodak-on;
@@ -265,7 +266,7 @@ export global RollState {
 }
 
 // The whole strip, scaled down, with a box per frame: click to select, drag to move, drag an edge
-// to resize, arrow keys nudge (Ctrl: resize), Delete removes.
+// to resize, Delete removes (arrow keys change frames: the window's shortcuts, app.slint).
 component StripBand inherits Canvas {
     height: RollState.ov-height + 14px;
     // Scroll so the selected box (at x, width w) is in view, as the film reel does for its tile.
@@ -320,10 +321,7 @@ component StripBand inherits Canvas {
             width: RollState.ov-width;
             height: RollState.ov-height;
             key-pressed(e) => {
-                if (e.text == Key.LeftArrow) { RollState.nudge(-1, 0, e.modifiers.control); return accept; }
-                if (e.text == Key.RightArrow) { RollState.nudge(1, 0, e.modifiers.control); return accept; }
-                if (e.text == Key.UpArrow) { RollState.nudge(0, -1, e.modifiers.control); return accept; }
-                if (e.text == Key.DownArrow) { RollState.nudge(0, 1, e.modifiers.control); return accept; }
+                // Arrows and the other shortcuts bubble up to the window (app.slint `keys`).
                 if (e.text == Key.Delete || e.text == Key.Backspace) { RollState.remove(); return accept; }
                 if (!e.modifiers.control && (e.text == "g" || e.text == "G")) { RollState.view-mode = 1; return accept; }
                 if (!e.modifiers.control && (e.text == "e" || e.text == "E")) { RollState.view-mode = 0; return accept; }

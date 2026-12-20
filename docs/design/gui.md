@@ -531,8 +531,8 @@ TIFF and PNG off. Thumbnails read "N · film 17A" and the frame view "Frame N of
 read backward (DX numbers falling along the strip) the frame list, the frame view's order and the export run
 in film order (reverse strip order), and so does the strip overview above the frame view: it is drawn
 mirrored left-right (strip end at the left; `boxes::Axis`, 2026-12-09). Every pointer and key action on
-the overview goes through the same mapping, so a click selects the box drawn there, a drag or an arrow key
-moves the box the way the pointer or the key goes on screen, the edge drawn on the right is the box's first
+the overview goes through the same mapping, so a click selects the box drawn there, a drag
+moves the box the way the pointer goes on screen, the edge drawn on the right is the box's first
 line; the geometry stays in strip lines. (The "Add box" button is gone, 2026-12-11.) The overview scrolls to keep the selected box in view (both directions). The order is presentation only:
 entries are sorted by `film_sort`, each entry keeps its own box with its edits, edits.toml stores boxes in the
 displayed order and the loader sorts them back, and the roll balance gets the boxes in
@@ -555,8 +555,8 @@ with the standard orientations (forward: rows reversed = upside down; backward: 
 overview, thumbnails and frame view all show the frames upright; after a user mirror the overview stays in
 film order and so differs from the frame view by a left-right mirror. Boxes are drawn and hit-tested through
 `boxes::Axis` (`mirror` along the strip, `yflip` across it, `px_len` = rows x bin): a box's drawn top is its
-last pixel when flipped, the arrow keys and drags act in screen directions (down on screen = towards pixel 0
-when flipped; Ctrl+arrow grows the screen's right/bottom edge), the cursor shape swaps top/bottom as drawn,
+last pixel when flipped, drags act in screen directions (down on screen = towards pixel 0
+when flipped; the script's `nudge` the same), the cursor shape swaps top/bottom as drawn,
 and edits.toml stays in strip lines and pixels.
 
 ### 4.8 Contact sheet, frame order, picture format (2026-12-10)
@@ -580,6 +580,18 @@ after a click): arrows move (Shift extends), Home / End, Enter opens, Space togg
 Ctrl+C / Ctrl+V copy and paste adjustments. With several frames marked: the header's Use / Don't use set
 Use for all of them, and Paste (button or Ctrl+V) makes the copied settings each marked frame's own,
 whatever "Apply to" says (one frame marked: Paste works as before).
+
+**Keyboard shortcuts (2026-12-20).** The window has its own focus scope around the main layout
+(app.slint `keys`); keys a focused part rejects bubble up to it, text fields keep their typing, and
+no shortcut fires while a dialog is open (the focus returns when the last one closes). Roll screen:
+←/→ previous / next frame in the shown order, Home / End, R / Shift+R rotate clockwise /
+anticlockwise and F flip (following Apply to), X toggles Use, G / E sheet / edit view, \ held shows
+before adjustments, Ctrl+C / Ctrl+V copy / paste adjustments, Ctrl+S save, Ctrl+E the export
+dialog; everywhere: Ctrl+O open a roll, F1 or ? the shortcuts dialog (overlay 5, also from Help).
+The sheet keeps its own keys above (Up/Down by rows, Shift extends); the strip overview keeps
+Delete. Arrow keys no longer nudge frame boxes (user decision: arrows change frames, no nudge
+key); boxes are moved with the pointer. The strip overview is hidden by default (Show strip; it is
+only for reframing). Script action `key:NAME` (`shift+` / `ctrl+`) sends keys through the window.
 
 **Frame order** (`roll::edits::Order`, saved in edits.toml). *Film order* (default): along the strip,
 reversed when the roll was read backward (DX numbers falling). *Reverse order* (sheet header) swaps film

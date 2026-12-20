@@ -433,7 +433,7 @@ export component AppWindow inherits Window {
     // help
     in property <string> driver-help;
     in property <string> licence-text;
-    // 0 none, 1 settings, 2 driver help, 3 about
+    // 0 none, 1 settings, 2 driver help, 3 about, 4 export, 5 keyboard shortcuts
     in-out property <int> overlay: 0;
     // The context the user chose: 0 scan, 1 roll (2, the former Export screen, is the roll
     // context; export lives in its right panel).
@@ -476,6 +476,75 @@ export component AppWindow inherits Window {
         visible: false;
         width: 0px;
         height: 0px;
+    }
+
+    // ---- keyboard shortcuts (the shortcuts dialog, overlay 5, lists them) ----
+    // The window's own focus scope around the main layout: keys that a focused child rejects
+    // (the contact sheet, the strip overview, the frame view) bubble up to here; a text field
+    // keeps its typing. Dialogs sit outside it, so no shortcut fires while one is open.
+    forward-focus: keys;
+    // Any dialog open; when the last one closes the focus comes back here.
+    property <bool> any-dialog: root.overlay != 0 || RollState.export-clash-text != ""
+        || RollState.leave-prompt != "" || root.notice-text != "" || root.modal-text != "";
+    changed any-dialog => { if (!root.any-dialog) { keys.focus(); } }
+    // Before/after shown because \ is held (not the checkbox).
+    property <bool> before-held;
+    keys := FocusScope {
+    key-pressed(e) => {
+        let t = e.text;
+        let ctrl = e.modifiers.control;
+        if (ctrl && (t == "o" || t == "O")) {
+            root.screen = 1;
+            RollState.browse();
+            return accept;
+        }
+        if (!ctrl && (t == Key.F1 || t == "?")) {
+            root.overlay = 5;
+            return accept;
+        }
+        if (root.context != 1 || !RollState.has-roll || e.modifiers.alt || e.modifiers.meta) {
+            return reject;
+        }
+        let n = RollState.frames.length;
+        let cur = RollState.selected-index;
+        if (ctrl) {
+            if (t == "s" || t == "S") {
+                if (RollState.dirty) { RollState.save(); }
+                return accept;
+            }
+            if (t == "e" || t == "E") { root.overlay = 4; return accept; }
+            if (t == "c" || t == "C") { RollState.adjust-copy(); return accept; }
+            if (t == "v" || t == "V") { RollState.adjust-paste(); return accept; }
+            return reject;
+        }
+        if (n > 0 && t == Key.LeftArrow) { RollState.select-frame(max(0, cur - 1)); return accept; }
+        if (n > 0 && t == Key.RightArrow) { RollState.select-frame(min(n - 1, cur + 1)); return accept; }
+        if (n > 0 && t == Key.Home) { RollState.select-frame(0); return accept; }
+        if (n > 0 && t == Key.End) { RollState.select-frame(n - 1); return accept; }
+        if (t == "r" || t == "R") { RollState.rotate(!e.modifiers.shift); return accept; }
+        if (t == "f" || t == "F") { RollState.mirror(); return accept; }
+        if ((t == "x" || t == "X") && cur >= 0 && cur < n) {
+            RollState.set-include(cur, !RollState.frames[cur].include);
+            return accept;
+        }
+        if (t == "g" || t == "G") { RollState.view-mode = 1; return accept; }
+        if (t == "e" || t == "E") { RollState.view-mode = 0; return accept; }
+        if (t == "\\") {
+            if (!RollState.adj-before && RollState.has-selection) {
+                root.before-held = true;
+                RollState.set-before(true);
+            }
+            return accept;
+        }
+        reject
+    }
+    key-released(e) => {
+        if (e.text == "\\" && root.before-held) {
+            root.before-held = false;
+            RollState.set-before(false);
+            return accept;
+        }
+        reject
     }
 
     VerticalLayout {
@@ -994,7 +1063,59 @@ export component AppWindow inherits Window {
         }
     }
 
+    } // keys
+
     // ---- dialogs ----
+    if root.overlay == 5: Dialog {
+        title: "Keyboard shortcuts";
+        close => { root.overlay = 0; }
+        Caption { text: "ROLL"; }
+        VerticalLayout {
+            spacing: Theme.space-1;
+            for k[i] in [
+                ["\u{2190} / \u{2192}", "Previous / next frame (in the order shown)"],
+                ["Home / End", "First / last frame"],
+                ["R / Shift+R", "Rotate clockwise / anticlockwise (Apply to: this frame or the whole roll)"],
+                ["F", "Flip (mirror)"],
+                ["X", "Use or skip the frame"],
+                ["G / E", "Contact sheet / edit view"],
+                ["Enter", "Contact sheet: open the frame"],
+                ["\\ (hold)", "Before adjustments"],
+                ["Ctrl+C / Ctrl+V", "Copy / paste adjustments"],
+                ["Ctrl+S", "Save"],
+                ["Ctrl+E", "Export"],
+                ["Delete", "Strip overview: remove the frame box"],
+            ]: HorizontalLayout {
+                spacing: Theme.space-4;
+                MonoText {
+                    text: k[0];
+                    width: 130px;
+                }
+                Label { text: k[1]; }
+            }
+        }
+        Caption { text: "EVERYWHERE"; }
+        VerticalLayout {
+            spacing: Theme.space-1;
+            for k[i] in [
+                ["Ctrl+O", "Open a roll"],
+                ["F1 or ?", "This list"],
+            ]: HorizontalLayout {
+                spacing: Theme.space-4;
+                MonoText {
+                    text: k[0];
+                    width: 130px;
+                }
+                Label { text: k[1]; }
+            }
+        }
+        DialogFooter {
+            Button {
+                text: "Close";
+                clicked => { root.overlay = 0; }
+            }
+        }
+    }
     if root.overlay == 1: Dialog {
         title: "Settings";
         close => { root.overlay = 0; }
@@ -1073,6 +1194,11 @@ export component AppWindow inherits Window {
         Caption { text: "CONNECTING THE SCANNER"; }
         Label { text: root.driver-help; }
         DialogFooter {
+            Button {
+                text: "Keyboard shortcuts";
+                kind: ButtonKind.quiet;
+                clicked => { root.overlay = 5; }
+            }
             Button {
                 text: "About Repak Lab";
                 kind: ButtonKind.quiet;

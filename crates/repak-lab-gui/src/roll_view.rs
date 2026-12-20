@@ -778,7 +778,45 @@ impl RollUi {
         self.script = s.split(';').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).rev().collect();
     }
 
+    /// The `key:` script action: press and release one key (with modifiers) through the window.
+    fn script_key(w: &AppWindow, spec: &str) {
+        use slint::platform::{Key, WindowEvent};
+        let mut mods = Vec::new();
+        let mut name = spec;
+        loop {
+            if let Some(r) = name.strip_prefix("shift+") {
+                mods.push(Key::Shift);
+                name = r;
+            } else if let Some(r) = name.strip_prefix("ctrl+") {
+                mods.push(Key::Control);
+                name = r;
+            } else {
+                break;
+            }
+        }
+        let text: slint::SharedString = match name {
+            "left" => Key::LeftArrow.into(),
+            "right" => Key::RightArrow.into(),
+            "home" => Key::Home.into(),
+            "end" => Key::End.into(),
+            "f1" => Key::F1.into(),
+            "escape" => Key::Escape.into(),
+            "backslash" => "\\".into(),
+            s => s.into(),
+        };
+        let win = w.window();
+        for m in &mods {
+            win.dispatch_event(WindowEvent::KeyPressed { text: (*m).into() });
+        }
+        win.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        win.dispatch_event(WindowEvent::KeyReleased { text });
+        for m in mods.iter().rev() {
+            win.dispatch_event(WindowEvent::KeyReleased { text: (*m).into() });
+        }
+    }
+
     fn run_script(&mut self) {
+        let mut keys = 0u64;
         while let Some(cmd) = self.script.pop() {
             let p: Vec<&str> = cmd.split(':').collect();
             let num = |i: usize| p.get(i).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
@@ -825,6 +863,19 @@ impl RollUi {
                     self.release();
                 }
                 "nudge" => self.nudge(num(1) as i32, num(2) as i32, p.get(3) == Some(&"resize")),
+                // key:NAME: a key press and release through the window, as typed (the window's
+                // shortcuts): left, right, home, end, f1, escape, backslash, or one character;
+                // `shift+` / `ctrl+` prefixes hold that modifier.
+                // Sent from the event loop (the handlers borrow this view again), 100 ms apart.
+                "key" => {
+                    keys += 1;
+                    let (w, spec) = (self.win.clone(), p.get(1).copied().unwrap_or("").to_string());
+                    slint::Timer::single_shot(Duration::from_millis(100 * keys), move || {
+                        if let Some(w) = w.upgrade() {
+                            Self::script_key(&w, &spec);
+                        }
+                    });
+                }
                 "rotate" => self.orient_change(|o| o.rotated(p.get(1) == Some(&"cw"))),
                 "mirror" => self.orient_change(|o| o.mirrored()),
                 "thisonly" => {

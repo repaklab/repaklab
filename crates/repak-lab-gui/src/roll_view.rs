@@ -876,6 +876,21 @@ impl RollUi {
                         }
                     });
                 }
+                // wheel:X:Y:DY: a mouse wheel at window point (X, Y), DY logical px (down < 0).
+                "wheel" => {
+                    keys += 1;
+                    let n = |i: usize| p.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+                    let (w, x, y, dy) = (self.win.clone(), n(1), n(2), n(3));
+                    slint::Timer::single_shot(Duration::from_millis(100 * keys), move || {
+                        if let Some(w) = w.upgrade() {
+                            w.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                                position: slint::LogicalPosition::new(x, y),
+                                delta_x: 0.0,
+                                delta_y: dy,
+                            });
+                        }
+                    });
+                }
                 "rotate" => self.orient_change(|o| o.rotated(p.get(1) == Some(&"cw"))),
                 "mirror" => self.orient_change(|o| o.mirrored()),
                 "thisonly" => {

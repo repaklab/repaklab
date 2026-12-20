@@ -547,17 +547,27 @@ pub fn eject_film(c: &mut Connected, stop: &StopToken, ev: &mut dyn FnMut(Event)
     let mut report = |s: &Step| ev(Event::Step(s.clone()));
     let flag = || stop.is_requested();
     let r = match &mut c.backend {
-        Backend::Usb { ch, .. } => advance::eject(ch, advance::EJECT_MAX_MS, flag, &mut report),
+        Backend::Usb { ch, .. } => eject_core(ch, flag, &mut report),
         #[cfg(feature = "sim")]
-        Backend::Sim(s) => advance::eject(&mut s.channel(), advance::EJECT_MAX_MS, flag, &mut report),
-    };
-    let r = match r {
-        Ok(a) => a,
-        Err(e @ advance::AdvanceError::Stop(..)) => return Err(JobError::StopFailed(e.to_string().into())),
-        Err(e) => return Err(JobError::Failed(e.to_string().into())),
-    };
+        Backend::Sim(s) => eject_core(&mut s.channel(), flag, &mut report),
+    }?;
     c.model = Some(r.model);
     Ok(r)
+}
+
+fn eject_core<C: Channel>(
+    ch: &mut C,
+    stop: impl FnMut() -> bool,
+    report: &mut impl FnMut(&Step),
+) -> Result<advance::Advanced, JobError>
+where
+    C::Error: Send + Sync,
+{
+    match advance::eject(ch, advance::EJECT_MAX_MS, stop, report) {
+        Ok(a) => Ok(a),
+        Err(e @ advance::AdvanceError::Stop(..)) => Err(JobError::StopFailed(Box::new(e))),
+        Err(e) => Err(JobError::Failed(Box::new(e))),
+    }
 }
 
 fn advance_core<C: Channel>(

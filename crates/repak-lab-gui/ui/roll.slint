@@ -845,6 +845,21 @@ export component FilmReel inherits Canvas {
     reel := ScrollView {
         content-width: max(reel.visible-width, RollState.frames.length * root.step + Theme.space-4);
         content-height: Theme.reel-height - 4px;
+        // A vertical mouse wheel scrolls the reel sideways (the ScrollView cannot scroll
+        // vertically, so it passes the wheel on; the tiles above ignore it). Down = right.
+        TouchArea {
+            x: 0;
+            y: 0;
+            width: reel.content-width;
+            height: reel.content-height;
+            scroll-event(e) => {
+                if (e.delta-y == 0 || e.delta-x != 0) {
+                    return reject;
+                }
+                reel.content-x = max(reel.visible-width - reel.content-width, min(0px, reel.content-x + e.delta-y));
+                accept
+            }
+        }
         // The film's edges: sprocket holes above and below the frames, scrolling with them.
         if RollState.frames.length > 0: Sprockets {
             x: 0;

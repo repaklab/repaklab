@@ -91,11 +91,22 @@ pub fn enumerate() -> Result<Vec<Found>, UsbError> {
             bcd_device: d.device_version(),
             bus_id: d.bus_id().to_string(),
             port_chain: d.port_chain().to_vec(),
-            driver: d.driver().map(str::to_string),
+            driver: driver(&d),
             state: DeviceState::classify(d.vendor_id(), d.product_id(), d.device_version()),
             info: d,
         })
         .collect())
+}
+
+/// The device's bound driver; nusb reports it on Windows only.
+#[cfg(windows)]
+fn driver(d: &nusb::DeviceInfo) -> Option<String> {
+    d.driver().map(str::to_string)
+}
+
+#[cfg(not(windows))]
+fn driver(_: &nusb::DeviceInfo) -> Option<String> {
+    None
 }
 
 /// One claimed device, interface 0. Dropping it releases the interface, then the device.

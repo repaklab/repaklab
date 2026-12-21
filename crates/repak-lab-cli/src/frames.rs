@@ -75,6 +75,50 @@ pub struct Opts {
     /// docs/design/frame-geometry.md §3). strip.raw is never changed either way.
     #[arg(long)]
     pub no_flatten: bool,
+    /// Noise reduction, Kodak's PNR (ours, from docs/re/ansel.md): off (default), auto
+    /// (Kodak's rule: by film ISO and exposure; on B&W always), or a strength, 1.0 =
+    /// Kodak's thresholds. Colour negative: the first step of the --kodak rendering (needs
+    /// --kodak). B&W: also writes frame_NN_nr.tif/png (filtered, ours) and frame_NN_nr0.png
+    /// (the same picture unfiltered, for comparison).
+    #[arg(long, default_value = "off", value_parser = parse_noise)]
+    pub noise: render::pnr::Mode,
+    /// Film speed for --noise when the film's DX code gives none.
+    #[arg(long)]
+    pub iso: Option<u32>,
+}
+
+fn parse_noise(s: &str) -> Result<render::pnr::Mode, String> {
+    use render::pnr::Mode;
+    match s {
+        "off" => Ok(Mode::Off),
+        "auto" => Ok(Mode::Auto),
+        n => match n.parse::<f32>() {
+            Ok(v) if v > 0.0 && v <= 8.0 => Ok(Mode::On(v)),
+            _ => Err("off, auto or a strength above 0 and up to 8".into()),
+        },
+    }
+}
+
+/// B&W `--noise` for one frame (ours, beyond Kodak): the mean of the three 12-bit channels (what
+/// the grey step averages) filtered once with the film's PNR parameters on the green noise
+/// table, mapped like the display values: `<name>_nr.tif/png` filtered, `<name>_nr0.png` not.
+fn bw_noise_frame(stem: &Path, img: &render::Image12, disp: &repak_lab::colour::Display, lut8: &[u8], strength: f32, iso: u32, px: usize) -> Result<()> {
+    let mut grey: Vec<u16> = img.data.chunks_exact(3).map(|p| ((p[0] as u32 + p[1] as u32 + p[2] as u32 + 1) / 3) as u16).collect();
+    let (out, name) = (stem.parent().unwrap_or(Path::new("")), stem.file_name().unwrap_or_default().to_string_lossy().into_owned());
+    let base = disp.base.iter().map(|&b| b as f32).sum::<f32>() / 3.0;
+    let map = |g: &[u16]| -> Vec<u16> { g.iter().map(|&v| (((v as f32 - base) / disp.span).clamp(0.0, 1.0) * 65535.0).round() as u16).collect() };
+    let png = |g: &[u16], path: PathBuf| -> Result<()> {
+        let g8: Vec<u8> = g.iter().map(|&v| lut8[((v as f32 / 65535.0 * 4095.0).round() as usize).min(4095)]).collect();
+        export::png8_grey(std::fs::File::create(&path)?, img.w, img.h, &g8, None).with_context(|| format!("writing {}", path.display()))
+    };
+    png(&map(&grey), out.join(format!("{name}_nr0.png")))?;
+    render::pnr::Pnr::shared().map_err(anyhow::Error::msg)?.filter_plane(&mut grey, img.w, img.h, iso, strength);
+    let g16 = map(&grey);
+    let tif = out.join(format!("{name}_nr.tif"));
+    export::tiff16_grey(&tif, img.w, img.h, &g16, px, &Default::default()).with_context(|| format!("writing {}", tif.display()))?;
+    png(&g16, out.join(format!("{name}_nr.png")))?;
+    println!("{name}: noise reduction (B&W, ours): ISO {iso}, strength {strength}");
+    Ok(())
 }
 
 /// One line of kodak.txt per frame.
@@ -118,6 +162,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     if !want_kodak && (o.kodak_tone || o.kodak_roll.is_some() || o.kodak_scplut || o.kodak_dx.is_some()) {
         bail!("--kodak-tone, --kodak-roll, --kodak-scplut and --kodak-dx need --kodak (or --kodak-install)");
     }
+    let noisy = o.noise != render::pnr::Mode::Off;
     // The strip as a roll of its own: mode, matrix, tables, even light (`repak_lab::flat`: gains
     // from the scan's own film base, for the plain frame images only; the framing, the display
     // fit and TLB's 12-bit output (--kodak12, --kodak) keep the scan's correction).
@@ -135,6 +180,22 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     if o.kodak12 && path == ColourPath::Slide {
         bail!("--kodak12: TLB's positive-film path (PosMatrix, then Kodak's ColRev kernel) is not decoded; there is no 12-bit TLB output to write");
     }
+    if noisy && path == ColourPath::Slide {
+        bail!("--noise: only colour negative (--kodak) and black-and-white film are supported");
+    }
+    if noisy && path.colour_negative() && !want_kodak {
+        bail!("--noise on colour negative is a step of the Kodak rendering: add --kodak");
+    }
+    let bw_noise = noisy && path == ColourPath::Grey;
+    // The film's ISO for --noise: --iso, else the DX code's (Kodak's product table), else 0.
+    let iso_of = |code: Option<(i16, i16)>| -> u32 {
+        o.iso
+            .or_else(|| {
+                let (p, g) = code?;
+                repak_lab::session::dx::ProdTable::bundled().ok()?.iso(u8::try_from(p).ok()?, u8::try_from(g).ok()?)
+            })
+            .unwrap_or(0)
+    };
     let kodak = match &o.kodak_install {
         _ if want_kodak && !path.colour_negative() => {
             bail!("--kodak: only the colour-negative rendering (Ansel CN-Enhanced) is implemented")
@@ -274,7 +335,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     for (k, f) in r.frames.iter().enumerate() {
         // Film travel along the width, pixel index down the height.
         let (w, h, img16) = roll.frame16(&boxes[k], render, None, &Adjust::NONE)?;
-        let k12 = if o.kodak12 || kodak.is_some() { Some(roll.frame12(&boxes[k], render, 1, None)?) } else { None };
+        let k12 = if o.kodak12 || kodak.is_some() || bw_noise { Some(roll.frame12(&boxes[k], render, 1, None)?) } else { None };
         let name = naming.stems[k].clone();
         if let (Some(kd), Some(img)) = (&kodak, &k12) {
             stats.push(kd.frame_stats(img).map_err(|e| anyhow::anyhow!("{name}: {e}"))?);
@@ -292,6 +353,10 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         let png = std::fs::File::create(out.join(format!("{name}.png")))?;
         export::png8(png, pw, ph, &rgb, None).context("writing preview")?;
         println!("{name}: lines {}..{} ({:?})", f.first_line, f.last_line, f.found);
+        if let (true, Some(img), Some(disp)) = (bw_noise, &k12, &render.display) {
+            let strength = if let render::pnr::Mode::On(s) = o.noise { s } else { 1.0 };
+            bw_noise_frame(&out.join(&name), img, disp, &lut8, strength, iso_of(part.film_code().0), fmt.pixels)?;
+        }
         if let Some(c) = ir_clean.as_mut() {
             c.frame(&part.strip, &roll.tables, render, f, &name, &out, &lut8)?;
         }
@@ -336,12 +401,25 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
             scp_lut,
             balance.scp
         );
+        if noisy {
+            kt.push_str("noise reduction (ours, Kodak's PNR, docs/re/ansel.md §15): first step before the balance, per frame below\n");
+        }
         for (k, b) in boxes.iter().enumerate().take(last).skip(first - 1) {
             let name = naming.stems[k].clone();
             let i = k + 1 - first;
             kt.push_str(&kodak_line(&name, &balance.frames[i]));
             let mut img = roll.frame12(b, render, 1, None)?;
-            let (rgb, op) = kd.render(&mut img, &balance, i, o.kodak_tone).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+            let noise = render::pnr::Noise { mode: o.noise, iso: iso_of(dx_code) };
+            let (rgb, op) = kd
+                .render_noise(&mut img, &balance, i, o.kodak_tone, &noise)
+                .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+            if noisy {
+                let level = balance.frames[i].pass_a.map_or(0.0, |a| a.exposure);
+                kt.push_str(&format!("{name} noise {:?}, ISO {}: {}\n", o.noise, noise.iso, match kd.pnr.decide(&noise, level) {
+                    Some(s) => format!("PNR applied, strength {s}"),
+                    None => format!("PNR not applied (Kodak's rule for this ISO, exposure level {level:.1})"),
+                }));
+            }
             kt.push_str(&format!("{name} tone {}\n", op.name()));
             let png = std::fs::File::create(out.join(format!("{name}_kodak.png")))?;
             export::png8(png, img.w, img.h, &rgb, None).context("writing Kodak-style rendering")?;

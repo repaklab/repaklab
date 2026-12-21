@@ -18,8 +18,11 @@
 //! The SCPLut is identity by default ([`ScpLut`]): Kodak's own output of the same film carries
 //! no SCPLut slope; the decoded build is available as [`ScpLut::Built`].
 //!
-//! Not reproduced: pyramid noise reduction (PNR, not decoded), the splice-column crop of the
-//! SBA statistics, and KCMS's exact interpolation (see [`icc`]).
+//! Pyramid noise reduction ([`pnr`]) is the optional first step of a frame's rendering
+//! ([`Kodak::prepare_with`]); off by default.
+//!
+//! Not reproduced: the splice-column crop of the SBA statistics, and KCMS's exact interpolation
+//! (see [`icc`]).
 
 pub mod data;
 pub mod falloff;
@@ -28,6 +31,7 @@ pub mod flesh;
 pub mod fos;
 pub mod icc;
 pub mod pcode;
+pub mod pnr;
 pub mod sba;
 pub mod sfs;
 pub mod tone;
@@ -128,6 +132,8 @@ pub struct Kodak {
     pub falloff: falloff::Falloff,
     pub icc: icc::Chain,
     pub tone: tone::Params,
+    /// Noise reduction data (off unless the render is given a [`pnr::Noise`]).
+    pub pnr: pnr::Pnr,
     /// Where the user's adjustments work in this rendering ([`crate::adjust`]), from the ICC chain.
     pub adjust_domain: crate::adjust::Domain,
 }
@@ -219,6 +225,7 @@ impl Kodak {
             adjust_domain: adjust_domain(&icc),
             icc,
             tone: tone::Params::load(src)?,
+            pnr: pnr::Pnr::load(src)?,
             origin: src.describe(),
         })
     }
@@ -305,6 +312,21 @@ impl Kodak {
     /// The steps of [`Self::render`] before the user's adjustments, in place: balance LUT,
     /// falloff, tone stage (only with `with_tone`).
     pub fn prepare(&self, img: &mut Image12, roll: &RollBalance, i: usize, with_tone: bool) -> Result<tone::Op> {
+        self.prepare_with(img, roll, i, with_tone, &pnr::Noise::OFF)
+    }
+
+    /// [`Self::render`] with Kodak's noise reduction (PNR) as the first step (no user
+    /// adjustments; with them: [`Self::prepare_with`] then [`Self::finish`]).
+    pub fn render_noise(&self, img: &mut Image12, roll: &RollBalance, i: usize, with_tone: bool, noise: &pnr::Noise) -> Result<(Vec<u8>, tone::Op)> {
+        let op = self.prepare_with(img, roll, i, with_tone, noise)?;
+        Ok((self.finish(img, &crate::adjust::Adjust::NONE, 1), op))
+    }
+
+    /// [`Self::prepare`] with the noise option. PNR is the first step of Kodak's export, on the
+    /// unbalanced planes; the roll analysis (`frame_stats`, the balance, the tone analysis
+    /// image) works on the unfiltered frame, and the exposure level that gates Auto is the
+    /// balance's. With [`pnr::Noise::OFF`] nothing changes.
+    pub fn prepare_with(&self, img: &mut Image12, roll: &RollBalance, i: usize, with_tone: bool, noise: &pnr::Noise) -> Result<tone::Op> {
         let b = &roll.frames[i];
         let op = if with_tone {
             // Tone analysis image: the raw frame plus the balance shifts, clipped (no film LUT
@@ -314,10 +336,11 @@ impl Kodak {
         } else {
             tone::Op::None
         };
-        Self::balance(img, roll, i);
         // Falloff only when the scene exposure level (the "sba" pass's) is within the dpi's
         // [exposure_min, exposure_max]; without an SBA result the context's initial 0 applies.
         let level = b.pass_a.map_or(0.0, |a| a.exposure);
+        self.pnr.run(img, noise, level);
+        Self::balance(img, roll, i);
         if (self.falloff.exposure_min..=self.falloff.exposure_max).contains(&level) {
             self.falloff.apply(&mut img.data, img.w, img.h);
         }

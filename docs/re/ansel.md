@@ -11,7 +11,9 @@ checked on our scan data, [I] inferred.
 
 The path's export order fixes the steps; each capability is on or off by the path's declaration:
 
-1. PNR pyramid noise reduction (on; parameters by film speed) — **not decoded**.
+1. PNR pyramid noise reduction: on in the path, then applied per frame only inside an exposure window of
+   the film-speed's parameter file; decoded, §15. It works on the 12-bit planes as TLB hands them over,
+   before the balance LUT; the roll analysis (§2) is not fed the filtered image [I].
 2. Balance LUT: film LUT (identity file) → SCPLut → shift LUT `clamp(v + T + flesh delta, 0, 4095)`.
    Consecutive same-size LUT operands are cascaded as plain table lookups in export order, with
    no clamping or rounding between stages.
@@ -403,3 +405,47 @@ adjustments built on it are `crates/repak-lab/src/adjust.rs`, docs/design/gui.md
   `Config/ColorCorrection/satminus03..15.pf`, `satplus03..15.pf` (steps of 3), and `cold_bw.pf`,
   `warm_bw_*.pf`, `sepia_*.pf`; `unity.pf` at defaults. Which profile each value selects is not
   traced [I: -5..+5 to minus15..plus15].
+
+## 15. PNR, pyramid noise reduction [C][D]
+
+Source: `work/reports/pnr-decode.txt` (static reading, 2026-12-21); our code `render/pnr.rs`, checked
+for exact equality against a numpy port of the same description (`work/decomp/pnr/pnr.py`) on a
+67 x 45 frame, one level and five levels. **No Kodak output with PNR exists to compare with** [see
+the end]; everything below is from code and data files.
+
+- **Place** [C]: first step of the export, on the three 12-bit planes (printing density x 1000), each
+  channel alone, no rotation to luma/chroma, before film LUT, balance, falloff. Resolution plays no
+  part. Both colour-negative modes (Standard, Premium) have it on; B&W and B&W C41 use the same
+  path (source type 1). Slides use another path (not traced).
+- **Per-frame rule** [C][D]: applied only if `MinHighStopExposure < level < MaxHighStopExposure` or
+  `MaxLowStopExposure < level < MinLowStopExposure` (strict), `level` = the scene exposure level of
+  §10. In the install's files: ISO 400, 800, 1000, 1600, 3200 every frame (-1.0 and up, or below 0.0);
+  ISO 25..200 and an unknown ISO only level < -1.75.
+- **Parameter file** [D]: by the film's ISO, from the scene key `filmIso` (TLB sets none), else the
+  product table (`common-ProdCodeTable.dpi`) by the DX product and generation; no DX code or a table
+  entry of 0 gives ISO 0. Exact ISO 25, 100, 125, 160, 200, 400, 800, 1000, 1600, 3200 each have a
+  file `pnr-srcType-speed-negative35-<iso>.dpi`; any other ISO takes the `-default` file. Window 5,
+  skip levels 0, PyrNoiseFactor 1.75 everywhere; NoiseScale 1.5 (ISO 800: 1.6); NumPyrLevels 1, except
+  ISO 800 with 5.
+- **Noise table** [D]: `noiseTable/negative35-0100|0200|0400|0800.tbl`, 4096 rows of the standard
+  deviation per 12-bit value for R, G, B. ISO 25..125 -> 0100, 160..200 -> 0200, 400 -> 0400,
+  800..3200 -> 0800, anything else 0100. Threshold = NoiseScale x table, cut towards zero to 16 bits;
+  the float32 table is rescaled in place at each level step (x 1/1.75 going down, x 1.75 coming up),
+  so the float32 rounding accumulates in that order (the port keeps it).
+- **Filter F** [C]: per pixel a 17-point star (the centre and the 8 neighbours at distance 1 and 2 in
+  the row, column and both diagonals); a neighbour counts if its difference from the centre is within
+  the threshold of the CENTRE value; output is the rounded integer mean of the counting samples, from
+  unfiltered pixels, mirrored borders that do not repeat the edge pixel.
+- **Pyramid** [C]: down = 3 x 3 kernel (1814, 7276, 29176) / 65536 on the even samples, truncated,
+  size (n+1)/2, left/top mirror, right/bottom repeat (the first column repeats when the result is
+  under 16 wide); up = even samples copied, odd ones `(a+b) >> 1`, last column and row repeated, with
+  a rounding quirk: in the odd rows the last columns use `(a+b+1) >> 1`, from the first multiple of 4
+  at or past n - 7 (all columns when n < 16). Going down each level keeps its Laplacian residual;
+  coming up each Gaussian level is filtered, upsampled and added to the residual (clamped 0..4095),
+  and the finest level is filtered last.
+- **Ours, beyond Kodak** (render/pnr.rs): a strength factor on NoiseScale, a switch that overrides the
+  gate, and one neutral plane for B&W (mean of the channels, the green noise table; the sigma table has
+  not been measured on a B&W film). Default stays off.
+- **Open**: borders and the rounding of down/up are from the assembly with no Kodak output to confirm;
+  modes 1 and 2 of PNR (CN-Fps path) are not decoded; the balance statistics use the unfiltered
+  image [I].

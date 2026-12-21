@@ -29,9 +29,24 @@ Source paths are relative to the install's `F-X35 COM SERVER` directory.
 | `dataPathItems/flesh/CondProbTables/condProbTbl-s.tbl` | 262 | `ea0b7cd74f02cedca1e6803d791f641d6160a921fa883afac83a5d91dac2cc8f` | `anselinstalldir/dataPathItems/flesh/CondProbTables/condProbTbl-s.tbl` |
 | `dataPathItems/flesh/CondProbTables/condProbTbl-t.tbl` | 262 | `fb0abf10ca888065a34be04cf4c367f52f2547da04748ceae359e9f98fccf1dd` | `anselinstalldir/dataPathItems/flesh/CondProbTables/condProbTbl-t.tbl` |
 | `dataPathItems/flesh/FleshDPI/flesh-srcType-metric-default-default.dpi` | 1285 | `1facaaac88670b79a331e2c521b0d789041f279e1b39b644546ddedcbc4e79b7` | `anselinstalldir/dataPathItems/flesh/FleshDPI/flesh-srcType-metric-default-default.dpi` |
+| `dataPathItems/noiseTable/negative35-0100.tbl` | 147606 | `8e0e403d69e6a99c7e93f08aa80eaa9a55cd6e663c59b58f46f1c444f9c3f5b0` | `anselinstalldir/dataPathItems/noiseTable/negative35-0100.tbl` |
+| `dataPathItems/noiseTable/negative35-0200.tbl` | 147606 | `9d5770624c049aad297899255d94d9655a0a3c58814589e51fb23c82ef6037ed` | `anselinstalldir/dataPathItems/noiseTable/negative35-0200.tbl` |
+| `dataPathItems/noiseTable/negative35-0400.tbl` | 147606 | `4a8862d036094c154e3291bfe7721e2eeed166fdc04a02559a205c54a90f9e67` | `anselinstalldir/dataPathItems/noiseTable/negative35-0400.tbl` |
+| `dataPathItems/noiseTable/negative35-0800.tbl` | 147606 | `7650e7528e14ed4e32c5dc4fc62e8e398e198fb13bec69b19267a03dced1e13c` | `anselinstalldir/dataPathItems/noiseTable/negative35-0800.tbl` |
+| `dataPathItems/pnr/pnr-srcType-speed-negative35-0025.dpi` | 934 | `ec4b4a34801afbb2a51345ee84b6df26522f2caa0f163b998f3af0eb3b578346` | `anselinstalldir/dataPathItems/pnr/pnr-srcType-speed-negative35-0025.dpi` |
+| `dataPathItems/pnr/pnr-srcType-speed-negative35-0100.dpi` | 934 | `bde8ca91658c7a0073e49ad88ed9265c7961640a2e7e1b3c820df939c1657052` | `anselinstalldir/dataPathItems/pnr/pnr-srcType-speed-negative35-0100.dpi` |
+| `dataPathItems/pnr/pnr-srcType-speed-negative35-0125.dpi` | 934 | `f231d7ec888ccf41650ec2bbb5c29f5e3e76dd182c556e8636b57e36574ba960` | `anselinstalldir/dataPathItems/pnr/pnr-srcType-speed-negative35-0125.dpi` |
+| `dataPathItems/pnr/pnr-srcType-speed-negative35-0160.dpi` | 934 | `87f622ccd6e8049b40e368abea008de31bb5d339e80a49289fdad0a82b699f09` | `anselinstalldir/dataPathItems/pnr/pnr-srcType-speed-negative35-0160.dpi` |
+| `dataPathItems/pnr/pnr-srcType-speed-negative35-0200.dpi` | 934 | `0cc9e0c2f29b86598f265970cd6ba5cd3edd877f216ade70610ca315e31b0de8` | `anselinstalldir/dataPathItems/pnr/pnr-srcType-speed-negative35-0200.dpi` |
+| `dataPathItems/pnr/pnr-srcType-speed-negative35-0400.dpi` | 1048 | `7a9470124b40ce271c69fb85461eea5caeb3b9fb90b0c0563ba1f83e5d120d3f` | `anselinstalldir/dataPathItems/pnr/pnr-srcType-speed-negative35-0400.dpi` |
+| `dataPathItems/pnr/pnr-srcType-speed-negative35-0800.dpi` | 1046 | `7800de99f6780baf0bd1e856b964a0551ed9b6b35376232eec05916ee58c6e00` | `anselinstalldir/dataPathItems/pnr/pnr-srcType-speed-negative35-0800.dpi` |
+| `dataPathItems/pnr/pnr-srcType-speed-negative35-1000.dpi` | 1046 | `3d1545f3e24dd9e4d345a180bf1b5686220e3c0e666c79d456b26fa7edb4cd88` | `anselinstalldir/dataPathItems/pnr/pnr-srcType-speed-negative35-1000.dpi` |
+| `dataPathItems/pnr/pnr-srcType-speed-negative35-1600.dpi` | 1046 | `544397c6b47ea2d27678a91e59e97a1907f13afb34095ccc380759d497c22d08` | `anselinstalldir/dataPathItems/pnr/pnr-srcType-speed-negative35-1600.dpi` |
+| `dataPathItems/pnr/pnr-srcType-speed-negative35-3200.dpi` | 1046 | `09a00663e6053f5c62a18325fc00c11313c08baaa172c5b254142a4516a03a20` | `anselinstalldir/dataPathItems/pnr/pnr-srcType-speed-negative35-3200.dpi` |
+| `dataPathItems/pnr/pnr-srcType-speed-negative35-default.dpi` | 940 | `86129b98ca12590b7d5d99a55f89afd3aad223cc8d417860991c8a84d17867ba` | `anselinstalldir/dataPathItems/pnr/pnr-srcType-speed-negative35-default.dpi` |
 | `dataPathItems/sba/Pcode/pcode-dls_1.7` | 10680 | `c5c5dfbbbb2b86ca755c835ed580787bafb6dd06a5eff3a53a4863ccd7901a14` | `anselinstalldir/dataPathItems/sba/Pcode/pcode-dls_1.7` |
 | `dataPathItems/sba/SbaDPI/sba-CN-default.dpi` | 994 | `7a365e744924a4fd2298cc4ee552cee2bf74eaefa9b7edcc9192d809506e7f5c` | `anselinstalldir/dataPathItems/sba/SbaDPI/sba-CN-default.dpi` |
 | `dataPathItems/sba/Sfs/sfsTable35` | 67 | `12897ce8bd27ec5dedf9851e6cc6636d004ccbafe32fe73a5de912624170109b` | `anselinstalldir/dataPathItems/sba/Sfs/sfsTable35` |
-| `pakonimau.tables` | 6143 | `0bbbc5f086029e8ce6fce358599604a78f93b87bfc88803e131acd49660452e3` | `PakonIMAu.dll (numbers only)` |
+| `pakonimau.tables` | 6142 | `421bd2c8c471472034f28b540a9bc01d54358d02de7e6e2c626fca883b60275a` | `PakonIMAu.dll (numbers only)` |
 
-18 files, 265246 bytes.
+33 files, 866511 bytes.

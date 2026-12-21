@@ -3,14 +3,14 @@
 //! Lab does not drive printers.
 //!
 //! [`plan`] places the frames (pure geometry, no pixels); [`compose`] draws one planned page from
-//! the frames' rendered pictures; [`write_jpeg`] writes it with its density. Rendering a frame is
-//! the caller's (the export's own rendering, docs/design/gui.md §4.7).
+//! the frames' rendered pictures; [`crate::roll::export::jpeg8`] writes it with its density.
+//! Rendering a frame is the caller's (the export's own rendering, docs/design/gui.md §4.7).
 
 mod compose;
 
-pub use compose::{compose, resample, rotate_cw};
+pub use compose::{compose, compose_shared, resample};
 
-use std::io::Write;
+use std::sync::Arc;
 
 use crate::roll::Rgb8;
 
@@ -181,6 +181,39 @@ impl Cell {
     pub fn need(&self) -> (usize, usize) {
         let (w, h) = (self.dest[2].ceil() as usize, self.dest[3].ceil() as usize);
         if self.quarter { (h, w) } else { (w, h) }
+    }
+
+    /// The decimation to render a frame of `w` x `h` px (full size, after its orientation) at for
+    /// this cell: the largest that still gives [`Self::need`], at least 1.
+    pub fn scale_for(&self, w: usize, h: usize) -> usize {
+        let (nw, nh) = self.need();
+        (w / nw.max(1)).min(h / nh.max(1)).max(1)
+    }
+}
+
+impl Frame {
+    /// The full-size picture of a frame box of `lines` x `pixels` (film travel along the width),
+    /// after its orientation (`quarter`: an odd number of quarter turns).
+    pub fn size_for(lines: usize, pixels: usize, quarter: bool) -> (usize, usize) {
+        if quarter { (pixels, lines) } else { (lines, pixels) }
+    }
+}
+
+/// The frame rendered last, by (frame index, scale): the copies of a frame follow each other.
+#[derive(Default)]
+pub struct LastFrame(Option<((usize, usize), Arc<Rgb8>)>);
+
+impl LastFrame {
+    /// Frame `frame` at `scale`: the kept one, else `render()` (then kept).
+    pub fn get(&mut self, frame: usize, scale: usize, render: impl FnOnce() -> Result<Rgb8, String>) -> Result<Arc<Rgb8>, String> {
+        if let Some((key, img)) = &self.0
+            && *key == (frame, scale)
+        {
+            return Ok(img.clone());
+        }
+        let img = Arc::new(render()?);
+        self.0 = Some(((frame, scale), img.clone()));
+        Ok(img)
     }
 }
 
@@ -504,17 +537,6 @@ impl<'a> Planner<'a> {
         }
         Ok(())
     }
-}
-
-/// Writes `img` as a baseline JPEG with its density (`dpi` in the JFIF header).
-pub fn write_jpeg(out: impl Write, img: &Rgb8, dpi: u16, quality: u8) -> std::io::Result<()> {
-    let (w, h) = (u16::try_from(img.w), u16::try_from(img.h));
-    let (Ok(w), Ok(h)) = (w, h) else {
-        return Err(std::io::Error::other(format!("page {} x {} px is too large for JPEG", img.w, img.h)));
-    };
-    let mut enc = jpeg_encoder::Encoder::new(out, quality.clamp(1, 100));
-    enc.set_density(jpeg_encoder::PixelDensity::dpi(dpi));
-    enc.encode(&img.rgb, w, h, jpeg_encoder::ColorType::Rgb).map_err(std::io::Error::other)
 }
 
 #[cfg(test)]

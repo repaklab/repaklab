@@ -10,7 +10,7 @@
 //! part of the strip; a slide's unexposed film is black).
 
 use crate::roll::{RollError, StripFile};
-use crate::session::scan::{Tables, correct};
+use crate::session::scan::Tables;
 
 /// Registered lines sampled at most (evenly over the strip).
 pub const SAMPLE_LINES: usize = 2000;
@@ -141,11 +141,7 @@ pub fn estimate(strip: &StripFile, t: &Tables, reg_lines: usize) -> Result<Optio
     let mut lines = Vec::with_capacity(reg_lines / step + 1);
     strip.registered_step(0, reg_lines - 1, step, |_, raw| {
         let mut l = vec![0u16; px * 3];
-        for p in 0..px {
-            for c in 0..3 {
-                l[p * 3 + c] = correct(raw[p * 3 + c], t.dark[c][p], t.bright[c][p]);
-            }
-        }
+        t.correct_line(raw, &mut l);
         lines.push(l);
     })?;
     Ok(from_lines(&lines, px))

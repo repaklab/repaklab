@@ -925,7 +925,7 @@ they act like a printer's density and colour keys whichever rendering is chosen:
   falloff and tone stage, right before the ICC chain (where Kodak applies its own settings). Pivot
   1550; black and white ends where the ICC chain's grey output reaches 5 % / 95 % (12-bit 1000 and
   2040 with the bundled profiles).
-- Plain: `Roll::frame_x` / `frame_rgb8_adjusted`, on the display value x converted to code values
+- Plain: `Roll::frame_x` / `frame_rgb8`, on the display value x converted to code values
   (x x span: film base 0, span = white), pivot at x = 0.3 (mid grey after the display gamma);
   positive film (linear transmission) through its density 1000 x log10(x), pivot 18 %.
 - Sharpening is exact at full size (100 % view, export); the fit view (1/2) gets half the amount,

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use repak_lab::colour::{self, Render, correct14};
 use repak_lab::job::{LineBlock, ScanStart};
-use repak_lab::session::scan::display_lut8;
+use repak_lab::roll::to8;
 use slint::{Rgb8Pixel, SharedPixelBuffer};
 
 /// Unread line blocks kept for the preview thread (design: 32 blocks of 64 lines).
@@ -210,7 +210,6 @@ pub struct Preview {
     /// One frame pitch in lines (fit schedule).
     pitch: usize,
     view_cols: usize,
-    lut: Vec<u8>,
     /// The display mapping a new fit eases towards ([`FIT_EASE_S`]).
     target: Option<colour::Display>,
     /// Right edge of the view in columns (fractional; `None` until the first picture).
@@ -246,7 +245,6 @@ impl Preview {
             fit_samples: 0,
             pitch,
             view_cols: ((VIEW_FRAMES * pitch as f64) / bin as f64).round().max(rows as f64) as usize,
-            lut: display_lut8(),
             target: None,
             head: None,
             rate: 0.0,
@@ -483,8 +481,7 @@ impl Preview {
                     for y in 0..h {
                         let o = (c * h + y) * 3;
                         let v = r.x([self.cols[o], self.cols[o + 1], self.cols[o + 2]]);
-                        let q = |f: f32| self.lut[(f * 4095.0).round().clamp(0.0, 4095.0) as usize];
-                        self.col_rgb[c * h + y] = Rgb8Pixel { r: q(v[0]), g: q(v[1]), b: q(v[2]) };
+                        self.col_rgb[c * h + y] = Rgb8Pixel { r: to8(v[0]), g: to8(v[1]), b: to8(v[2]) };
                     }
                     self.col_gen[c] = self.fit_gen;
                 }

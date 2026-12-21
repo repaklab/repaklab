@@ -11,10 +11,9 @@ pub mod analysis;
 pub mod edits;
 pub mod export;
 
-pub use analysis::{Analysis, OpenOpts, Overview, Rgb8, Roll};
+pub use analysis::{Analysis, OpenOpts, Overview, Rgb8, Roll, to8, x_to_rgb8};
 pub use edits::{Directions, Edits, FilmChoice, FrameBox, Orient, Origin, read_edits, read_frames, write_edits};
 
-use std::fs::File;
 use std::path::Path;
 
 use thiserror::Error;
@@ -27,6 +26,9 @@ use crate::session::scan::Tables;
 
 /// The colour-negative matrix as `scan` saves it next to strip.raw.
 pub const NEG_MATRIX_FILE: &str = "negmatrix.txt";
+
+/// A strip's visible plane (stored as `strip.raw.zst`, [`pack::open_plane`]).
+pub const STRIP_FILE: &str = "strip.raw";
 
 /// A cut-strips roll's list of its strip folders inside the archive, in feed order
 /// (`strips = [...]`).
@@ -67,22 +69,25 @@ pub fn is_cut_roll(dir: &Path) -> bool {
 /// `Ok(None)`: no roll.toml.
 pub fn read_roll_list(dir: &Path) -> Result<Option<Vec<String>>, RollError> {
     let p = dir.join(ROLL_FILE);
-    match pack::read_to_string(&p) {
-        Ok(t) => {
-            #[derive(serde::Deserialize)]
-            struct L {
-                format: String,
-                strips: Vec<String>,
-            }
-            let l: L = toml::from_str(&t).map_err(|e| RollError::Bad(format!("{}: {e}", p.display())))?;
-            if !crate::meta::format_is(&l.format, ROLL_FORMAT) {
-                return Err(RollError::Bad(format!("{}: format {:?}", p.display(), l.format)));
-            }
-            Ok(Some(l.strips))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    match pack::read_to_string_opt(&p) {
+        Ok(Some(t)) => parse_roll_list(&t).map(Some).map_err(|e| RollError::Bad(format!("{}: {e}", p.display()))),
+        Ok(None) => Ok(None),
         Err(e) => Err(RollError::io(format!("reading {}", p.display()), e)),
     }
+}
+
+/// The strip folder names in the text of a roll.toml (its format checked).
+pub fn parse_roll_list(text: &str) -> Result<Vec<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct L {
+        format: String,
+        strips: Vec<String>,
+    }
+    let l: L = toml::from_str(text).map_err(|e| e.to_string())?;
+    if !crate::meta::format_is(&l.format, ROLL_FORMAT) {
+        return Err(format!("format {:?}", l.format));
+    }
+    Ok(l.strips)
 }
 
 /// Folder of cut strip `index` (from 1) inside a packed roll: `strip_01`, `strip_02`, ...
@@ -99,7 +104,7 @@ pub fn strip_dirs(dir: &Path) -> Result<Vec<std::path::PathBuf>, RollError> {
     if !pack::is_pack_path(dir) || !dir.is_file() {
         return Err(RollError::Bad(format!("{}: not a packed roll (a .{} file)", dir.display(), pack::EXT)));
     }
-    if pack::exists(&dir.join("strip.raw")) {
+    if pack::exists(&dir.join(STRIP_FILE)) {
         return Ok(vec![dir.to_path_buf()]);
     }
     let p = dir.join(ROLL_FILE);
@@ -173,39 +178,51 @@ pub fn read_mode(dir: &Path) -> Result<(Mode, String), RollError> {
 /// The scan's correction tables if it kept them (`dark_r.u16`, `bright_r.u32`, ...), else those
 /// of `tables` (a `led-cal` output directory), else `None`. They must hold `pixels` entries.
 pub fn load_tables(dir: &Path, tables: Option<&Path>, pixels: usize) -> Result<Option<(Tables, String)>, RollError> {
-    for d in std::iter::once(dir).chain(tables) {
-        let names = ["r", "g", "b"];
-        if !names.iter().all(|c| pack::exists(&d.join(format!("dark_{c}.u16")))) {
-            if Some(d) == tables {
-                return Err(RollError::Bad(format!(
-                    "{}: no dark_r/g/b.u16 and bright_r/g/b.u32",
-                    d.display()
-                )));
-            }
-            continue;
-        }
-        let read = |n: String| pack::read(&d.join(&n)).map_err(|e| RollError::io(format!("reading {n}"), e));
-        let mut t = Tables {
-            dark: Default::default(),
-            bright: Default::default(),
-        };
-        for (c, n) in names.iter().enumerate() {
-            t.dark[c] = crate::bytes::u16s_from_le(&read(format!("dark_{n}.u16"))?);
-            t.bright[c] = crate::bytes::u32s_from_le(&read(format!("bright_{n}.u32"))?);
-        }
-        if !t.usable() || t.pixels() != pixels {
-            return Err(RollError::Bad(format!(
-                "{}: tables are not {pixels} entries each (the scan's pixels per line)",
-                d.display()
-            )));
-        }
-        let mut note = format!("tables from {}", d.display());
-        if ir_lag_as_dark(d, &mut t)? {
-            note.push_str("; IR scan: the IR-lag tables are the dark level (IR light leaking into R, G, B removed)");
-        }
-        return Ok(Some((t, note)));
+    if let Some(t) = read_tables(dir, pixels)? {
+        return Ok(Some(t));
     }
-    Ok(None)
+    match tables {
+        Some(d) => match read_tables(d, pixels)? {
+            Some(t) => Ok(Some(t)),
+            None => Err(RollError::Bad(format!("{}: no dark_r/g/b.u16 and bright_r/g/b.u32", d.display()))),
+        },
+        None => Ok(None),
+    }
+}
+
+/// The R, G, B files `<prefix>_{r,g,b}.<ext>` of `d`, or `None` when one is missing.
+fn read_rgb(d: &Path, prefix: &str, ext: &str) -> Result<Option<[Vec<u8>; 3]>, RollError> {
+    let mut out: [Vec<u8>; 3] = Default::default();
+    for (c, n) in ["r", "g", "b"].iter().enumerate() {
+        let f = format!("{prefix}_{n}.{ext}");
+        match pack::read_opt(&d.join(&f)).map_err(|e| RollError::io(format!("reading {f}"), e))? {
+            Some(b) => out[c] = b,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The tables kept in `d` ([`load_tables`]) with the note saying where they came from.
+fn read_tables(d: &Path, pixels: usize) -> Result<Option<(Tables, String)>, RollError> {
+    let Some(dark) = read_rgb(d, "dark", "u16")? else { return Ok(None) };
+    let bright = read_rgb(d, "bright", "u32")?
+        .ok_or_else(|| RollError::io(format!("reading bright tables in {}", d.display()), std::io::ErrorKind::NotFound.into()))?;
+    let mut t = Tables {
+        dark: dark.map(|b| crate::bytes::u16s_from_le(&b)),
+        bright: bright.map(|b| crate::bytes::u32s_from_le(&b)),
+    };
+    if !t.usable() || t.pixels() != pixels {
+        return Err(RollError::Bad(format!(
+            "{}: tables are not {pixels} entries each (the scan's pixels per line)",
+            d.display()
+        )));
+    }
+    let mut note = format!("tables from {}", d.display());
+    if ir_lag_as_dark(d, &mut t)? {
+        note.push_str("; IR scan: the IR-lag tables are the dark level (IR light leaking into R, G, B removed)");
+    }
+    Ok(Some((t, note)))
 }
 
 /// In an IR scan the IR LED is lit while the visible channels integrate, and some of its light
@@ -219,15 +236,11 @@ pub fn load_tables(dir: &Path, tables: Option<&Path>, pixels: usize) -> Result<O
 /// G, by at most 15 counts on 10 % of the pixels, and in 13 B pixels by at most 4).
 /// Returns whether the IR-lag tables were found and applied.
 fn ir_lag_as_dark(d: &Path, t: &mut Tables) -> Result<bool, RollError> {
-    let names = ["r", "g", "b"];
-    if !names.iter().all(|c| pack::exists(&d.join(format!("irlag_{c}.u16")))) {
-        return Ok(false);
-    }
-    for (c, n) in names.iter().enumerate() {
-        let f = format!("irlag_{n}.u16");
-        let lag = crate::bytes::u16s_from_le(&pack::read(&d.join(&f)).map_err(|e| RollError::io(format!("reading {f}"), e))?);
+    let Some(lag) = read_rgb(d, "irlag", "u16")? else { return Ok(false) };
+    for (c, (b, n)) in lag.iter().zip(["r", "g", "b"]).enumerate() {
+        let lag = crate::bytes::u16s_from_le(b);
         if lag.len() != t.dark[c].len() {
-            return Err(RollError::Bad(format!("{}: {f} has {} entries, dark {}", d.display(), lag.len(), t.dark[c].len())));
+            return Err(RollError::Bad(format!("{}: irlag_{n}.u16 has {} entries, dark {}", d.display(), lag.len(), t.dark[c].len())));
         }
         t.dark[c] = lag;
     }
@@ -264,8 +277,7 @@ pub fn load_matrix(dir: &Path, eeprom_dir: Option<&Path>) -> Result<(NegMatrix, 
         return Err(RollError::Bad(format!("{}: no CRC-good section A copy", e.display())));
     }
     let p = dir.join(NEG_MATRIX_FILE);
-    if pack::exists(&p) {
-        let t = pack::read_to_string(&p).map_err(|e| RollError::io(format!("reading {}", p.display()), e))?;
+    if let Some(t) = pack::read_to_string_opt(&p).map_err(|e| RollError::io(format!("reading {}", p.display()), e))? {
         let m = NegMatrix::from_text(&t).map_err(|e| RollError::Bad(format!("{}: {e}", p.display())))?;
         return Ok((m, format!("NegMatrix from {}", p.display())));
     }
@@ -278,22 +290,6 @@ pub fn load_matrix(dir: &Path, eeprom_dir: Option<&Path>) -> Result<(NegMatrix, 
 /// TLB's 14-bit corrected values of pixel `p` of a registered raw line.
 pub fn x14(t: &Tables, raw: &[u16], p: usize) -> [u16; 3] {
     std::array::from_fn(|c| correct14(raw[p * 3 + c], t.dark[c][p], t.bright[c][p]))
-}
-
-/// Fills `buf` from `f` at byte offset `at`, without touching a shared cursor.
-pub(crate) fn read_exact_at(f: &File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
-    let mut done = 0usize;
-    while done < buf.len() {
-        #[cfg(unix)]
-        let n = std::os::unix::fs::FileExt::read_at(f, &mut buf[done..], at + done as u64)?;
-        #[cfg(windows)]
-        let n = std::os::windows::fs::FileExt::seek_read(f, &mut buf[done..], at + done as u64)?;
-        if n == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        done += n;
-    }
-    Ok(())
 }
 
 /// `strip.raw` of a strip of a packed roll (stored as `strip.raw.zst`), read by line number (positional reads: `&self`, usable from
@@ -312,7 +308,7 @@ pub struct StripFile {
 impl StripFile {
     /// `dir`: a strip of a packed roll ([`strip_dirs`]; its `strip.raw.zst`, [`pack::open_plane`]).
     pub fn open(dir: &Path, px: usize, stagger: usize) -> Result<StripFile, RollError> {
-        let p = dir.join("strip.raw");
+        let p = dir.join(STRIP_FILE);
         let f = pack::open_plane(&p).map_err(|e| RollError::io(format!("opening {}", p.display()), e))?;
         let len = f.len();
         Ok(StripFile {

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use repak_lab::print::{self, Fit, Layout, Orientation, Sheet};
-use repak_lab::roll::{self, Edits, OpenOpts, Rgb8, Roll};
+use repak_lab::roll::{self, Edits, OpenOpts, Roll};
 
 pub struct Opts {
     pub paper: String,
@@ -91,8 +91,7 @@ pub fn run(path: &Path, o: &Opts) -> Result<()> {
         .enumerate()
         .map(|(n, (i, label))| {
             let b = &e.boxes[*i];
-            let turned = e.orient_of(*i, &roll.dirs).quarter_turns % 2 == 1;
-            let (w, h) = if turned { (b.pixels(), b.lines()) } else { (b.lines(), b.pixels()) };
+            let (w, h) = print::Frame::size_for(b.lines(), b.pixels(), e.orient_of(*i, &roll.dirs).quarter_turns % 2 == 1);
             let caption = o.caption.replace("%frame%", label).replace("%roll%", &stem).replace("%no%", &format!("{:02}", n + 1));
             print::Frame { w, h, label: label.clone(), caption, copies: o.copies.max(1) }
         })
@@ -103,27 +102,18 @@ pub fn run(path: &Path, o: &Opts) -> Result<()> {
         println!("note: {n}");
     }
 
-    let out = o.out.clone().unwrap_or_else(|| path.with_file_name(format!("{stem}_print")));
+    let out = o.out.clone().unwrap_or_else(|| repak_lab::pack::beside(path, "print"));
     std::fs::create_dir_all(&out).with_context(|| format!("create {}", out.display()))?;
     let mut used = HashSet::new();
-    // The last frame rendered, kept for its next copies.
-    let mut last: Option<((usize, usize), Rgb8)> = None;
+    let mut last = print::LastFrame::default();
     for (k, page) in plan.pages.iter().enumerate() {
-        let img = print::compose(page, |cell| {
+        let img = print::compose_shared(page, |cell| {
             let (i, f) = (shown[cell.frame].0, &frames[cell.frame]);
-            let (nw, nh) = cell.need();
-            let scale = (f.w / nw.max(1)).min(f.h / nh.max(1)).max(1);
-            if let Some((key, img)) = &last
-                && *key == (cell.frame, scale)
-            {
-                return Ok(Rgb8 { w: img.w, h: img.h, rgb: img.rgb.clone() });
-            }
-            let b = &e.boxes[i];
-            let img = roll
-                .frame_rgb8_adjusted(b, &a.render, scale, e.orient_of(i, &roll.dirs), None, &e.adjust_of(i))
-                .map_err(|e| e.to_string())?;
-            last = Some(((cell.frame, scale), Rgb8 { w: img.w, h: img.h, rgb: img.rgb.clone() }));
-            Ok(img)
+            let scale = cell.scale_for(f.w, f.h);
+            last.get(cell.frame, scale, || {
+                roll.frame_rgb8(&e.boxes[i], &a.render, scale, e.orient_of(i, &roll.dirs), None, &e.adjust_of(i))
+                    .map_err(|e| e.to_string())
+            })
         })
         .map_err(|e| anyhow!(e))?;
         let base = match sheet.layout {
@@ -140,7 +130,7 @@ pub fn run(path: &Path, o: &Opts) -> Result<()> {
         let file = out.join(&name);
         let part = out.join(format!("{name}.part"));
         let f = std::fs::File::create(&part).with_context(|| format!("create {}", part.display()))?;
-        print::write_jpeg(std::io::BufWriter::new(f), &img, sheet.dpi as u16, o.quality)
+        roll::export::jpeg8(std::io::BufWriter::new(f), img.w, img.h, &img.rgb, false, o.quality, Some(sheet.dpi as u16), None)
             .with_context(|| format!("write {}", part.display()))?;
         std::fs::rename(&part, &file).with_context(|| format!("rename to {}", file.display()))?;
         println!("{} ({} x {} px)", file.display(), img.w, img.h);

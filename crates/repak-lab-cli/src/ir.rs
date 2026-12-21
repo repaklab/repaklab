@@ -1,4 +1,4 @@
-//! `ir` and `frames --ir-clean`: the infrared plane of a Base 4 + IR scan (offline, no USB).
+//! `ir` and `frames --ir-clean`: the infrared plane of an IR scan (offline, no USB).
 //! The cleaning itself is `repak_lab::ir` (Kodak's Digital ICE reimplemented from
 //! docs/re/ice.md); strip.raw and strip-ir.raw are only read.
 
@@ -34,12 +34,12 @@ fn grey_png(path: &Path, lines: usize, px: usize, v: impl Fn(usize) -> u8) -> Re
 
 /// `ir <dir>`: writes `ir.png` (the corrected IR plane, IR / strip median stretched
 /// [`SHOW_LO`]..[`SHOW_HI`]), `ir-mask.png` (the defect mask, white) and `ir.txt` to `out`
-/// (default `dir/ir`), full resolution, film travel left to right.
+/// (default `<stem>_ir` beside the roll), full resolution, film travel left to right.
 pub fn ir(dir: &Path, out: Option<&Path>) -> Result<()> {
     let (mode, mode_src) = read_mode(dir)?;
     let fmt = mode.res.format();
     if !repak_lab::pack::exists(&dir.join(ir::IR_FILE)) {
-        bail!("{}: no {} (only `scan --res 4 --ir` writes the IR plane)", dir.display(), ir::IR_FILE);
+        bail!("{}: no {} (an IR scan of colour negative writes the IR plane)", dir.display(), ir::IR_FILE);
     }
     let px = fmt.pixels;
     let strip = StripFile::open(dir, px, fmt.decimation)?;
@@ -100,7 +100,7 @@ pub struct Clean {
 impl Clean {
     pub fn open(dir: &Path, px: usize) -> Result<Clean> {
         if !repak_lab::pack::exists(&dir.join(ir::IR_FILE)) {
-            bail!("--ir-clean: {} has no {} (only `scan --res 4 --ir` writes the IR plane)", dir.display(), ir::IR_FILE);
+            bail!("--ir-clean: {} has no {} (an IR scan of colour negative writes the IR plane)", dir.display(), ir::IR_FILE);
         }
         Ok(Clean {
             irf: IrFile::open(dir, px)?,

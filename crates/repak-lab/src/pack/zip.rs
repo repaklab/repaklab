@@ -52,7 +52,18 @@ fn bad(what: impl Into<String>) -> io::Error {
 
 /// Fills `buf` from `f` at `at` (positional, no shared cursor).
 pub(crate) fn read_at(f: &File, buf: &mut [u8], at: u64) -> io::Result<()> {
-    crate::roll::read_exact_at(f, buf, at)
+    let mut done = 0usize;
+    while done < buf.len() {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(f, &mut buf[done..], at + done as u64)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(f, &mut buf[done..], at + done as u64)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        done += n;
+    }
+    Ok(())
 }
 
 fn write_at(f: &File, buf: &[u8], at: u64) -> io::Result<()> {
@@ -122,13 +133,18 @@ impl Archive {
     /// The whole entry `name`, CRC checked.
     pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
         let e = self.entry(name).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{}: no {name}", self.path.display())))?;
-        let mut b = vec![0u8; usize::try_from(e.size).map_err(|_| bad("entry too large"))?];
-        read_at(&self.file, &mut b, e.data)?;
-        if crc32fast::hash(&b) != e.crc {
-            return Err(bad(format!("{}: {name}: CRC mismatch", self.path.display())));
-        }
-        Ok(b)
+        read_entry(&self.file, e, &self.path)
     }
+}
+
+/// The whole entry `e` of the archive file `f` (at `path`, for messages), CRC checked.
+fn read_entry(f: &File, e: &Entry, path: &Path) -> io::Result<Vec<u8>> {
+    let mut b = vec![0u8; usize::try_from(e.size).map_err(|_| bad("entry too large"))?];
+    read_at(f, &mut b, e.data)?;
+    if crc32fast::hash(&b) != e.crc {
+        return Err(bad(format!("{}: {}: CRC mismatch", path.display(), e.name)));
+    }
+    Ok(b)
 }
 
 /// Reads the central directory: (entries, offset of the directory).
@@ -263,12 +279,10 @@ impl Writer {
         self.entries.iter().any(|e| e.name == name)
     }
 
-    /// The bytes of entry `name` as the archive holds them now.
+    /// The bytes of entry `name` as the archive holds them now, CRC checked.
     pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
         let e = self.entries.iter().find(|e| e.name == name).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_string()))?;
-        let mut b = vec![0u8; e.size as usize];
-        read_at(&self.file, &mut b, e.data)?;
-        Ok(b)
+        read_entry(&self.file, e, &self.path)
     }
 
     /// Drops `name` from the directory (its bytes become dead space). Returns whether it was there.

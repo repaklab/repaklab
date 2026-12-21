@@ -3,8 +3,10 @@
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 
+use std::sync::Arc;
+
 use super::{Align, Cell, Page, Text};
-use crate::roll::Rgb8;
+use crate::roll::{Orient, Rgb8};
 
 static FONT: &[u8] = include_bytes!("../../../repak-lab-gui/ui/fonts/IBMPlexMono-Regular.ttf");
 /// Text and cut marks.
@@ -13,14 +15,20 @@ const INK: [u8; 3] = [0x1a, 0x1a, 0x1a];
 /// Draws `page` on white. `frame` renders a cell's frame at least `cell.need()` px (before the
 /// quarter turn, which is done here); it is asked once per cell.
 pub fn compose(page: &Page, mut frame: impl FnMut(&Cell) -> Result<Rgb8, String>) -> Result<Rgb8, String> {
+    compose_shared(page, |cell| frame(cell).map(Arc::new))
+}
+
+/// [`compose`] with shared pictures (a frame kept for its next copies, [`super::LastFrame`]).
+pub fn compose_shared(page: &Page, mut frame: impl FnMut(&Cell) -> Result<Arc<Rgb8>, String>) -> Result<Rgb8, String> {
     let (w, h) = (page.w, page.h);
     let mut out = Rgb8 { w, h, rgb: vec![255; w * h * 3] };
     for cell in &page.cells {
-        let mut img = frame(cell)?;
+        let img = frame(cell)?;
         if cell.quarter {
-            img = rotate_cw(&img);
+            draw_cell(&mut out, cell, &rotate_cw(&img));
+        } else {
+            draw_cell(&mut out, cell, &img);
         }
-        draw_cell(&mut out, cell, &img);
     }
     for m in &page.marks {
         let (x0, y0) = (m.x.max(0) as usize, m.y.max(0) as usize);
@@ -39,16 +47,8 @@ pub fn compose(page: &Page, mut frame: impl FnMut(&Cell) -> Result<Rgb8, String>
 }
 
 /// `img` turned a quarter turn clockwise.
-pub fn rotate_cw(img: &Rgb8) -> Rgb8 {
-    let (w, h) = (img.h, img.w);
-    let mut rgb = vec![0; w * h * 3];
-    for y in 0..h {
-        for x in 0..w {
-            // New (x, y) is old (y, h_old - 1 - x).
-            let s = ((img.h - 1 - x) * img.w + y) * 3;
-            rgb[(y * w + x) * 3..][..3].copy_from_slice(&img.rgb[s..s + 3]);
-        }
-    }
+fn rotate_cw(img: &Rgb8) -> Rgb8 {
+    let (w, h, rgb) = Orient { quarter_turns: 1, mirror: false }.apply(&img.rgb, img.w, img.h);
     Rgb8 { w, h, rgb }
 }
 

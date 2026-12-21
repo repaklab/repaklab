@@ -15,8 +15,8 @@ use super::ZST;
 use crate::meta::{SCAN_FILE, ScanDoc, ScanMeta};
 use crate::roll::{ROLL_FILE, strip_dir_name};
 
-/// The job's activity log (`job::activity::FILE`).
-const ACTIVITY: &str = "activity.txt";
+/// The job's activity log in a packed roll (`job::activity::FILE` is the same name).
+pub const ACTIVITY: &str = "activity.txt";
 
 /// An archive being written by a scan.
 pub struct ScanPack {
@@ -161,11 +161,8 @@ impl ScanPack {
             if self.more
                 && let Some(t) = old(&self.w, ROLL_FILE)
             {
-                list = toml::from_str::<toml::Table>(&t)
-                    .ok()
-                    .and_then(|t| t.get("strips").and_then(|s| s.as_array()).cloned())
-                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-                    .unwrap_or_default();
+                // Lenient: an unreadable list is replaced (the new strips are on disk either way).
+                list = crate::roll::parse_roll_list(&t).unwrap_or_default();
             }
             list.extend(roll_names.iter().cloned());
             self.w.add(ROLL_FILE, crate::roll::roll_list_toml(&list).as_bytes())?;
@@ -186,7 +183,7 @@ impl ScanPack {
         let edits = crate::roll::edits::EDITS_FILE;
         if self.more && !roll_names.is_empty() && self.w.has(edits) {
             let e = self.w.read(edits)?;
-            self.w.add("edits-before-more.toml", &e)?;
+            self.w.add(crate::roll::edits::EDITS_BEFORE_MORE_FILE, &e)?;
             self.w.remove(edits);
         }
         self.w.commit()

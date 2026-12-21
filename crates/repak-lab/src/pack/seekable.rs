@@ -98,19 +98,6 @@ impl PlaneWriter {
     }
 }
 
-/// A whole plane compressed in memory (tests, `pack`).
-pub fn compress(raw: &[u8], line_bytes: usize) -> io::Result<Vec<u8>> {
-    let mut v = Vec::new();
-    let mut w = PlaneWriter::new(line_bytes)?;
-    let mut out = |b: &[u8]| {
-        v.extend_from_slice(b);
-        Ok(())
-    };
-    w.push(raw, &mut out)?;
-    w.finish(&mut out)?;
-    Ok(v)
-}
-
 #[derive(Debug, Clone, Copy)]
 struct Frame {
     /// Offset of the compressed frame from the start of the plane data.
@@ -246,7 +233,8 @@ mod tests {
             v
         };
         assert_eq!(zstd::stream::decode_all(&z[..]).unwrap(), raw);
-        let p = std::env::temp_dir().join(format!("pakon-seek-{}.zst", std::process::id()));
+        let dir = crate::pack::scratch("seek");
+        let p = dir.join("plane.zst");
         std::fs::write(&p, [&[9u8; 5][..], &z].concat()).unwrap();
         let r = SeekReader::open(Arc::new(File::open(&p).unwrap()), 5, z.len() as u64).unwrap();
         assert_eq!(r.len(), raw.len() as u64);
@@ -256,6 +244,6 @@ mod tests {
             assert_eq!(b, raw[at..at + n]);
         }
         drop(r);
-        std::fs::remove_file(&p).ok();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

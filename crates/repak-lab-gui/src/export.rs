@@ -28,53 +28,9 @@ pub fn geom(b: &FrameBox) -> Geom {
     [b.first_line, b.last_line, b.first_px, b.last_px]
 }
 
-/// The frame `b` as TLB's 12-bit output at 1/`scale` size (point-sampled along the film,
-/// averaged over `scale` pixels across it), film travel along the width, pixel 0 at the top.
-/// At scale 1 this is exactly what `frames --kodak` renders from. With `patch` the IR-cleaned
-/// pixels replace the scanned ones.
-pub fn frame12(roll: &Roll, render: &Render, b: &FrameBox, scale: usize, patch: Option<&Patch>) -> Result<Image12, String> {
-    let scale = scale.max(1);
-    let (fw, fh) = (b.lines(), b.pixels());
-    let (w, h) = ((fw / scale).max(1), (fh / scale).max(1));
-    let mut data = vec![0u16; w * h * 3];
-    roll.box_x14(b, scale, patch, |x, line| {
-        let x = x / scale;
-        if x >= w {
-            return;
-        }
-        for y in 0..h {
-            let n = scale.min(fh - y * scale).max(1);
-            let mut acc = [0u32; 3];
-            for k in 0..n {
-                let o = render.kodak.pixel(line[y * scale + k]);
-                for c in 0..3 {
-                    acc[c] += o[c] as u32;
-                }
-            }
-            for c in 0..3 {
-                data[(y * w + x) * 3 + c] = (acc[c] / n as u32) as u16;
-            }
-        }
-    })
-    .map_err(|e| e.to_string())?;
-    Ok(Image12 { w, h, data })
-}
-
-/// The display values of the frame as 16 bits (what the `frames` TIFFs hold), full size; with
-/// `patch` IR-cleaned, with the user's adjustments `adj`.
-pub fn plain16(roll: &Roll, render: &Render, b: &FrameBox, patch: Option<&Patch>, adj: &Adjust) -> Result<(usize, usize, Vec<u16>), String> {
-    let (w, h, x) = roll.frame_x(b, render, 1, patch, adj).map_err(|e| e.to_string())?;
-    Ok((w, h, x.iter().map(|v| (v * 65535.0).round() as u16).collect()))
-}
-
-/// The plain rendering's display values (from `Roll::frame_x` without adjustments) with the
-/// adjustments, to 8-bit display RGB, turned (as `Roll::frame_rgb8_adjusted`).
-pub fn plain_finish(render: &Render, w: usize, h: usize, mut x: Vec<f32>, orient: Orient, adj: &Adjust, scale: usize) -> Rgb8 {
-    adj.apply_display(&mut x, w, h, render, scale);
-    let lut = repak_lab::session::scan::display_lut8();
-    let data: Vec<u8> = x.iter().map(|v| lut[(v * 4095.0).round().clamp(0.0, 4095.0) as usize]).collect();
-    let (w, h, rgb) = orient.apply(&data, w, h);
-    Rgb8 { w, h, rgb }
+/// `Roll::frame12` with the error as text (at scale 1 exactly what `frames --kodak` renders from).
+fn frame12(roll: &Roll, render: &Render, b: &FrameBox, scale: usize, patch: Option<&Patch>) -> Result<Image12, String> {
+    roll.frame12(b, render, scale, patch).map_err(|e| e.to_string())
 }
 
 /// A square of up to 9 x 9 pixels of box `b` around strip line `line`, pixel `px`.
@@ -352,7 +308,7 @@ fn print_frames(pj: &PrintJob, frames: &[(usize, FrameBox, Orient)], labels: &[S
         .iter()
         .enumerate()
         .map(|(n, (_, b, o))| {
-            let (w, h) = if o.quarter_turns % 2 == 1 { (b.pixels(), b.lines()) } else { (b.lines(), b.pixels()) };
+            let (w, h) = print::Frame::size_for(b.lines(), b.pixels(), o.quarter_turns % 2 == 1);
             let colour = if kodak.get(n).copied().unwrap_or(false) { "kodak" } else { "plain" };
             let caption = if pj.caption.trim().is_empty() { String::new() } else { expand(&pj.caption, ctx, &labels[n], n + 1, colour) };
             print::Frame { w, h, label: labels[n].clone(), caption, copies: pj.copies.max(1) }
@@ -409,14 +365,9 @@ fn print_names(pj: &PrintJob, plan: &print::Plan, names: &[(String, String)], ct
 
 /// A print page as a JPEG with its density and the export's metadata.
 fn write_print_jpeg(path: &Path, img: &Rgb8, dpi: u32, meta: &wr::ImageMeta) -> Result<(), String> {
-    let f = std::fs::File::create_new(path).map_err(|e| e.to_string())?;
-    let mut enc = jpeg_encoder::Encoder::new(std::io::BufWriter::new(f), PRINT_QUALITY);
-    enc.set_density(jpeg_encoder::PixelDensity::dpi(dpi.min(u16::MAX as u32) as u16));
-    for seg in wr::jpeg_app1(meta) {
-        enc.add_app_segment(1, seg).map_err(|e| e.to_string())?;
-    }
-    let (w, h) = (u16::try_from(img.w).map_err(|_| "page too wide for JPEG")?, u16::try_from(img.h).map_err(|_| "page too tall for JPEG")?);
-    enc.encode(&img.rgb, w, h, jpeg_encoder::ColorType::Rgb).map_err(|e| e.to_string())
+    let f = std::io::BufWriter::new(std::fs::File::create_new(path).map_err(|e| e.to_string())?);
+    let dpi = dpi.min(u16::MAX as u32) as u16;
+    wr::jpeg8(f, img.w, img.h, &img.rgb, false, PRINT_QUALITY, Some(dpi), Some(meta)).map_err(|e| e.to_string())
 }
 
 /// What an export does with a file that already exists (the UI asks first, see
@@ -873,7 +824,7 @@ pub fn run_export(
             let r = if job.existing == Existing::Skip && path.exists() {
                 Ok(Wrote::Skipped)
             } else {
-                patch().and_then(|p| plain16(roll, render, b, p.as_deref(), &adj)).and_then(|(w, h, d)| {
+                patch().and_then(|p| roll.frame16(b, render, p.as_deref(), &adj).map_err(|e| e.to_string())).and_then(|(w, h, d)| {
                     let (w, h, d) = orient.apply(&d, w, h);
                     // B&W without toning: greyscale.
                     let grey = if render.path == ColourPath::Grey { wr::neutral(&d) } else { None };
@@ -910,7 +861,7 @@ pub fn run_export(
                             _ => Err("no balance".into()),
                         }
                     } else {
-                        roll.frame_rgb8_adjusted(b, render, 1, *orient, p.as_deref(), &adj).map_err(|e| e.to_string())
+                        roll.frame_rgb8(b, render, 1, *orient, p.as_deref(), &adj).map_err(|e| e.to_string())
                     }
                 });
                 match img {
@@ -930,16 +881,9 @@ pub fn run_export(
                         }
                         if job.jpeg {
                             let r = publish(&jpg_path, job.existing, |part| {
-                                let f = std::fs::File::create_new(part).map_err(|e| e.to_string())?;
-                                let mut enc = jpeg_encoder::Encoder::new(std::io::BufWriter::new(f), job.quality.clamp(1, 100));
-                                for seg in wr::jpeg_app1(&meta) {
-                                    enc.add_app_segment(1, seg).map_err(|e| e.to_string())?;
-                                }
-                                match &grey {
-                                    Some(g) => enc.encode(g, img.w as u16, img.h as u16, jpeg_encoder::ColorType::Luma),
-                                    None => enc.encode(&img.rgb, img.w as u16, img.h as u16, jpeg_encoder::ColorType::Rgb),
-                                }
-                                .map_err(|e| e.to_string())
+                                let f = std::io::BufWriter::new(std::fs::File::create_new(part).map_err(|e| e.to_string())?);
+                                let (data, is_grey) = grey.as_ref().map_or((&img.rgb, false), |g| (g, true));
+                                wr::jpeg8(f, img.w, img.h, data, is_grey, job.quality, None, Some(&meta)).map_err(|e| e.to_string())
                             });
                             step(&format!("{stem}.jpg"), r, &mut res, &mut log);
                         }
@@ -1049,7 +993,7 @@ fn print_pages(
         res.notes.push(format!("print: {n}"));
     }
     // The frame rendered last (copies follow each other) and its IR patch.
-    let mut last: Option<((usize, usize), Rgb8)> = None;
+    let mut last = print::LastFrame::default();
     let mut patch: Option<(usize, PatchResult)> = None;
     for (k, page) in plan.pages.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -1060,28 +1004,22 @@ fn print_pages(
         let single = s.layout == print::Layout::Single;
         let meta = wr::ImageMeta { film: c.film.clone(), iso: c.iso, frame: single.then(|| labels[page.cells[0].frame].clone()) };
         let r = publish(&job.dir.join(&names[k]), job.existing, |part| {
-            let img = print::compose(page, |cell| {
+            let img = print::compose_shared(page, |cell| {
                 let n = cell.frame;
                 let (_, b, orient) = &job.frames[n];
-                let (fw, fh) = if orient.quarter_turns % 2 == 1 { (b.pixels(), b.lines()) } else { (b.lines(), b.pixels()) };
-                let (nw, nh) = cell.need();
-                let scale = (fw / nw.max(1)).min(fh / nh.max(1)).max(1);
-                if let Some((key, img)) = &last
-                    && *key == (n, scale)
-                {
-                    return Ok(img.clone());
-                }
-                if patch.as_ref().is_none_or(|p| p.0 != n) {
-                    patch = Some((n, ir_patch(c.roll, c.ir, b)));
-                }
-                let p = patch.as_ref().map_or(Ok(None), |p| p.1.clone())?;
-                let adj = b.adjust.unwrap_or(job.roll_adjust);
-                let img = match (c.kodak[n], c.kd, c.bal) {
-                    (true, Some(kd), Some(bl)) => kd.render(c.roll, c.render, bl, b, scale, *orient, p.as_deref(), &adj)?,
-                    _ => c.roll.frame_rgb8_adjusted(b, c.render, scale, *orient, p.as_deref(), &adj).map_err(|e| e.to_string())?,
-                };
-                last = Some(((n, scale), img.clone()));
-                Ok(img)
+                let (fw, fh) = print::Frame::size_for(b.lines(), b.pixels(), orient.quarter_turns % 2 == 1);
+                let scale = cell.scale_for(fw, fh);
+                last.get(n, scale, || {
+                    if patch.as_ref().is_none_or(|p| p.0 != n) {
+                        patch = Some((n, ir_patch(c.roll, c.ir, b)));
+                    }
+                    let p = patch.as_ref().map_or(Ok(None), |p| p.1.clone())?;
+                    let adj = b.adjust.unwrap_or(job.roll_adjust);
+                    match (c.kodak[n], c.kd, c.bal) {
+                        (true, Some(kd), Some(bl)) => kd.render(c.roll, c.render, bl, b, scale, *orient, p.as_deref(), &adj),
+                        _ => c.roll.frame_rgb8(b, c.render, scale, *orient, p.as_deref(), &adj).map_err(|e| e.to_string()),
+                    }
+                })
             })?;
             write_print_jpeg(part, &img, s.dpi, &meta)
         });

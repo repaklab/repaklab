@@ -930,9 +930,7 @@ mod tests {
             roll.parts[0]
                 .strip
                 .registered(0, roll.reg_lines - 1, |_, raw| {
-                    for (i, v) in l16.iter_mut().enumerate() {
-                        *v = crate::session::scan::correct(raw[i], t.dark[i % 3][i / 3], t.bright[i % 3][i / 3]);
-                    }
+                    t.correct_line(raw, &mut l16);
                     st.push(&l16);
                 })
                 .unwrap();

@@ -4,7 +4,6 @@
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use crate::eeprom;
 use crate::frames as fr;
 
 /// PNG previews are this factor smaller than the frame.
@@ -225,7 +224,9 @@ fn tiff16_n(path: &Path, w: usize, h: usize, data: &[u16], n: usize, px: usize, 
     ]);
     let (hdr, _) = tiff_structure(ifd0, exif);
     o.write_all(&hdr)?;
-    o.write_all(&crate::bytes::u16s_to_le(data))?;
+    for c in data.chunks(1 << 16) {
+        o.write_all(&crate::bytes::u16s_to_le(c))?;
+    }
     o.flush()?;
     Ok(())
 }
@@ -248,34 +249,39 @@ pub fn neutral<T: Copy + PartialEq>(rgb: &[T]) -> Option<Vec<T>> {
 }
 
 fn png8_n(f: impl Write, w: usize, h: usize, data: &[u8], n: usize, meta: Option<&ImageMeta>) -> std::io::Result<()> {
-    let mut z = vec![0x78, 0x01];
-    let mut raw = Vec::with_capacity(h * (w * n + 1));
-    for y in 0..h {
-        raw.push(0);
-        raw.extend_from_slice(&data[y * w * n..(y + 1) * w * n]);
-    }
-    let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
-    for (i, b) in blocks.iter().enumerate() {
-        z.push(u8::from(i + 1 == blocks.len()));
-        let n = b.len() as u16;
-        z.extend(n.to_le_bytes());
-        z.extend((!n).to_le_bytes());
-        z.extend_from_slice(b);
-    }
+    // The filtered rows (filter byte 0, then the row), as stored deflate blocks of up to 65535
+    // bytes in a zlib stream: built block by block, no copy of the whole image.
+    let row = w * n + 1;
+    let raw_len = h * row;
+    let raw_byte = |i: usize| if i % row == 0 { 0 } else { data[(i / row) * w * n + i % row - 1] };
+    let mut z = Vec::with_capacity(raw_len + raw_len / 65535 * 5 + 11);
+    z.extend([0x78, 0x01]);
     let (mut a, mut b) = (1u32, 0u32);
-    for x in &raw {
-        a = (a + *x as u32) % 65521;
-        b = (b + a) % 65521;
+    let blocks = raw_len.div_ceil(65535);
+    for k in 0..blocks {
+        let (s, e) = (k * 65535, ((k + 1) * 65535).min(raw_len));
+        z.push(u8::from(k + 1 == blocks));
+        let len = (e - s) as u16;
+        z.extend(len.to_le_bytes());
+        z.extend((!len).to_le_bytes());
+        for i in s..e {
+            let x = raw_byte(i);
+            z.push(x);
+            a = (a + x as u32) % 65521;
+            b = (b + a) % 65521;
+        }
     }
     z.extend(((b << 16) | a).to_be_bytes());
     let mut out = BufWriter::new(f);
     out.write_all(b"\x89PNG\r\n\x1a\n")?;
     let mut chunk = |kind: &[u8], data: &[u8]| -> std::io::Result<()> {
         out.write_all(&(data.len() as u32).to_be_bytes())?;
-        let mut c = kind.to_vec();
-        c.extend_from_slice(data);
-        out.write_all(&c)?;
-        out.write_all(&eeprom::crc32(&c).to_be_bytes())
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(kind);
+        crc.update(data);
+        out.write_all(kind)?;
+        out.write_all(data)?;
+        out.write_all(&crc.finalize().to_be_bytes())
     };
     let mut ihdr = Vec::new();
     ihdr.extend((w as u32).to_be_bytes());
@@ -310,6 +316,25 @@ pub fn jpeg_app1(meta: &ImageMeta) -> [Vec<u8>; 2] {
         [b"Exif\0\0".as_slice(), &meta.exif()].concat(),
         [b"http://ns.adobe.com/xap/1.0/\0".as_slice(), meta.xmp().as_bytes()].concat(),
     ]
+}
+
+/// A baseline JPEG of 8-bit `data` (`grey`: one sample per pixel, else RGB), `quality` 1..=100,
+/// `dpi` (if any) in the JFIF header, `meta` (if any) as EXIF and XMP APP1 segments. Width and
+/// height above 65535 are an error.
+#[allow(clippy::too_many_arguments)]
+pub fn jpeg8(out: impl Write, w: usize, h: usize, data: &[u8], grey: bool, quality: u8, dpi: Option<u16>, meta: Option<&ImageMeta>) -> std::io::Result<()> {
+    let (Ok(w16), Ok(h16)) = (u16::try_from(w), u16::try_from(h)) else {
+        return Err(std::io::Error::other(format!("{w} x {h} px is too large for JPEG")));
+    };
+    let mut enc = jpeg_encoder::Encoder::new(out, quality.clamp(1, 100));
+    if let Some(d) = dpi {
+        enc.set_density(jpeg_encoder::PixelDensity::dpi(d));
+    }
+    for seg in meta.map(jpeg_app1).into_iter().flatten() {
+        enc.add_app_segment(1, seg).map_err(std::io::Error::other)?;
+    }
+    let ty = if grey { jpeg_encoder::ColorType::Luma } else { jpeg_encoder::ColorType::Rgb };
+    enc.encode(data, w16, h16, ty).map_err(std::io::Error::other)
 }
 
 /// The preview of a 16-bit RGB frame: [`PREVIEW`] × [`PREVIEW`] box average of the display

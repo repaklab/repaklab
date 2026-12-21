@@ -11,6 +11,8 @@ use crate::frames::{Choice, Framing};
 
 /// File name of the user's boxes and orientation in the packed roll (at its root).
 pub const EDITS_FILE: &str = "edits.toml";
+/// Where a scan more sets the roll's edits aside (the new strips can move its roll lines).
+pub const EDITS_BEFORE_MORE_FILE: &str = "edits-before-more.toml";
 const FORMAT: &str = "repak-lab edits";
 
 /// `{ quarter_turns = 2, mirror = true }`.
@@ -333,13 +335,13 @@ pub struct Edits {
     pub ir_clean: bool,
     /// The roll's adjustments (frames without their own).
     pub roll_adjust: Adjust,
-    /// The frame order; `order reversed|manual` line only when not film order.
+    /// The frame order (`order` key).
     pub order: Order,
-    /// The picture format(s) the roll is framed with (docs/design/frame-geometry.md §1);
-    /// `format full|half|xpan` line only when not auto.
+    /// The picture format(s) the roll is framed with (docs/design/frame-geometry.md §1;
+    /// `format` key, default auto).
     pub format: Choice,
-    /// The even-light step of the plain rendering (`crate::flat`, frame-geometry.md §3): on by
-    /// default; `even_light 0` only when the user turned it off.
+    /// The even-light step of the plain rendering (`crate::flat`, frame-geometry.md §3; on by
+    /// default).
     pub even_light: bool,
 }
 
@@ -527,10 +529,9 @@ pub(crate) fn auto_box(first_line: usize, last_line: usize, first_px: usize, las
 /// The packed roll's edits.toml, if there is one.
 pub fn read_edits(dir: &Path) -> Result<Option<Edits>, RollError> {
     let p = dir.join(EDITS_FILE);
-    if !crate::pack::exists(&p) {
+    let Some(t) = crate::pack::read_to_string_opt(&p).map_err(|e| RollError::io(format!("reading {}", p.display()), e))? else {
         return Ok(None);
-    }
-    let t = crate::pack::read_to_string(&p).map_err(|e| RollError::io(format!("reading {}", p.display()), e))?;
+    };
     Edits::from_toml(&t).map(Some).map_err(|e| RollError::Bad(format!("{}: {e}", p.display())))
 }
 

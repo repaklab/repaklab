@@ -6,8 +6,8 @@
 //! (`D:/scans/2026-12-11_1815.fx35/strip_01/scan.toml`). [`split`] resolves one by its text alone
 //! (the first ancestor named `*.fx35`); [`exists`], [`open_plane`] and [`write_file`] work only
 //! inside an archive, [`read`] also reads a plain file on disk (a `frames.toml` beside a roll, a
-//! DX sensor trace). A plane `X.raw` is stored as `X.raw.zst` (or, in tests, plain `X.raw`);
-//! [`open_plane`] and [`exists`] treat both as `X.raw`.
+//! DX sensor trace). A plane `X.raw` is stored as `X.raw.zst`; a plain stored `X.raw` (only tests
+//! write one) is still read, for compatibility. [`open_plane`] and [`exists`] treat both as `X.raw`.
 //!
 //! Opened archives are cached by path (and re-read when the file's length or time changed, or
 //! after a [`zip::Writer::commit`] on it).
@@ -118,6 +118,22 @@ pub fn read_to_string(path: &Path) -> io::Result<String> {
     String::from_utf8(read(path)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// [`read`], with a missing file as `None`.
+pub fn read_opt(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`read_to_string`], with a missing file as `None`.
+pub fn read_to_string_opt(path: &Path) -> io::Result<Option<String>> {
+    read_opt(path)?
+        .map(|b| String::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
+        .transpose()
+}
+
 /// A raw plane (`strip.raw`, `strip-ir.raw`) opened for positional reads, wherever it is stored.
 pub enum Plane {
     /// Uncompressed bytes at `[base, base + len)` of the archive file (a plain stored entry).
@@ -189,7 +205,7 @@ pub fn write_file(path: &Path, data: &[u8]) -> io::Result<()> {
 /// A scratch folder for one test (made empty), under the system temp folder.
 #[cfg(test)]
 pub(crate) fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("pakon-{name}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("repak-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

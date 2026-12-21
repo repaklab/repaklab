@@ -22,7 +22,7 @@ use repak_lab::frames::{Choice, Kind};
 use repak_lab::ir::Cleaner;
 use repak_lab::roll::edits::{Order, move_items};
 use repak_lab::roll::{self, Edits, FilmChoice, FrameBox, OpenOpts, Orient, Origin, Roll};
-use repak_lab::session::scan::display_lut8;
+use repak_lab::roll::to8;
 use slint::{ComponentHandle, Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
 use crate::boxes::{self, Grab, Limits};
@@ -326,7 +326,7 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
             }
             (Prep::Plain(w, h, x), _) => {
                 let hist = view.then(|| Arc::new(job.adjust.histogram_display(x, &ctx.render)));
-                (export::plain_finish(&ctx.render, *w, *h, x.clone(), job.orient, &job.adjust, scale), hist)
+                (roll::x_to_rgb8(&ctx.render, *w, *h, x.clone(), job.orient, &job.adjust, scale), hist)
             }
             (Prep::Kodak(_), None) => unreachable!("Kodak image without Kodak data"),
         });
@@ -453,7 +453,6 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
     // Overview tiles from the binned columns with the roll's display fit, in display order: a
     // roll read backward is drawn mirrored (film order left to right, boxes::Axis), each tile
     // made from the columns counted from the strip's end.
-    let lut = display_lut8();
     let mirror = ctx.backward();
     for col0 in (0..cols).step_by(TILE_COLS) {
         let n = TILE_COLS.min(cols - col0);
@@ -465,8 +464,7 @@ fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, t
                 let i = (src * rows + r) * 3;
                 let v = ctx.render.x([ov.x14[i], ov.x14[i + 1], ov.x14[i + 2]]);
                 let o = &mut px[r * n + c];
-                let q = |x: f32| lut[(x * 4095.0).round().clamp(0.0, 4095.0) as usize];
-                *o = Rgb8Pixel { r: q(v[0]), g: q(v[1]), b: q(v[2]) };
+                *o = Rgb8Pixel { r: to8(v[0]), g: to8(v[1]), b: to8(v[2]) };
             }
         }
         send(Msg::Tile { epoch, col0, cols: n, buf })?;

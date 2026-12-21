@@ -3,6 +3,7 @@
 //! Nothing here holds a strip in memory: its plane is read in chunks, positionally.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::edits::{Directions, FrameBox, Orient};
@@ -11,8 +12,9 @@ use crate::adjust::Adjust;
 use crate::colour::{NegMatrix, Path as ColourPath, Render};
 use crate::frames::{self as fr, Format, Framing, Statistic};
 use crate::ir::Patch;
+use crate::render::Image12;
 use crate::session::mode::Mode;
-use crate::session::scan::{Tables, correct, display_lut8};
+use crate::session::scan::{Tables, display_lut8};
 
 /// Where to look when the roll itself keeps no tables / matrix (see
 /// [`load_tables`] / [`load_matrix`]).
@@ -26,6 +28,9 @@ pub struct OpenOpts {
     /// ([`crate::flat`], docs/design/frame-geometry.md §3).
     pub no_flatten: bool,
 }
+
+/// How [`Roll::tables_src`] starts when the roll kept no correction tables.
+pub const NO_TABLES: &str = "no tables kept";
 
 /// A packed roll opened for offline work.
 pub struct Roll {
@@ -101,8 +106,18 @@ pub struct Analysis {
     /// strip's) and the format of each frame of `framing`.
     pub kind: fr::Kind,
     pub kinds: Vec<fr::Kind>,
+    /// Picture runs of nominal length per format tried ([`fr::Layout::nominal`]; a cut-strips
+    /// roll: the first strip's).
+    pub nominal: Vec<(fr::Kind, usize)>,
     pub render: Render,
     pub overview: Overview,
+}
+
+/// What one pass over one strip gives (before the display fit, which is made over all strips).
+struct PartScan {
+    layout: fr::Layout,
+    overview: Overview,
+    samples: Vec<[u16; 3]>,
 }
 
 /// A decoded 8-bit RGB image, rows top to bottom.
@@ -120,7 +135,16 @@ impl Roll {
     /// numbers, [`strip_order`], else feed order; the mode, tables and matrix of the first strip
     /// fed, which all strips of one scan share).
     pub fn open(top: &Path, o: &OpenOpts) -> Result<Roll, RollError> {
-        let dirs = super::strip_dirs(top)?;
+        Self::open_dirs(top, super::strip_dirs(top)?, o)
+    }
+
+    /// One strip opened as a roll of its own: `dir` is an uncut packed roll (`X.fx35`) or a
+    /// strip inside a cut-strips roll (`X.fx35/strip_NN`).
+    pub fn open_strip(dir: &Path, o: &OpenOpts) -> Result<Roll, RollError> {
+        Self::open_dirs(dir, vec![dir.to_path_buf()], o)
+    }
+
+    fn open_dirs(top: &Path, dirs: Vec<PathBuf>, o: &OpenOpts) -> Result<Roll, RollError> {
         let dir = dirs[0].as_path();
         // Each strip's scan.toml is parsed once, here: the first strip fed must have one (the
         // roll's mode); another strip without a readable one only has no DX numbers.
@@ -191,10 +215,19 @@ impl Roll {
         let (tables, tables_src) = match load_tables(dir, o.tables.as_deref(), fmt.pixels)? {
             Some(t) => t,
             // The first strip fed: its film-base levels stand in for missing tables.
-            None => (
-                fr::base_tables(&StripFile::open(dir, fmt.pixels, stagger)?.base_levels()?),
-                "no tables kept: gains from each pixel's film base".into(),
-            ),
+            None => {
+                let levels = match parts.iter().find(|p| p.dir == dir) {
+                    Some(p) => p.strip.base_levels()?,
+                    None => StripFile::open(dir, fmt.pixels, stagger)?.base_levels()?,
+                };
+                (
+                    fr::base_tables(&levels),
+                    format!(
+                        "{NO_TABLES}: gains from each pixel's film base (99.5th percentile) to {}, no dark subtraction",
+                        fr::BASE_TARGET
+                    ),
+                )
+            }
         };
         // Even light across the line, measured on the first strip's film base.
         let flat = if o.no_flatten || mode.film.framing() != fr::Film::Negative {
@@ -249,37 +282,41 @@ impl Roll {
     /// numbers, one display fit over all strips, the overviews joined.
     pub fn analyse(&self, progress: Option<&AtomicUsize>) -> Result<Analysis, RollError> {
         let bin = self.fmt.decimation;
-        let mut joined: Option<Analysis> = None;
-        let mut samples_all: Vec<[u16; 3]> = Vec::new();
+        let mut joined: Option<PartScan> = None;
         for p in &self.parts {
-            let (a, samples) = self.scan_part(&p.strip, p.reg_lines, progress)?;
-            samples_all.extend(samples);
-            let mut a = a;
-            for f in &mut a.framing.frames {
+            let mut a = self.scan_part(&p.strip, p.reg_lines, progress)?;
+            for f in &mut a.layout.framing.frames {
                 f.first_line += p.offset;
                 f.last_line += p.offset;
             }
-            for r in &mut a.framing.runs {
+            for r in &mut a.layout.framing.runs {
                 r.0 += p.offset / bin;
             }
             match joined.as_mut() {
                 None => joined = Some(a),
                 Some(j) => {
-                    j.framing.frames.extend(a.framing.frames);
-                    j.kinds.extend(a.kinds);
-                    j.framing.runs.extend(a.framing.runs);
+                    j.layout.framing.frames.extend(a.layout.framing.frames);
+                    j.layout.kinds.extend(a.layout.kinds);
+                    j.layout.framing.runs.extend(a.layout.framing.runs);
                     j.overview.cols += a.overview.cols;
                     j.overview.x14.extend(a.overview.x14);
+                    j.samples.extend(a.samples);
                 }
             }
         }
-        let mut j = joined.ok_or_else(|| RollError::Bad("no strips".into()))?;
-        j.render = Render::fit(ColourPath::of(self.mode.film), self.matrix, &samples_all);
-        Ok(j)
+        let j = joined.ok_or_else(|| RollError::Bad("no strips".into()))?;
+        Ok(Analysis {
+            render: Render::fit(ColourPath::of(self.mode.film), self.matrix, &j.samples),
+            framing: j.layout.framing,
+            kind: j.layout.kind,
+            kinds: j.layout.kinds,
+            nominal: j.layout.nominal,
+            overview: j.overview,
+        })
     }
 
     /// [`Self::analyse`] of one strip, with its display-fit samples.
-    fn scan_part(&self, strip: &StripFile, reg_lines: usize, progress: Option<&AtomicUsize>) -> Result<(Analysis, Vec<[u16; 3]>), RollError> {
+    fn scan_part(&self, strip: &StripFile, reg_lines: usize, progress: Option<&AtomicUsize>) -> Result<PartScan, RollError> {
         let bin = self.fmt.decimation;
         let total_cols = reg_lines / bin;
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8).min(total_cols.max(1));
@@ -307,23 +344,16 @@ impl Roll {
             samples.extend(p.samples);
             x.extend(p.cells);
         }
-        let layout = fr::find_layout(&stat, reg_lines, &self.fmt, self.format);
-        let render = Render::fit(ColourPath::of(self.mode.film), self.matrix, &samples);
-        Ok((
-            Analysis {
-                framing: layout.framing,
-                kind: layout.kind,
-                kinds: layout.kinds,
-                render,
-                overview: Overview {
-                    bin,
-                    cols: total_cols,
-                    rows,
-                    x14: x,
-                },
+        Ok(PartScan {
+            layout: fr::find_layout(&stat, reg_lines, &self.fmt, self.format),
+            overview: Overview {
+                bin,
+                cols: total_cols,
+                rows,
+                x14: x,
             },
             samples,
-        ))
+        })
     }
 
     /// Framing columns `c0..c1` of `strip` (and, up to line `end`, the sample lines).
@@ -343,11 +373,7 @@ impl Roll {
         }
         let mut done = 0usize;
         strip.registered(first, last - 1, |j, raw| {
-            for p in 0..px {
-                for c in 0..3 {
-                    line16[p * 3 + c] = correct(raw[p * 3 + c], t.dark[c][p], t.bright[c][p]);
-                }
-            }
+            t.correct_line(raw, &mut line16);
             if j < c1 * bin {
                 stat.push(&line16);
                 // Two lines per framing line feed the overview (offsets 0 and 4).
@@ -392,19 +418,50 @@ impl Roll {
     /// The frame inside `b` as 8-bit display RGB, at 1/`scale` size (point-sampled along the
     /// film, averaged over `scale` pixels across it), turned by `orient`. Film travel runs along
     /// the width before turning.
-    /// With `patch` (IR cleaning, [`crate::ir::Patch`]) its pixels replace the scanned ones.
-    pub fn frame_rgb8(&self, b: &FrameBox, render: &Render, scale: usize, orient: Orient, patch: Option<&Patch>) -> Result<Rgb8, RollError> {
-        self.frame_rgb8_adjusted(b, render, scale, orient, patch, &Adjust::NONE)
+    /// With `patch` (IR cleaning, [`crate::ir::Patch`]) its pixels replace the scanned ones;
+    /// the user's adjustments `adj` ([`crate::adjust`]) go on the display values.
+    pub fn frame_rgb8(&self, b: &FrameBox, render: &Render, scale: usize, orient: Orient, patch: Option<&Patch>, adj: &Adjust) -> Result<Rgb8, RollError> {
+        let scale = scale.max(1);
+        let (w, h, x) = self.frame_x_raw(b, render, scale, patch)?;
+        Ok(x_to_rgb8(render, w, h, x, orient, adj, scale))
     }
 
-    /// [`Self::frame_rgb8`] with the user's adjustments ([`crate::adjust`]) on the display values.
-    pub fn frame_rgb8_adjusted(&self, b: &FrameBox, render: &Render, scale: usize, orient: Orient, patch: Option<&Patch>, adj: &Adjust) -> Result<Rgb8, RollError> {
+    /// The display values of the frame as 16 bits (what the `frames` TIFFs hold), full size, not
+    /// turned; with `patch` IR-cleaned, with the adjustments `adj`.
+    pub fn frame16(&self, b: &FrameBox, render: &Render, patch: Option<&Patch>, adj: &Adjust) -> Result<(usize, usize, Vec<u16>), RollError> {
+        let (w, h, x) = self.frame_x(b, render, 1, patch, adj)?;
+        Ok((w, h, x.iter().map(|v| (v * 65535.0).round() as u16).collect()))
+    }
+
+    /// The frame `b` as TLB's 12-bit output at 1/`scale` size (point-sampled along the film,
+    /// averaged over `scale` pixels across it), film travel along the width, pixel 0 at the top:
+    /// what the Kodak-style rendering starts from. With `patch` the IR-cleaned pixels replace
+    /// the scanned ones.
+    pub fn frame12(&self, b: &FrameBox, render: &Render, scale: usize, patch: Option<&Patch>) -> Result<Image12, RollError> {
         let scale = scale.max(1);
-        let (w, h, x) = self.frame_x(b, render, scale, patch, adj)?;
-        let lut = display_lut8();
-        let data: Vec<u8> = x.iter().map(|v| lut[(v * 4095.0).round().clamp(0.0, 4095.0) as usize]).collect();
-        let (w, h, rgb) = orient.apply(&data, w, h);
-        Ok(Rgb8 { w, h, rgb })
+        let (fw, fh) = (b.lines(), b.pixels());
+        let (w, h) = ((fw / scale).max(1), (fh / scale).max(1));
+        let mut data = vec![0u16; w * h * 3];
+        self.box_x14(b, scale, patch, |x, line| {
+            let x = x / scale;
+            if x >= w {
+                return;
+            }
+            for y in 0..h {
+                let n = scale.min(fh - y * scale).max(1);
+                let mut acc = [0u32; 3];
+                for k in 0..n {
+                    let o = render.kodak.pixel(line[y * scale + k]);
+                    for c in 0..3 {
+                        acc[c] += o[c] as u32;
+                    }
+                }
+                for c in 0..3 {
+                    data[(y * w + x) * 3 + c] = (acc[c] / n as u32) as u16;
+                }
+            }
+        })?;
+        Ok(Image12 { w, h, data })
     }
 
     /// The frame's display values 0..=1 (`colour::Render::x`) at 1/`scale` size, interleaved RGB,
@@ -473,6 +530,21 @@ impl Roll {
             f(j + off - b.first_line, &line);
         })
     }
+}
+
+/// A display value 0..=1 as 8-bit display RGB (`session::scan::display_lut8`, built once).
+pub fn to8(v: f32) -> u8 {
+    static LUT: OnceLock<Vec<u8>> = OnceLock::new();
+    LUT.get_or_init(display_lut8)[(v * 4095.0).round().clamp(0.0, 4095.0) as usize]
+}
+
+/// Display values `x` (`w` x `h`, interleaved RGB, film travel along the width; from
+/// [`Roll::frame_x_raw`]) with the adjustments `adj`, to 8-bit display RGB, turned by `orient`.
+pub fn x_to_rgb8(render: &Render, w: usize, h: usize, mut x: Vec<f32>, orient: Orient, adj: &Adjust, scale: usize) -> Rgb8 {
+    adj.apply_display(&mut x, w, h, render, scale);
+    let data: Vec<u8> = x.iter().map(|&v| to8(v)).collect();
+    let (w, h, rgb) = orient.apply(&data, w, h);
+    Rgb8 { w, h, rgb }
 }
 
 struct Chunk {
@@ -571,7 +643,7 @@ mod tests {
         assert_eq!(got, want);
         assert_eq!(a.overview.cols, roll.reg_lines / 8);
         let b = crate::roll::edits::Edits::from_framing(&a.framing).boxes[2];
-        let img = roll.frame_rgb8(&b, &a.render, 8, Orient { quarter_turns: 1, mirror: false }, None).unwrap();
+        let img = roll.frame_rgb8(&b, &a.render, 8, Orient { quarter_turns: 1, mirror: false }, None, &Adjust::NONE).unwrap();
         assert_eq!((img.w, img.h), (250, 375));
         assert_eq!(img.rgb.len(), 250 * 375 * 3);
     }

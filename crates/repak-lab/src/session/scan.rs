@@ -556,6 +556,14 @@ impl Tables {
     pub fn pixels(&self) -> usize {
         self.dark[0].len()
     }
+    /// One registered raw line (R, G, B per pixel) corrected to 16 bits ([`correct`]) into `out`.
+    pub fn correct_line(&self, raw: &[u16], out: &mut [u16]) {
+        for (p, (r, o)) in raw.chunks_exact(CHANNELS).zip(out.chunks_exact_mut(CHANNELS)).enumerate() {
+            for c in 0..CHANNELS {
+                o[c] = correct(r[c], self.dark[c][p], self.bright[c][p]);
+            }
+        }
+    }
     /// All six tables hold one entry per scan pixel of a supported resolution (Base 8 1500,
     /// Base 16 2000).
     pub fn usable(&self) -> bool {

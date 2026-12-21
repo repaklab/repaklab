@@ -20,7 +20,7 @@ badly on the SELPHY (the user's printer is a CP1500).
 
 ## 1. What it builds on
 
-- Rendering is the export's own (gui.md §4.7): `export::Kd::render` (Kodak path) or `plain_finish`
+- Rendering is the export's own (gui.md §4.7): `export::Kd::render` (Kodak path) or `Roll::frame_rgb8`
   (plain path), with the frame's adjustments, IR clean-up and orientation, giving 8-bit sRGB `Rgb8`. A
   print-ready file never differs in colour from a plain JPEG export.
 - Frame choice, order and file names are the export's (gui.md §4.7-4.8): the Use or marked frames, in the
@@ -167,7 +167,8 @@ print-sheets <roll.fx35> [--paper 4x6] [--layout single|grid|index] [--cell 4x6]
 `print::compose` asks for each cell's frame at the export scale nearest above `Cell::need`. It then
 resamples with Lanczos-3, so each picture lands at device pixels 1:1.
 
-`print::write_jpeg` writes a baseline JPEG with the dpi in its JFIF header.
+`roll::export::jpeg8` writes a baseline JPEG with the dpi in its JFIF header (and, from the GUI,
+the export's EXIF/XMP metadata).
 
 `roll::frame_labels`, moved from the GUI, gives the DX labels.
 

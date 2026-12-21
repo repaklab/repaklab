@@ -37,11 +37,8 @@ enum Command {
         /// Load a firmware file instead of our own, e.g. Pakon7.hex from your own copy of the
         /// original driver (program files\Pakon\F-135\F135Driver). Only known images are
         /// accepted.
-        #[arg(long, conflicts_with_all = ["own", "stage"])]
+        #[arg(long, conflicts_with = "stage")]
         firmware: Option<PathBuf>,
-        /// Our own firmware (the default; kept for scripts).
-        #[arg(long, hide = true)]
-        own: bool,
         /// A hardware bring-up build of our firmware instead of the release image (design
         /// §16): hw1 = USB and the FX2's own node only, hw2 = + pins, IFCLK and GPIF; neither
         /// talks to the PICs. Bring-up only, not for scanning.
@@ -233,8 +230,8 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Stage-7 film scan of a loaded scanner (0F05:F135, F-135 Plus), one strip, at Base 16 or
-    /// Base 8, for colour negative, positive, B&W or B&W C41 film. Reads the unit's calibration
+    /// Stage-7 film scan of a loaded scanner (0F05:F135, F-135 Plus), one roll (or cut strips
+    /// with --strips), at Base 16, 8 or 4, for colour negative, positive, B&W or B&W C41 film. Reads the unit's calibration
     /// EEPROM (read-only), runs the stage-2 init and the corrections at the scan's resolution
     /// with the film's light config (guide thresholds, dark, LEDs), then scans in the
     /// original's order with the motor running; stops at film end, marker loss, the time limit
@@ -257,11 +254,8 @@ enum Command {
         /// Scratch Removal (IR lane, recorded raw to strip-ir.raw) is ON by default for colour
         /// negative at every resolution (other films scan without it); --no-ir turns it off
         /// (not at Base 4, which always scans with IR).
-        #[arg(long, conflicts_with = "ir")]
+        #[arg(long)]
         no_ir: bool,
-        /// Ask for IR explicitly (the default for colour negative; refused for other films).
-        #[arg(long, hide = true)]
-        ir: bool,
         /// Wall-clock limit of the data flow, 1..=900 s.
         #[arg(long, default_value_t = session::scan::DEFAULT_SECONDS)]
         max_seconds: u64,
@@ -269,11 +263,8 @@ enum Command {
         /// only, about every 5 ms on a second thread, between the scan's own commands) to
         /// dx-raw.csv (ms,line,stored,ch0,ch1,ch2,ch3), for our own DX decoder; --no-dx-raw
         /// turns it off.
-        #[arg(long, conflicts_with = "dx_raw")]
+        #[arg(long)]
         no_dx_raw: bool,
-        /// Record the raw DX sensors (the default; kept for scripts).
-        #[arg(long, hide = true)]
-        dx_raw: bool,
         /// Cut strips: feed the strips one after another; each goes into its own folder
         /// strip_01, strip_02, ... inside the roll. Press Enter when the last strip is through
         /// ("done"); Ctrl-C stops at once. Without it: one uncut roll, ending at its film end.
@@ -357,7 +348,7 @@ enum Command {
         /// illuminant line, identity SCPLut), which is what its output of DX-less films shows.
         #[arg(long, value_parser = parse_dx)]
         kodak_dx: Option<(i16, i16)>,
-        /// Base 4 + IR scans: also write each frame cleaned of dust and scratches found in the
+        /// IR scans: also write each frame cleaned of dust and scratches found in the
         /// IR plane (frame_NN_clean.tif/png) and the defect mask (frame_NN_mask.png); ours,
         /// docs/design/ir-clean.md. The uncleaned frames are written as always.
         #[arg(long)]
@@ -384,7 +375,7 @@ enum Command {
         out: Option<PathBuf>,
     },
     /// Decode the DX edge codes in our own software from a scan's raw sensor trace
-    /// (dx-raw.csv, written by `scan --dx-raw`) or any trace CSV (ms,ch0..ch3), offline, no
+    /// (dx-raw.csv, written by `scan` unless --no-dx-raw) or any trace CSV (ms,ch0..ch3), offline, no
     /// USB; compares with the chip's reading (scan.toml [dx]) when the roll has one.
     DxDecode {
         /// A packed roll (`.fx35`, or a strip inside one) with dx-raw.csv, or a trace CSV.
@@ -493,12 +484,10 @@ fn main() -> Result<()> {
         Command::FwInfo { hex } => fw_info(&hex),
         Command::LoadFirmware {
             firmware,
-            own,
             stage,
             dry_run,
             verify,
         } => {
-            let _ = own;
             let source = match firmware {
                 Some(path) => FirmwareSource::File(path),
                 None => FirmwareSource::Own(match stage.as_deref() {
@@ -534,10 +523,8 @@ fn main() -> Result<()> {
             res,
             film,
             no_ir,
-            ir,
             max_seconds,
             no_dx_raw,
-            dx_raw,
             strips,
             strip_wait,
             kodak,
@@ -553,9 +540,9 @@ fn main() -> Result<()> {
             #[cfg(not(feature = "sim"))]
             let simulated: Option<(PathBuf, PathBuf)> = None;
             // IR and raw DX by default (user decision 2026-12-09): IR for colour negative
-            // unless --no-ir (an explicit --ir with another film is refused by the mode check).
-            let ir = !no_ir && (ir || film == "neg");
-            let dx_raw = dx_raw || !no_dx_raw;
+            // unless --no-ir.
+            let ir = !no_ir && film == "neg";
+            let dx_raw = !no_dx_raw;
             let strips = strips.then(|| session::scan::Strips {
                 wait: Duration::from_secs(strip_wait).clamp(Duration::from_secs(1), session::scan::STRIP_WAIT_MAX),
                 max: session::scan::MAX_STRIPS,

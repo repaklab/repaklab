@@ -496,8 +496,9 @@ adjustments built on it are `crates/repak-lab/src/adjust.rs`, docs/design/gui.md
     (0.25, 0.5, 0.25) and amount Sharpness / 100.
 - Saturation and B&W effect are ICC "effect" profiles in the combined transform (§12):
   `Config/ColorCorrection/satminus03..15.pf`, `satplus03..15.pf` (steps of 3), and `cold_bw.pf`,
-  `warm_bw_*.pf`, `sepia_*.pf`; `unity.pf` at defaults. Which profile each value selects is not
-  traced [I: -5..+5 to minus15..plus15].
+  `warm_bw_*.pf`, `sepia_*.pf`; `unity.pf` at defaults. Saturation: which profile each value
+  selects is not traced [I: -5..+5 to minus15..plus15]. B&W effect: traced, §17 (corrects the
+  earlier "not traced").
 
 ## 15. PNR, pyramid noise reduction [C][D]
 
@@ -509,7 +510,7 @@ the end]; everything below is from code and data files.
 - **Place** [C]: first step of the export, on the three 12-bit planes (printing density x 1000), each
   channel alone, no rotation to luma/chroma, before film LUT, balance, falloff. Resolution plays no
   part. Both colour-negative modes (Standard, Premium) have it on; B&W and B&W C41 use the same
-  path (source type 1). Slides use another path (not traced).
+  path (source type 1). Slides use another path (traced, §16): no PNR on it.
 - **Per-frame rule** [C][D]: applied only if `MinHighStopExposure < level < MaxHighStopExposure` or
   `MaxLowStopExposure < level < MinLowStopExposure` (strict), `level` = the scene exposure level of
   §10. In the install's files: ISO 400, 800, 1000, 1600, 3200 every frame (-1.0 and up, or below 0.0);
@@ -542,3 +543,85 @@ the end]; everything below is from code and data files.
 - **Open**: borders and the rounding of down/up are from the assembly with no Kodak output to confirm;
   modes 1 and 2 of PNR (CN-Fps path) are not decoded; the balance statistics use the unfiltered
   image [I].
+
+## 16. Slides (path "CP-Balance") [C][D][V]
+
+Source: `work/reports/slide-decode.txt` (static reading, 2026-12-21); our code `render/slide.rs`,
+checked for exact equality (no tolerance needed) against the numpy prototype
+`work/decomp/slide/slide.py` through its golden numbers. **No slide has ever been scanned with this
+software and there is no Kodak output of a slide: nothing here was compared with a real slide or
+with Kodak's picture of one.** The port proves port = prototype, not port = Kodak.
+
+- **TLB's part** [C][D]: corrected 14-bit values -> the same density table as for negatives
+  (entry i = trunc(3500 log10(16383 / i))) -> the PosMatrix (calibration EEPROM section A +0x9E, 30
+  floats; 0.25 on the diagonal and 0 elsewhere on all five known units; our scan does not store it,
+  the port uses the constant) -> 12 bits, trunc(0.25 x density + 0.5), i.e. density x 875 per
+  decade. A clear gate is about 16000 of 16383 after correction (the second lamp-on with the
+  open-gate on-times, which our scan already does for positive film), equal in R, G, B.
+- **ColRev** [C][D] (corrects "proprietary kernel, not decoded"): only the ICC device link
+  `Config/ColorCorrection/ColRevLut1.pf` ("Pakon CMY to ROMM12 Profile": identity matrix, 511-entry
+  input curves, 31^3 grid) run over the planes; input v / 4095, output x 4095 = ROMM RGB (gamma
+  1.8) in 12 bits [V: grey density stays grey within 8 codes; +0.3 density in one channel moves the
+  others by 10..50 %, the dye clean-up the plain transmission view lacks]. Interpolation inside the
+  grid is KCMS's and not decoded [I]; ours is trilinear, output rounding to nearest [I].
+  `ColRevLutS6.lut` is passed along and never read.
+- **Switches** [C]: "colour correction" (density table, matrix, link) and "scene balance" (Ansel)
+  are separate options. Our app: Kodak colour = density table .. brightness table .. romm.pf ..
+  srgb.pf; scene balance = DSBA + SRA on top, **off by default** (it is the biggest risk, below).
+- **Ansel path** [C]: sourceType colorPositive, metric 3 (ROMM12). Film base, DX code and
+  generation play no part; every frame is analysed alone (no roll statistic). Modules that change
+  pixels: 3BandLut and SRA (DSBA's result goes into it); no PNR, FUGC, falloff, SCPLut, flesh or
+  auto tone.
+- **3BandLut** [C][D]: `luts6_postROMM_equalRGBshort.lut`, 4096 entries, same for R, G, B (file
+  comment: brightness 1.34, gamma 1.1); on the picture, and on the 376-px analysis image before
+  DSBA. A neutral density 1.0 lands on 1548 after it (Kodak's grey point is 1550) [V]. In the
+  prototype and our code it is also applied without the balance; the report's text 1.7 reads as if
+  "without scene balance" skipped it [I, unresolved, see the report's list of doubts].
+- **DSBA** [C], parameters `dsba-params-srcType-metric-colorPositive-rom12.dpi`: the analysis image
+  in strip order (§2) in 24 x 35 blocks (short side 24, long side trunc(24 x long / short), block
+  size trunc(0.75 x side / blocks), centred, mean (n + 2 sum) / 2n); each mean through
+  `common-sraFwdLut-metric-rom12.lut` (ROMM -> a print-density-like scale 0..2441, grey 1550);
+  N = (R+G+B)/3, GM = (2G-R-B) >> 2, ILL = (B-R) >> 1. Mask: the 3 x 3 range of N above 2 x 176
+  (inner blocks only; under 2 % of blocks -> all). Mean = Gaussian-weighted (weight 1..4, centre 60 %
+  down, sigma a quarter of the sides) mean of N over the mask + 1.454 x 176; top = weighted
+  (1, 4, 4, 3) maxima of N in four bands of rows - 3.65 x 176; neutral = 0.65 mean + 0.35 top,
+  limited to 1550 +- 880. GM and ILL: mean over blocks that are masked or at least `neutral`, each
+  weighted down for strong colour (Gaussian, sigma 3 buttons of 12.5 / 14.4, aspect 3, floor 0.1)
+  with a narrower exemption in the tungsten direction (9 degrees, width 5, x10); truncated to ints.
+- **SRA** [C], `sra-params-metric-rom12.dpi`: per channel out = back[clamp(curve[fwd[v]] - cast)],
+  `back` = `common-sraBkLut-metric-rom12.lut`; the curve is piecewise linear through nine points
+  that moves `neutral` to 1550 (slope 1 over +-300, eased to the fixed ends 0 and 2441, alpha 0.95,
+  beta 0.70, slope limit 10 when darkening); cast R = trunc(-2/3 GM - ILL), G = trunc(4/3 GM),
+  B = trunc(-2/3 GM + ILL).
+- **Output** [C]: user adjustments on the ROMM codes (pivot 1550), `romm.pf` (matrix, gamma 1.8)
+  -> `srgb.pf`, 8 bits. Our adjustments (adjust.rs) run there, on the 12-bit values after the
+  tables, as for negatives; their black/white ends are found from this output step's grey ramp.
+- **Risk** [V on synthetic slides from our own pictures]: the balance pulls grey to a fixed print
+  grey, and LIGHT slides come out clearly dark (29..53 levels on four test pictures): its constants
+  expect white and scene mean about 5 buttons apart, a contrasty, dense original. Whether Kodak's
+  users saw that is unknown. Hence off by default.
+- **Red-eye** [C]: the setting is stored by TLB and never read; nothing is done in the original.
+- **Not known**: whether the link suits our LEDs (Kodak built it for one device and film it does not
+  name), the KCMS interpolation, how real slide film scans (clear film near 16000? clipping?).
+
+## 17. B&W effects [C][D][V]
+
+Source: slide-decode.txt §3; ours: `render/bw.rs`, `Kodak::finish_effect` / `effect_rgb8`.
+
+- B&W and B&W C41 take the colour-negative path in every step (§1; film base and DX code as
+  there). Kodak does **not** make the picture grey by itself: with effect 0 it stays RGB with
+  whatever faint tint the balance leaves. Grey or toned output is the user's choice,
+  `PutPictureBnWEffect` (0, 1, 2, 4).
+- One Lab -> Lab ICC profile sits between the saturation step and `srgb.pf`: 1 ->
+  `warm_bw_ld0_1_4-5.pf` (a/b up to +1.5 / +5.0 at mid grey, fading to about 0 at black and white),
+  2 -> `cold_bw.pf` (exactly neutral grey, despite the name; L unchanged within 0.4; we call it
+  **neutral**), 4 -> `sepia_ld0_9_22.pf` (a/b up to +9.5 / +22.6), anything else -> `unity.pf`.
+  It ignores the picture's colour except that strongly coloured areas come out a little lighter
+  (L 50 -> 54..62). It works on any film; on colour it gives a toned monochrome picture.
+- Our code: effect inside the ICC step after the user's adjustments (`rpd.pf` -> effect -> `srgb.pf`,
+  the same trilinear evaluation); for the plain B&W rendering, which has no `rpd.pf` step, the
+  same profile is applied on the sRGB picture (sRGB -> Lab -> effect -> sRGB; agrees with the
+  in-chain route within a few levels on a grey ramp). Default none leaves the bytes unchanged.
+- Correction to fugc-decode: a B&W film base will normally pass FUGC's range test (the matrix
+  constants 176 / 457 / 650 lie inside both ranges) [I].
+- Oddity without known effect: for the scene transform TLB labels B&W as type 4, not 1.

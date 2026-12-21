@@ -458,6 +458,12 @@ impl Roll {
     /// what the Kodak-style rendering starts from. With `patch` the IR-cleaned pixels replace
     /// the scanned ones.
     pub fn frame12(&self, b: &FrameBox, render: &Render, scale: usize, patch: Option<&Patch>) -> Result<Image12, RollError> {
+        self.frame12_by(b, scale, patch, |x| render.tlb.pixel(x))
+    }
+
+    /// [`Self::frame12`] with another 14-bit to 12-bit step `f` (the slide path's
+    /// [`crate::render::slide::Slide::romm12`]) instead of the colour-negative TLB path.
+    pub fn frame12_by(&self, b: &FrameBox, scale: usize, patch: Option<&Patch>, f: impl Fn([u16; 3]) -> [u16; 3]) -> Result<Image12, RollError> {
         let scale = scale.max(1);
         let (fw, fh) = (b.lines(), b.pixels());
         let (w, h) = ((fw / scale).max(1), (fh / scale).max(1));
@@ -471,7 +477,7 @@ impl Roll {
                 let n = scale.min(fh - y * scale).max(1);
                 let mut acc = [0u32; 3];
                 for k in 0..n {
-                    let o = render.tlb.pixel(line[y * scale + k]);
+                    let o = f(line[y * scale + k]);
                     for c in 0..3 {
                         acc[c] += o[c] as u32;
                     }

@@ -84,6 +84,40 @@ impl Lut16 {
             let t = &self.in_t[c];
             t[(v[c] as usize).min(t.len() - 1)] / 65535.0 * (g - 1) as f64
         });
+        self.finish(x)
+    }
+
+    /// Any-length input curves: `x` are the three inputs as positions 0..=1 along each curve
+    /// (the curve is read by linear interpolation), then the grid and the output curves as
+    /// [`Self::eval`]. Used for profiles whose input curves are not 4096 long (the slide device
+    /// link: 511 entries, 12-bit input v / 4095) and for Lab -> Lab profiles (input = Lab16 / 65535).
+    pub fn eval_pos(&self, x: [f64; 3]) -> [f64; 3] {
+        let g = (self.grid - 1) as f64;
+        self.finish(std::array::from_fn(|c| {
+            let t = &self.in_t[c];
+            interp_index(t, x[c].clamp(0.0, 1.0) * (t.len() - 1) as f64) / 65535.0 * g
+        }))
+    }
+
+    /// The input curves read at the positions `i / (n - 1)`, scaled to 0..=grid-1, as
+    /// [`Self::eval_grid`] takes them: tables for inputs that come in `n` steps (12-bit: 4096).
+    pub fn prepare_inputs(&self, n: usize) -> [Vec<f64>; 3] {
+        let g = (self.grid - 1) as f64;
+        std::array::from_fn(|c| {
+            let t = &self.in_t[c];
+            (0..n).map(|i| interp_index(t, i as f64 / (n - 1) as f64 * (t.len() - 1) as f64) / 65535.0 * g).collect()
+        })
+    }
+
+    /// The trilinear grid and the output curves, from input curve outputs already scaled to
+    /// 0..=grid-1 ([`Self::prepare_inputs`]).
+    pub fn eval_grid(&self, x: [f64; 3]) -> [f64; 3] {
+        self.finish(x)
+    }
+
+    /// Grid (trilinear) and output curves, from the input curves' outputs scaled to 0..=grid-1.
+    fn finish(&self, x: [f64; 3]) -> [f64; 3] {
+        let g = self.grid;
         let i0: [usize; 3] = std::array::from_fn(|c| (x[c].floor() as usize).min(g - 2));
         let f: [f64; 3] = std::array::from_fn(|c| x[c] - i0[c] as f64);
         let mut out = [0f64; 3];
@@ -119,10 +153,43 @@ fn interp_index(t: &[f64], pos: f64) -> f64 {
     t[i] * (1.0 - fr) + t[i + 1] * fr
 }
 
+/// A Lab16 value (v2 encoding, L 0..65280) through a Lab -> Lab profile, to Lab16.
+fn effect_lab(e: &Lut16, lab: [f64; 3]) -> [f64; 3] {
+    e.eval_pos(lab.map(|v| v / 65535.0))
+}
+
+/// The ICC tags of a profile that [`Lut16::parse`] and the matrix/curve readers need, for the
+/// other modules of this directory.
+pub fn lut16_a2b0(profile: &[u8]) -> Result<Lut16> {
+    Lut16::parse(tag(profile, b"A2B0")?)
+}
+
+/// A matrix/TRC profile's colorants and gamma (`curv` with one entry: u8.8 fixed point).
+pub fn matrix_gamma(profile: &[u8]) -> Result<([[f64; 3]; 3], f64)> {
+    let xyz = |sig: &[u8; 4]| -> Result<[f64; 3]> {
+        let t = tag(profile, sig)?;
+        let v = |k: usize| -> Result<f64> {
+            let b = t.get(8 + 4 * k..12 + 4 * k).ok_or("XYZ tag truncated")?;
+            Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64 / 65536.0)
+        };
+        Ok([v(0)?, v(1)?, v(2)?])
+    };
+    let (r, g, b) = (xyz(b"rXYZ")?, xyz(b"gXYZ")?, xyz(b"bXYZ")?);
+    let t = tag(profile, b"rTRC")?;
+    let n = t.get(8..12).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]])).ok_or("TRC truncated")?;
+    if t.get(0..4) != Some(b"curv") || n != 1 {
+        return Err("expected a gamma-only curve".into());
+    }
+    let gm = u16::from_be_bytes([t[12], t[13]]) as f64 / 256.0;
+    Ok(([[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]], gm))
+}
+
 /// The rendering chain rpd.pf → srgb.pf.
 #[derive(Debug, Clone)]
 pub struct Chain {
     pub rpd: Lut16,
+    /// Colorant matrix of srgb.pf (linear RGB → XYZ D50).
+    pub m: [[f64; 3]; 3],
     /// Inverse colorant matrix of srgb.pf (XYZ → linear RGB).
     pub minv: [[f64; 3]; 3],
     /// srgb.pf tone curve (0..1), increasing.
@@ -172,12 +239,41 @@ impl Chain {
         if trc.windows(2).any(|w| w[1] <= w[0]) {
             return Err("srgb.pf: TRC not increasing".into());
         }
-        Ok(Chain { rpd, minv: inv3(m)?, trc })
+        Ok(Chain { rpd, m, minv: inv3(m)?, trc })
     }
 
     /// One pixel: 12-bit balanced densities → 8-bit sRGB.
     pub fn pixel(&self, v: [u16; 3]) -> [u8; 3] {
-        let lab = self.rpd.eval(v);
+        Self::round8(self.lab_to_srgb(self.rpd.eval(v)))
+    }
+
+    /// [`Self::pixel`] with a B&W effect profile ([`super::bw`]) between `rpd.pf` and `srgb.pf`,
+    /// where Kodak's output step puts it.
+    pub fn pixel_effect(&self, v: [u16; 3], effect: &Lut16) -> [u8; 3] {
+        Self::round8(self.lab_to_srgb(effect_lab(effect, self.rpd.eval(v))))
+    }
+
+    /// A B&W effect on a picture that is already sRGB (display values 0..=1, gamma-encoded by
+    /// `srgb.pf`'s curve): to Lab, the effect, back. For the plain rendering, which has no
+    /// `rpd.pf` step. The same profile as [`Self::pixel_effect`] uses, so the colours agree up
+    /// to the gamut clip.
+    pub fn srgb_effect(&self, rgb: [f64; 3], effect: &Lut16) -> [f64; 3] {
+        let t = &self.trc;
+        let lin: [f64; 3] = std::array::from_fn(|c| interp_index(t, rgb[c].clamp(0.0, 1.0) * (t.len() - 1) as f64));
+        let xyz: [f64; 3] = std::array::from_fn(|r| self.m[r][0] * lin[0] + self.m[r][1] * lin[1] + self.m[r][2] * lin[2]);
+        let f = |t: f64| if t > 216.0 / 24389.0 { t.cbrt() } else { (24389.0 / 27.0 * t + 16.0) / 116.0 };
+        let (fx, fy, fz) = (f(xyz[0] / 0.9642), f(xyz[1]), f(xyz[2] / 0.8249));
+        let lab = [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)];
+        let enc = [lab[0] / 100.0 * 65280.0, (lab[1] + 128.0) * 256.0, (lab[2] + 128.0) * 256.0];
+        self.lab_to_srgb(effect_lab(effect, enc))
+    }
+
+    fn round8(v: [f64; 3]) -> [u8; 3] {
+        v.map(|x| (x * 255.0).round().clamp(0.0, 255.0) as u8)
+    }
+
+    /// Lab16 (v2 encoding) to display values 0..=1.
+    fn lab_to_srgb(&self, lab: [f64; 3]) -> [f64; 3] {
         let l = lab[0] / 65280.0 * 100.0;
         let a = lab[1] / 256.0 - 128.0;
         let b = lab[2] / 256.0 - 128.0;
@@ -188,9 +284,24 @@ impl Chain {
         std::array::from_fn(|c| {
             let m = self.minv[c];
             let lin = (xyz[0] * m[0] + xyz[1] * m[1] + xyz[2] * m[2]).clamp(0.0, 1.0);
-            let v = self.inverse_trc(lin);
-            (v * 255.0).round().clamp(0.0, 255.0) as u8
+            self.inverse_trc(lin)
         })
+    }
+
+    /// The inverse of `srgb.pf`'s colorant matrix applied to linear values, as a tone curve
+    /// input: shared with the slide output ([`super::slide`]).
+    pub fn display_from_linear(&self, lin: [f64; 3]) -> [f64; 3] {
+        lin.map(|y| self.inverse_trc(y.clamp(0.0, 1.0)))
+    }
+
+    /// The forward colorant matrix of `srgb.pf` (linear RGB -> XYZ D50).
+    pub fn colorant(&self) -> [[f64; 3]; 3] {
+        self.m
+    }
+
+    /// The inverse colorant matrix (XYZ D50 -> linear sRGB).
+    pub fn colorant_inv(&self) -> [[f64; 3]; 3] {
+        self.minv
     }
 
     fn inverse_trc(&self, y: f64) -> f64 {

@@ -18,6 +18,7 @@ pub fn kodak_data(install: &Path, out: &Path) -> Result<()> {
     let src = Source::dir(install).map_err(anyhow::Error::msg)?;
     // Load everything the program reads, so the Source records exactly those files.
     Kodak::from_source(&src).map_err(anyhow::Error::msg)?;
+    repak_lab::render::slide::Slide::from_source(&src).map_err(anyhow::Error::msg)?;
     ProdTable::from_source(&src).map_err(anyhow::Error::msg)?;
     let mut names = src.seen();
     if !names.iter().any(|n| n == dx::PROD_TABLE) || !names.iter().any(|n| n == TABLES_FILE) {

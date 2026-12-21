@@ -231,8 +231,10 @@ pub enum Path {
     /// stage is not decoded.
     Grey,
     /// Positive (slide): linear transmission, corrected value / [`OPEN_GATE_X14`], no
-    /// inversion. TLB's own positive path (its +0x44 LUT, the PosMatrix, then the PakonIma
-    /// `ColRev` kernel, a proprietary Kodak DLL) is **not decoded and not reproduced**.
+    /// inversion. Kodak's own positive path (density table, PosMatrix, the ColRev device link
+    /// `ColRevLut1.pf`, brightness table, `romm.pf` -> `srgb.pf`) is [`crate::render::slide`]
+    /// ("Kodak colour" for slides, from the 12-bit values `Slide::romm12` makes of the
+    /// corrected 14-bit ones); this plain view stays beside it.
     Slide,
 }
 
@@ -255,8 +257,8 @@ impl Path {
     pub fn describe(self) -> &'static str {
         match self {
             Path::Negative => "TLB colour-negative path (14-bit correction, density LUT, NegMatrix, 12 bits), then our display step",
-            Path::Grey => "TLB path as colour negative (TLB uses the NegMatrix for B&W too), then our display step and one grey value (mean of R, G, B); TLB's B&W effect stage is not decoded",
-            Path::Slide => "positive film: ours, linear transmission (14-bit corrected / 16000, no inversion); TLB's positive path (PosMatrix, then Kodak's ColRev kernel) is not decoded and not reproduced",
+            Path::Grey => "TLB path as colour negative (TLB uses the NegMatrix for B&W too), then our display step and one grey value (mean of R, G, B); Kodak's optional B&W effects (warm, neutral, sepia) are `render::bw`",
+            Path::Slide => "positive film: plain view ours, linear transmission (14-bit corrected / 16000, no inversion); Kodak's positive path (density table, PosMatrix 0.25, ColRev device link, brightness table, romm.pf -> srgb.pf; optional scene balance) is `render::slide`, never compared with a real slide",
         }
     }
 }

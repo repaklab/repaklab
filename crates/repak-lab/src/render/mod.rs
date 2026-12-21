@@ -24,6 +24,7 @@
 //! Not reproduced: the splice-column crop of the SBA statistics, and KCMS's exact interpolation
 //! (see [`icc`]).
 
+pub mod bw;
 pub mod data;
 pub mod falloff;
 pub mod features;
@@ -35,6 +36,7 @@ pub mod pcode;
 pub mod pnr;
 pub mod sba;
 pub mod sfs;
+pub mod slide;
 pub mod tone;
 
 use std::path::Path;
@@ -147,6 +149,8 @@ pub struct Kodak {
     /// FUGC's table (after the balance, before the falloff).
     pub fugc: fugc::Fugc,
     pub icc: icc::Chain,
+    /// The B&W effect profiles (applied only when asked for, [`bw::Effect`]).
+    pub effects: bw::Effects,
     pub tone: tone::Params,
     /// Noise reduction data (off unless the render is given a [`pnr::Noise`]).
     pub pnr: pnr::Pnr,
@@ -157,8 +161,13 @@ pub struct Kodak {
 /// Black and white ends for the adjustments: the 12-bit grey levels where the ICC chain's grey
 /// output (mean of the 8-bit channels) first reaches 5 % and 95 %.
 fn adjust_domain(icc: &icc::Chain) -> crate::adjust::Domain {
+    adjust_domain_by(|v| icc.pixel([v; 3]))
+}
+
+/// [`adjust_domain`] for any output step from a 12-bit grey code to 8-bit RGB.
+fn adjust_domain_by(pixel: impl Fn(u16) -> [u8; 3]) -> crate::adjust::Domain {
     let grey = |v: u16| {
-        let o = icc.pixel([v; 3]);
+        let o = pixel(v);
         (o[0] as f32 + o[1] as f32 + o[2] as f32) / 3.0
     };
     let find = |level: f32| (0..4096u16).step_by(8).find(|&v| grey(v) >= level).unwrap_or(4095) as f32;
@@ -241,6 +250,7 @@ impl Kodak {
             fugc: fugc::Fugc::load(src)?,
             adjust_domain: adjust_domain(&icc),
             icc,
+            effects: bw::Effects::load(src)?,
             tone: tone::Params::load(src)?,
             pnr: pnr::Pnr::load(src)?,
             origin: src.describe(),
@@ -325,8 +335,28 @@ impl Kodak {
     /// The user's adjustments, then the ICC chain to 8-bit sRGB: the last step of
     /// [`Self::render_adjusted`] (a view that keeps the prepared image re-runs only this).
     pub fn finish(&self, img: &mut Image12, adj: &crate::adjust::Adjust, scale: usize) -> Vec<u8> {
+        self.finish_effect(img, adj, scale, bw::Effect::None)
+    }
+
+    /// [`Self::finish`] with a B&W effect: inside the ICC step, between `rpd.pf` and `srgb.pf`,
+    /// after the user's adjustments (where Kodak's output step has it). [`bw::Effect::None`]
+    /// gives exactly [`Self::finish`]'s bytes.
+    pub fn finish_effect(&self, img: &mut Image12, adj: &crate::adjust::Adjust, scale: usize, effect: bw::Effect) -> Vec<u8> {
         adj.apply12(&mut img.data, img.w, img.h, &self.adjust_domain, scale);
-        self.to_srgb(img)
+        self.to_srgb_effect(img, effect)
+    }
+
+    /// A B&W effect on a picture that is already 8-bit sRGB display RGB (interleaved), in place:
+    /// for the plain rendering, which has no `rpd.pf` step ([`icc::Chain::srgb_effect`]).
+    /// [`bw::Effect::None`] leaves the bytes alone.
+    pub fn effect_rgb8(&self, rgb: &mut [u8], effect: bw::Effect) {
+        let Some(p) = self.effects.profile(effect) else { return };
+        for px in rgb.chunks_exact_mut(3) {
+            let o = self.icc.srgb_effect(std::array::from_fn(|c| px[c] as f64 / 255.0), p);
+            for c in 0..3 {
+                px[c] = (o[c] * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
     }
 
     /// The steps of [`Self::render`] before the user's adjustments, in place: balance LUT,
@@ -406,6 +436,12 @@ impl Kodak {
 
     /// The ICC chain over a whole image (threads over rows).
     pub fn to_srgb(&self, img: &Image12) -> Vec<u8> {
+        self.to_srgb_effect(img, bw::Effect::None)
+    }
+
+    /// [`Self::to_srgb`] with a B&W effect between the two profiles.
+    pub fn to_srgb_effect(&self, img: &Image12, effect: bw::Effect) -> Vec<u8> {
+        let profile = self.effects.profile(effect);
         let mut out = vec![0u8; img.data.len()];
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
         let rows = img.h.div_ceil(threads).max(1);
@@ -413,7 +449,11 @@ impl Kodak {
             for (src, dst) in img.data.chunks(rows * img.w * 3).zip(out.chunks_mut(rows * img.w * 3)) {
                 s.spawn(move || {
                     for (p, q) in src.chunks_exact(3).zip(dst.chunks_exact_mut(3)) {
-                        q.copy_from_slice(&self.icc.pixel([p[0], p[1], p[2]]));
+                        let v = [p[0], p[1], p[2]];
+                        q.copy_from_slice(&match profile {
+                            Some(e) => self.icc.pixel_effect(v, e),
+                            None => self.icc.pixel(v),
+                        });
                     }
                 });
             }

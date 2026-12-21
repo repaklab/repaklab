@@ -15,15 +15,25 @@ Source paths are relative to the install's `F-X35 COM SERVER` directory.
 
 | file | bytes | sha256 | source in the install |
 |---|---|---|---|
+| `Config/ColorCorrection/ColRevLut1.pf` | 183048 | `de46d15669d0d746140ca278d01d8cbb27a5ad753a322e543ae2949f24331ef8` | `Config/ColorCorrection/ColRevLut1.pf` |
+| `Config/ColorCorrection/cold_bw.pf` | 59128 | `98ae560d75e9860b7ec34988d097058e8e92274a4033b37c8bd2777e90c8c79d` | `Config/ColorCorrection/cold_bw.pf` |
+| `Config/ColorCorrection/romm.pf` | 1004 | `6c730130d7cea8f437c2e20cced94a6dbe9787efe0a1fcb0d01d4c5012680217` | `Config/ColorCorrection/romm.pf` |
 | `Config/ColorCorrection/rpd.pf` | 216444 | `875be3786a77c460c5962bb78599f2bb1e830a83f9f2b565f013530157a00b6a` | `Config/ColorCorrection/rpd.pf` |
+| `Config/ColorCorrection/sepia_ld0_9_22.pf` | 59472 | `fd46578376f130bccbf566d6772d9d8416cb48196ce727e70c3bf1bbe36d2516` | `Config/ColorCorrection/sepia_ld0_9_22.pf` |
 | `Config/ColorCorrection/srgb.pf` | 3144 | `2b3aa1645779a9e634744faf9b01e9102b0c9b88fd6deced7934df86b949af7e` | `Config/ColorCorrection/srgb.pf` |
+| `Config/ColorCorrection/warm_bw_ld0_1_4-5.pf` | 59488 | `875c1fe7c6048d246c1c5984d46808c6f4ed6de722e33279f44ef17ee0e0a124` | `Config/ColorCorrection/warm_bw_ld0_1_4-5.pf` |
 | `dataPathItems/SCPLut/SCPLut-scanner-prod-gen-default-default-default.dpi` | 402 | `4d13d789541db83de36832fdb6882bec207c86f6ce39414e842b53b75f9f5c0d` | `anselinstalldir/dataPathItems/SCPLut/SCPLut-scanner-prod-gen-default-default-default.dpi` |
 | `dataPathItems/cna/ansel-cna-default-default.dpi` | 1081 | `028ceefb62e163cf0dfb17e8bd858f8a6a774ce35d5e35df9846ee8a5bc2810c` | `anselinstalldir/dataPathItems/cna/ansel-cna-default-default.dpi` |
 | `dataPathItems/common/common-ProdCodeTable.dpi` | 21440 | `edd2273c91f3354e03c5272549c3507cee0c3b626dbb7af31c9320bf89504a6a` | `anselinstalldir/dataPathItems/common/common-ProdCodeTable.dpi` |
+| `dataPathItems/common/common-sraBkLut-metric-rom12.lut` | 12536 | `ca7a73ed5c91cac62e54fccb4508b9830d33952bcd35d2e3eacc1c72d0bdedf8` | `anselinstalldir/dataPathItems/common/common-sraBkLut-metric-rom12.lut` |
+| `dataPathItems/common/common-sraData-metric-rom12.dpi` | 79 | `c64a6914bb2946ee11b6d11092a91e8f94e4802bd3ac24ba393bdc1c76a4e02b` | `anselinstalldir/dataPathItems/common/common-sraData-metric-rom12.dpi` |
+| `dataPathItems/common/common-sraFwdLut-metric-rom12.lut` | 24479 | `547e25be36d751ae1a081ef13c9791ce8199b7640570d60aa6c395450b805ac5` | `anselinstalldir/dataPathItems/common/common-sraFwdLut-metric-rom12.lut` |
+| `dataPathItems/common/luts6_postROMM_equalRGBshort.lut` | 82094 | `9981e929ef96277f2d33d96110bf5d7fe18f17fc1408efa4505b9f6e58073696` | `anselinstalldir/dataPathItems/common/luts6_postROMM_equalRGBshort.lut` |
 | `dataPathItems/contrast/contrast-CNEnhanced.dpi` | 1966 | `a2bd5b3c2b8de44bb735bb327fe1263c25d98e67e9b4ba62f86c87e49f4e4fdf` | `anselinstalldir/dataPathItems/contrast/contrast-CNEnhanced.dpi` |
 | `dataPathItems/dra/ansel-dra-default-default.dpi` | 602 | `62618189bd2946423ed5d68e741e503c1e1d20afb4ca2099c7036ea6919b49f4` | `anselinstalldir/dataPathItems/dra/ansel-dra-default-default.dpi` |
 | `dataPathItems/dra/highNormal.ttc` | 41 | `de7c39ea88a67595036bfa943af291942086d2c9bd818021bcf3d34cc9f7cdfb` | `anselinstalldir/dataPathItems/dra/highNormal.ttc` |
 | `dataPathItems/dra/lowNormal.ttc` | 40 | `786f8d39ae8d3f5ae45cc5ebdc3372cae1a39d0f622c52fc5e6d9c7c50f3f352` | `anselinstalldir/dataPathItems/dra/lowNormal.ttc` |
+| `dataPathItems/dsba/dsba-params-srcType-metric-colorPositive-rom12.dpi` | 1473 | `c3ff4e9920e8a9966ad6a0213218b280b62bbec78bd448a4df90417e4662dd71` | `anselinstalldir/dataPathItems/dsba/dsba-params-srcType-metric-colorPositive-rom12.dpi` |
 | `dataPathItems/falloff/falloff-srcType-SUC-NEGATIVE_35-NO.dpi` | 132 | `e436037a65a030101f362b6c7c06ab5a35a00622b26705f3a95513a67ae555cf` | `anselinstalldir/dataPathItems/falloff/falloff-srcType-SUC-NEGATIVE_35-NO.dpi` |
 | `dataPathItems/flesh/CondProbTables/condProbTbl-l.tbl` | 261 | `1b40ac7e8e822e75c9372b1dcb080a17ad46e10144cef36433492ceaa1346eca` | `anselinstalldir/dataPathItems/flesh/CondProbTables/condProbTbl-l.tbl` |
 | `dataPathItems/flesh/CondProbTables/condProbTbl-s.tbl` | 262 | `ea0b7cd74f02cedca1e6803d791f641d6160a921fa883afac83a5d91dac2cc8f` | `anselinstalldir/dataPathItems/flesh/CondProbTables/condProbTbl-s.tbl` |
@@ -48,6 +58,7 @@ Source paths are relative to the install's `F-X35 COM SERVER` directory.
 | `dataPathItems/sba/Pcode/pcode-dls_1.7` | 10680 | `c5c5dfbbbb2b86ca755c835ed580787bafb6dd06a5eff3a53a4863ccd7901a14` | `anselinstalldir/dataPathItems/sba/Pcode/pcode-dls_1.7` |
 | `dataPathItems/sba/SbaDPI/sba-CN-default.dpi` | 994 | `7a365e744924a4fd2298cc4ee552cee2bf74eaefa9b7edcc9192d809506e7f5c` | `anselinstalldir/dataPathItems/sba/SbaDPI/sba-CN-default.dpi` |
 | `dataPathItems/sba/Sfs/sfsTable35` | 67 | `12897ce8bd27ec5dedf9851e6cc6636d004ccbafe32fe73a5de912624170109b` | `anselinstalldir/dataPathItems/sba/Sfs/sfsTable35` |
+| `dataPathItems/sra/sra-params-metric-rom12.dpi` | 316 | `6cfe5f42aae0a700d9f409f517a44909add398e7f01d42ba4452fd576f9f9cd2` | `anselinstalldir/dataPathItems/sra/sra-params-metric-rom12.dpi` |
 | `pakonimau.tables` | 6142 | `421bd2c8c471472034f28b540a9bc01d54358d02de7e6e2c626fca883b60275a` | `PakonIMAu.dll (numbers only)` |
 
-34 files, 1001288 bytes.
+45 files, 1484405 bytes.

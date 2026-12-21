@@ -85,6 +85,21 @@ pub struct Opts {
     /// Film speed for --noise when the film's DX code gives none.
     #[arg(long)]
     pub iso: Option<u32>,
+    /// B&W effect on the 8-bit pictures (Kodak's, docs/re/ansel.md §17): none (default), warm,
+    /// neutral (Kodak's value 2, which it calls "cold"; exactly grey) or sepia. With --kodak it
+    /// is Kodak's own step between rpd.pf and srgb.pf (any film but slides); on B&W film
+    /// without --kodak it tones the PNG previews (the 16-bit TIFFs stay as they are).
+    #[arg(long, default_value = "none", value_parser = parse_effect)]
+    pub bw_effect: render::bw::Effect,
+    /// Positive film with --kodak: also apply Kodak's scene balance (DSBA + SRA, per frame from
+    /// the picture alone). Off by default: it darkens light slides and was never compared with
+    /// Kodak's output (docs/re/ansel.md §16).
+    #[arg(long)]
+    pub slide_balance: bool,
+}
+
+fn parse_effect(s: &str) -> Result<render::bw::Effect, String> {
+    render::bw::Effect::parse(s).ok_or_else(|| "none, warm, neutral or sepia".to_string())
 }
 
 fn parse_noise(s: &str) -> Result<render::pnr::Mode, String> {
@@ -118,6 +133,39 @@ fn bw_noise_frame(stem: &Path, img: &render::Image12, disp: &repak_lab::colour::
     export::tiff16_grey(&tif, img.w, img.h, &g16, px, &Default::default()).with_context(|| format!("writing {}", tif.display()))?;
     png(&g16, out.join(format!("{name}_nr.png")))?;
     println!("{name}: noise reduction (B&W, ours): ISO {iso}, strength {strength}");
+    Ok(())
+}
+
+/// Positive film with `--kodak`: every frame through Kodak's slide path (`render::slide`), to
+/// `<name>_kodak.png`, and `kodak.txt` with what was done. Each frame stands alone: the scene
+/// balance (`--slide-balance`) has no roll statistic.
+fn slide_frames(roll: &Roll, boxes: &[repak_lab::roll::FrameBox], stems: &[String], out: &Path, o: &Opts) -> Result<()> {
+    use render::slide::Slide;
+    let slide = match &o.kodak_install {
+        Some(p) => Slide::from_source(&render::data::Source::dir(p).map_err(anyhow::Error::msg)?),
+        None => Slide::bundled(),
+    }
+    .map_err(anyhow::Error::msg)?;
+    let mut kt = format!(
+        "Kodak slide rendering (ours, from the decoded positive path; docs/re/ansel.md §16): corrected 14-bit -> density table -> PosMatrix x 0.25 -> ColRevLut1.pf device link (our trilinear) -> brightness table{} -> romm.pf -> srgb.pf, 8-bit sRGB\n\
+         NOT compared with a real slide or with any Kodak output of one.\n",
+        if o.slide_balance { " -> scene balance (DSBA + SRA, per frame)" } else { " (scene balance OFF; --slide-balance)" }
+    );
+    for (k, b) in boxes.iter().enumerate() {
+        let name = &stems[k];
+        let mut img = roll.frame12_by(b, 1, None, |x| slide.romm12(x))?;
+        let bal = if o.slide_balance { Some(slide.analyse(&img).map_err(|e| anyhow::anyhow!("{name}: {e}"))?) } else { None };
+        match &bal {
+            Some(b) => kt.push_str(&format!("{name} balance: neutral {} (grey 1550), GM {}, ILL {}\n", b.neutral, b.gm, b.ill)),
+            None => kt.push_str(&format!("{name} no balance\n")),
+        }
+        let rgb = slide.render(&mut img, bal.as_ref(), &Adjust::NONE, 1);
+        let png = std::fs::File::create(out.join(format!("{name}_kodak.png")))?;
+        export::png8(png, img.w, img.h, &rgb, None).context("writing the slide rendering")?;
+        println!("{name}_kodak.png: slide path{}", if bal.is_some() { " with scene balance" } else { "" });
+    }
+    print!("{kt}");
+    std::fs::write(out.join("kodak.txt"), &kt).context("writing kodak.txt")?;
     Ok(())
 }
 
@@ -196,14 +244,29 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
             })
             .unwrap_or(0)
     };
+    // Positive film: --kodak is the slide path (render::slide), not Ansel's CN-Enhanced.
+    let slide_path = want_kodak && path == ColourPath::Slide;
+    if slide_path && (o.kodak_tone || o.kodak_roll.is_some() || o.kodak_scplut || o.kodak_dx.is_some()) {
+        bail!("--kodak-tone, --kodak-roll, --kodak-scplut and --kodak-dx belong to the colour-negative rendering, not to slides");
+    }
+    if o.slide_balance && !slide_path {
+        bail!("--slide-balance needs positive film with --kodak");
+    }
+    let effect = o.bw_effect;
+    if effect != render::bw::Effect::None && path == ColourPath::Slide {
+        bail!("--bw-effect: not for slides (Kodak's slide path has no such step)");
+    }
+    if effect != render::bw::Effect::None && !want_kodak && path != ColourPath::Grey {
+        bail!("--bw-effect: needs B&W film, or --kodak (colour negative)");
+    }
     let kodak = match &o.kodak_install {
-        _ if want_kodak && !path.colour_negative() => {
-            bail!("--kodak: only the colour-negative rendering (Ansel CN-Enhanced) is implemented")
-        }
+        _ if slide_path => None,
         Some(p) => Some(render::Kodak::load(p).map_err(anyhow::Error::msg)?),
         None if o.kodak => Some(render::Kodak::bundled().map_err(anyhow::Error::msg)?),
         None => None,
     };
+    // B&W film's plain preview with an effect: the output step's own tables (ours, sRGB route).
+    let plain_fx = if effect != render::bw::Effect::None && kodak.is_none() { Some(render::Kodak::bundled().map_err(anyhow::Error::msg)?) } else { None };
     let part = &roll.parts[0];
     let (reg_lines, matrix_src, source, flat) = (roll.reg_lines, &roll.matrix_src, &roll.tables_src, &roll.flat);
     println!("{mode_src}: {}, {}", fmt.name, mode.film.name());
@@ -349,7 +412,10 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         }
         .with_context(|| format!("writing {}", tif.display()))?;
         // Preview: PREVIEW × PREVIEW box average of the display values, then the display gamma.
-        let (pw, ph, rgb) = export::preview8(&img16, w, h, &lut8);
+        let (pw, ph, mut rgb) = export::preview8(&img16, w, h, &lut8);
+        if let Some(fx) = &plain_fx {
+            fx.effect_rgb8(&mut rgb, effect);
+        }
         let png = std::fs::File::create(out.join(format!("{name}.png")))?;
         export::png8(png, pw, ph, &rgb, None).context("writing preview")?;
         println!("{name}: lines {}..{} ({:?})", f.first_line, f.last_line, f.found);
@@ -404,15 +470,20 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         if noisy {
             kt.push_str("noise reduction (ours, Kodak's PNR, docs/re/ansel.md §15): first step before the balance, per frame below\n");
         }
+        if effect != render::bw::Effect::None {
+            kt.push_str(&format!("B&W effect {} (Kodak's value {}; docs/re/ansel.md §17): between rpd.pf and srgb.pf\n", effect.name(), effect.kodak_value()));
+        }
+        if path == ColourPath::Grey {
+            kt.push_str("B&W film on the colour-negative path (same steps as colour negative; the effect is the user's choice, none leaves the faint tint the balance gives); never compared with a Kodak B&W output\n");
+        }
         for (k, b) in boxes.iter().enumerate().take(last).skip(first - 1) {
             let name = naming.stems[k].clone();
             let i = k + 1 - first;
             kt.push_str(&kodak_line(&name, &balance.frames[i]));
             let mut img = roll.frame12(b, render, 1, None)?;
             let noise = render::pnr::Noise { mode: o.noise, iso: iso_of(dx_code) };
-            let (rgb, op) = kd
-                .render_noise(&mut img, &balance, i, o.kodak_tone, &noise)
-                .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+            let op = kd.prepare_with(&mut img, &balance, i, o.kodak_tone, &noise).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+            let rgb = kd.finish_effect(&mut img, &Adjust::NONE, 1, effect);
             if noisy {
                 let level = balance.frames[i].pass_a.map_or(0.0, |a| a.exposure);
                 kt.push_str(&format!("{name} noise {:?}, ISO {}: {}\n", o.noise, noise.iso, match kd.pnr.decide(&noise, level) {
@@ -427,6 +498,9 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         }
         print!("{kt}");
         std::fs::write(out.join("kodak.txt"), &kt).context("writing kodak.txt")?;
+    }
+    if slide_path {
+        slide_frames(&roll, &boxes, &naming.stems, &out, o)?;
     }
     Ok(())
 }

@@ -32,6 +32,7 @@ use slint::{ComponentHandle, Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, Share
 
 use crate::boxes::{self, Grab, Limits};
 use crate::export::{self, Bal, ExportJob, ExportResult, Kd};
+use crate::film_defaults::{self, FilmDefaults, new_edits};
 use crate::{AppWindow, BoxItem, CurvePoint, FilmBrand, FilmRow, FrameItem, RollState, TileItem};
 
 mod adjust;
@@ -99,8 +100,12 @@ struct Ctx {
     /// The DX index list (docs/re/dx-framing.md); `None` when the scan read no DX codes.
     dx: Option<Vec<repak_lab::dxframes::Entry>>,
     /// The last view's image before the adjustments, keyed by (entry, box epoch, balance
-    /// generation, scale, IR): one entry, so slider moves re-run only the adjustments.
+    /// generation, scale, IR, noise reduction): one entry, so slider moves re-run only the
+    /// adjustments.
     prepared: Mutex<Option<(PrepKey, Arc<Prep>)>>,
+    /// The full-size planes the last noise reduction started from, keyed by (entry, box epoch,
+    /// plain colour, IR).
+    planes: Mutex<Option<(PlanesKey, Arc<repak_lab::render::Image12>)>>,
 }
 
 impl Ctx {
@@ -115,7 +120,17 @@ impl Ctx {
     }
 }
 
-type PrepKey = (u64, u64, u64, usize, bool);
+type PrepKey = (u64, u64, u64, usize, bool, NoiseKey);
+type PlanesKey = (u64, u64, bool, bool);
+
+/// The noise reduction an image was made with (all 0: none): the slider, the film speed whose
+/// filter it is, and on B&W the channel the grey came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct NoiseKey {
+    percent: i16,
+    iso: u32,
+    grey_from: i16,
+}
 
 /// A frame image before the adjustments: Kodak's 12 bits after balance and falloff, or the plain
 /// display values; not turned.
@@ -138,10 +153,18 @@ fn film_labels(ctx: &Ctx, spans: &[(usize, usize)]) -> Vec<String> {
 /// [`film_labels`] for the line spans they were made for (made again only when a span changes).
 type LabelCache = (Vec<(usize, usize)>, Rc<Vec<String>>);
 
+/// The roll opened again with its edits in memory (another picture format).
+struct Again {
+    edits: Edits,
+    /// `Loaded::auto_adjust`.
+    auto_adjust: Option<Adjust>,
+}
+
 struct Opened {
     epoch: u64,
     ctx: Arc<Ctx>,
     edits: Edits,
+    auto_adjust: Option<Adjust>,
     auto: Vec<FrameBox>,
     cols: usize,
     rows: usize,
@@ -256,6 +279,10 @@ struct Loaded {
     /// The roll's adjustments (frames without their own), the view shown without adjustments
     /// (before/after), the copied settings, and the neutral picker waiting for a click.
     roll_adjust: Adjust,
+    /// The roll adjustments the app gave it (the film's default, else neutral): while they are
+    /// still these, and no frame has its own, another film brings its default. `None`: saved
+    /// with the roll by the user.
+    auto_adjust: Option<Adjust>,
     before: bool,
     clip: Option<Adjust>,
     picking: bool,
@@ -346,6 +373,10 @@ pub struct RollUi {
     /// The per-user config folder (recent.toml) and the start view's recent rolls as shown.
     cfg_dir: Option<PathBuf>,
     recent: Rc<RefCell<Vec<crate::recent::Recent>>>,
+    /// The per-user config folder (films.toml; also in screenshot runs) and the default
+    /// adjustments per film, read again when a roll opens.
+    films_dir: Option<PathBuf>,
+    defaults: FilmDefaults,
     /// When the print page preview is drawn again (debounced export-dialog changes).
     preview_due: Option<Instant>,
     /// The "Choose film" dialog while it is open.
@@ -422,7 +453,7 @@ fn orient_text(o: Orient, base: Orient) -> String {
 }
 
 impl RollUi {
-    fn new(win: &AppWindow, cfg_dir: Option<PathBuf>, recent: Rc<RefCell<Vec<crate::recent::Recent>>>) -> RollUi {
+    fn new(win: &AppWindow, cfg_dir: Option<PathBuf>, films_dir: Option<PathBuf>, recent: Rc<RefCell<Vec<crate::recent::Recent>>>) -> RollUi {
         let (tx, rx) = sync_channel(QUEUE);
         let ui = RollUi {
             win: win.as_weak(),
@@ -449,6 +480,8 @@ impl RollUi {
             leave: None,
             cfg_dir,
             recent,
+            films_dir,
+            defaults: FilmDefaults::default(),
             preview_due: None,
             film_dialog: None,
             film_rows: Rc::new(VecModel::default()),
@@ -489,7 +522,8 @@ impl RollUi {
 
     /// Opens `dir`; `reframe`: find the boxes again with the saved picture format (open_roll);
     /// `edits`: the roll's edits in memory instead of its edits.toml (reopen with unsaved edits).
-    fn open_with(&mut self, dir: &str, reframe: bool, edits: Option<Edits>) {
+    fn open_with(&mut self, dir: &str, reframe: bool, edits: Option<Again>) {
+        self.defaults = FilmDefaults::load(self.films_dir.as_deref());
         let dir = PathBuf::from(dir.trim());
         self.epoch += 1;
         self.export_cancel.store(true, Ordering::Relaxed);
@@ -514,8 +548,9 @@ impl RollUi {
             w.global::<RollState>().set_path(dir.to_string_lossy().as_ref().into());
         }
         let (epoch, tx, done, total) = (self.epoch, self.tx.clone(), self.done.clone(), self.total.clone());
+        let defaults = self.defaults.clone();
         std::thread::spawn(move || {
-            if let Err(err) = open_roll(&dir, epoch, &tx, &done, &total, reframe, edits) {
+            if let Err(err) = open_roll(&dir, epoch, &tx, (&done, &total), reframe, edits, &defaults) {
                 let _ = tx.send(Msg::OpenFailed { epoch, err });
             }
         });
@@ -722,11 +757,12 @@ fn open_asking(u: &Rc<RefCell<RollUi>>, path: String) {
 }
 
 /// Wires the Roll screen into the window. `cfg_dir`: the per-user config folder (recent.toml;
-/// `None`: the list is not written, as in screenshot runs);
+/// `None`: the list is not written, as in screenshot runs); `films_dir`: the same folder for the
+/// film defaults (films.toml);
 /// `recent`: the start view's list as shown, updated when a roll opens. Returns the shared state
 /// and the timer that drains the result queue (keep both alive).
-pub fn install(win: &AppWindow, cfg_dir: Option<PathBuf>, recent: Rc<RefCell<Vec<crate::recent::Recent>>>) -> (Rc<RefCell<RollUi>>, slint::Timer) {
-    let ui = Rc::new(RefCell::new(RollUi::new(win, cfg_dir, recent)));
+pub fn install(win: &AppWindow, cfg_dir: Option<PathBuf>, films_dir: Option<PathBuf>, recent: Rc<RefCell<Vec<crate::recent::Recent>>>) -> (Rc<RefCell<RollUi>>, slint::Timer) {
+    let ui = Rc::new(RefCell::new(RollUi::new(win, cfg_dir, films_dir, recent)));
     let g = win.global::<RollState>();
     macro_rules! hook {
         ($on:ident, |$ui:ident $(, $a:ident)*| $body:expr) => {{
@@ -817,6 +853,8 @@ pub fn install(win: &AppWindow, cfg_dir: Option<PathBuf>, recent: Rc<RefCell<Vec
     hook!(on_film_side, |r, brands| r.film_side(brands));
     hook!(on_film_use, |r| r.film_use());
     hook!(on_film_not_listed, |r| r.film_not_listed());
+    hook!(on_film_save_default, |r| r.film_save_default());
+    hook!(on_film_remove_default, |r| r.film_remove_default());
     hook!(on_sheet_click, |r, i, ctrl, shift| r.sheet_click(i.max(0) as usize, ctrl, shift));
     hook!(on_sheet_all, |r| r.sheet_all());
     hook!(on_sheet_open, |r, i| r.sheet_open(i.max(0) as usize));

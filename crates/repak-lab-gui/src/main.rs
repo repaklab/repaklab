@@ -12,6 +12,7 @@ mod autoexport;
 mod boxes;
 mod dxlive;
 mod export;
+mod film_defaults;
 mod films;
 mod help;
 mod live;
@@ -768,7 +769,7 @@ fn main() {
     // The Roll screen works offline on any packed roll; no device is involved. Screenshot runs
     // leave the recent-rolls list (recent.toml) alone.
     let recent_dir = cfg_dir.clone().filter(|_| args.shots.is_empty());
-    let (roll_ui, _roll_timer) = roll_view::install(&win, recent_dir, recent_shown.clone());
+    let (roll_ui, _roll_timer) = roll_view::install(&win, recent_dir, cfg_dir.clone(), recent_shown.clone());
     if let Some(dir) = &args.roll {
         win.set_screen(1);
         let mut r = roll_ui.borrow_mut();
@@ -1103,7 +1104,7 @@ fn main() {
             {
                 // The export dialog's file-name pattern as it stands now.
                 let pattern = win.global::<RollState>().get_export_pattern().trim().to_string();
-                match autoexport::spawn(dir.clone(), pattern, a.export_tx.clone()) {
+                match autoexport::spawn(dir.clone(), pattern, settings::config_dir(), a.export_tx.clone()) {
                     Ok(()) => {
                         a.exports += 1;
                         a.state.log_line(&format!("auto-export started: {}", dir.display()));

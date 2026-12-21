@@ -181,6 +181,7 @@ impl RollUi {
             film: o.edits.film,
             ir_on: o.edits.ir_clean,
             roll_adjust: o.edits.roll_adjust,
+            auto_adjust: o.auto_adjust,
             before: false,
             clip: None,
             picking: false,

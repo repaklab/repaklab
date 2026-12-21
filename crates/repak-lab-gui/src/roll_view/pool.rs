@@ -1,5 +1,9 @@
 //! The render pool: worker threads with a priority queue for frame images and thumbnails.
 
+use repak_lab::render::Image12;
+use repak_lab::render::pnr::Noise;
+use repak_lab::roll::denoise;
+
 use super::*;
 
 pub(super) struct Job {
@@ -19,6 +23,8 @@ pub(super) struct Job {
     /// The adjustments to apply and the entry's adjustment generation when queued.
     pub(super) adjust: Adjust,
     pub(super) aepoch: u64,
+    /// The film's speed (noise reduction).
+    pub(super) iso: Option<u32>,
 }
 
 struct Queue {
@@ -77,6 +83,21 @@ impl Drop for Pool {
     }
 }
 
+/// The full-size planes of the job's frame for the noise reduction; the last ones are kept, so
+/// moving its slider reads the strip once.
+fn planes(job: &Job, patch: Option<&repak_lab::ir::Patch>, plain: bool) -> Result<Arc<Image12>, String> {
+    let ctx = &job.ctx;
+    let key = (job.uid, job.bepoch, plain, job.ir);
+    if let Some(p) = ctx.planes.lock().ok().and_then(|c| c.as_ref().filter(|(k, _)| *k == key).map(|(_, p)| p.clone())) {
+        return Ok(p);
+    }
+    let p = Arc::new(ctx.roll.planes12(&job.bx, &ctx.render, patch, plain).map_err(|e| e.to_string())?);
+    if let Ok(mut c) = ctx.planes.lock() {
+        *c = Some((key, p.clone()));
+    }
+    Ok(p)
+}
+
 fn worker(q: &Queue, tx: &SyncSender<Msg>) {
     while !q.stop.load(Ordering::Relaxed) {
         let job = {
@@ -98,7 +119,13 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
         };
         // The view keeps its image before the adjustments: a slider move re-runs only the
         // adjustments and the output step (docs/design/gui.md §7.8).
-        let key = (job.uid, job.bepoch, bgen, scale, job.ir);
+        // Thumbnails (1/8) are made without the noise reduction: grain does not show at that size.
+        let noise = if job.level == Level::Thumb || !denoise::applies(&ctx.render) { Noise::OFF } else { job.adjust.noise_step(job.iso) };
+        let step = match noise == Noise::OFF {
+            true => NoiseKey::default(),
+            false => NoiseKey { percent: job.adjust.noise, iso: noise.iso, grey_from: job.adjust.grey_from },
+        };
+        let key = (job.uid, job.bepoch, bgen, scale, job.ir, step);
         let cached = if job.level == Level::Thumb {
             None
         } else {
@@ -119,8 +146,21 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
                         None
                     }
                 };
+                let text = |e: roll::RollError| e.to_string();
                 let p = match (&job.kodak, &ctx.kd) {
-                    (Some((_, bal)), Some(kd)) => kd.prepared(&ctx.roll, &ctx.render, bal, &job.bx, scale, patch.as_deref()).map(Prep::Kodak),
+                    (Some((_, bal)), Some(kd)) if noise != Noise::OFF => planes(&job, patch.as_deref(), false)
+                        .and_then(|full| denoise::kodak12(&full, scale, &noise).map_err(text))
+                        .and_then(|img| kd.balanced(bal, &job.bx, img))
+                        .map(Prep::Kodak),
+                    (Some((_, bal)), Some(kd)) => ctx
+                        .roll
+                        .frame12(&job.bx, &ctx.render, scale, patch.as_deref())
+                        .map_err(text)
+                        .and_then(|img| kd.balanced(bal, &job.bx, img))
+                        .map(Prep::Kodak),
+                    _ if noise != Noise::OFF => planes(&job, patch.as_deref(), true)
+                        .and_then(|full| denoise::plain_x(&full, &ctx.render, scale, &noise, &job.adjust).map_err(text))
+                        .map(|(w, h, x)| Prep::Plain(w, h, x)),
                     _ => ctx
                         .roll
                         .frame_x_raw(&job.bx, &ctx.render, scale, patch.as_deref())

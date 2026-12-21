@@ -13,6 +13,10 @@
 //!   values `x * span`, [`Domain::plain`]; positive film (linear transmission) through its density
 //!   `1000 * log10(x)`.
 //!
+//! Noise reduction is the exception: Kodak's filter ([`crate::render::pnr`]) runs on the frame's
+//! 12-bit planes before everything else, where the frame is read (`roll::denoise`);
+//! [`Adjust::apply`] leaves it alone.
+//!
 //! Order per pixel (Kodak's for the steps it has): shadows/highlights (on the neutral, so colour
 //! is kept), contrast, brightness + colour, saturation, tone curves (master, then R/G/B), colour
 //! grading (shadows/midtones/highlights/global tints), then the unsharp mask on the neutral.
@@ -24,6 +28,7 @@ pub mod curve;
 pub use curve::Curve;
 
 use crate::colour::{Path, Render};
+use crate::render::pnr::{Mode, Noise, nearest_speed};
 
 /// Code values per slider step (Kodak: 25 units x 4096 / 4000).
 pub const STEP_CV: f32 = 25.6;
@@ -42,7 +47,7 @@ pub struct Control {
 /// The controls in panel order ([`Adjust::get`] / [`Adjust::set`] index). 9..=16 are the colour
 /// grading zones' hue and saturation (shadows, midtones, highlights, global), 17 and 18 its
 /// balance and blending ([`Grade`]).
-pub const CONTROLS: [Control; 20] = [
+pub const CONTROLS: [Control; 21] = [
     Control { key: "brightness", label: "Brightness", min: -40, max: 40 },
     Control { key: "contrast", label: "Contrast", min: -40, max: 40 },
     Control { key: "highlights", label: "Highlights", min: -100, max: 100 },
@@ -63,6 +68,7 @@ pub const CONTROLS: [Control; 20] = [
     Control { key: "grade_balance", label: "Balance", min: -100, max: 100 },
     Control { key: "grade_blend", label: "Blending", min: -50, max: 50 },
     Control { key: "grey_from", label: "Grey from", min: 0, max: 3 },
+    Control { key: "noise", label: "Noise reduction", min: 0, max: 100 },
 ];
 
 /// B&W toning presets (the global grading zone's hue and saturation): name, hue, saturation.
@@ -113,6 +119,9 @@ pub struct Adjust {
     /// B&W only ([`Path::Grey`]): the grey value from 0 the mean of R, G, B, 1 red, 2 green,
     /// 3 blue (ours; the dye image of B&W C41 differs per channel).
     pub grey_from: i16,
+    /// 0..100: noise reduction, percent of Kodak's thresholds (0 = off, the default; 100 =
+    /// Kodak's full strength). Negative film only ([`Self::noise_step`]).
+    pub noise: i16,
 }
 
 impl Adjust {
@@ -129,10 +138,25 @@ impl Adjust {
         curves: [Curve::IDENTITY; 4],
         grade: Grade { hue: [0; 4], sat: [0; 4], balance: 0, blend: 0 },
         grey_from: 0,
+        noise: 0,
     };
 
     pub fn is_none(&self) -> bool {
         *self == Adjust::NONE
+    }
+
+    /// Nothing for [`Self::apply`] to do (the noise reduction is not done there).
+    fn rests(&self) -> bool {
+        Adjust { noise: 0, ..*self }.is_none()
+    }
+
+    /// The noise filter this asks for on film of `iso` (`None`: speed not known), as
+    /// `roll::denoise` takes it.
+    pub fn noise_step(&self, iso: Option<u32>) -> Noise {
+        match self.noise {
+            ..=0 => Noise::OFF,
+            n => Noise { mode: Mode::On(n as f32 / 100.0), iso: nearest_speed(iso) },
+        }
     }
 
     /// What applies on a B&W frame: the colour controls (C-M-Y, saturation, the R/G/B curves)
@@ -163,7 +187,7 @@ impl Adjust {
     }
 
     /// The grey of one pixel: the mean of its three values, or the channel `grey_from` names.
-    fn grey_of(&self, p: &[f32]) -> f32 {
+    pub(crate) fn grey_of(&self, p: &[f32]) -> f32 {
         match self.grey_from.clamp(0, 3) as usize {
             0 => (p[0] + p[1] + p[2]) / 3.0,
             k => p[k - 1],
@@ -186,6 +210,7 @@ impl Adjust {
             17 => self.grade.balance,
             18 => self.grade.blend,
             19 => self.grey_from,
+            20 => self.noise,
             _ => 0,
         }
     }
@@ -208,7 +233,8 @@ impl Adjust {
             9..=16 => self.grade.sat[(k - 9) / 2] = v,
             17 => self.grade.balance = v,
             18 => self.grade.blend = v,
-            _ => self.grey_from = v,
+            19 => self.grey_from = v,
+            _ => self.noise = v,
         }
     }
 
@@ -284,7 +310,7 @@ impl Adjust {
     /// image is reduced from the scan (1 = full size): the unsharp mask is Kodak's at full size,
     /// half as strong at 1/2 and left out below (thumbnails).
     pub fn apply(&self, data: &mut [f32], w: usize, h: usize, d: &Domain, scale: usize) {
-        if self.is_none() {
+        if self.rests() {
             return;
         }
         let st = Stage::new(self);
@@ -300,7 +326,7 @@ impl Adjust {
 
     /// [`Self::apply`] on TLB's 12-bit values (Kodak's rendering), rounded and clamped to 0..=4095.
     pub fn apply12(&self, data: &mut [u16], w: usize, h: usize, d: &Domain, scale: usize) {
-        if self.is_none() {
+        if self.rests() {
             return;
         }
         let mut f: Vec<f32> = data.iter().map(|&v| v as f32).collect();
@@ -317,7 +343,7 @@ impl Adjust {
         let grey = render.path == Path::Grey;
         self.grey_step(x, render);
         let a = if grey { self.for_grey() } else { *self };
-        if a.is_none() {
+        if a.rests() {
             return;
         }
         let d = Domain::plain(render);

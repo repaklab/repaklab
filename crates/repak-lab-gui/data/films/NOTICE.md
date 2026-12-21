@@ -19,6 +19,8 @@ derived from **The Big Film Database** and are embedded in the Repak Lab app.
   and white, slide, unknown) worked out from the name and the notes. The database has no type.
 - Rows for the same film in another box became one film.
 - A few rows were corrected or left out by hand (`overrides.tsv`).
+- Some well-known films without a usable code were added by name, picked by hand (the `nocode` lines of
+  `overrides.tsv`, with brand, type and speed); in `films.tsv` they have no code.
 - `shared.tsv` gives one name for each code that several films share.
 
 `make_films.py <film_database.csv>` makes both files; the database itself is not included here.

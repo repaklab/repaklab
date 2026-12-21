@@ -39,15 +39,17 @@ fn carry_over(new: &[FrameBox], old: &[FrameBox]) -> Vec<FrameBox> {
 
 /// Opens the roll; `reframe`: the user chose another picture format, so the boxes are found
 /// again with it (each new box keeps the settings of the old box at its centre, the order goes
-/// back to film order) and saved.
-pub(super) fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &AtomicUsize, total: &AtomicUsize, reframe: bool, edits: Option<Edits>) -> Result<(), String> {
+/// back to film order) and saved. `defaults`: the adjustments a roll without saved edits starts
+/// from.
+pub(super) fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, (done, total): (&AtomicUsize, &AtomicUsize), reframe: bool, edits: Option<Again>, defaults: &FilmDefaults) -> Result<(), String> {
     let t0 = Instant::now();
     // The saved choices that change the opening: picture format and even light (the unsaved
     // edits when the roll is opened again with them).
-    let saved = match edits {
-        Some(e) => Some(e),
-        None => roll::read_edits(dir).map_err(|e| e.to_string())?,
+    let (saved, again) = match edits {
+        Some(a) => (Some(a.edits), Some(a.auto_adjust)),
+        None => (roll::read_edits(dir).map_err(|e| e.to_string())?, None),
     };
+    let from_file = saved.is_some();
     let (format, even_light) = saved.as_ref().map_or((Choice::Auto, true), |e| (e.format, e.even_light));
     let opts = OpenOpts { format, no_flatten: !even_light, ..OpenOpts::default() };
     let roll = Roll::open(dir, &opts).map_err(|e| e.to_string())?;
@@ -85,14 +87,12 @@ pub(super) fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &Ato
         }
         Some(e) => (e, "Frame boxes: edited by you".to_string()),
         None => (
-            Edits {
-                roll_orient: Orient::standard(roll.dirs.backward),
-                boxes: auto.clone(),
-                ..Edits::default()
-            },
+            new_edits(&roll, auto.clone(), defaults),
             "Frame boxes: found automatically".to_string(),
         ),
     };
+    // Adjustments the user did not make: the film's default, or none in saved edits.
+    let auto_adjust = again.unwrap_or_else(|| (!from_file || edits.roll_adjust.is_none()).then_some(edits.roll_adjust));
     for b in &edits.boxes {
         if b.last_line >= roll.reg_lines || b.last_px >= roll.fmt.pixels {
             eprintln!("[roll] box {}..{} outside the strip ({} lines)", b.first_line, b.last_line, roll.reg_lines);
@@ -113,7 +113,7 @@ pub(super) fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &Ato
             (None, Some(e.to_string()))
         }
     };
-    let ctx = Arc::new(Ctx { roll, render: a.render, kd, kd_err, ir, ir_err, dx, prepared: Mutex::new(None) });
+    let ctx = Arc::new(Ctx { roll, render: a.render, kd, kd_err, ir, ir_err, dx, prepared: Mutex::new(None), planes: Mutex::new(None) });
     let (cols, rows, bin) = (ov.cols, ov.rows, ov.bin);
     eprintln!("[roll] strip read in {:.1} s", t0.elapsed().as_secs_f32());
     let send = |m: Msg| tx.send(m).map_err(|_| "window closed".to_string());
@@ -121,6 +121,7 @@ pub(super) fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &Ato
         epoch,
         ctx: ctx.clone(),
         edits,
+        auto_adjust,
         auto,
         cols,
         rows,

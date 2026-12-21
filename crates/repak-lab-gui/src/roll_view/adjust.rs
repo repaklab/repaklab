@@ -1,6 +1,8 @@
 //! The adjustment panel: sliders, grading, tone curve, copy and paste, neutral picker
 //! (docs/design/gui.md §7.8).
 
+use repak_lab::roll::denoise;
+
 use super::*;
 
 impl RollUi {
@@ -32,7 +34,21 @@ impl RollUi {
         g.set_adj_blue(v(6));
         g.set_adj_saturation(v(7));
         g.set_adj_sharpness(v(8));
+        g.set_adj_noise(v(20));
         let l = self.loaded.as_ref();
+        let negative = l.is_none_or(|l| denoise::applies(&l.ctx.render));
+        g.set_noise_available(negative);
+        g.set_noise_note(
+            match l {
+                Some(_) if !negative => "Noise reduction works on negative film. Slides are shown as scanned.".to_string(),
+                Some(l) if a.noise > 0 => match export::film_speed(&l.ctx.roll, &l.film) {
+                    Some(iso) => format!("Set for ISO {iso} film. Thumbnails do not show it."),
+                    None => "The film's speed is not known: set for ISO 400 film. Thumbnails do not show it.".into(),
+                },
+                _ => String::new(),
+            }
+            .into(),
+        );
         // Colour grading: the zone shown, its tint, and which zones are tinted (a dot).
         let z = l.map_or(0, |l| l.zone);
         g.set_grade_zone(z as i32);

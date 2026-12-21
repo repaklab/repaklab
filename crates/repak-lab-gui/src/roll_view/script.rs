@@ -174,13 +174,16 @@ impl RollUi {
                 "film" => match p.get(1).copied().unwrap_or("") {
                     "scan" => self.set_film(FilmChoice::FromScan),
                     "unknown" => self.set_film(FilmChoice::Unknown),
-                    "other" => self.set_film(FilmChoice::Other),
+                    "other" => self.set_film(FilmChoice::Other(None)),
                     "dialog" => self.film_open(),
                     "search" => self.film_search(p.get(2).copied().unwrap_or("")),
                     "tab" => self.film_tab(num(2) as usize),
                     "brand" => self.film_brand(num(2) as usize),
                     "select" => self.film_select(num(2) as usize),
                     "use" => self.film_use(),
+                    // film:save / film:remove: the film's default adjustments.
+                    "save" => self.film_save_default(),
+                    "remove" => self.film_remove_default(),
                     s => match s.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
                         Some((a, b)) => self.set_film(FilmChoice::Code(a, b, None)),
                         None => eprintln!("[roll] bad film action {s:?}"),

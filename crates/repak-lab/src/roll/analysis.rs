@@ -439,17 +439,19 @@ impl Roll {
     /// film, averaged over `scale` pixels across it), turned by `orient`. Film travel runs along
     /// the width before turning.
     /// With `patch` (IR cleaning, [`crate::ir::Patch`]) its pixels replace the scanned ones;
-    /// the user's adjustments `adj` ([`crate::adjust`]) go on the display values.
-    pub fn frame_rgb8(&self, b: &FrameBox, render: &Render, scale: usize, orient: Orient, patch: Option<&Patch>, adj: &Adjust) -> Result<Rgb8, RollError> {
+    /// the user's adjustments `adj` ([`crate::adjust`]) go on the display values, their noise
+    /// reduction for film of `iso` (`None`: not known) before them ([`super::denoise`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_rgb8(&self, b: &FrameBox, render: &Render, scale: usize, orient: Orient, patch: Option<&Patch>, adj: &Adjust, iso: Option<u32>) -> Result<Rgb8, RollError> {
         let scale = scale.max(1);
-        let (w, h, x) = self.frame_x_raw(b, render, scale, patch)?;
+        let (w, h, x) = self.frame_x_denoised(b, render, scale, patch, adj, iso)?;
         Ok(x_to_rgb8(render, w, h, x, orient, adj, scale))
     }
 
     /// The display values of the frame as 16 bits (what the `frames` TIFFs hold), full size, not
-    /// turned; with `patch` IR-cleaned, with the adjustments `adj`.
-    pub fn frame16(&self, b: &FrameBox, render: &Render, patch: Option<&Patch>, adj: &Adjust) -> Result<(usize, usize, Vec<u16>), RollError> {
-        let (w, h, x) = self.frame_x(b, render, 1, patch, adj)?;
+    /// turned; with `patch` IR-cleaned, with the adjustments `adj` (`iso`: the film's speed).
+    pub fn frame16(&self, b: &FrameBox, render: &Render, patch: Option<&Patch>, adj: &Adjust, iso: Option<u32>) -> Result<(usize, usize, Vec<u16>), RollError> {
+        let (w, h, x) = self.frame_x(b, render, 1, patch, adj, iso)?;
         Ok((w, h, x.iter().map(|v| (v * 65535.0).round() as u16).collect()))
     }
 
@@ -492,9 +494,9 @@ impl Roll {
 
     /// The frame's display values 0..=1 (`colour::Render::x`) at 1/`scale` size, interleaved RGB,
     /// film travel along the width (not turned), with the even-light step ([`Roll::flat`]) and
-    /// the adjustments applied.
-    pub fn frame_x(&self, b: &FrameBox, render: &Render, scale: usize, patch: Option<&Patch>, adj: &Adjust) -> Result<(usize, usize, Vec<f32>), RollError> {
-        let (w, h, mut data) = self.frame_x_raw(b, render, scale, patch)?;
+    /// the adjustments applied (`iso`: the film's speed, for the noise reduction).
+    pub fn frame_x(&self, b: &FrameBox, render: &Render, scale: usize, patch: Option<&Patch>, adj: &Adjust, iso: Option<u32>) -> Result<(usize, usize, Vec<f32>), RollError> {
+        let (w, h, mut data) = self.frame_x_denoised(b, render, scale, patch, adj, iso)?;
         adj.apply_display(&mut data, w, h, render, scale);
         Ok((w, h, data))
     }
@@ -669,7 +671,7 @@ mod tests {
         assert_eq!(got, want);
         assert_eq!(a.overview.cols, roll.reg_lines / 8);
         let b = crate::roll::edits::Edits::from_framing(&a.framing).boxes[2];
-        let img = roll.frame_rgb8(&b, &a.render, 8, Orient { quarter_turns: 1, mirror: false }, None, &Adjust::NONE).unwrap();
+        let img = roll.frame_rgb8(&b, &a.render, 8, Orient { quarter_turns: 1, mirror: false }, None, &Adjust::NONE, None).unwrap();
         assert_eq!((img.w, img.h), (250, 375));
         assert_eq!(img.rgb.len(), 250 * 375 * 3);
     }

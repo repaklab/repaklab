@@ -13,9 +13,11 @@ use std::sync::{Arc, Mutex};
 
 use repak_lab::adjust::{Adjust, Domain};
 use repak_lab::colour::{Path as ColourPath, Render};
+use repak_lab::render::pnr::{Noise, nearest_speed};
 use repak_lab::render::{FrameStats, Image12, Kodak, RollBalance, ScpLut};
 use repak_lab::ir::{Cleaner, Patch};
 use repak_lab::print;
+use repak_lab::roll::denoise;
 use repak_lab::roll::{FilmChoice, FrameBox, Orient, Rgb8, Roll, export as wr};
 use repak_lab::session::dx::ProdTable;
 
@@ -57,7 +59,7 @@ fn mean3(v: impl Iterator<Item = f32>) -> [f32; 3] {
 /// The plain rendering's code values (before the adjustments) around strip line `line`, pixel
 /// `px` of box `b` (the neutral picker on the plain rendering).
 pub fn sample_plain(roll: &Roll, render: &Render, b: &FrameBox, line: usize, px: usize) -> Result<[f32; 3], String> {
-    let (_, _, x) = roll.frame_x(&sample_box(b, line, px), render, 1, None, &Adjust::NONE).map_err(|e| e.to_string())?;
+    let (_, _, x) = roll.frame_x(&sample_box(b, line, px), render, 1, None, &Adjust::NONE, None).map_err(|e| e.to_string())?;
     Ok(Domain::plain(render).to_cv(mean3(x.into_iter())))
 }
 
@@ -120,7 +122,8 @@ impl Kd {
             FilmChoice::FromScan => (self.scan_dx, self.scan_note.clone()),
             FilmChoice::Unknown => (None, "film chosen: unknown (no film code)".into()),
             // Kodak's correction checks only that a code is present (render::analyse_roll).
-            FilmChoice::Other => (Some((0, 0)), "film chosen: other colour negative film".into()),
+            FilmChoice::Other(None) => (Some((0, 0)), "film chosen: other colour negative film".into()),
+            FilmChoice::Other(Some(ref n)) => (Some((0, 0)), format!("film chosen by the user: {} (no DX code)", films::title(&n.name, n.iso))),
             FilmChoice::Code(p, g, ref named) => {
                 let name = match named {
                     Some(n) => films::title(&n.name, n.iso),
@@ -190,17 +193,24 @@ impl Kd {
     /// The frame in Kodak's rendering at 1/`scale` size, 8-bit sRGB, turned by `orient`. The
     /// balance is the roll's (made at full size); a reduced frame only sets the pixel count.
     /// With `patch` the IR-cleaned pixels go in.
-    /// `adj`: the user's adjustments, applied before Kodak's ICC step (repak_lab::adjust).
+    /// `adj`: the user's adjustments, applied before Kodak's ICC step (repak_lab::adjust), their
+    /// noise reduction (film of `iso`) before the balance.
     #[allow(clippy::too_many_arguments)]
-    pub fn render(&self, roll: &Roll, render: &Render, bal: &Bal, b: &FrameBox, scale: usize, orient: Orient, patch: Option<&Patch>, adj: &Adjust) -> Result<Rgb8, String> {
-        let img = self.prepared(roll, render, bal, b, scale, patch)?;
-        Ok(self.finish(img, orient, adj, scale))
+    pub fn render(&self, roll: &Roll, render: &Render, bal: &Bal, b: &FrameBox, scale: usize, orient: Orient, patch: Option<&Patch>, adj: &Adjust, iso: Option<u32>) -> Result<Rgb8, String> {
+        let noise = adj.noise_step(iso);
+        let img = if noise == Noise::OFF {
+            frame12(roll, render, b, scale, patch)?
+        } else {
+            let full = roll.planes12(b, render, patch, false).map_err(|e| e.to_string())?;
+            denoise::kodak12(&full, scale, &noise).map_err(|e| e.to_string())?
+        };
+        Ok(self.finish(self.balanced(bal, b, img)?, orient, adj, scale))
     }
 
-    /// The frame through Kodak's steps before the adjustments (balance, falloff), not turned.
-    pub fn prepared(&self, roll: &Roll, render: &Render, bal: &Bal, b: &FrameBox, scale: usize, patch: Option<&Patch>) -> Result<Image12, String> {
+    /// The frame's 12-bit image `img` ([`Roll::frame12`]) through Kodak's steps before the
+    /// adjustments (balance, falloff), not turned.
+    pub fn balanced(&self, bal: &Bal, b: &FrameBox, mut img: Image12) -> Result<Image12, String> {
         let i = bal.index_of(b).ok_or("the frame is not part of the roll balance")?;
-        let mut img = frame12(roll, render, b, scale, patch)?;
         self.kodak.prepare(&mut img, &bal.rb, i, false)?;
         Ok(img)
     }
@@ -228,13 +238,30 @@ impl Kd {
 /// the scan read; `None` for unknown or other film (no code to name) and codes no list knows. No
 /// ISO when it is not known or the films on the code differ in speed.
 pub fn film_meta(roll: &Roll, c: &FilmChoice) -> Option<(String, Option<u32>)> {
-    let (p, g) = match c {
-        FilmChoice::Code(_, _, Some(n)) => return Some((n.name.clone(), n.iso)),
-        FilmChoice::Code(p, g, None) => (*p, *g),
-        FilmChoice::FromScan => detected_code(roll)?,
-        FilmChoice::Unknown | FilmChoice::Other => return None,
-    };
+    if let Some(n) = c.chosen() {
+        return Some((n.name.clone(), n.iso));
+    }
+    let (p, g) = film_code(roll, c)?;
     films::name_iso(films::table().ok()?, p, g)
+}
+
+/// The film's code: the user's choice, else the one the scan read; `None` for a film without one.
+pub fn film_code(roll: &Roll, c: &FilmChoice) -> Option<(u8, u8)> {
+    match *c {
+        FilmChoice::Code(p, g, _) => Some((p, g)),
+        FilmChoice::FromScan => detected_code(roll),
+        FilmChoice::Unknown | FilmChoice::Other(_) => None,
+    }
+}
+
+/// The film's speed for the noise reduction: as our film list has it ([`film_meta`]), else
+/// Kodak's table's for its code (a code whose films differ in speed); `None` when neither knows
+/// (the filter then takes ISO 400's settings, `pnr::nearest_speed`).
+pub fn film_speed(roll: &Roll, c: &FilmChoice) -> Option<u32> {
+    film_meta(roll, c).and_then(|m| m.1).or_else(|| {
+        let (p, g) = film_code(roll, c)?;
+        films::table().ok()?.iso(p, g)
+    })
 }
 
 /// The product / generation code read from the film ([`roll_film_code`]), as the film table has it.
@@ -779,6 +806,13 @@ pub fn run_export(
     if let Some(f) = &film {
         log.push_str(&format!("metadata: film {f}{}\n", iso.map(|i| format!(", ISO {i}")).unwrap_or_default()));
     }
+    let speed = film_speed(roll, &job.film);
+    if job.frames.iter().any(|f| f.1.adjust.unwrap_or(job.roll_adjust).noise > 0) {
+        log.push_str(&match denoise::applies(render) {
+            true => format!("noise reduction: Kodak's filter for ISO {} film\n", nearest_speed(speed)),
+            false => "noise reduction: not used, it needs negative film\n".to_string(),
+        });
+    }
     for (n, (pos, b, orient)) in job.frames.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             res.cancelled = true;
@@ -801,7 +835,7 @@ pub fn run_export(
             let r = if job.existing == Existing::Skip && path.exists() {
                 Ok(Wrote::Skipped)
             } else {
-                patch().and_then(|p| roll.frame16(b, render, p.as_deref(), &adj).map_err(|e| e.to_string())).and_then(|(w, h, d)| {
+                patch().and_then(|p| roll.frame16(b, render, p.as_deref(), &adj, speed).map_err(|e| e.to_string())).and_then(|(w, h, d)| {
                     let (w, h, d) = orient.apply(&d, w, h);
                     // B&W without toning: greyscale.
                     let grey = if render.path == ColourPath::Grey { wr::neutral(&d) } else { None };
@@ -834,11 +868,11 @@ pub fn run_export(
                 let img = patch().and_then(|p| {
                     if kodak_here {
                         match (&bal, kd) {
-                            (Some(Ok(bl)), Some(kd)) => kd.render(roll, render, bl, b, 1, *orient, p.as_deref(), &adj),
+                            (Some(Ok(bl)), Some(kd)) => kd.render(roll, render, bl, b, 1, *orient, p.as_deref(), &adj, speed),
                             _ => Err("no balance".into()),
                         }
                     } else {
-                        roll.frame_rgb8(b, render, 1, *orient, p.as_deref(), &adj).map_err(|e| e.to_string())
+                        roll.frame_rgb8(b, render, 1, *orient, p.as_deref(), &adj, speed).map_err(|e| e.to_string())
                     }
                 });
                 match img {
@@ -892,7 +926,7 @@ pub fn run_export(
         progress(n + 1, total, format!("Frame {}", pos + 1));
     }
     if let (Some(pj), Some(plan)) = (&job.print, print_plan) {
-        let ctx = PrintCtx { job, roll, render, kd, ir, bal: bal.as_ref().and_then(|b| b.as_ref().ok()), kodak: &kodak_frame, film: film.clone(), iso };
+        let ctx = PrintCtx { job, roll, render, kd, ir, bal: bal.as_ref().and_then(|b| b.as_ref().ok()), kodak: &kodak_frame, film: film.clone(), iso, speed };
         match plan {
             Ok(plan) if !res.cancelled => {
                 let names = print_names(pj, &plan, &names, &NameCtx::of(roll, &job.film));
@@ -935,6 +969,8 @@ struct PrintCtx<'a> {
     kodak: &'a [bool],
     film: Option<String>,
     iso: Option<u32>,
+    /// The film's speed for the noise reduction ([`film_speed`]).
+    speed: Option<u32>,
 }
 
 /// Writes the planned print pages (`names` per page), each frame rendered at the export scale
@@ -993,8 +1029,8 @@ fn print_pages(
                     let p = patch.as_ref().map_or(Ok(None), |p| p.1.clone())?;
                     let adj = b.adjust.unwrap_or(job.roll_adjust);
                     match (c.kodak[n], c.kd, c.bal) {
-                        (true, Some(kd), Some(bl)) => kd.render(c.roll, c.render, bl, b, scale, *orient, p.as_deref(), &adj),
-                        _ => c.roll.frame_rgb8(b, c.render, scale, *orient, p.as_deref(), &adj).map_err(|e| e.to_string()),
+                        (true, Some(kd), Some(bl)) => kd.render(c.roll, c.render, bl, b, scale, *orient, p.as_deref(), &adj, c.speed),
+                        _ => c.roll.frame_rgb8(b, c.render, scale, *orient, p.as_deref(), &adj, c.speed).map_err(|e| e.to_string()),
                     }
                 })
             })?;
@@ -1378,6 +1414,10 @@ mod tests {
             let ((p1, t1), log1) = run(Some(up), kodak8);
             assert_ne!(p0, p1, "png, kodak {kodak8}");
             assert!(log0.contains("adjustments none") && log1.contains("adjustments brightness +6, red +2"), "{log1}");
+            // Noise reduction, with the filter for the film's speed.
+            let ((p, t), log) = run(Some(Adjust { noise: 80, ..Adjust::NONE }), kodak8);
+            assert!(p != p0 && (kodak8 || t != t0));
+            assert!(log.contains("adjustments noise +80") && log.contains("Kodak's filter for ISO 200 film") && !log0.contains("noise"), "{log}");
             if !kodak8 {
                 assert_ne!(t0, t1);
                 // The 16-bit samples (the header is a tiny part of the file) are lighter on average.
@@ -1392,6 +1432,24 @@ mod tests {
                 assert!(log2.contains("adjustments curve_rgb 0/0,128/170,255/255"), "{log2}");
             }
         }
+    }
+
+    /// A roll without saved edits starts from the default of the film read from it, a film
+    /// without one starts neutral, and "Not listed" has no default.
+    #[test]
+    fn new_roll_starts_from_its_film_default() {
+        use crate::film_defaults::{FilmDefaults, Key, new_edits};
+        let Some((roll, _, boxes)) = small_roll() else { return };
+        let dir = out_dir("film-default");
+        let key = Key::of(&roll, &FilmChoice::FromScan).expect("the roll's film was read");
+        let a = Adjust { contrast: 4, noise: 30, ..Adjust::NONE };
+        let d = FilmDefaults::save(&dir, &key, &a).unwrap();
+        let e = new_edits(&roll, boxes.clone(), &d);
+        assert_eq!((e.roll_adjust, &e.boxes), (a, &boxes));
+        assert_eq!(new_edits(&roll, boxes, &FilmDefaults::default()).roll_adjust, Adjust::NONE);
+        assert_eq!(d.start(Key::of(&roll, &FilmChoice::Code(109, 9, None)).as_ref()), Adjust::NONE);
+        assert_eq!(Key::of(&roll, &FilmChoice::Other(None)), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A cut-strips roll (skipped when absent) takes its film code from its strips' DX replies.

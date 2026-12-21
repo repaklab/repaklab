@@ -194,6 +194,7 @@ impl RollUi {
     pub(super) fn reopen(&mut self, reframe: bool) {
         let edits = self.current_edits();
         let Some(l) = self.loaded.as_ref() else { return };
+        let edits = edits.map(|edits| Again { edits, auto_adjust: l.auto_adjust });
         let dir = l.dir.to_string_lossy().into_owned();
         self.pending_select = l.selected;
         self.pending_full = l.zoom_full;

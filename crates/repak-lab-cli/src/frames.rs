@@ -397,7 +397,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     let mut ir_clean = if o.ir_clean { Some(crate::ir::Clean::open(dir, fmt.pixels)?) } else { None };
     for (k, f) in r.frames.iter().enumerate() {
         // Film travel along the width, pixel index down the height.
-        let (w, h, img16) = roll.frame16(&boxes[k], render, None, &Adjust::NONE)?;
+        let (w, h, img16) = roll.frame16(&boxes[k], render, None, &Adjust::NONE, None)?;
         let k12 = if o.kodak12 || kodak.is_some() || bw_noise { Some(roll.frame12(&boxes[k], render, 1, None)?) } else { None };
         let name = naming.stems[k].clone();
         if let (Some(kd), Some(img)) = (&kodak, &k12) {

@@ -121,6 +121,13 @@ export global RollState {
     in property <bool> has-film;
     in property <bool> film-can-use-detected;
     in property <string> film-note;
+    // The film's default adjustments: the settings shown differ from it, there is one, and
+    // whether saving takes the shown frame's own settings (else the roll's).
+    in property <bool> film-can-save-default;
+    in property <bool> film-has-default;
+    in property <bool> film-default-frame;
+    callback film-save-default();
+    callback film-remove-default();
     // The "Choose film" dialog (roll_view/film.rs): open, the search text, the type tab, the lists
     // (film-lists counts their changes), the brand and film rows selected (-1 none), whether the
     // arrow keys are in the brand list, and the words over an empty list.
@@ -204,6 +211,10 @@ export global RollState {
     in-out property <float> adj-blue;
     in-out property <float> adj-saturation;
     in-out property <float> adj-sharpness;
+    // Noise reduction (negative film only) and the line under its slider.
+    in-out property <float> adj-noise;
+    in property <bool> noise-available: true;
+    in property <string> noise-note;
     in-out property <bool> adj-this-only: true;
     in property <bool> adj-before;
     in property <bool> adj-picking;
@@ -1354,6 +1365,21 @@ export component AdjustSection inherits Section {
         changed(v) => { RollState.adjust(8, v); }
         released(v) => { RollState.adjust-done(8, v); }
     }
+    SliderRow {
+        label: "Noise reduction";
+        minimum: 0;
+        maximum: 100;
+        signed: false;
+        enabled: root.on && RollState.noise-available;
+        value <=> RollState.adj-noise;
+        changed(v) => { RollState.adjust(20, v); }
+        released(v) => { RollState.adjust-done(20, v); }
+    }
+    if RollState.noise-note != "": Label {
+        text: RollState.noise-note;
+        dim: true;
+        small: true;
+    }
     HorizontalLayout {
         spacing: Theme.space-1;
         Button {
@@ -1425,6 +1451,21 @@ export component FilmSection inherits Section {
         text: RollState.film-note;
         secondary: true;
         small: true;
+    }
+    if RollState.has-film: Button {
+        text: "Save as default for this film";
+        enabled: RollState.film-can-save-default;
+        clicked => { RollState.film-save-default(); }
+    }
+    if RollState.has-film && RollState.film-can-save-default: Label {
+        text: (RollState.film-default-frame ? "Takes this frame's own adjustments" : "Takes the whole roll's adjustments")
+            + ", without crop and rotation. New rolls of this film start with them.";
+        secondary: true;
+        small: true;
+    }
+    if RollState.film-has-default: Button {
+        text: "Remove default";
+        clicked => { RollState.film-remove-default(); }
     }
 }
 

@@ -1712,7 +1712,7 @@ plus the new log appended). Saved edits are set aside as `edits-before-more.toml
 
 **edits.toml** (`Edits::to_toml` / `from_toml`): `format = "repak-lab edits"`, `version = 1`, `roll_orient =
 { quarter_turns, mirror }`, `order` (film / reversed / manual), `picture_format` (auto / full / half / xpan),
-`even_light`, `ir_clean`, `film` (scan / unknown / other / code with `film_code = [product, generation]` and, optional, the chosen film's `film_name` and `film_iso`), `roll_adjust = { ... }`, then one `[[box]]` per box in the order shown: `lines = [first, last]`,
+`even_light`, `ir_clean`, `film` (scan / unknown / other / code with `film_code = [product, generation]` and, optional, the chosen film's `film_name` and `film_iso`; those two also with `other`, for a chosen film without a DX code), `roll_adjust = { ... }`, `roll_noise` (noise reduction 1..100, only when on; a box has `noise` beside its `adjust`), then one `[[box]]` per box in the order shown: `lines = [first, last]`,
 `pixels = [first, last]`, `origin` (auto / user), `include`, `orient = { ... }` (absent: the roll's), `adjust = {
 ... }` (absent: the roll's; `{}`: its own, neutral). An adjust table holds the non-zero controls by their
 `adjust::CONTROLS` keys and the non-identity curves as `curve_rgb = [[x, y], ...]` (0..255).

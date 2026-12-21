@@ -57,7 +57,11 @@ impl RollUi {
         let film = l.map_or_else(Default::default, Self::film_panel);
         g.set_film_name(film.name.into());
         g.set_film_iso(film.iso.into());
-        g.set_film_tag(film.tag.into());
+        let default = self.default_panel();
+        g.set_film_tag(if default.in_use { format!("{} \u{b7} Film default", film.tag) } else { film.tag.to_string() }.into());
+        g.set_film_can_save_default(default.can_save);
+        g.set_film_has_default(default.can_remove);
+        g.set_film_default_frame(default.frame);
         g.set_has_film(film.has_film);
         g.set_film_can_use_detected(film.use_detected);
         g.set_film_note(film.note.into());
@@ -272,6 +276,7 @@ impl RollUi {
             _ => (0, l.seq),
         };
         l.pool.push(Job {
+            iso: if adjust.noise > 0 { export::film_speed(&l.ctx.roll, &l.film) } else { None },
             adjust,
             aepoch: e.aepoch,
             kodak,

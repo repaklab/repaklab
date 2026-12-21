@@ -8,6 +8,7 @@
 //! opened for reading here.
 
 pub mod analysis;
+pub mod denoise;
 pub mod edits;
 pub mod export;
 

@@ -109,6 +109,16 @@ pub fn run(path: &Path, o: &Opts) -> Result<()> {
         .with_context(|| format!("open {}", path.display()))?;
     let a = roll.analyse(None)?;
     let e = edits.unwrap_or_else(|| Edits::from_framing(&a.framing));
+    // The film's speed for the saved noise reduction: the chosen film's, else its code's.
+    let code = match e.film {
+        roll::FilmChoice::Code(p, g, _) => Some((p, g)),
+        roll::FilmChoice::FromScan => roll.parts.iter().find_map(|p| p.film_code().0).and_then(|(p, g)| Some((u8::try_from(p).ok()?, u8::try_from(g).ok()?))),
+        _ => None,
+    };
+    let iso = e.film.chosen().and_then(|n| n.iso).or_else(|| {
+        let (p, g) = code?;
+        repak_lab::session::dx::ProdTable::bundled().ok()?.iso(p, g)
+    });
     // Labels over the whole shown order (as the contact sheet numbers them), then the used frames.
     let order = e.order.apply(&e.boxes, &roll.dirs);
     let boxes: Vec<_> = order.iter().map(|&i| e.boxes[i]).collect();
@@ -144,7 +154,7 @@ pub fn run(path: &Path, o: &Opts) -> Result<()> {
             let (i, f) = (shown[cell.frame].0, &frames[cell.frame]);
             let scale = cell.scale_for(f.w, f.h);
             last.get(cell.frame, scale, || {
-                roll.frame_rgb8(&e.boxes[i], &a.render, scale, e.orient_of(i, &roll.dirs), None, &e.adjust_of(i))
+                roll.frame_rgb8(&e.boxes[i], &a.render, scale, e.orient_of(i, &roll.dirs), None, &e.adjust_of(i), iso)
                     .map_err(|e| e.to_string())
             })
         })

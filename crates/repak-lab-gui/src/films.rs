@@ -8,7 +8,8 @@
 //!
 //! Kodak's roll correction only needs a code to be present (render `analyse_roll`): which film is
 //! chosen does not change the result, so the list is for finding the film by name. Codes the
-//! table does not have are named from Kodak's bundled product-code table.
+//! table does not have are named from Kodak's bundled product-code table. Some films have no code
+//! (CineStill 800T); they can only be chosen.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
@@ -47,8 +48,8 @@ impl FilmType {
 /// films may share a code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
-    pub product: u8,
-    pub generation: u8,
+    /// DX product and generation; `None` for the films without a code (at the end of the table).
+    pub code: Option<(u8, u8)>,
     pub brand: &'static str,
     pub kind: FilmType,
     /// Without the brand: "Portra 400".
@@ -59,10 +60,6 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn code(&self) -> (u8, u8) {
-        (self.product, self.generation)
-    }
-
     pub fn full_name(&self) -> String {
         full_name(self.brand, self.name)
     }
@@ -99,10 +96,10 @@ fn parse(films: &'static str, shared: &'static str) -> Option<Table> {
             "?" => FilmType::Unknown,
             _ => return None,
         };
-        let (product, generation) = (p.parse().ok()?, g.parse().ok()?);
-        models.push(Model { product, generation, brand, kind, name, iso: iso(speed)?, current: current == "1" });
+        let code = if p.is_empty() && g.is_empty() { None } else { Some((p.parse().ok()?, g.parse().ok()?)) };
+        models.push(Model { code, brand, kind, name, iso: iso(speed)?, current: current == "1" });
     }
-    let mut names: HashMap<_, _> = models.iter().map(|m| ((m.product, m.generation), (m.full_name(), m.iso))).collect();
+    let mut names: HashMap<_, _> = models.iter().filter_map(|m| Some((m.code?, (m.full_name(), m.iso)))).collect();
     for r in rows::<4>(shared) {
         let [p, g, name, speed] = r?;
         names.insert((p.parse().ok()?, g.parse().ok()?), (name.to_string(), iso(speed)?));
@@ -164,7 +161,7 @@ fn has_words(m: &Model, words: &[String]) -> bool {
     let plain = |s: &str| s.replace(['-', ' '], "");
     let joined = plain(&m.full_name().to_lowercase());
     words.iter().all(|w| match code(w) {
-        Some(c) => c == (m.product, m.generation),
+        Some(c) => Some(c) == m.code,
         None => text.contains(w.as_str()) || (w.contains(char::is_alphabetic) && joined.contains(&plain(w))),
     })
 }
@@ -182,8 +179,8 @@ pub struct BrandGroup {
 pub struct Entry {
     pub name: &'static str,
     pub iso: Option<u32>,
-    /// Never empty; the first is the one to take when the user picks the film (still sold, then
-    /// one that [`named`] gives this film's name).
+    /// The first is the one to take when the user picks the film (still sold, then one that
+    /// [`named`] gives this film's name); empty for a film without a DX code.
     pub codes: Vec<(u8, u8)>,
 }
 
@@ -203,11 +200,13 @@ pub fn group(found: &[&'static Model]) -> Vec<BrandGroup> {
     type Films = HashMap<(&'static str, Option<u32>), Codes>;
     let mut brands: BTreeMap<(usize, String, &'static str), BTreeMap<FilmType, Films>> = BTreeMap::new();
     for m in found {
-        let c = m.code();
-        let own_name = named(c.0, c.1).is_some_and(|(n, _)| n == m.full_name());
         let rank = MAKERS.iter().position(|b| *b == m.brand).unwrap_or(MAKERS.len());
         let types = brands.entry((rank, m.brand.to_lowercase(), m.brand)).or_default();
-        types.entry(m.kind).or_default().entry((m.name, m.iso)).or_default().push((!m.current, !own_name, c));
+        let codes = types.entry(m.kind).or_default().entry((m.name, m.iso)).or_default();
+        if let Some(c) = m.code {
+            let own_name = named(c.0, c.1).is_some_and(|(n, _)| n == m.full_name());
+            codes.push((!m.current, !own_name, c));
+        }
     }
     let entry = |((name, iso), mut codes): ((&'static str, Option<u32>), Codes)| {
         codes.sort_unstable();
@@ -335,7 +334,14 @@ mod tests {
     fn table_and_kept_names() {
         let t = parse(FILMS, SHARED).expect("the film table parses");
         assert!(t.models.len() > 1000);
-        assert!(t.models.iter().all(|m| (1..=127).contains(&m.product) && m.generation <= 15 && !m.name.is_empty()));
+        assert!(t.models.iter().all(|m| m.code.is_none_or(|(p, g)| (1..=127).contains(&p) && g <= 15) && !m.name.is_empty()));
+        // The films without a code are there, with a certain type, and not also with a code.
+        let bare: Vec<&Model> = t.models.iter().filter(|m| m.code.is_none()).collect();
+        for name in ["CineStill 800T", "CineStill 50D", "Fujifilm Neopan Acros II 100"] {
+            assert!(bare.iter().any(|m| m.full_name() == name), "{name}");
+        }
+        assert!(bare.iter().all(|m| m.kind != FilmType::Unknown));
+        assert!(bare.iter().all(|m| t.models.iter().filter(|x| (x.brand, x.name) == (m.brand, m.name)).count() == 1));
         for &(name, iso, p, g) in KEPT {
             assert_eq!(named(p, g), Some((name, Some(iso))));
         }

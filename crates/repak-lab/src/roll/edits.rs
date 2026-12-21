@@ -35,28 +35,71 @@ fn adjust_toml(a: &Adjust) -> String {
 }
 
 fn adjust_from(t: &toml::Table) -> Result<Adjust, String> {
-    use crate::adjust::{CONTROLS, CURVE_KEYS, Curve};
     let mut a = Adjust::NONE;
     for (k, v) in t {
-        if let Some(c) = CURVE_KEYS.iter().position(|x| x == k) {
-            let pts: Option<Vec<(u8, u8)>> = v
-                .as_array()
-                .ok_or(format!("{k}: not a list of points"))?
-                .iter()
-                .map(|p| {
-                    let p = p.as_array()?;
-                    let n = |i: usize| p.get(i)?.as_integer().and_then(|x| u8::try_from(x).ok());
-                    Some((n(0)?, n(1)?))
-                })
-                .collect();
-            a.curves[c] = Curve::from_points(&pts.ok_or(format!("{k}: bad point"))?);
-            continue;
-        }
-        let i = CONTROLS.iter().position(|c| c.key == k).ok_or_else(|| format!("unknown adjustment {k:?}"))?;
-        let x = v.as_integer().and_then(|x| i16::try_from(x).ok()).ok_or_else(|| format!("bad value for {k}"))?;
-        a.set(i, x);
+        adjust_key(&mut a, k, v)?;
     }
     Ok(a)
+}
+
+/// Sets the control or curve `k` of `a` from its value in an adjust table.
+fn adjust_key(a: &mut Adjust, k: &str, v: &toml::Value) -> Result<(), String> {
+    use crate::adjust::{CONTROLS, CURVE_KEYS, Curve};
+    if let Some(c) = CURVE_KEYS.iter().position(|x| *x == k) {
+        let pts: Option<Vec<(u8, u8)>> = v
+            .as_array()
+            .ok_or(format!("{k}: not a list of points"))?
+            .iter()
+            .map(|p| {
+                let p = p.as_array()?;
+                let n = |i: usize| p.get(i)?.as_integer().and_then(|x| u8::try_from(x).ok());
+                Some((n(0)?, n(1)?))
+            })
+            .collect();
+        a.curves[c] = Curve::from_points(&pts.ok_or(format!("{k}: bad point"))?);
+        return Ok(());
+    }
+    let i = CONTROLS.iter().position(|c| c.key == k).ok_or_else(|| format!("unknown adjustment {k:?}"))?;
+    let x = v.as_integer().and_then(|x| i16::try_from(x).ok()).ok_or_else(|| format!("bad value for {k}"))?;
+    a.set(i, x);
+    Ok(())
+}
+
+/// The settings as a TOML table (the app's per-film defaults, `films.toml`): the keys of an
+/// adjust table in edits.toml, and `noise`.
+pub fn adjust_to_table(a: &Adjust) -> toml::Table {
+    let t: Option<toml::Table> = format!("a = {}", adjust_toml(a)).parse().ok();
+    t.and_then(|mut t| t.remove("a")).and_then(|v| v.as_table().cloned()).unwrap_or_default()
+}
+
+/// [`adjust_to_table`] read back; keys and values it does not know are left out.
+pub fn adjust_from_table(t: &toml::Table) -> Adjust {
+    let mut a = Adjust::NONE;
+    for (k, v) in t {
+        let _ = adjust_key(&mut a, k, v);
+    }
+    a
+}
+
+/// The two edits.toml keys of `a`: `key` (the adjust table) and, when it is on, the noise
+/// reduction as `noise_key` beside it. Older versions of the app refuse a roll whose adjust
+/// table has a control they do not know, but pass over other keys.
+fn adjust_lines(key: &str, noise_key: &str, a: &Adjust) -> String {
+    let mut t = format!("{key} = {}\n", adjust_toml(&Adjust { noise: 0, ..*a }));
+    if a.noise != 0 {
+        t.push_str(&format!("{noise_key} = {}\n", a.noise));
+    }
+    t
+}
+
+/// Reads [`adjust_lines`]; `None` without `key`.
+fn adjust_read(t: &toml::Table, key: &str, noise_key: &str) -> Result<Option<Adjust>, String> {
+    let Some(v) = t.get(key) else { return Ok(None) };
+    let mut a = adjust_from(v.as_table().ok_or_else(|| format!("{key}: not a table"))?).map_err(|x| format!("{key}: {x}"))?;
+    if let Some(n) = t.get(noise_key) {
+        adjust_key(&mut a, "noise", n)?;
+    }
+    Ok(Some(a))
 }
 
 fn orient_from(v: &toml::Value) -> Result<Orient, String> {
@@ -226,10 +269,11 @@ pub enum FilmChoice {
     /// No code: the roll correction runs without the film-based step. No longer offered; read
     /// from older rolls.
     Unknown,
-    /// A film that is not in the list, so without a name. On colour negative the roll correction
-    /// runs with its film step, which needs a code to be present but does not depend on which
+    /// A film without a DX code: one of the list by its name (CineStill 800T), or `None` for a
+    /// film that is not in the list. On colour negative the roll correction runs with its film
+    /// step, which needs a code to be present but does not depend on which
     /// (`render::analyse_roll`).
-    Other,
+    Other(Option<FilmName>),
     /// A film from the film list, chosen by the user: its product / generation code, and its name
     /// as chosen (several films share some codes). `None`: files that keep only the code.
     Code(u8, u8, Option<FilmName>),
@@ -244,19 +288,23 @@ pub struct FilmName {
 
 impl FilmChoice {
     /// The edits.toml word (`film = ...`); a code's numbers go in `film_code`, the chosen name in
-    /// `film_name` and `film_iso`.
+    /// `film_name` and `film_iso`. A named film without a code is `other` too: versions of the
+    /// app that do not know such films read it as a film that is not listed.
     pub fn name(&self) -> &'static str {
         match self {
             FilmChoice::FromScan => "scan",
             FilmChoice::Unknown => "unknown",
-            FilmChoice::Other => "other",
+            FilmChoice::Other(_) => "other",
             FilmChoice::Code(..) => "code",
         }
     }
 
-    /// The choice for an edits.toml word other than "code" (which needs `film_code`).
-    fn parse_plain(s: &str) -> Option<FilmChoice> {
-        [FilmChoice::FromScan, FilmChoice::Unknown, FilmChoice::Other].into_iter().find(|f| f.name() == s)
+    /// The name of the film the user chose, if it was kept.
+    pub fn chosen(&self) -> Option<&FilmName> {
+        match self {
+            FilmChoice::Code(_, _, n) | FilmChoice::Other(n) => n.as_ref(),
+            FilmChoice::FromScan | FilmChoice::Unknown => None,
+        }
     }
 }
 
@@ -453,16 +501,16 @@ impl Edits {
             self.ir_clean
         );
         t.push_str(&format!("film = \"{}\"\n", self.film.name()));
-        if let FilmChoice::Code(p, g, named) = &self.film {
+        if let FilmChoice::Code(p, g, _) = &self.film {
             t.push_str(&format!("film_code = [{p}, {g}]  # DX product, generation\n"));
-            if let Some(n) = named {
-                t.push_str(&format!("film_name = {}\n", crate::meta::toml_str(&n.name)));
-                if let Some(iso) = n.iso {
-                    t.push_str(&format!("film_iso = {iso}\n"));
-                }
+        }
+        if let Some(n) = self.film.chosen() {
+            t.push_str(&format!("film_name = {}\n", crate::meta::toml_str(&n.name)));
+            if let Some(iso) = n.iso {
+                t.push_str(&format!("film_iso = {iso}\n"));
             }
         }
-        t.push_str(&format!("roll_adjust = {}\n", adjust_toml(&self.roll_adjust)));
+        t.push_str(&adjust_lines("roll_adjust", "roll_noise", &self.roll_adjust));
         for b in &self.boxes {
             t.push_str(&format!(
                 "\n[[box]]\nlines = [{}, {}]\npixels = [{}, {}]\norigin = \"{}\"\ninclude = {}\n",
@@ -477,7 +525,7 @@ impl Edits {
                 t.push_str(&format!("orient = {}\n", orient_toml(o)));
             }
             if let Some(a) = &b.adjust {
-                t.push_str(&format!("adjust = {}\n", adjust_toml(a)));
+                t.push_str(&adjust_lines("adjust", "noise", a));
             }
         }
         t
@@ -503,20 +551,22 @@ impl Edits {
         }
         e.even_light = b("even_light", true);
         e.ir_clean = b("ir_clean", true);
+        let named = || {
+            let iso = t.get("film_iso").and_then(toml::Value::as_integer).and_then(|x| u32::try_from(x).ok());
+            s("film_name").filter(|x| !x.is_empty()).map(|x| FilmName { name: x.into(), iso })
+        };
         e.film = match s("film") {
-            None => FilmChoice::FromScan,
+            None | Some("scan") => FilmChoice::FromScan,
+            Some("unknown") => FilmChoice::Unknown,
+            Some("other") => FilmChoice::Other(named()),
             Some("code") => {
                 let c = t.get("film_code").and_then(toml::Value::as_array).ok_or("film_code missing")?;
                 let n = |i: usize, max: i64| c.get(i).and_then(toml::Value::as_integer).filter(|x| (0..=max).contains(x)).ok_or("film_code: [product 0..127, generation 0..15]");
-                let iso = t.get("film_iso").and_then(toml::Value::as_integer).and_then(|x| u32::try_from(x).ok());
-                let named = s("film_name").filter(|x| !x.is_empty()).map(|x| FilmName { name: x.into(), iso });
-                FilmChoice::Code(n(0, 127)? as u8, n(1, 15)? as u8, named)
+                FilmChoice::Code(n(0, 127)? as u8, n(1, 15)? as u8, named())
             }
-            Some(x) => FilmChoice::parse_plain(x).ok_or(format!("film {x:?}"))?,
+            Some(x) => return Err(format!("film {x:?}")),
         };
-        if let Some(a) = t.get("roll_adjust") {
-            e.roll_adjust = adjust_from(a.as_table().ok_or("roll_adjust: not a table")?).map_err(|x| format!("roll_adjust: {x}"))?;
-        }
+        e.roll_adjust = adjust_read(&t, "roll_adjust", "roll_noise")?.unwrap_or(Adjust::NONE);
         for (n, bx) in t.get("box").and_then(toml::Value::as_array).map(Vec::as_slice).unwrap_or_default().iter().enumerate() {
             let bad = |w: &str| format!("box {}: {w}", n + 1);
             let bt = bx.as_table().ok_or_else(|| bad("not a table"))?;
@@ -538,11 +588,7 @@ impl Edits {
                 },
                 orient: bt.get("orient").map(orient_from).transpose().map_err(|x| bad(&x))?,
                 include: bt.get("include").and_then(toml::Value::as_bool).unwrap_or(true),
-                adjust: bt
-                    .get("adjust")
-                    .map(|a| a.as_table().ok_or_else(|| "adjust: not a table".to_string()).and_then(adjust_from))
-                    .transpose()
-                    .map_err(|x| bad(&x))?,
+                adjust: adjust_read(bt, "adjust", "noise").map_err(|x| bad(&x))?,
             };
             if fb.last_line < fb.first_line || fb.last_px < fb.first_px {
                 return Err(bad("empty box"));
@@ -722,7 +768,7 @@ mod tests {
         e.format = Choice::parse("half").unwrap();
         e.even_light = false;
         e.ir_clean = false;
-        for film in [FilmChoice::Code(35, 3, None), FilmChoice::Unknown, FilmChoice::Other, FilmChoice::FromScan] {
+        for film in [FilmChoice::Code(35, 3, None), FilmChoice::Unknown, FilmChoice::Other(None), FilmChoice::FromScan] {
             e.film = film;
             let t = e.to_toml();
             assert_eq!(Edits::from_toml(&t).unwrap(), e, "{t}");
@@ -786,6 +832,38 @@ mod tests {
         let e = Edits::from_toml(&old).unwrap();
         assert_eq!(e.film, FilmChoice::Code(110, 10, None));
         assert_eq!(e.to_toml(), old);
+        // A film without a code: `other` with its name (older versions: a film not listed).
+        let bare = FilmChoice::Other(Some(FilmName { name: "CineStill 800T".into(), iso: Some(800) }));
+        let t = Edits { film: bare.clone(), ..Edits::default() }.to_toml();
+        assert!(t.contains("film = \"other\"\nfilm_name = \"CineStill 800T\"\nfilm_iso = 800\n"), "{t}");
+        assert_eq!(film(&t), bare);
+        assert!(Edits { film: FilmChoice::Other(None), ..Edits::default() }.to_toml().contains("film = \"other\"\nroll_adjust"));
+    }
+
+    /// Noise reduction is written beside the adjust tables, where older versions of the app pass
+    /// over it, and only when it is on; the film defaults' table holds every setting and is read
+    /// past keys it does not know.
+    #[test]
+    fn noise_reduction_round_trip() {
+        let mut e = Edits { boxes: vec![auto_box(0, 99, 0, 99); 3], ..Edits::default() };
+        e.roll_adjust.brightness = 2;
+        e.boxes[1].adjust = Some(Adjust::NONE);
+        let off = e.to_toml();
+        assert!(!off.contains("noise"));
+        e.roll_adjust.noise = 40;
+        e.boxes[2].adjust = Some(Adjust { noise: 100, contrast: 3, ..Adjust::NONE });
+        let t = e.to_toml();
+        assert!(t.contains("roll_adjust = { brightness = 2 }\nroll_noise = 40\n") && t.contains("adjust = { contrast = 3 }\nnoise = 100\n"), "{t}");
+        let back = Edits::from_toml(&t).unwrap();
+        assert_eq!(back, e);
+        assert_eq!([0, 1, 2].map(|i| back.adjust_of(i).noise), [40, 0, 100]);
+
+        let mut a = Adjust { noise: 25, blue: -3, ..Adjust::NONE };
+        a.curves[0] = crate::adjust::Curve::from_points(&[(70, 40)]);
+        let mut t = adjust_to_table(&a);
+        assert_eq!(adjust_from_table(&t), a);
+        t.insert("later".into(), toml::Value::Boolean(true));
+        assert_eq!(adjust_from_table(&t), a);
     }
 
     /// Order, format and even light round-trip; a file without those keys reads as film order,

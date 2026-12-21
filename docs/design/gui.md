@@ -496,8 +496,9 @@ order = "film"                        film | reversed | manual | scanned (§4.8)
 picture_format = "auto"               auto | full | half | xpan (frame-geometry.md §1)
 even_light = true                     (frame-geometry.md §3)
 ir_clean = true                       (§7.7)
-film = "scan"                         scan | unknown | other | code (+ film_code = [P, G], film_name, film_iso; §7.6)
+film = "scan"                         scan | unknown | other (+ film_name, film_iso) | code (+ film_code = [P, G], film_name, film_iso; §7.6)
 roll_adjust = { brightness = 2, red = -1 }                (§7.8; {} = none)
+roll_noise = 40                       noise reduction, only when on (§7.8); in a box: `noise`, beside its `adjust`
 
 [[box]]
 lines = [3315, 6314]
@@ -930,13 +931,29 @@ Replaces the "Film" drop-down of the Colour section (`src/roll_view/film.rs`, `F
   them reads and is written as before, and older versions of the app ignore them (they name the film by its code).
   `unknown` (no code, shown as "No film") is no longer offered but still read. Using the film that was read keeps
   `scan`.
+- **Films without a DX code** (2026-12-21): CineStill, Neopan Acros, Kodak Vision3 and other well-known 35 mm films
+  whose edge has no code are in the list by name (rows with an empty code in `films.tsv`, from the `nocode` lines
+  of `overrides.tsv`). Choosing one saves `film = "other"` with `film_name` / `film_iso`: Kodak's roll correction
+  treats it as "My film isn't listed", and older versions of the app show just that.
+- **Default adjustments per film** (2026-12-21, user request; `src/film_defaults.rs`). "Save as default for this
+  film" keeps the shown frame's own adjustments, or the whole roll's when it has none (a line under the button says
+  which): all of §7.8 and §7.9, not crop, orientation or frame choice. It is off when they are neutral or already
+  the default. "Remove default" takes the default away. Neither changes the roll shown. A roll without
+  `edits.toml` opens with the default of the film read from it, and "Export each roll" uses it too; a roll with
+  saved edits opens as saved. Another film chosen on a roll brings its own default (or neutral) only while the
+  adjustments are the ones the app gave (`Loaded::auto_adjust`: the default it opened with, or none) and no frame
+  has its own. "Film default" beside "Detected" / "Chosen" says that the roll's adjustments are the film's default.
+  Every film starts without a default.
+  Kept in `films.toml` in the config folder (§4.5), one table per film, found by name and code together:
+  `[[film]]` with `name`, `code = [95, 13]` (absent without a code) and `[film.adjust]` with the keys of an
+  `edits.toml` adjust table and `noise`. Unknown keys are kept; a file that cannot be read is never overwritten.
 - The name chosen is used wherever the film is named (`export::film_meta`): roll head, recent rolls (updated by
   Save too), `%film%` / `%iso%`, the files' metadata, index sheets, export.txt. Colour depends on the code only;
   a change makes the roll balance again in the background.
 - The lists are made once per change of search, type or brand (`FilmDialog::update`) and shown in virtualised
   `ListView`s with rows of one height.
 - Script actions (`--roll-do`): `film:scan|unknown|other|P-G`, `film:dialog`, `film:search:TEXT`, `film:tab:0-3`,
-  `film:brand:ROW`, `film:select:ROW`, `film:use`.
+  `film:brand:ROW`, `film:select:ROW`, `film:use`, `film:save` / `film:remove` (the film's default).
 
 ### 7.7 Infrared dust and scratch removal (2026-12-09)
 
@@ -983,11 +1000,29 @@ all after the scene balance and before the ICC transform.
 | Pick neutral | button | click a grey or white spot of the frame: the three colour keys are set so it comes out grey (other controls kept) | ours |
 | Saturation | -100..100 % | distance from the pixel's neutral density x (1 + s/100) | Saturation (Kodak: 11 ICC profiles, about +-15 %) |
 | Sharpness | 0..100 | unsharp mask on the neutral (no colour fringes), Kodak's (1/4, 1/2, 1/4) kernel, amount 0..2 (100 = Kodak's 200 units) | Sharpness (Kodak per channel) |
+| Noise reduction | 0..100, 0 = off (the default) | Kodak's noise filter (ansel.md §15), its thresholds x n/100; 100 = Kodak's full strength; negative film only | Kodak's PNR, always on there by film speed and exposure |
 
 Order per pixel: shadows/highlights, contrast, brightness + colour, saturation, then sharpening
 (since 2026-12-11 the tone curves and colour grading come before sharpening, §7.9).
 
-**Where they apply.** All controls work on values linear in density with print-positive sense, so
+**Noise reduction** (2026-12-21, user decision: off by default; `repak_lab::roll::denoise`). Unlike the others it
+runs first, on the frame's full-size 12-bit planes after the infrared cleaning:
+- Kodak colour: before the balance, as Kodak does; the roll balance is measured on unfiltered frames.
+- Plain colour negative: the same planes after the even-light step. B&W: the grey value chosen under "Grey from",
+  filtered once with the green noise table. Slides have no printing-density planes: the slider is disabled and a
+  line says so.
+- Film speed: the chosen or detected film's ISO in our film list, else Kodak's table for its code, else 400 (the
+  middle of the range and the commonest speed; the line under the slider says which speed is used). Our list comes
+  first because Kodak's table has no speed for many codes (Portra 160's 95-14). A speed Kodak has no settings for
+  takes the nearest one that has (`pnr::nearest_speed`: 500 -> 400, 250 -> 200); Kodak's own rule would use the
+  ISO 100 table for all of them. ISO 800 differs in kind: Kodak filters it on five scales, the others on one.
+- The filter always starts from the full-size frame and the view is reduced afterwards, so the fit view shows what
+  an export shows at that size; index sheets and other reduced prints are made the same way. Thumbnails leave it
+  out (stated under the slider). The render threads keep the frame's full-size planes (`Ctx::planes`), so a slider
+  move re-runs filter, balance and output: about 65-80 ms on the Base 8 fit view, 0.2 s for the first one.
+- Files: TIFF, PNG, JPEG and print pages; export.txt has the slider value per frame and the film speed.
+
+**Where they apply.** All other controls work on values linear in density with print-positive sense, so
 they act like a printer's density and colour keys whichever rendering is chosen:
 - Kodak colour: `render::Kodak::render_adjusted`, on the 12-bit values after the balance LUT,
   falloff and tone stage, right before the ICC chain (where Kodak applies its own settings). Pivot
@@ -1025,7 +1060,9 @@ says "before adjustments" / "adjusted"), and a note saying whose settings are sh
 
 **Storage** (edits.toml: `roll_adjust = { brightness = 2, red = -1 }` and a box's `adjust = { ... }` /
 `adjust = {}` (own settings, all neutral); only the non-zero controls are written, by their
-`adjust::CONTROLS` keys; files without these keys read as none). The settings live on
+`adjust::CONTROLS` keys; files without these keys read as none). Noise reduction stands beside the tables, as
+`roll_noise` / a box's `noise`, only when it is on: older versions refuse a roll with an unknown control in an
+adjust table, but pass over other keys. The settings live on
 the box, so they stay with the physical frame when the display order is reversed (§4.7) or boxes
 are re-sorted. "Reset frames to automatic" makes new boxes (their own settings go; the roll's stay).
 

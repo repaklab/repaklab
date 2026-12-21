@@ -1,7 +1,8 @@
 //! Automatic export of a finished roll (Scan screen option "Export each roll"): on a background
 //! thread, so the next roll can start at once. It calls the Roll screen's export
 //! ([`export::run_export`]) unchanged, with the roll opened as the Roll screen opens it (saved
-//! edits if any, else the boxes found automatically, all marked Use) and these per-frame
+//! edits if any, else the boxes found automatically, all marked Use, with the film's default
+//! adjustments) and these per-frame
 //! defaults: Kodak colour when the roll has its data, IR dust removal on when the roll has an IR
 //! plane, JPEG quality [`QUALITY`] into `<roll>/export`. Existing files are never replaced.
 
@@ -14,6 +15,7 @@ use repak_lab::ir::Cleaner;
 use repak_lab::roll::{self, Edits, FrameBox, OpenOpts, Orient, Roll};
 
 use crate::export::{self, ExportJob, ExportResult, Kd};
+use crate::film_defaults::{FilmDefaults, new_edits};
 
 /// JPEG quality of the automatic export.
 pub const QUALITY: u8 = 95;
@@ -24,11 +26,12 @@ pub enum Msg {
     Done(PathBuf, Result<ExportResult, String>),
 }
 
-/// Export `dir` on a new thread; progress and the result go to `tx`.
-pub fn spawn(dir: PathBuf, pattern: String, tx: Sender<Msg>) -> std::io::Result<()> {
+/// Export `dir` on a new thread; progress and the result go to `tx`. `cfg_dir`: the per-user
+/// config folder (the film defaults).
+pub fn spawn(dir: PathBuf, pattern: String, cfg_dir: Option<PathBuf>, tx: Sender<Msg>) -> std::io::Result<()> {
     std::thread::Builder::new().name("auto-export".into()).spawn(move || {
         let cancel = AtomicBool::new(false);
-        let r = run(&dir, &pattern, &cancel, |t| {
+        let r = run(&dir, &pattern, &FilmDefaults::load(cfg_dir.as_deref()), &cancel, |t| {
             let _ = tx.send(Msg::Line(t));
         });
         let _ = tx.send(Msg::Done(dir, r));
@@ -37,17 +40,13 @@ pub fn spawn(dir: PathBuf, pattern: String, tx: Sender<Msg>) -> std::io::Result<
 }
 
 /// The export of one packed roll (see the module text).
-pub fn run(dir: &Path, pattern: &str, cancel: &AtomicBool, mut line: impl FnMut(String)) -> Result<ExportResult, String> {
+pub fn run(dir: &Path, pattern: &str, defaults: &FilmDefaults, cancel: &AtomicBool, mut line: impl FnMut(String)) -> Result<ExportResult, String> {
     let saved = roll::read_edits(dir).map_err(|e| e.to_string())?;
     let (format, even_light) = saved.as_ref().map_or((Choice::Auto, true), |e| (e.format, e.even_light));
     let opts = OpenOpts { format, no_flatten: !even_light, ..OpenOpts::default() };
     let roll = Roll::open(dir, &opts).map_err(|e| e.to_string())?;
     let a = roll.analyse(None).map_err(|e| e.to_string())?;
-    let edits = saved.unwrap_or_else(|| Edits {
-        roll_orient: Orient::standard(roll.dirs.backward),
-        boxes: Edits::from_framing(&a.framing).boxes,
-        ..Edits::default()
-    });
+    let edits = saved.unwrap_or_else(|| new_edits(&roll, Edits::from_framing(&a.framing).boxes, defaults));
     let frames: Vec<(usize, FrameBox, Orient)> = edits
         .boxes
         .iter()

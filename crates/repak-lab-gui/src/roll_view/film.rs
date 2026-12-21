@@ -61,15 +61,15 @@ impl FilmDialog {
         let code = match *film {
             FilmChoice::FromScan => detected,
             FilmChoice::Code(p, g, _) => Some((p, g)),
-            FilmChoice::Unknown | FilmChoice::Other => None,
+            FilmChoice::Unknown | FilmChoice::Other(_) => None,
         };
-        let name = match film {
-            FilmChoice::Code(_, _, Some(n)) => Some((n.name.clone(), n.iso)),
-            _ => code.and_then(|(p, g)| films::named(p, g)).map(|(n, i)| (n.to_string(), i)),
+        let name = match film.chosen() {
+            Some(n) => Some((n.name.clone(), n.iso)),
+            None => code.and_then(|(p, g)| films::named(p, g)).map(|(n, i)| (n.to_string(), i)),
         };
-        // The films on the roll's code: the one of that name, else (a common name) the likeliest
-        // brand.
-        let mine: Vec<&'static Model> = films::models().iter().filter(|m| Some(m.code()) == code).collect();
+        // The films on the roll's code (for a film without a code: all such films): the one of
+        // that name, else (a common name) the likeliest brand.
+        let mine: Vec<&'static Model> = films::models().iter().filter(|m| name.is_some() && m.code == code).collect();
         let start = mine.iter().copied().find(|m| Some((m.full_name(), m.iso)) == name);
         let near = start.or_else(|| mine.iter().copied().min_by_key(|m| (TABS[tab] != Some(m.kind), !m.current)));
         let mut d = FilmDialog {
@@ -210,12 +210,15 @@ impl FilmDialog {
     }
 
     /// What using the selected film means for the roll: the film as read when it is that one,
-    /// else its code (the one read when the film is on it) with its name.
+    /// else its code (the one read when the film is on it) with its name, or its name alone when
+    /// it has no code.
     fn choice(&self) -> Option<FilmChoice> {
         let Row::Film((brand, _, name, iso), codes) = &self.rows[self.row_of(self.sel)?] else { return None };
         let read = self.detected.filter(|c| codes.contains(c));
-        let (p, g) = read.unwrap_or(codes[0]);
         let name = films::full_name(brand, name);
+        let Some((p, g)) = read.or(codes.first().copied()) else {
+            return Some(FilmChoice::Other(Some(FilmName { name, iso: *iso })));
+        };
         if read.is_some() && films::named(p, g) == Some((&name, *iso)) {
             return Some(FilmChoice::FromScan);
         }
@@ -254,7 +257,7 @@ impl FilmPanel {
     fn new(film: &FilmChoice, meta: Option<(String, Option<u32>)>, detected: Option<(u8, u8)>, kodak: bool) -> FilmPanel {
         let (name, has_film) = match *film {
             FilmChoice::Unknown => ("No film".to_string(), false),
-            FilmChoice::Other => ("Not listed".to_string(), true),
+            FilmChoice::Other(ref n) => (n.as_ref().map_or_else(|| "Not listed".to_string(), |n| n.name.clone()), true),
             FilmChoice::FromScan if detected.is_none() => ("No film detected".to_string(), false),
             FilmChoice::FromScan | FilmChoice::Code(..) => {
                 let code = if let FilmChoice::Code(p, g, _) = *film { (p, g) } else { detected.unwrap_or_default() };
@@ -282,24 +285,109 @@ impl FilmPanel {
     }
 }
 
+/// The Film section's default adjustments.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct DefaultPanel {
+    /// The roll's adjustments are the film's default.
+    pub in_use: bool,
+    pub can_save: bool,
+    pub can_remove: bool,
+    /// Saving takes the shown frame's own adjustments, not the roll's.
+    pub frame: bool,
+}
+
+/// The roll's adjustments (and `Loaded::auto_adjust`) after a change to a film whose default is
+/// `start`: still as the app gave them (`auto`) and no frame with its own, they become `start`;
+/// anything the user made stays.
+fn adjust_for_film(now: Adjust, auto: Option<Adjust>, own: bool, start: Adjust) -> (Adjust, Option<Adjust>) {
+    if !own && auto == Some(now) { (start, Some(start)) } else { (now, auto) }
+}
+
 impl RollUi {
     pub(super) fn film_panel(l: &Loaded) -> FilmPanel {
         let roll = &l.ctx.roll;
         FilmPanel::new(&l.film, export::film_meta(roll, &l.film), export::detected_code(roll), l.ctx.kd.is_some())
     }
 
-    /// The film choice changes: saved with the roll's edits; the roll balance is made again.
+    /// The film choice changes: saved with the roll's edits; the roll balance is made again. On
+    /// a roll whose adjustments are as the app gave them, the new film's default takes over.
     pub(super) fn set_film(&mut self, choice: FilmChoice) {
+        let epoch = self.epoch;
         let Some(l) = self.loaded.as_mut() else { return };
         if l.film != choice {
             l.film = choice;
+            let start = self.defaults.start(film_defaults::Key::of(&l.ctx.roll, &l.film).as_ref());
+            let own = l.entries.iter().any(|e| e.bx.adjust.is_some());
+            let before = l.roll_adjust;
+            (l.roll_adjust, l.auto_adjust) = adjust_for_film(before, l.auto_adjust, own, start);
+            // The noise reduction also depends on the film's speed.
+            let noisy = l.entries.iter().any(|e| e.bx.adjust.unwrap_or(l.roll_adjust).noise > 0);
+            if l.roll_adjust != before || noisy {
+                l.cache.clear();
+                for i in 0..l.entries.len() {
+                    l.entries[i].aepoch += 1;
+                    Self::queue(l, epoch, i, Level::Thumb);
+                }
+                self.queue_view();
+            }
             self.mark_dirty();
             self.geometry_changed();
             if let Some(l) = self.loaded.as_mut() {
                 l.bal_due = Some(Instant::now());
             }
             self.export_refresh();
+            self.publish_adjust();
         }
+        self.publish_flags();
+    }
+
+    /// What the Film section offers for the film's default adjustments.
+    pub(super) fn default_panel(&self) -> DefaultPanel {
+        let Some(l) = &self.loaded else { return DefaultPanel::default() };
+        let Some(key) = film_defaults::Key::of(&l.ctx.roll, &l.film) else { return DefaultPanel::default() };
+        let (now, frame) = Self::default_values(l);
+        let default = self.defaults.get(&key);
+        DefaultPanel {
+            in_use: default == Some(l.roll_adjust),
+            // Neutral adjustments are no default ("Remove default" takes one away).
+            can_save: !now.is_none() && default != Some(now),
+            can_remove: default.is_some(),
+            frame,
+        }
+    }
+
+    /// The adjustments "Save as default" takes: the shown frame's own (true), else the roll's.
+    fn default_values(l: &Loaded) -> (Adjust, bool) {
+        match l.selected.and_then(|i| l.entries[i].bx.adjust) {
+            Some(a) => (a, true),
+            None => (l.roll_adjust, false),
+        }
+    }
+
+    /// "Save as default for this film": for new rolls; this roll stays as it is.
+    pub(super) fn film_save_default(&mut self) {
+        let Some(a) = self.loaded.as_ref().map(|l| Self::default_values(l).0) else { return };
+        self.film_set_default(&a, "Saved: new rolls of this film start with these adjustments.");
+    }
+
+    pub(super) fn film_remove_default(&mut self) {
+        self.film_set_default(&Adjust::NONE, "Default removed: new rolls of this film start neutral.");
+    }
+
+    fn film_set_default(&mut self, a: &Adjust, done: &str) {
+        let Some(l) = self.loaded.as_ref() else { return };
+        let Some(key) = film_defaults::Key::of(&l.ctx.roll, &l.film) else { return };
+        let r = match &self.films_dir {
+            Some(d) => FilmDefaults::save(d, &key, a),
+            None => Err("there is no settings folder".into()),
+        };
+        self.status = match r {
+            Ok(d) => {
+                self.defaults = d;
+                done.into()
+            }
+            Err(e) => format!("The film default was not saved: {e}"),
+        };
         self.publish_flags();
     }
 
@@ -371,7 +459,7 @@ impl RollUi {
     /// "My film isn't listed": no film name; colour negative keeps Kodak's film step.
     pub(super) fn film_not_listed(&mut self) {
         self.film_close();
-        self.set_film(FilmChoice::Other);
+        self.set_film(FilmChoice::Other(None));
     }
 
     fn publish_film_lists(&self) {
@@ -458,6 +546,35 @@ mod tests {
         assert_eq!(FilmDialog::new(&c, Some((110, 10)), 2).choice(), Some(c));
     }
 
+    /// Another film brings its default only while the adjustments are as the app gave them.
+    #[test]
+    fn film_change_and_defaults() {
+        let a = Adjust { brightness: 2, ..Adjust::NONE };
+        let b = Adjust { noise: 30, ..Adjust::NONE };
+        let none = Adjust::NONE;
+        assert_eq!(adjust_for_film(none, Some(none), false, a), (a, Some(a)));
+        assert_eq!(adjust_for_film(a, Some(a), false, b), (b, Some(b)));
+        assert_eq!(adjust_for_film(a, Some(a), false, none), (none, Some(none)));
+        // Changed by the user, reset by the user, a frame with its own, saved with the roll.
+        assert_eq!(adjust_for_film(b, Some(a), false, none).0, b);
+        assert_eq!(adjust_for_film(none, Some(a), false, b).0, none);
+        assert_eq!(adjust_for_film(a, Some(a), true, b).0, a);
+        assert_eq!(adjust_for_film(a, None, false, b).0, a);
+    }
+
+    /// A film without a DX code is found by its name, kept by it, and the dialog opens on it.
+    #[test]
+    fn film_without_a_code() {
+        let mut d = FilmDialog::new(&FilmChoice::FromScan, Some((109, 9)), 1);
+        d.set_text("cinestill 800");
+        let c = d.choice().unwrap();
+        assert_eq!(c, FilmChoice::Other(Some(FilmName { name: "CineStill 800T".into(), iso: Some(800) })));
+        let again = FilmDialog::new(&c, None, 1);
+        assert_eq!((again.browse.brand, again.choice()), (Some("CineStill"), Some(c.clone())));
+        let p = FilmPanel::new(&c, Some(("CineStill 800T".into(), Some(800))), None, true);
+        assert_eq!((p.name.as_str(), p.iso.as_str(), p.tag, p.has_film), ("CineStill 800T", "ISO 800", "Chosen", true));
+    }
+
     /// The Film section for a film read, one chosen, none, and the choices of older rolls.
     #[test]
     fn film_section() {
@@ -471,7 +588,7 @@ mod tests {
         assert_eq!((none.name.as_str(), none.tag, none.has_film), ("No film detected", "", false));
         assert!(none.note.starts_with("Without a film"));
         assert_eq!(p(&FilmChoice::Unknown, None, None).name, "No film");
-        assert_eq!(p(&FilmChoice::Other, None, None).name, "Not listed");
+        assert_eq!(p(&FilmChoice::Other(None), None, None).name, "Not listed");
         assert_eq!(FilmPanel::new(&FilmChoice::FromScan, None, None, false).note, "");
     }
 }

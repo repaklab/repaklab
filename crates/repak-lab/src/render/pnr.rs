@@ -58,6 +58,16 @@ impl Noise {
     pub const OFF: Noise = Noise { mode: Mode::Off, iso: 0 };
 }
 
+/// The speed the user's noise slider filters with for a film of `iso` (ours): the nearest speed
+/// with a parameter file of its own (by ratio, the faster of two as near), because Kodak's own
+/// rule sends every other speed to the ISO 100 table, which hardly touches an ISO 500 film. Film
+/// of unknown speed: 400, the middle of the range and the commonest one.
+pub fn nearest_speed(iso: Option<u32>) -> u32 {
+    let Some(iso) = iso.filter(|&i| i > 0) else { return 400 };
+    let far = |k: u32| (k as f64 / iso as f64).ln().abs();
+    ISOS.into_iter().rev().min_by(|a, b| far(*a).total_cmp(&far(*b))).unwrap_or(400)
+}
+
 /// One parameter file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Params {

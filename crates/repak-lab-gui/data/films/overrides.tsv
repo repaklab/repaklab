@@ -2,7 +2,61 @@
 #   film  code  start of the database's name  brand  type  model  ISO     "." keeps the rules' value, ISO "-" is none
 #   drop  code  start of the database's name
 #   name  code  name  ISO                                                 how a code several films share is shown
-# A film or drop line must match a row, or the script stops.
+#   nocode  start of the database's name  brand  type  model  ISO         a film without a usable code, ISO "-" is none
+# A film, drop or nocode line must match a row, or the script stops.
+
+# 35 mm films without a DX edge code (or one no film edge can carry) that people look for. A
+# speed is left out where the box gives a range or the sources differ.
+nocode	CineStill 800T Tungsten	CineStill	n	800T	800
+nocode	Cinestill 50D Daylight	CineStill	n	50D	50
+nocode	Cinestill 400Dynamic	CineStill	n	400D	400
+nocode	CineStill bwXX	CineStill	b	BwXX	250
+nocode	Fujifilm Neopan Acros II 100	Fujifilm	b	Neopan Acros II 100	100
+nocode	Fujifilm Neopan Acros 100	Fujifilm	b	Neopan Acros 100	100
+nocode	Kodak EASTMAN Double-X Negative film	Kodak	b	Double-X 5222	250
+nocode	Kodak VISION3 50D Color Negative Film 5203	Kodak	n	Vision3 50D	50
+nocode	Kodak VISION3 200T	Kodak	n	Vision3 200T	200
+nocode	Kodak VISION3 250D	Kodak	n	Vision3 250D	250
+nocode	Kodak VISION3 500T	Kodak	n	Vision3 500T	500
+nocode	Adox CHS 100 II (35	Adox	b	CHS 100 II	100
+nocode	Adox CMS 20 II	Adox	b	CMS 20 II	20
+nocode	Adox HR-50	Adox	b	HR-50	50
+nocode	Adox Silvermax 100	Adox	b	Silvermax 100	100
+nocode	Adox Scala 160	Adox	b	Scala 160	160
+nocode	Adox Scala 50	Adox	b	Scala 50	50
+nocode	Adox Color Mission 200	Adox	n	Color Mission 200	200
+nocode	CANDIDO ISO 200C	Candido	n	200	200
+nocode	CANDIDO ISO 400C	Candido	n	400	400
+nocode	CANDIDO ISO 800C	Candido	n	800	800
+nocode	Ferrania pancro P30	Ferrania	b	P30	80
+nocode	Ferrania pancro P33	Ferrania	b	P33	160
+nocode	Ferrania Orto 50	Ferrania	b	Orto 50	50
+nocode	FlicFilm Elektra 100	Flic Film	n	Elektra 100	100
+nocode	Foma Ortho 400 135	Foma	b	Ortho 400	400
+nocode	Foma RETROPAN 320	Foma	b	Retropan 320 Soft	320
+nocode	Ilford ILFOCOLOR Vintage Tone 400 Plus	Ilford	n	Ilfocolor 400 Plus Vintage Tone	400
+nocode	JCH StreetPan 400	JCH	b	StreetPan 400	400
+nocode	Lomography Babylon 13	Lomography	b	Babylon Kino 13	13
+nocode	Lomography Black & White BERLIN 400	Lomography	b	Berlin Kino 400	400
+nocode	Lomography Black & White POSTDAM 100	Lomography	b	Potsdam Kino 100	100
+nocode	Lomography Fantôme Kino	Lomography	b	Fantôme Kino 8	8
+nocode	Lomography LomoChrome Color '92	Lomography	n	LomoChrome Color '92	400
+nocode	Lomography LomoChrome Metropolis XR	Lomography	n	LomoChrome Metropolis	-
+nocode	Lomography LomoChrome Purple	Lomography	n	LomoChrome Purple	-
+nocode	Lomography LomoChrome Turquoise	Lomography	n	LomoChrome Turquoise	-
+nocode	Orwo WOLFEN NC 400	ORWO	n	Wolfen NC400	400
+nocode	Orwo WOLFEN NC 500	ORWO	n	Wolfen NC500	-
+nocode	Orwo WOLFEN NP100	ORWO	b	Wolfen NP100	100
+nocode	Rollei Ortho 25 Plus	Rollei	b	Ortho 25 Plus	25
+nocode	Rollei RPX 100	Rollei	b	RPX 100	100
+nocode	Rollei RPX 25	Rollei	b	RPX 25	25
+nocode	Rollei RPX 400	Rollei	b	RPX 400	400
+nocode	Rollei Superpan 200	Rollei	b	Superpan 200	200
+nocode	Santa SantaColor 100	SantaColor	n	SantaColor 100	100
+nocode	Shanghai Jian Chang GP3 100 Pan Film - 35mm	Shanghai	b	GP3 100	100
+nocode	Shanghai Jian Chang GP3 400 Pan Film - 35mm	Shanghai	b	GP3 400	400
+nocode	STREET CANDY FILM ATM 400	Street Candy	b	ATM 400	400
+nocode	STREET CANDY FILM MTN 100	Street Candy	b	MTN 100	100
 
 # Rows whose speed or kind does not fit the code (the other films on it agree with each other).
 drop	8-1	Klick Max 400

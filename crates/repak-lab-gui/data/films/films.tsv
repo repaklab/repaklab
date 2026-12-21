@@ -1,5 +1,5 @@
 # Derived from The Big Film Database, (c) 2018 Dxdatabase, CC BY-SA 4.0; see NOTICE.md. Made by make_films.py.
-# product, generation, brand, type (n b s ?), model, ISO, 1 = still sold
+# product, generation (both empty: no DX code), brand, type (n b s ?), model, ISO, 1 = still sold
 1	3	Agfa	b	APX 400	400	
 1	3	Rollei	b	R3		
 1	3	Rollei	b	Retro 100	100	
@@ -1292,3 +1292,53 @@
 123	2	ORWO	b	Orwopan 125	125	
 123	3	ORWO	b	Orwopan 400	400	
 127	15	Kodak	n	Kodacolor VR 100	100	
+		CineStill	n	800T	800	1
+		CineStill	n	50D	50	1
+		CineStill	n	400D	400	1
+		CineStill	b	BwXX	250	1
+		Fujifilm	b	Neopan Acros II 100	100	1
+		Fujifilm	b	Neopan Acros 100	100	
+		Kodak	b	Double-X 5222	250	
+		Kodak	n	Vision3 50D	50	
+		Kodak	n	Vision3 200T	200	
+		Kodak	n	Vision3 250D	250	
+		Kodak	n	Vision3 500T	500	
+		Adox	b	CHS 100 II	100	
+		Adox	b	CMS 20 II	20	1
+		Adox	b	HR-50	50	1
+		Adox	b	Silvermax 100	100	1
+		Adox	b	Scala 160	160	1
+		Adox	b	Scala 50	50	1
+		Adox	n	Color Mission 200	200	
+		Candido	n	200	200	
+		Candido	n	400	400	
+		Candido	n	800	800	
+		Ferrania	b	P30	80	
+		Ferrania	b	P33	160	
+		Ferrania	b	Orto 50	50	
+		Flic Film	n	Elektra 100	100	
+		Foma	b	Ortho 400	400	1
+		Foma	b	Retropan 320 Soft	320	1
+		Ilford	n	Ilfocolor 400 Plus Vintage Tone	400	
+		JCH	b	StreetPan 400	400	1
+		Lomography	b	Babylon Kino 13	13	1
+		Lomography	b	Berlin Kino 400	400	1
+		Lomography	b	Potsdam Kino 100	100	1
+		Lomography	b	Fantôme Kino 8	8	1
+		Lomography	n	LomoChrome Color '92	400	
+		Lomography	n	LomoChrome Metropolis		1
+		Lomography	n	LomoChrome Purple		1
+		Lomography	n	LomoChrome Turquoise		1
+		ORWO	n	Wolfen NC400	400	1
+		ORWO	n	Wolfen NC500		1
+		ORWO	b	Wolfen NP100	100	1
+		Rollei	b	Ortho 25 Plus	25	1
+		Rollei	b	RPX 100	100	1
+		Rollei	b	RPX 25	25	
+		Rollei	b	RPX 400	400	1
+		Rollei	b	Superpan 200	200	1
+		SantaColor	n	SantaColor 100	100	
+		Shanghai	b	GP3 100	100	1
+		Shanghai	b	GP3 400	400	1
+		Street Candy	b	ATM 400	400	1
+		Street Candy	b	MTN 100	100	1

@@ -14,7 +14,8 @@ How a database row becomes a film:
     words, the model and type from FAMILIES, else from words that say the type outright;
  4. overrides.tsv corrects single rows;
  5. rows with the same code, brand, type, model and ISO become one film, "current" if any of
-    them is still sold.
+    them is still sold;
+ 6. the well-known 35 mm films without a code that overrides.tsv names (nocode) go at the end.
 The type is "?" when nothing says it. shared.tsv names the codes that several films share.
 """
 
@@ -560,14 +561,18 @@ def film(name, info):
 
 
 def overrides():
-    """(film corrections by code, names by code) from overrides.tsv; its head says the format."""
-    rows, names = defaultdict(list), {}
+    """(film corrections by code, names by code, films without a code) from overrides.tsv; its
+    head says the format."""
+    rows, names, uncoded = defaultdict(list), {}, []
     with open(os.path.join(HERE, "overrides.tsv"), encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
             line = line.rstrip("\n")
             if not line or line.startswith("#"):
                 continue
             c = line.split("\t")
+            if c[0] == "nocode" and len(c) == 6 and c[3] in (N, B, S):
+                uncoded.append((n, c[1].lower(), *c[2:5], None if c[5] == "-" else int(c[5])))
+                continue
             code = tuple(int(x) for x in c[1].split("-"))
             if c[0] == "film" and len(c) == 7:
                 rows[code].append([c[2].lower(), c[3:], n, False])
@@ -577,7 +582,7 @@ def overrides():
                 names[code] = (c[2], c[3] if len(c) == 4 else "")
             else:
                 sys.exit(f"overrides.tsv:{n}: not understood")
-    return rows, names
+    return rows, names, uncoded
 
 
 # Who made or sold the film first; other brands on the same code are usually its rebrands.
@@ -649,12 +654,15 @@ def main():
         sys.exit(__doc__)
     with open(sys.argv[1], "rb") as f:
         text = f.read().decode("utf-8-sig", errors="replace")
-    fixes, names = overrides()
-    by_code = defaultdict(list)
+    fixes, names, uncoded = overrides()
+    by_code, no_code = defaultdict(list), []
     for r in csv.DictReader(io.StringIO(text), delimiter=";"):
         d = (r["DX extract"] or "").strip()
         if d.isascii() and d.isdigit() and 16 <= int(d) <= 2047:
             by_code[int(d) >> 4, int(d) & 15].append(r)
+        elif r["Name"]:
+            r["Name"] = " ".join(r["Name"].replace("\u2019", "'").split())
+            no_code.append(r)
     films, shared, count = [], [], 0
     for code in sorted(by_code):
         merged = {}
@@ -687,14 +695,21 @@ def main():
             shared.append((*code, *names[code]))
         elif len(here) > 1:
             shared.append((*code, *shared_name(here)))
+    coded = {(f[2], f[4]) for f in films}
+    for n, start, brand, kind, model, iso in uncoded:
+        rows = [r for r in no_code if r["Name"].lower().startswith(start)]
+        if not rows or (brand, model) in coded:
+            sys.exit(f"overrides.tsv:{n}: " + ("matches no row without a code" if not rows else "the film is in the list with a code"))
+        now = any((r["Ava"] or "").strip() == "2" for r in rows)
+        films.append(("", "", brand, kind, model, iso, "1" if now else ""))
     for code in fixes:
         for o in fixes[code]:
             if not o[3]:
                 sys.exit(f"overrides.tsv:{o[2]}: matches no row of the database")
     note = "# Derived from The Big Film Database, (c) 2018 Dxdatabase, CC BY-SA 4.0; see NOTICE.md. Made by make_films.py.\n"
-    write("films.tsv", note + "# product, generation, brand, type (n b s ?), model, ISO, 1 = still sold\n", films)
+    write("films.tsv", note + "# product, generation (both empty: no DX code), brand, type (n b s ?), model, ISO, 1 = still sold\n", films)
     write("shared.tsv", note + "# Codes several films share: product, generation, name, ISO (empty: the films' speeds differ)\n", shared)
-    print(f"{count} rows, {len({f[:2] for f in films})} codes -> {len(films)} films, {len(shared)} shared codes")
+    print(f"{count} rows, {len({f[:2] for f in films if f[0]})} codes -> {len(films) - len(uncoded)} films, {len(shared)} shared codes; {len(uncoded)} films without a code")
 
 
 if __name__ == "__main__":

@@ -69,6 +69,7 @@ jobs:
           mkdir -p docs-out
           cp LICENSE-MIT LICENSE-APACHE THIRD-PARTY.md docs-out/
           cp crates/repak-lab/data/kodak/NOTICE.md docs-out/KODAK-DATA-NOTICE.md
+          cp crates/repak-lab-gui/data/films/NOTICE.md docs-out/FILM-LIST-NOTICE.md
           cp crates/repak-lab-gui/ui/fonts/OFL.txt docs-out/OFL.txt
           # Slint's licence text (cargo-about can't find it: it lives in the crate's LICENSES/).
           slint_dir=$(cargo metadata --format-version 1 --locked \

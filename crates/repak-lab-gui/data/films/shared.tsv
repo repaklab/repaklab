@@ -1,0 +1,253 @@
+# Derived from The Big Film Database, (c) 2018 Dxdatabase, CC BY-SA 4.0; see NOTICE.md. Made by make_films.py.
+# Codes several films share: product, generation, name, ISO (empty: the films' speeds differ)
+1	3	Agfa APX 400 or a Rollei Retro film	
+1	6	Agfa APX 25 or Boots Colourprint 100	
+1	7	Agfa APX 100	100
+2	13	Konica GX II 100 or SR-G 100	100
+3	6	Agfachrome CT 100i or Agfachrome RS 100 Plus	100
+3	9	Agfa RSX 100, CTx 100 or CT Precisa 100	100
+5	9	Agfa RSX 50 or RSX II 50	50
+7	5	Agfachrome CT 200, Agfachrome RS 200 or Agfachrome RS 200 Plus	200
+7	6	Agfa RSX 200, CTx 200 or CT Precisa 200	200
+8	0	Fujifilm Super HR 1600, Super HR II 1600 or Superia 100	
+8	1	Fujicolor 200 or Super HQ 200	200
+8	2	Fujicolor 200, Fujicolor F-II 400 or Super HR 400	
+8	3	Fujicolor HR 200, Super HR 200 or Superia 200	200
+8	4	Fujifilm Super HR 100 or Super HR II 100	100
+8	5	Fujifilm Super HQ 100 or Superia 100	100
+8	7	Fujicolor 100 or Super HQ 100	100
+8	8	Fujicolor HR 1600, Reala 100 or Reala Ace 100	
+8	9	Fujicolor HR 400 or Super G 200	
+8	12	Fujicolor HR 100 or Superia 100	100
+8	13	Fujifilm Super HQ 200 or Superia 200	200
+9	1	Infa SR100 or Svema DS-100	100
+10	0	Fujifilm Pro 160NS	160
+10	2	Fujifilm Super HG II 400, Super HR 400 or Super HR II 400	400
+10	3	Fujifilm Super HG II 200, Super HR 200 or Super HR II 200	200
+10	4	Fujifilm Super HR 100 or Super HR II 100	100
+10	8	Fujifilm Super HG 1600 or Super HR 1600	1600
+10	10	Fujicolor HR 400 or Super HG 400	400
+10	11	Fujifilm Super HG 200 or Super HQ 200	200
+10	12	Fujifilm Reala 100 or Super HR 100	100
+10	13	Fujifilm Super HG 100	100
+12	1	Fujicolor 400	400
+12	3	Fujifilm Super G 200 or Superia 200	200
+12	4	Fujifilm Super G 100	100
+12	5	Fujifilm Superia X-Tra 400	400
+12	7	Fujifilm Super HG II 100	100
+12	8	Fujifilm Superia X-Tra 400 or Venus 400	400
+12	9	Fujifilm Super 800 or Super G 800	800
+12	11	Fujifilm Super HG II 200, Super HGV 200 or Super HQ II 200	200
+12	12	Fujifilm Super G 100 or Superia 100	100
+12	13	Fujifilm Super HGV 100	100
+12	14	Fujicolor 160NS or Pro 160NC	160
+16	3	Konica Chrome R-100 or 3M Scotch Chrome 400	
+16	7	Konica Chrome Centuria 100 or Sinbi 100	100
+17	0	Agfacolor XR 100 or another maker's film	
+17	1	Agfacolor XRG 100, XRS 100 or XRC 100	100
+17	2	Agfacolor XRG 100, Optima 125 or Portrait 160	
+17	3	Agfacolor XRG 200 or Ultra 50	
+17	4	Agfacolor XRG 200, Agfacolor XRS 200 or Optima 200	200
+17	5	Agfacolor XRG 200 or Optima 200	200
+17	7	Agfacolor XRG 400 or Agfacolor XRS 400	400
+18	3	3M Scotch Color HR 200 or Polaroid One Film 100	
+18	6	3M Scotch Color HR 100	100
+18	7	3M Scotch Color AT 100	100
+18	8	3M Scotch Color AT 400 or Color HR 400	400
+18	9	3M Scotch Color AT 200	200
+18	11	3M Scotch Color AT 400	400
+20	1	Kodak Ektachrome 64 or Ektachrome Duplicating	64
+20	13	Kodak Ektachrome 400, Ektachrome Elite 400 or Elite Chrome 400	400
+23	2	Kodak Ektachrome Elite 100 or Elite Chrome 100	100
+23	14	Kodak Ektachrome E100	100
+24	4	Imation Chrome 200 or 400	
+26	0	Konica Business CT400N or Centuria 400	400
+26	1	Konica Centuria 800	800
+26	3	Konica Centuria Super 200	200
+26	5	Konica Centuria Super 400	400
+26	6	Konica Centuria Super 800	800
+26	9	Konica Centuria Super 400	400
+26	10	Klick Photopoint 400 or Max Spielmann MX400 Pro-Zoom Japan	400
+28	4	Konica VX 400	400
+28	5	Konica SXG 100 or VX 100	100
+28	6	Konica SXG 200 or VX 200	200
+28	7	Konica VX 400	400
+28	12	Konica SXG 100 or VX 100	100
+28	13	Konica VX 200	200
+28	14	Konica VX 400	400
+31	1	Agfacolor 200	200
+31	2	Agfacolor 100 or Perutz Primera 800	
+32	0	Fujifilm Fortia 50 or Ilford Ilfocolor 100	
+32	2	Fujifilm T64 Professional	64
+32	3	Fujifilm Sensia 100	100
+32	10	Fujichrome 400RH, Provia 400 or Sensia II 400	400
+32	12	Fujichrome 100D or Fujichrome 100RD	100
+34	7	Fujifilm Sensia 100 or Sensia II 100	100
+34	13	Fujifilm Provia 100F	100
+34	15	Fujichrome Digital Output or Fujichrome MS 100/1000	
+35	0	Fujifilm Press 1600 or Superia 1600	1600
+35	1	Fujifilm Superia X-Tra 800, Press 800 or Pro 800Z	800
+35	2	Fujifilm Superia 400 or Superia X-Tra 400	400
+35	7	Fujicolor 100	100
+35	10	Fujifilm Super 400	400
+35	14	Fujifilm Fujicolor C100	100
+36	2	Fujifilm Super G Plus 400 or Superia 400	400
+36	3	Fujifilm Super G Plus 200	200
+36	4	Fujifilm Super G Plus 100	100
+36	5	Fujifilm Press 800, Super G Plus 800 or Superia 800	800
+36	8	Fujifilm NPH 400 or Pro 400H	400
+39	0	Fujifilm Superia 200	200
+39	1	Fujifilm 200 / C200	200
+39	2	Fujifilm Superia 400 or Superia X-Tra 400	400
+39	3	Fujifilm Superia Premium 400 or AgfaPhoto Vista Plus 100	
+39	4	Fujifilm 400	400
+39	8	Fujifilm Superia 1600 or Superia Venus 1600	1600
+39	10	Fujifilm Superia 1600 or Natura 1600	1600
+39	11	Fujifilm Superia 800 or X-Tra 400	
+39	12	Fujifilm Superia 1000	1000
+40	0	Konica Super DD 100 or Super SR 100	100
+40	3	Konica Impresa 50 or Super SR 100	
+40	6	Konica Super SR 400	400
+40	11	Konica Super SR 200	200
+40	12	Konica GX 100 or GX 100-M	100
+40	13	Konica SR 200, Super DD 200 or Super SR 200	200
+43	2	Kodak Max Zoom 800	800
+43	4	Kodak Gold 800 or Max 800	800
+43	5	Kodak Max 800 or Portra 800	800
+46	1	Agfacolor 200 or Ultra 100	
+46	2	Agfa Optima 100 or Perutz Primera 200	
+46	3	Agfacolor 400 or Optima 200	
+46	4	Agfa Optima 400	400
+47	1	Agfacolor 200 or Agfacolor XRG 200	200
+47	3	Agfacolor 100	100
+47	4	Agfacolor 200 or Agfacolor XRG 200	200
+47	5	Agfacolor 400	400
+49	1	Agfacolor XRS 200 or Optima II 100	
+49	4	Agfacolor XRS 200 or Optima II 200	200
+49	7	Agfacolor XRS 400 or Optima 400	400
+49	9	Agfa Optima II 400	400
+49	10	Agfa Optima 400 or Optima Prestige 400	400
+49	11	Agfa Optima II 200	200
+50	2	Konica LV 400 or VX 400	400
+50	3	Konica LV 100 or VX 100	100
+50	4	Konica LV 200 or VX 200	200
+50	7	Konica Centuria 400 or JX 400	400
+50	9	Konica Impresa 200 or JX 200M	200
+50	12	Konica Centuria 100	100
+50	13	Konica Centuria 200	200
+52	3	Kodak Ektachrome 200 or Ektachrome 200 Professional	200
+52	7	Kodak Ektachrome 100 Plus, Ektachrome 100 Professional or Ektachrome 100HC	100
+52	15	Kodak Ektachrome 100 or Ektachrome 100 Professional	100
+53	4	Kodak Ektachrome Panther 50 or Ektachrome Select 50	50
+64	4	Arista Premium 100 or Kodak Plus-X 125	
+64	5	Kodak Tri-X 400	400
+66	5	3M Scotch Color 200 ATG1 or Color EXL 200	200
+66	6	3M Scotch Color 100 ATG1, Color EXL 100 or Color EXL 100 Plus	100
+66	10	3M Scotch Color 400 ATG1 or Color EXL 400	400
+66	11	3M Scotch Color 200 ATG2 or Color EXH 200	200
+67	4	Kodak Cosmos 400	400
+67	8	Kodak Academy 200 or T-Max 400	
+78	1	Kodak Gold 100	100
+78	2	Kodak Gold 200	200
+78	3	Kodak Gold 400 or Max 400	400
+78	4	Kodak Ektapress PJ100 or Royal Gold 100	100
+78	6	Kodak Ektapress PJ400 or Royal Gold 400	400
+78	7	Kodak Ektapress PJ800, Gold 800 or Gold Max 800	800
+78	8	Kodak Ektapress Gold II 1600 or Ektapress Multispeed	
+78	9	Kodak Pro Image 100	100
+79	2	Kodak Commercial 200, Funtime 200 or Kodacolor VR 200	200
+79	6	Kodak Kodacolor 100 or ColorPlus 200	
+79	7	Kodak ColorPlus 200	200
+79	11	Kodak Portra 160NC or Portra 160VC	160
+80	6	Kodak Kodacolor Gold 100 or Kodacolor VR-G 100	100
+80	7	Kodak Kodacolor Gold 400 or Kodacolor VR-G 400	400
+80	8	Kodak Kodacolor Gold 200 or Kodacolor VR-G 200	200
+80	9	Kodak Ektapress Gold 1600, Gold 1600 or Kodacolor Gold 1600	1600
+80	11	Kodak Gold 100	100
+80	12	Kodak Gold 200 or Kodacolor Gold 200	200
+81	1	Kodak Ektar 25 or Royal Gold 25	25
+81	3	Kodak Ektar 1000 or Super Gold 1600	
+81	7	Kodak Gold 400 or Kodacolor Gold 400	400
+81	13	Kodak Ektapress Gold 400 or Ektapress PJ400	400
+82	1	Kodak Gold Ultra 400, Kodacolor VR 200 or Royal Gold 400	
+82	2	Kodak Kodacolor VR 100 or Supra 400	
+82	3	Kodak Gold 400 or Max 400	400
+82	4	Kodak Gold 400, Kodacolor VR 100 or Super Gold 400	
+82	6	Kodak Gold II 100, Gold Plus 100 or Kodacolor Gold 100	100
+82	7	Kodak Gold 200, Gold Plus 200 or Kodacolor Gold 200	200
+82	10	Kodak Ektacolor Gold II 400, Gold Ultra 400 or Kodacolor Gold 400	400
+82	13	Kodak Funtime 200 or Kodacolor VR 200	200
+82	14	Kodak Horizon 100 or Kodacolor VR 100	100
+83	2	Kodak colour negative	
+83	4	Kodak Gold 100	100
+83	5	Kodak Gold 200	200
+83	6	Kodak colour negative	400
+83	8	Kodak colour negative	100
+83	10	Kodak Ektapress Plus 200, Ektar 400 or Royal Gold 400	
+83	11	Kodak Ektar 200 or Royal Gold 200	200
+83	12	Kodak Gold 100	100
+83	13	Kodak Gold III 200 or Gold Super 200	200
+84	1	Kodak Kodachrome 64 or Kodachrome 64 Professional	64
+85	1	Imation Color HP 100	100
+85	2	Imation Color HP 200	200
+85	4	Imation Color HP 400	400
+87	2	Ferrania Solaris FG 200	200
+87	3	Fomapan 100	100
+87	4	Ferrania Solaris FG 400	400
+87	5	Ferrania Solaris FG 400i	400
+87	6	Fomapan 200	200
+87	7	Fomapan 400	400
+87	8	Ferrania Solaris FG 800	800
+87	10	Ferrania Solaris FG Plus 800	800
+87	11	Lomography Color Negative 100	100
+88	0	Shanghai film	
+95	1	Kodak colour negative	200
+95	2	Kodak Hawkeye Traffic Surveillance 2486 or High Definition 400	400
+95	3	Kodak Royal Supra 400 or Ultra Color 400UC	400
+95	4	Kodak Portra 400UC or Ultra Color 400UC	400
+95	7	Kodak UltraMax 400	400
+95	12	Kodak Ektar 100 or ProFoto XL 100	100
+96	1	Kodak UltraMax 400	400
+96	14	Kodak ColorPlus 200, Supra 100 or Portra 160	
+97	1	Kodak Color Negative 100	100
+97	2	Kodak Color Negative 200	200
+97	3	Kodak Color Negative 400	400
+97	6	Kodak Color Negative 400	400
+97	7	Kodak Color Negative 100	100
+97	8	Kodak Color Negative 200	200
+97	9	Lomography Color Negative 400	400
+97	10	Lomography Color Negative 800	800
+100	2	Lucky Super 100	100
+100	3	Lucky Color 200 or SHD 100	
+100	4	Lucky Super 200 or VIBE 400	
+100	6	Lucky Super 200	200
+100	9	Lucky GBR Plus 100, 200 or Super GBR Plus 100	
+100	11	Lucky Super GBR Plus 200	200
+105	1	Harman Phoenix 200	200
+108	1	Ilford H125	125
+108	2	Ilford H400	400
+108	5	Rollei Retro 80S	80
+109	2	Ilford FP4 or Pan 100	
+109	14	Ilford Ortho Plus	80
+110	4	Ilford XP2 Super	400
+110	10	Kentmere 100 or 400	
+110	11	AgfaPhoto APX 100 or 400, or CatLABS X Film 320	
+112	4	Kodak Ektacolor Gold 160 or Ektacolor Gold II 160	160
+112	7	Kodak Ektacolor Gold 160 or SO-200 Color Negative 400	
+112	11	Kodak Pro 400 MC or Vericolor 400	400
+112	12	Kodak Ektacolor Pro Gold 160 or Portra 100T	
+113	1	Agfacolor HDC 100 Plus or Replacement 100	100
+113	5	Agfa Replacement 100 or Vista 100	100
+113	6	Agfacolor 200, Pro 200 or Vista 200	200
+113	13	Agfa Vista 200 or 400	
+115	0	Agfacolor XRS 1000 or Ilford SFX 200	
+115	1	Perutz SC 100	100
+115	3	Agfacolor XRG 100	100
+115	4	Perutz SC 200	200
+115	5	Agfacolor XRG 200	200
+115	6	Perutz Color 200 or SC 200	200
+115	7	Agfacolor 100	100
+115	9	Perutz SC 400	400
+115	10	Agfacolor 400, Perutz Primera 400 or a Rollei film	
+115	11	Perutz SC 200	200
+115	12	Perutz SC 100	100

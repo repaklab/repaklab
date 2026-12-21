@@ -41,5 +41,6 @@ Licences
 --------
 Repak Lab is MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE). THIRD-PARTY.md lists the
 libraries it is built from and their licences. The Kodak colour data inside the app is
-Kodak's and not under our licence: see KODAK-DATA-NOTICE.md. Fonts: IBM Plex, under the
-SIL Open Font License (OFL.txt).
+Kodak's and not under our licence: see KODAK-DATA-NOTICE.md. The film list is
+derived from The Big Film Database, CC BY-SA 4.0: see FILM-LIST-NOTICE.md. Fonts: IBM Plex,
+under the SIL Open Font License (OFL.txt).

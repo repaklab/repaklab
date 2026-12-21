@@ -1,0 +1,117 @@
+# Hand-kept corrections for make_films.py (tab-separated, UTF-8).
+#   film  code  start of the database's name  brand  type  model  ISO     "." keeps the rules' value, ISO "-" is none
+#   drop  code  start of the database's name
+#   name  code  name  ISO                                                 how a code several films share is shown
+# A film or drop line must match a row, or the script stops.
+
+# Rows whose speed or kind does not fit the code (the other films on it agree with each other).
+drop	8-1	Klick Max 400
+drop	35-1	Fujicolor Superia X-Tra 400
+drop	36-5	Fujicolor Superia X-Tra 400
+drop	39-2	Black's Astral 100
+drop	39-4	Rite Aid 200
+drop	78-1	Kodak Gold 400
+drop	78-3	Kodak Tri-X
+drop	78-13	Kodak Kodacolor Gold 100
+drop	81-6	Kodak Ektar 25
+drop	81-8	Kodak Gold 200
+drop	83-4	Kodak Gold Plus 400
+# Not a film for the camera, or not named.
+drop	17-0	KALT
+drop	113-0	KALT
+drop	39-4	Fuji Film For Color Print black can
+drop	50-7	Super G 400
+drop	79-7	Kodak-Pathé Rayoscope
+
+# Codes the database calls uncertain, kept because nothing else has the code or a second film confirms it.
+film	20-12	Kodak EKTACHROME 64X	.	.	.	.
+film	39-3	AgfaPhoto Vista plus 100	.	.	.	.
+film	65-9	Maco MACOPHOT IR 820c	.	b	IR 820c	-
+
+# Types and names the rules can't tell.
+film	7-2	Boots Colourslide	.	s	Colourslide 200	200
+film	13-1	Kodak SO370	.	?	SO-370 Traffic Flow Recording	-
+film	14-1	Kodak SO279	.	?	SO-279 Vericolor Slide	-
+film	17-0	Maco PO100c	.	b	PO 100c	100
+film	19-1	Kodak Photomicrography	.	s	Photomicrography Color 2483	16
+film	43-2	Kodak 800 GT	.	n	800 (single-use camera)	800
+film	43-5	Kodak 800-4 GT	.	n	800 (single-use camera)	800
+film	47-1	AGFA cuti cuti	.	n	Agfacolor 200	200
+film	52-1	Kodak EKTACHROME QX868	.	s	Ektachrome 64 Professional	64
+film	52-9	Kodak EKTACHROME 64 Professional	.	s	Ektachrome 64T	64
+film	52-11	Kodak EKTACHROME 320 Prof	.	s	Ektachrome 320T	320
+film	66-6	Cannon Power	.	n	100	100
+film	78-2	Kodak 200 (Gen 7	.	n	.	.
+film	78-8	Kodak Ektapress Multispeed	.	n	Ektapress Multispeed	640
+film	79-6	Kodak 100 (Gen 7	.	n	.	.
+film	79-6	Kodak Orizzonti	.	n	Orizzonti Cento 100	100
+film	80-13	Kodak K Colour	.	n	K Colour Print Film	-
+film	82-8	Kodak Outdoor	.	n	Outdoor 100	100
+film	82-14	Kodak HORIZoN	.	n	Horizon 100	100
+film	83-3	Kodak Ektapress Multispeed	.	n	Ektapress Multispeed	640
+film	85-1	Canopower	.	n	Super HP 100	100
+film	85-1	Continent	Continente	n	HR 100	100
+film	87-7	Clear Color	.	?	400	400
+film	88-0	RAINBOW	Shanghai	?	Rainbow	-
+film	88-0	SEAGULL	Shanghai	?	Seagull	-
+film	88-0	SHENGUANG	Shanghai	?	Shenguang	-
+film	95-2	Kodak Hawkeye	.	?	Hawkeye Traffic Surveillance 2486	-
+film	96-1	Kodak SAF 400	.	n	SAF 400 Sports and Activity	400
+film	97-6	DM Paradies 400	.	n	400	400
+film	97-12	Kodak (Gold	.	n	200	200
+film	98-5	Ultrafine	.	b	T-Grain 400	400
+film	100-4	VIBE	.	n	400	400
+film	108-6	Ilford OPTHALMIC	.	?	Ophthalmic	-
+film	110-10	Ultrafine	.	b	Xtreme 400	400
+film	110-11	CatLABS	.	b	X Film 320 Pro	320
+film	112-7	Kodak SO200	.	n	SO-200 Color Negative 400	400
+
+# Names the app already used.
+name	39-1	Fujifilm 200 / C200	200
+name	39-4	Fujifilm 400	400
+name	64-5	Kodak Tri-X 400	400
+name	78-2	Kodak Gold 200	200
+name	79-7	Kodak ColorPlus 200	200
+name	87-3	Fomapan 100	100
+name	87-6	Fomapan 200	200
+name	87-7	Fomapan 400	400
+name	87-11	Lomography Color Negative 100	100
+name	97-9	Lomography Color Negative 400	400
+name	97-10	Lomography Color Negative 800	800
+name	105-1	Harman Phoenix 200	200
+name	109-14	Ilford Ortho Plus	80
+name	110-4	Ilford XP2 Super	400
+# One film under several names (its generations, markets and rebrands).
+name	35-14	Fujifilm Fujicolor C100	100
+name	78-1	Kodak Gold 100	100
+name	80-11	Kodak Gold 100	100
+name	83-4	Kodak Gold 100	100
+name	83-5	Kodak Gold 200	200
+name	83-12	Kodak Gold 100	100
+name	85-1	Imation Color HP 100	100
+name	87-4	Ferrania Solaris FG 400	400
+name	95-7	Kodak UltraMax 400	400
+name	97-7	Kodak Color Negative 100	100
+name	97-8	Kodak Color Negative 200	200
+# Different films.
+name	1-3	Agfa APX 400 or a Rollei Retro film
+name	3-9	Agfa RSX 100, CTx 100 or CT Precisa 100	100
+name	7-6	Agfa RSX 200, CTx 200 or CT Precisa 200	200
+name	12-8	Fujifilm Superia X-Tra 400 or Venus 400	400
+name	16-3	Konica Chrome R-100 or 3M Scotch Chrome 400
+name	17-0	Agfacolor XR 100 or another maker's film
+name	17-1	Agfacolor XRG 100, XRS 100 or XRC 100	100
+name	17-2	Agfacolor XRG 100, Optima 125 or Portrait 160
+name	35-1	Fujifilm Superia X-Tra 800, Press 800 or Pro 800Z	800
+name	39-3	Fujifilm Superia Premium 400 or AgfaPhoto Vista Plus 100
+name	39-10	Fujifilm Superia 1600 or Natura 1600	1600
+name	39-11	Fujifilm Superia 800 or X-Tra 400
+name	43-5	Kodak Max 800 or Portra 800	800
+name	78-3	Kodak Gold 400 or Max 400	400
+name	79-6	Kodak Kodacolor 100 or ColorPlus 200
+name	82-3	Kodak Gold 400 or Max 400	400
+name	88-0	Shanghai film
+name	96-14	Kodak ColorPlus 200, Supra 100 or Portra 160
+name	100-4	Lucky Super 200 or VIBE 400
+name	110-11	AgfaPhoto APX 100 or 400, or CatLABS X Film 320
+name	115-10	Agfacolor 400, Perutz Primera 400 or a Rollei film

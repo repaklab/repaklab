@@ -20,7 +20,8 @@ our test tool, not a release (gui-first decision).
 
 Every package carries: `LICENSE-MIT`, `LICENSE-APACHE`, `THIRD-PARTY.md` (cargo-about,
 `packaging/about.toml` + `about.hbs`), `SLINT-LICENSE.md` (Slint's Royalty-free 2.0 text, from the
-crate), `KODAK-DATA-NOTICE.md` (`crates/repak-lab/data/kodak/NOTICE.md`) and `OFL.txt` (IBM Plex).
+crate), `KODAK-DATA-NOTICE.md` (`crates/repak-lab/data/kodak/NOTICE.md`), `FILM-LIST-NOTICE.md`
+(`crates/repak-lab-gui/data/films/NOTICE.md`, CC BY-SA 4.0) and `OFL.txt` (IBM Plex).
 The Windows installer adds libwdi's notice and licences (§3).
 
 ## 2. Workflow

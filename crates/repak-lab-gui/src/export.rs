@@ -1217,7 +1217,7 @@ mod tests {
             got
         };
         let (chosen, log, file) = run(FilmChoice::Code(96, 1), "film-chosen");
-        assert!(log.contains("KODAK GOLD 400 GEN 9"), "{log}");
+        assert!(log.contains("film chosen by the user: Kodak UltraMax 400"), "{log}");
         // The chosen film's ISO in the file's metadata (XMP keyword).
         assert!(file.windows(23).any(|w| w == b"<rdf:li>ISO 400</rdf:li"), "no ISO keyword");
         let (unknown, log_u, _) = run(FilmChoice::Unknown, "film-unknown");

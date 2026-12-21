@@ -7,9 +7,10 @@ The user interface is built with Slint, used under the Slint Royalty-free Deskto
 Applications License 2.0 (https://slint.dev).\n\n\
 The fonts are IBM Plex Sans and IBM Plex Mono, © 2017 IBM Corp., licensed under the SIL Open Font \
 License 1.1.\n\n\
-The film codes in the film list come from The Big Film Database (dxdatabase), © 2018 Dxdatabase, \
-licensed CC BY-SA 4.0 (github.com/dxdatabase/Open-source-film-database); a selection, with shortened \
-names. The list is shared under the same licence.";
+The film names and codes are derived from The Big Film Database, © 2018 Dxdatabase, licensed CC BY-SA \
+4.0 (github.com/dxdatabase/Open-source-film-database; creativecommons.org/licenses/by-sa/4.0). Changes: \
+only codes found on film edges, names shortened, the same films merged, brand and type added. The film \
+list is shared under the same licence.";
 
 const WINDOWS: &str = "Windows needs a one-time driver set-up for the scanner.\n\n\
 1. Plug the scanner straight into the computer (not through a hub) and switch it on.\n\

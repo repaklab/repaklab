@@ -894,7 +894,7 @@ fn otsu(hist: &[usize; 256]) -> Option<u8> {
             _ => best = Some((var, t, t)),
         }
     }
-    best.map(|(_, first, last)| ((first + last + 1) / 2) as u8)
+    best.map(|(_, first, last)| (first + last).div_ceil(2) as u8)
 }
 
 // ---- stored strips -------------------------------------------------------------------------
@@ -952,6 +952,11 @@ fn read_trace(dir: &Path) -> Result<Option<Vec<Sample>>, String> {
     parse_csv(&text).map(Some).map_err(|e| format!("{}: {e}", p.display()))
 }
 
+/// Our decode ([`search`]) of `dir/dx-raw.csv`; `None` without a trace.
+pub fn search_dir(dir: &Path) -> Result<Option<Decoding>, String> {
+    Ok(read_trace(dir)?.map(|rows| search(&rows, &Params::default())))
+}
+
 /// Decode `dir/dx-raw.csv` with `levels`; `None` without a trace.
 fn read_with(dir: &Path, levels: Option<[u8; 4]>) -> Result<Option<Both>, String> {
     Ok(read_trace(dir)?.map(|rows| Both::run(&rows, levels)))
@@ -962,20 +967,22 @@ fn read_with(dir: &Path, levels: Option<[u8; 4]>) -> Result<Option<Both>, String
 /// otherwise our decoder's on the raw sensor trace (dx-raw.csv, if the scan recorded it, with
 /// at least [`dx::MIN_VOTES`] agreeing valid codes). The one rule the CLI's `frames` and the
 /// GUI's export share.
-pub fn scan_film_code(dir: &Path) -> (Option<(i16, i16)>, String) {
-    match crate::meta::ScanMeta::read_dir(dir) {
-        Ok(m) => scan_film_code_meta(dir, &m),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => film_code_from(dir, Ok(None)),
-        Err(e) => film_code_from(dir, Err(e.to_string())),
-    }
-}
-
-/// [`scan_film_code`] of a strip whose scan.toml is already parsed.
-pub fn scan_film_code_meta(dir: &Path, m: &crate::meta::ScanMeta) -> (Option<(i16, i16)>, String) {
-    film_code_from(dir, dx::read_meta(m))
-}
-
-fn film_code_from(dir: &Path, chip: Result<Option<dx::Reading>, String>) -> (Option<(i16, i16)>, String) {
+///
+/// `meta`: the strip's scan.toml if already parsed (else it is read from `dir`); `ours`: gives
+/// our decode ([`search_dir`]'s result), called only when the scanner's reading is not enough.
+pub fn scan_film_code<'a>(
+    dir: &Path,
+    meta: Option<&crate::meta::ScanMeta>,
+    ours: impl FnOnce() -> &'a Result<Option<Decoding>, String>,
+) -> (Option<(i16, i16)>, String) {
+    let chip = match meta {
+        Some(m) => dx::read_meta(m),
+        None => match crate::meta::ScanMeta::read_dir(dir) {
+            Ok(m) => dx::read_meta(&m),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        },
+    };
     let chip = match chip {
         Ok(Some(r)) => match r.vote.filter(|v| v.votes >= dx::MIN_VOTES) {
             Some(v) => {
@@ -989,9 +996,7 @@ fn film_code_from(dir: &Path, chip: Result<Option<dx::Reading>, String>) -> (Opt
         Ok(None) => "no film code read".to_string(),
         Err(e) => format!("film code unreadable: {e}"),
     };
-    let ours = read_trace(dir)
-        .map(|rows| rows.and_then(|rows| search(&rows, &Params::default()).vote).filter(|v| v.votes >= dx::MIN_VOTES));
-    match ours {
+    match ours().as_ref().map(|d| d.as_ref().and_then(|d| d.vote).filter(|v| v.votes >= dx::MIN_VOTES)) {
         Ok(Some(v)) => (
             Some((v.product as i16, v.generation as i16)),
             format!(

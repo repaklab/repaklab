@@ -73,20 +73,38 @@ pub struct Part {
     /// Registered lines of the strip used by the roll (a cut strip: rounded down to whole
     /// framing lines, so the overview columns of the strips join without a gap).
     pub reg_lines: usize,
+    /// Our decode of the strip's raw DX sensor trace, made once when first needed.
+    ours: OnceLock<Result<Option<crate::dxsoft::Decoding>, String>>,
+    /// [`Self::film_code`], worked out once.
+    code: OnceLock<(Option<(i16, i16)>, String)>,
 }
 
 impl Part {
-    /// The strip's DX frame numbers in its own line numbering ([`crate::dxframes::for_meta`]).
+    /// Our decode of the raw sensor trace. Needed only when the scanner's own reader read no
+    /// numbers or no film code; [`Roll::open`] asks for the numbers, so it runs there.
+    fn ours(&self) -> &Result<Option<crate::dxsoft::Decoding>, String> {
+        self.ours.get_or_init(|| crate::dxsoft::search_dir(&self.dir))
+    }
+
+    /// The strip's DX frame numbers in its own line numbering: from the scanner's reader
+    /// ([`crate::dxframes::for_meta`]), else from our decoder ([`crate::dxframes::from_ours`]).
     pub fn dx_numbers(&self, fmt: &Format) -> Option<Vec<crate::dxframes::Entry>> {
-        crate::dxframes::for_meta(self.meta.as_ref()?, fmt, self.reg_lines)
+        self.dx_numbers_src(fmt).map(|n| n.0)
+    }
+
+    /// [`Self::dx_numbers`] and whether they come from our decoder.
+    pub fn dx_numbers_src(&self, fmt: &Format) -> Option<(Vec<crate::dxframes::Entry>, bool)> {
+        let m = self.meta.as_ref()?;
+        if let Some(l) = crate::dxframes::for_meta(m, fmt, self.reg_lines) {
+            return Some((l, false));
+        }
+        let d = self.ours().as_ref().ok()?.as_ref()?;
+        crate::dxframes::from_ours(m, &d.codes(), fmt, self.reg_lines).map(|l| (l, true))
     }
 
     /// The strip's film code and where it came from ([`crate::dxsoft::scan_film_code`]).
     pub fn film_code(&self) -> (Option<(i16, i16)>, String) {
-        match &self.meta {
-            Some(m) => crate::dxsoft::scan_film_code_meta(&self.dir, m),
-            None => crate::dxsoft::scan_film_code(&self.dir),
-        }
+        self.code.get_or_init(|| crate::dxsoft::scan_film_code(&self.dir, self.meta.as_ref(), || self.ours())).clone()
     }
 }
 
@@ -180,6 +198,8 @@ impl Roll {
                 meta,
                 offset: reg_lines,
                 reg_lines: r,
+                ours: OnceLock::new(),
+                code: OnceLock::new(),
             });
             reg_lines += r;
         }
@@ -252,8 +272,8 @@ impl Roll {
         })
     }
 
-    /// The roll's DX index list (`crate::dxframes`): each strip's own list from its scan.toml,
-    /// moved to the roll's line numbers and joined in join order; `None` when no strip has one.
+    /// The roll's DX index list (`crate::dxframes`): each strip's own list
+    /// ([`Part::dx_numbers`]), moved to the roll's line numbers and joined in join order; `None` when no strip has one.
     /// The numbers are the film's own, so they carry across the strips.
     pub fn dx_list(&self) -> Option<Vec<crate::dxframes::Entry>> {
         let mut all = Vec::new();

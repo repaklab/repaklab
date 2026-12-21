@@ -51,6 +51,8 @@ pub struct DxLive {
     pub running: bool,
     /// The scan's mode reads no DX (no 0x91 word, Base 8).
     pub not_read: bool,
+    /// Colour negative: the film code also goes to Kodak's colours, not only to the film's name.
+    colour: bool,
     /// Per side (top, bottom): the setup step found film over that side's sensor, so the DX
     /// levels there stayed at values that may not read the film (dxdiag `covered`).
     covered: [bool; 2],
@@ -88,6 +90,7 @@ impl DxLive {
             active: true,
             running: true,
             not_read: scan::dx_word_ir(mode.res, mode.res.with_ir(ir)).is_none(),
+            colour: repak_lab::colour::Path::of(mode.film).colour_negative(),
             ..DxLive::default()
         }
     }
@@ -112,6 +115,12 @@ impl DxLive {
         self.reading.as_ref().and_then(|r| r.vote).is_some_and(|v| v.votes >= dx::MIN_VOTES)
     }
 
+    /// Our decoder's film code, when it is the one used: enough agreeing codes, and none from the
+    /// chip.
+    fn ours_used(&self) -> Option<dx::Vote> {
+        self.soft.as_ref()?.vote.filter(|v| v.votes >= dx::MIN_VOTES && !self.chip_confirmed())
+    }
+
     /// Our decoder's line, in plain words.
     fn soft_text(&self) -> String {
         let Some(d) = &self.soft else { return String::new() };
@@ -122,10 +131,10 @@ impl DxLive {
                 let name = table()
                     .and_then(|t| films::describe(t, v.product, v.generation))
                     .unwrap_or_else(|| format!("film code {}-{}", v.product, v.generation));
-                let used = if v.votes >= dx::MIN_VOTES && !self.chip_confirmed() {
-                    " The colours use this code, because the scanner read none."
-                } else {
-                    ""
+                let used = match (self.ours_used().is_some(), self.colour) {
+                    (true, true) => " The colours use this code, because the scanner read none.",
+                    (true, false) => " The film's name comes from this code, because the scanner read none.",
+                    (false, _) => "",
                 };
                 format!("Our decoder (from the raw sensor readings): {name}, {} of {codes} agree.{used}", v.votes)
             }
@@ -175,9 +184,20 @@ impl DxLive {
         self.records.iter().filter(|r| r.kind == 7).map(|r| r.pos).min()
     }
 
-    /// The panel's words: the chip's reading, and after the scan our decoder's line.
+    /// The panel's words: the chip's reading, and after the scan our decoder's line. When only
+    /// our decoder read the film code, its film is the title, as it is for the chip's.
     pub fn view(&self) -> DxView {
-        DxView { soft: self.soft_text(), ..self.view_chip() }
+        let mut v = DxView { soft: self.soft_text(), ..self.view_chip() };
+        if let Some(o) = self.ours_used() {
+            let name = table()
+                .and_then(|t| films::describe(t, o.product, o.generation))
+                .unwrap_or_else(|| format!("Film code {}-{} (not in the film list)", o.product, o.generation));
+            v.title = format!("Read: {name}");
+            v.detail = "The scanner's own reader found no film code.".into();
+            v.code = format!("DX {}-{}", o.product, o.generation);
+            v.tone = 2;
+        }
+        v
     }
 
     /// The chip's reading in words.
@@ -435,8 +455,15 @@ mod tests {
         assert_eq!(none.view().soft, "");
         none.soft(Some(&soft));
         let v = none.view();
-        assert_eq!(v.title, "No film edge code was read");
+        assert!(v.title.starts_with("Read: ") && v.tone == 2, "{v:?}");
         assert!(v.soft.starts_with("Our decoder") && v.soft.contains("3 of 3 codes agree") && v.soft.contains("The colours use this code"), "{v:?}");
+        // Black and white: the film is named, and nothing is said about colours.
+        let mut bw = DxLive::start(Mode { film: FilmType::Bw, ..base16() });
+        bw.finish();
+        bw.soft(Some(&dxsoft::Decoding { vote: Some(dx::Vote { product: 109, generation: 9, votes: 39, valid: 39, total: 42 }), ..soft.clone() }));
+        let v = bw.view();
+        assert_eq!(v.title, "Read: Ilford HP5 Plus (ISO 400)");
+        assert!(!v.soft.contains("colours"), "{v:?}");
         let mut chip = DxLive::start(base16());
         for r in &run() {
             chip.push(r);

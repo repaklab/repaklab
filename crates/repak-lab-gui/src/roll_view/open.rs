@@ -74,6 +74,8 @@ pub(super) fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, done: &Ato
     // backward opens turned 180 degrees from the forward standard (Orient::standard); a saved
     // roll orientation is kept as it is.
     let dx = roll.dx_list();
+    // The film code too, here off the UI thread (kept by the roll; the head and the names ask).
+    export::roll_film_code(&roll);
     let (edits, note) = match saved {
         Some(mut e) if reframe => {
             e.boxes = carry_over(&auto, &e.boxes);

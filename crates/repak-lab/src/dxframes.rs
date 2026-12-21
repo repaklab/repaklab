@@ -113,6 +113,32 @@ pub struct Entry {
 /// TLB's index list from the codes read (`dx::Code` with positions, in read order); empty if no
 /// value sequence is supported by enough codes. `lines` = stored lines of the strip.
 pub fn index_list(codes: &[Code], g: &Geometry, lines: usize) -> Vec<Entry> {
+    build_list(codes, g, lines, true)
+}
+
+/// The index list from our own decoder's codes ([`crate::dxsoft::search`]; positions are read
+/// lines, so `g.counts_per_line` must be 1) [ours]. The same repair, with what our codes need:
+/// * the positions are plain line counts without a 16-bit wrap, so a long stretch without a code
+///   is filled and does not end the list;
+/// * a code that is not of the voted film, or was read the other way round than most, keeps only
+///   its place (a misread that passes parity);
+/// * more than half of the numbers read, and at least [`dx::MIN_VOTES`], must lie on the one
+///   sequence every entry is then forced onto; else there are no numbers.
+pub fn index_list_ours(codes: &[Code], g: &Geometry, lines: usize) -> Vec<Entry> {
+    let Some(v) = dx::vote(codes) else { return Vec::new() };
+    let of_film = |c: &Code| c.valid && (c.product, c.generation) == (v.product, v.generation);
+    let voted = codes.iter().filter(|c| of_film(c));
+    let backward = 2 * voted.clone().filter(|c| c.backward).count() > voted.count();
+    let codes: Vec<Code> =
+        codes.iter().map(|c| Code { valid: of_film(c) && c.backward == backward, backward, ..*c }).collect();
+    let list = build_list(&codes, g, lines, false);
+    let numbers = codes.iter().filter(|c| c.valid && c.field.is_some()).count();
+    let agree = list.iter().filter(|e| e.read).count();
+    if agree >= dx::MIN_VOTES && 2 * agree > numbers { list } else { Vec::new() }
+}
+
+/// [`index_list`]; `wraps`: the positions are TMR1 counts, which can slip by a 16-bit wrap.
+fn build_list(codes: &[Code], g: &Geometry, lines: usize, wraps: bool) -> Vec<Entry> {
     let h = g.half_counts();
     if h <= 0 {
         return Vec::new();
@@ -130,9 +156,9 @@ pub fn index_list(codes: &[Code], g: &Geometry, lines: usize) -> Vec<Entry> {
     for (v, mut p, s) in raw {
         if let Some(&(_, q, _)) = seq.last() {
             let gap = p - q;
-            if gap >= 7 * h && (gap - 0x10000 - h).abs() <= h / 8 {
+            if wraps && gap >= 7 * h && (gap - 0x10000 - h).abs() <= h / 8 {
                 p -= 0x10000;
-            } else if gap <= 0 || gap >= 7 * h {
+            } else if gap <= 0 || (wraps && gap >= 7 * h) {
                 continue;
             }
         }
@@ -286,6 +312,15 @@ pub fn for_meta(scan: &crate::meta::ScanMeta, fmt: &Format, lines: usize) -> Opt
     (!list.is_empty()).then_some(list)
 }
 
+/// Frame numbers from our own decode of the strip's raw sensor trace, for a strip whose chip
+/// replies give none ([`for_meta`]). A trace position and the film start are both the scan's
+/// count of lines read, on IR scans too, so no TMR1 factor applies.
+pub fn from_ours(scan: &crate::meta::ScanMeta, codes: &[Code], fmt: &Format, lines: usize) -> Option<Vec<Entry>> {
+    let g = Geometry::new(fmt, false, scan.film_start()?);
+    let list = index_list_ours(codes, &g, lines);
+    (!list.is_empty()).then_some(list)
+}
+
 /// The roll was fed tail first (barcode down, or a strip entered from its last frame): the DX
 /// values fall along the strip (TLB's backward sequence, step -1).
 pub fn descending(list: &[Entry]) -> bool {
@@ -400,6 +435,52 @@ mod tests {
         let frames = [(120, 3119), (3320, 6319), (6552, 9551), (9728, 12727)];
         let labels: Vec<String> = assign(&frames, &list).iter().map(|v| label(*v)).collect();
         assert_eq!(labels, ["17", "18", "19", "20"]);
+    }
+
+    /// Our decoder's codes: a stretch of nine positions without a code, a number misread with good
+    /// parity (45 for 47) and one of another film: the numbers still run on from the first code,
+    /// one per half frame. Codes whose numbers do not form a sequence give none.
+    #[test]
+    fn our_codes_bridge_gaps_and_misreads() {
+        let g = Geometry::new(&BASE16, false, 2000);
+        let at = |f: i16| code(f, 5000 + 1610 * (f - 30) as u32);
+        let mut codes: Vec<Code> = [30, 31, 32, 41, 42, 47, 48, 49].map(at).to_vec();
+        codes[5].field = Some(45);
+        codes.push(Code { product: 51, field: Some(99), ..at(50) });
+        let list = index_list_ours(&codes, &g, 45_000);
+        assert!(list.windows(2).all(|w| w[1].value == w[0].value + 1 && w[1].line > w[0].line), "{list:?}");
+        for f in 30..=50 {
+            let e = list.iter().find(|e| e.value == f as i32).unwrap();
+            let want = g.line(at(f).pos.unwrap() as i64, 1, false);
+            assert!((e.line - want).abs() < 100, "{f}: {} for {want}", e.line);
+        }
+        let junk: Vec<Code> = [30, 77, 12, 55, 3].iter().enumerate().map(|(i, &f)| code(f, 5000 + 1610 * i as u32)).collect();
+        assert!(index_list_ours(&junk, &g, 20_000).is_empty());
+    }
+
+    /// On rolls the scanner's reader numbered (skipped where absent; one forward at Base 16, one
+    /// backward with IR, one short strip with IR), our codes alone give the same numbers at the
+    /// same places.
+    #[test]
+    fn our_numbers_agree_with_the_scanners() {
+        let w = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/captures/rolls");
+        for (name, lines) in [("2026-12-08_2225", 126_000), ("2026-12-10_2245", 96_966), ("2026-12-09_2252", 9_500)] {
+            let dir = w.join(format!("{name}.fx35"));
+            let Ok(scan) = crate::meta::ScanMeta::read_dir(&dir) else {
+                eprintln!("skipped: {name} not present");
+                continue;
+            };
+            let fmt = scan.mode().unwrap().res.format();
+            let chip = for_meta(&scan, &fmt, lines).expect(name);
+            let codes = crate::dxsoft::search_dir(&dir).unwrap().unwrap().codes();
+            let ours = from_ours(&scan, &codes, &fmt, lines).expect(name);
+            assert_eq!(descending(&ours), descending(&chip), "{name}");
+            for e in &ours {
+                if let Some(c) = chip.iter().find(|c| c.value == e.value) {
+                    assert!((c.line - e.line).abs() < (fmt.pitch / 16) as i64, "{name} {}: {} for {}", e.value, e.line, c.line);
+                }
+            }
+        }
     }
 
     /// File stems: DX labels, `frame_NN` (scan order) without, a counter for a repeated label.

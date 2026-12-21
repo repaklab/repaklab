@@ -172,7 +172,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     // Film frame numbers from the DX code (Kodak's labels; names only, the framing is the
     // image's), docs/re/dx-framing.md.
     let spans: Vec<(usize, usize)> = r.frames.iter().map(|f| (f.first_line, f.last_line)).collect();
-    let dx_numbers = part.dx_numbers(fmt);
+    let (dx_numbers, dx_ours) = part.dx_numbers_src(fmt).map_or((None, false), |(l, ours)| (Some(l), ours));
     // File names (frame_<label>, else frame_NN in scan order) and the display order (film
     // order: reversed for a roll read backward), ours.
     let naming = repak_lab::dxframes::naming(dx_numbers.as_deref(), &spans);
@@ -226,7 +226,8 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     txt.push_str(&format!("{flat_note}\n"));
     match &dx_numbers {
         Some(n) => txt.push_str(&format!(
-            "film frame numbers: from the scan's DX replies, {} index entries ({} read), Kodak's labels (DX_ERROR = no number)\n",
+            "film frame numbers: from {}, {} index entries ({} read), Kodak's labels (DX_ERROR = no number)\n",
+            if dx_ours { "our decoder (dx-raw.csv; the scanner's reader gave none)" } else { "the scan's DX replies" },
             n.len(),
             n.iter().filter(|e| e.read).count()
         )),

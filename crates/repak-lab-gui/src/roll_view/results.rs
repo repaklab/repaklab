@@ -217,7 +217,7 @@ impl RollUi {
         let recent = crate::recent::Recent {
             path: l.dir.to_string_lossy().into_owned(),
             date: crate::recent::date_label(&l.dir),
-            film: l.ctx.kd.as_ref().and_then(|k| k.film_meta(l.film)).map_or_else(String::new, |(n, iso)| format!("{n} \u{b7} ISO {iso}")),
+            film: export::film_meta(&l.ctx.roll, l.film).map_or_else(String::new, |(n, iso)| format!("{n} \u{b7} ISO {iso}")),
             frames: l.entries.len(),
             base: l.ctx.roll.mode.res.name().to_string(),
         };

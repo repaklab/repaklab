@@ -530,14 +530,17 @@ impl RollUi {
     }
 
     /// What the picker shows: button text, listed rows (Read from scan, Unknown, Other, then the
-    /// films matching the filter), the chosen row (-1 none) and the note under it.
+    /// films matching the filter), the chosen row (-1 none) and the note under it. Without Kodak's
+    /// colour (black and white, slides) there is nothing to choose: only the film read.
     fn film_view(l: &Loaded) -> (String, Vec<String>, i32, String) {
-        let Some(kd) = &l.ctx.kd else { return Default::default() };
-        let name = |p: u8, g: u8| crate::films::describe(kd.table, p, g).unwrap_or_else(|| format!("code {p}-{g}"));
-        let scan = match kd.scan_code() {
+        let name = |p: u8, g: u8| {
+            crate::films::table().ok().and_then(|t| crate::films::describe(t, p, g)).unwrap_or_else(|| format!("code {p}-{g}"))
+        };
+        let scan = match export::roll_film_code(&l.ctx.roll).0 {
             Some((p, g)) => format!("Read from scan: {}", name(p as u8, g as u8)),
             None => "Read from scan (none found)".to_string(),
         };
+        let Some(kd) = &l.ctx.kd else { return (scan, Vec::new(), -1, String::new()) };
         let unknown = "Unknown (no film code)".to_string();
         let other = "Other colour negative film".to_string();
         let mut items = vec![scan.clone(), unknown.clone(), other.clone()];

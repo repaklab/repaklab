@@ -127,7 +127,7 @@ impl RollUi {
             return;
         };
         let pattern = g.get_export_pattern().to_string();
-        let ctx = export::NameCtx::of(&l.ctx.roll, l.ctx.kd.as_deref(), l.film);
+        let ctx = export::NameCtx::of(&l.ctx.roll, l.film);
         let stems = Self::stems(l);
         let labels: Vec<String> = Self::export_frames(l, g.get_export_selected()).iter().map(|f| stems[f.0].clone()).collect();
         let kodak = !g.get_export_plain8() && l.ctx.kd.is_some() && (g.get_export_jpeg() || g.get_export_png());
@@ -244,7 +244,7 @@ impl RollUi {
         }
         let stems = Self::stems(l);
         let labels: Vec<String> = frames.iter().map(|f| stems[f.0].clone()).collect();
-        let ctx = export::NameCtx::of(&l.ctx.roll, l.ctx.kd.as_deref(), l.film);
+        let ctx = export::NameCtx::of(&l.ctx.roll, l.film);
         let kodak = vec![!g.get_export_plain8() && l.ctx.kd.is_some(); frames.len()];
         let plan = match export::print_plan(&pj, &frames, &labels, &ctx, &kodak, None) {
             Ok(p) => p,

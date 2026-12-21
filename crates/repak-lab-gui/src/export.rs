@@ -121,17 +121,6 @@ impl Kd {
         self.scan_dx
     }
 
-    /// The film's name and ISO for the exported files' metadata: the user's choice, or the code
-    /// the scan read; `None` for unknown or other film (no code to name).
-    pub fn film_meta(&self, c: FilmChoice) -> Option<(String, u32)> {
-        let (p, g) = match c {
-            FilmChoice::Code(p, g) => (p, g),
-            FilmChoice::FromScan => self.scan_dx.and_then(|(p, g)| Some((u8::try_from(p).ok()?, u8::try_from(g).ok()?)))?,
-            _ => return None,
-        };
-        films::name_iso(self.table, p, g)
-    }
-
     /// The code Kodak's roll correction gets for the user's choice, and a line saying why.
     pub fn resolve(&self, c: FilmChoice) -> (Option<(i16, i16)>, String) {
         match c {
@@ -238,10 +227,22 @@ impl Kd {
     }
 }
 
+/// The film's name and ISO (roll head, recent rolls, file names, the exported files' metadata),
+/// for every kind of film: the user's choice, or the code the scan read; `None` for unknown or
+/// other film (no code to name) and codes no list knows.
+pub fn film_meta(roll: &Roll, c: FilmChoice) -> Option<(String, u32)> {
+    let (p, g) = match c {
+        FilmChoice::Code(p, g) => (p, g),
+        FilmChoice::FromScan => roll_film_code(roll).0.and_then(|(p, g)| Some((u8::try_from(p).ok()?, u8::try_from(g).ok()?)))?,
+        _ => return None,
+    };
+    films::name_iso(films::table().ok()?, p, g)
+}
+
 /// The roll's film code: each strip's ([`repak_lab::roll::Part::film_code`]) in turn (an
 /// uncut roll has one, a cut-strips roll one per strip), the first strip that has one;
-/// otherwise the first strip's note.
-fn roll_film_code(roll: &Roll) -> (Option<(i16, i16)>, String) {
+/// otherwise the first strip's note. Worked out once per strip.
+pub fn roll_film_code(roll: &Roll) -> (Option<(i16, i16)>, String) {
     let mut first = None;
     for p in &roll.parts {
         let (code, note) = p.film_code();
@@ -394,12 +395,12 @@ pub struct NameCtx {
 }
 
 impl NameCtx {
-    /// The roll file's stem, the film name and ISO (from `kd`, for the user's film choice) and the
+    /// The roll file's stem, the film name and ISO ([`film_meta`], for the user's film choice) and the
     /// scan date. The scan time is not stored in scan.toml: the date is the one the roll file's
     /// name starts with (new rolls are named `YYYY-MM-DD_HHMM.fx35`), else the roll file's
     /// modification date, else empty.
-    pub fn of(roll: &Roll, kd: Option<&Kd>, film: FilmChoice) -> NameCtx {
-        let (name, iso) = kd.and_then(|k| k.film_meta(film)).map_or((String::new(), String::new()), |(n, i)| (n, i.to_string()));
+    pub fn of(roll: &Roll, film: FilmChoice) -> NameCtx {
+        let (name, iso) = film_meta(roll, film).map_or((String::new(), String::new()), |(n, i)| (n, i.to_string()));
         NameCtx { roll: crate::recent::roll_stem(&roll.dir), film: name, iso, date: roll_date(&roll.dir) }
     }
 }
@@ -556,11 +557,11 @@ fn predicts_kodak(job: &ExportJob, kd: Option<&Kd>, b: &FrameBox) -> bool {
 /// [`run_export`] (with `%colour%` as predicted before the balance is made).
 pub fn target_files(job: &ExportJob, roll: &Roll, kd: Option<&Kd>) -> Vec<(PathBuf, bool)> {
     let kodak: Vec<bool> = job.frames.iter().map(|f| predicts_kodak(job, kd, &f.1)).collect();
-    let names = job_names(job, roll, kd, &kodak);
+    let names = job_names(job, roll, &kodak);
     let mut v = Vec::new();
     if let Some(pj) = &job.print {
         let labels = job_labels(job, roll);
-        let ctx = NameCtx::of(roll, kd, job.film);
+        let ctx = NameCtx::of(roll, job.film);
         if let Ok(plan) = print_plan(pj, &job.frames, &labels, &ctx, &kodak, None) {
             for n in print_names(pj, &plan, &names, &ctx) {
                 let p = job.dir.join(n);
@@ -590,9 +591,9 @@ pub fn existing_targets(job: &ExportJob, roll: &Roll, kd: Option<&Kd>) -> (Vec<P
     (all.into_iter().filter(|f| f.1).map(|f| f.0).collect(), total)
 }
 
-fn job_names(job: &ExportJob, roll: &Roll, kd: Option<&Kd>, kodak: &[bool]) -> Vec<(String, String)> {
+fn job_names(job: &ExportJob, roll: &Roll, kodak: &[bool]) -> Vec<(String, String)> {
     let labels = job_labels(job, roll);
-    plan_names(&job.pattern, &NameCtx::of(roll, kd, job.film), &labels, kodak)
+    plan_names(&job.pattern, &NameCtx::of(roll, job.film), &labels, kodak)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -759,7 +760,7 @@ pub fn run_export(
         .iter()
         .map(|f| job.kodak8 && want8 && matches!((&bal, kd), (Some(Ok(bl)), Some(_)) if bl.index_of(&f.1).is_some()))
         .collect();
-    let ctx = NameCtx::of(roll, kd, job.film);
+    let ctx = NameCtx::of(roll, job.film);
     let names = plan_names(&job.pattern, &ctx, &labels, &kodak_frame);
     // The print pages, planned before any file is written (their count joins the progress).
     let print_plan = job.print.as_ref().map(|pj| print_plan(pj, &job.frames, &labels, &ctx, &kodak_frame, None));
@@ -769,7 +770,7 @@ pub fn run_export(
     };
     let total = total + pages;
     // The film's name and ISO for every file's metadata (the DX code or the user's choice).
-    let (film, iso) = kd.and_then(|k| k.film_meta(job.film)).map_or((None, None), |(n, i)| (Some(n), Some(i)));
+    let (film, iso) = film_meta(roll, job.film).map_or((None, None), |(n, i)| (Some(n), Some(i)));
     if let Some(f) = &film {
         log.push_str(&format!("metadata: film {f}, ISO {}\n", iso.unwrap_or_default()));
     }
@@ -889,7 +890,7 @@ pub fn run_export(
         let ctx = PrintCtx { job, roll, render, kd, ir, bal: bal.as_ref().and_then(|b| b.as_ref().ok()), kodak: &kodak_frame, film: film.clone(), iso };
         match plan {
             Ok(plan) if !res.cancelled => {
-                let names = print_names(pj, &plan, &names, &NameCtx::of(roll, kd, job.film));
+                let names = print_names(pj, &plan, &names, &NameCtx::of(roll, job.film));
                 print_pages(&ctx, pj, &plan, &names, &labels, cancel, &mut res, &mut log, &mut |k| {
                     progress(job.frames.len() + k, total, format!("Print page {} of {}", k + 1, pages));
                 });
@@ -1370,6 +1371,20 @@ mod tests {
         assert!(repak_lab::roll::is_cut_roll(&path), "the test roll is a cut-strips roll");
         let roll = Roll::open(&path, &OpenOpts::default()).unwrap();
         assert_eq!(roll_film_code(&roll).0, Some((35, 3)));
+    }
+
+    /// The film is named on every kind of roll (skipped when absent): the same roll taken as black
+    /// and white has no Kodak colour but keeps its film's name and ISO.
+    #[test]
+    fn black_and_white_roll_has_its_film_name() {
+        let Some((mut roll, render, _)) = small_roll() else { return };
+        let colour = NameCtx::of(&roll, FilmChoice::FromScan);
+        assert_eq!(colour.iso, "200");
+        roll.mode.film = repak_lab::session::mode::FilmType::Bw;
+        assert!(Kd::new(&roll, &render).is_none());
+        let bw = NameCtx::of(&roll, FilmChoice::FromScan);
+        assert_eq!((&bw.film, &bw.iso), (&colour.film, &colour.iso));
+        assert!(!bw.film.is_empty());
     }
 
     /// The roll's IR plane reaches the export: with dust removal on the files differ from the

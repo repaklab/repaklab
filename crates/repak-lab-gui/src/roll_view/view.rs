@@ -67,7 +67,7 @@ impl RollUi {
             let n = l.entries.len();
             // The panel's head: when the roll was scanned, then its facts in mono capitals.
             g.set_roll_title(crate::recent::date_label(&l.dir).into());
-            let film = l.ctx.kd.as_ref().and_then(|k| k.film_meta(l.film)).map(|(f, iso)| format!("{f} \u{b7} ISO {iso}\n"));
+            let film = export::film_meta(&l.ctx.roll, l.film).map(|(f, iso)| format!("{f} \u{b7} ISO {iso}\n"));
             g.set_roll_facts(
                 format!(
                     "{}{} \u{b7} {n} FRAME{} \u{b7} {} USED",

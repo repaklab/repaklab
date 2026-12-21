@@ -136,6 +136,29 @@ Base 8 scans read DX since 2026-12-09 (DX started at every resolution); the 2026
 - GUI roll screen: thumbnails and the frame view show "film 17A"; labels are recomputed from the current
   boxes, so a moved or added box is named the TLB way.
 
+### 5.1 Numbers from our own decoder (2026-12-21) [ours]
+
+When the chip's replies give no index list (black-and-white film, pic-firmware.md §10.4), `Part::dx_numbers` builds it
+from our decode of the raw sensor trace (`dxframes::from_ours`). A list from the chip is always used as it is.
+
+- **Units**: a trace position and `film_start_line` are the same count of lines read, on IR scans too, so k = 1 in §3's
+  formula. [V] On seven uncut rolls both readers numbered (Base 16, Base 8 + IR, both directions) the same number lies
+  within a median of 1-3 lines, and the frame labels are the same.
+- **Long gaps are filled**: §2's rule that a gap of 7 h or more is a TMR1 wrap does not apply to a line count.
+- **Wrong numbers**: every entry is forced onto the sequence most codes agree with (§2 step 3), so a misread number that
+  passes parity cannot name a frame; its position still counts. Codes of another film than the voted one, or read the other
+  way round, give no number. More than half of the numbers must agree, else there are none.
+
+**Open: on many backward cut strips the chip's positions are paired one code off [V records, not changed].** The PicL
+often sends a type-5 position before the first code of a backward strip (2026-12-11_1907 strip_07: type 5 at 8404, code
+46, type 5 at 11405). `dx::pair_positions` takes that first position for the first code, so every code of the strip gets
+the place of the code before it, one half pitch (about 1600 lines) too early. Our decoder's places show it: 1559-1621
+lines apart on four strips of 1907 and on 2026-12-11_1815 strip_08, 2-3 lines on three
+others of 1907 (its strip_01 has a TMR1 wrap instead). The full backward rolls are not affected.
+This also touches §3: the change of the backward term from -h to -h/4 was made to fit 1815, whose ten
+strips all start with such a record (the four full backward rolls checked start with a code); with the pairing right, -h may be correct after all [I]. It would then rename backward
+rolls such as 2026-12-20_2156 (all `A` today). Needs the printed numbers of a backward roll before anything changes.
+
 ## 6. File names and film order (user decisions 2026-12-09)
 
 - **File names** follow Kodak's rule that a picture's default file name is its frame label [C], with our

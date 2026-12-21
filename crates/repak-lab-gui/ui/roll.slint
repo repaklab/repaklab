@@ -132,6 +132,9 @@ export global RollState {
     // false: every frame marked Use; true: the selected frame only.
     in-out property <bool> export-selected: false;
     in-out property <string> export-dest;
+    // Open the folder in the file manager when an export from this dialog ends (settings.toml
+    // export_open).
+    in-out property <bool> export-open: false;
     in property <bool> export-busy;
     in property <float> export-progress: -1;
     in property <string> export-text;
@@ -1841,6 +1844,10 @@ component ExportMain inherits VerticalLayout {
                 enabled: !RollState.export-busy;
                 clicked => { RollState.export-browse(); }
             }
+        }
+        Check {
+            text: "Open folder when done";
+            checked <=> RollState.export-open;
         }
         Text {
             text: "Film name, ISO and frame number go into every file. If some files already exist, you are asked before they are replaced.";

@@ -447,9 +447,31 @@ queue in it and coalesces `Status`/`ScanProgress` to the latest.
 
 `settings.toml` (TOML, booleans `true`/`false`, `window = [x, y, w, h]`; the older `settings.txt` is no longer
 read) in the per-user config dir: `%APPDATA%\repak-lab\` (Windows),
-`$XDG_CONFIG_HOME/repak-lab/` (Linux), `~/Library/Application Support/repak-lab/` (macOS). Keys: `firmware`,
-`kodak_install`, `output_root`, `mode`, `film`, `export_tiff`, `export_jpeg`, `jpeg_quality`, `export_png`,
-`export_rendering` (`kodak` | `plain`). Nothing Kodak is copied; paths only.
+`$XDG_CONFIG_HOME/repak-lab/` (Linux), `~/Library/Application Support/repak-lab/` (macOS). Keys as built
+(`settings.rs`): `firmware`, `output_root`, `film`, `bw_c41`, `res`, `dx_raw`, `ir_clean`, `cut_strips`,
+`hot_start`, `batch`, `auto_export`, `debug_log`, `sheet_cell`, `export_name`, `export_open`, the `print_*` keys
+(print.md §3), `window`, `window_max`. Nothing Kodak is copied; paths only. The default scan folder is
+`~/Repak Lab scans` (`%USERPROFILE%\Repak Lab scans`; "Pakon scans" before 2026-12-21); `output_root` is always
+written out, so a saved file keeps the folder it names.
+
+**First-run setup (2026-12-21, user request).** When the app starts and there is no settings.toml (asked after
+`config_dir`'s one-time copy from the old `pakon-fx35` folder, so upgraders never see it), a modal "Welcome to
+Repak Lab" dialog (overlay 6) comes first: one line of welcome, "Where should scans be saved?" with the default
+folder filled in, Choose… (the system folder picker, as the Settings dialog's "Save scans in" Choose…) and
+Continue. Continue creates the folder and writes settings.toml with that `output_root`; if the folder cannot be
+created (or the file cannot be saved) the reason shows in the dialog and it stays open. Closing the dialog any
+other way (×, Escape, closing the window) accepts the path shown. Only the scan folder; nothing else is asked.
+`--show setup` opens it for screenshots.
+
+**Export: open the folder (2026-12-21, user request).** The export dialog's "Open folder when done" check box
+(under the folder; `export_open`, off by default, saved at close like `export_name`) opens the export folder in
+the system file manager when an export started from the dialog ends, also when some files failed, but not after
+Cancel export: `explorer` (Windows, path with backslashes), `open` (macOS), `xdg-open` (Linux), started detached,
+its exit status ignored (explorer returns 1 even on success). A failure to open is added to the dialog's status
+line, never a separate dialog. The automatic "Export each roll" runs never open it.
+
+**Screenshot runs** (`--shot`/`--shots`) save neither the window place nor the recent-rolls list: a `--roll`
+opened for a screenshot does not go into `recent.toml`.
 
 ### 4.6 Roll file
 
@@ -1083,4 +1105,6 @@ export.txt's adjustments line lists them the same way.
 - Activity and results go to the status line; the stop-failed text is the only modal that stays until
   dismissed.
 - Screenshots for review: `repak-lab --roll <roll.fx35> [--roll-select N] [--size WxH] --shot <png> <s>`,
-  `--show settings|help|about|stop-failed`; check 1100 x 860 (default) and 900 x 560 (minimum).
+  `--show settings|help|about|stop-failed|export|setup`; check 1100 x 860 (default) and 900 x 560 (minimum).
+  Screenshot runs never write recent.toml or the window place; to keep the user's settings out of it entirely,
+  point the config dir elsewhere (Windows: `APPDATA=<scratch>`; an empty one shows the first-run setup).

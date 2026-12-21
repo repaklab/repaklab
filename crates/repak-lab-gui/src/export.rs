@@ -1025,6 +1025,32 @@ fn orient_name(o: Orient) -> String {
     format!("turned {}x90 clockwise{}", o.quarter_turns % 4, if o.mirror { ", mirrored" } else { "" })
 }
 
+/// Opens `dir` in the system file manager (explorer, open, xdg-open), detached. Its exit status
+/// is not looked at (explorer returns 1 even when it opened the folder); `Err` only when the
+/// folder is missing or the program cannot be started.
+pub fn open_folder(dir: &Path) -> std::io::Result<()> {
+    if !dir.is_dir() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("{} is not a folder", dir.display())));
+    }
+    // explorer opens the Documents folder for a path with forward slashes.
+    #[cfg(windows)]
+    let mut cmd = std::process::Command::new("explorer");
+    #[cfg(windows)]
+    cmd.arg(dir.as_os_str().to_string_lossy().replace('/', "\\"));
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    #[cfg(not(windows))]
+    cmd.arg(dir);
+    let mut child = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()?;
+    // Reaped on its own thread, so it never lingers as a zombie and the UI never waits for it.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

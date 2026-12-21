@@ -100,6 +100,7 @@ impl RollUi {
             }
             Msg::ExportDone { epoch, result } if epoch == self.epoch => {
                 self.exporting = false;
+                let dir = self.export_dir.take();
                 if let Some(win) = self.win.upgrade() {
                     let g = win.global::<RollState>();
                     g.set_export_busy(false);
@@ -107,6 +108,15 @@ impl RollUi {
                     let mut t = result.text();
                     if let Some(n) = result.notes.first() {
                         t.push_str(&format!(". {n}"));
+                    }
+                    // "Open folder when done": also after failed files, not after Cancel export.
+                    if g.get_export_open()
+                        && !result.cancelled
+                        && let Some(d) = dir
+                        && let Err(e) = crate::export::open_folder(&d)
+                    {
+                        eprintln!("[export] folder not opened: {e}");
+                        t.push_str(&format!(". The folder could not be opened: {e}"));
                     }
                     g.set_export_failed(!result.failed.is_empty());
                     g.set_export_text(t.into());

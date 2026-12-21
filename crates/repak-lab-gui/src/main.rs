@@ -463,6 +463,7 @@ fn remember_window(win: &AppWindow, a: &mut App) {
     let g = win.global::<RollState>();
     a.settings.sheet_cell = g.get_sheet_cell().round().clamp(100.0, 480.0) as u32;
     a.settings.export_name = g.get_export_pattern().trim().to_string();
+    a.settings.export_open = g.get_export_open();
     a.settings.print = print_from_window(&g);
     let w = win.window();
     a.settings.window_max = w.is_maximized();
@@ -471,6 +472,59 @@ fn remember_window(win: &AppWindow, a: &mut App) {
         a.settings.window = Some((p.x, p.y, s.width, s.height));
     }
     save_settings(a, "window place not saved");
+}
+
+/// The first-run setup's answer: the folder shown becomes "Save scans in" and settings.toml is
+/// written. Continue (`force` false) keeps the dialog open, with the reason, when the folder
+/// cannot be created or the file cannot be saved; closing the dialog (`force`) takes the path
+/// shown anyway. Returns whether the dialog closes.
+fn setup_done(win: &AppWindow, a: &mut App, force: bool) -> bool {
+    let shown = win.get_setup_root().to_string();
+    let root = match settings::make_output_root(&shown) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) if !force => {
+            win.set_setup_note(e.into());
+            return false;
+        }
+        // Closed with an empty field: the default folder stays.
+        Err(_) if shown.trim().is_empty() => a.settings.output_root.clone(),
+        Err(_) => shown.trim().to_string(),
+    };
+    a.settings.output_root = root.clone();
+    win.set_output_root(root.into());
+    let saved = match a.cfg_dir.as_deref() {
+        Some(d) => a.settings.save(d).map_err(|e| format!("Settings not saved: {e}")),
+        None => Err("Settings not saved: no config folder found for this user.".to_string()),
+    };
+    if let Err(e) = saved {
+        eprintln!("[settings] {e}");
+        if !force {
+            win.set_setup_note(e.into());
+            return false;
+        }
+    }
+    win.set_setup_note("".into());
+    win.set_overlay(0);
+    true
+}
+
+/// The system folder picker (asynchronously, so the event pumps keep running), starting in the
+/// nearest existing folder of `start`; `picked` gets the chosen folder.
+fn pick_folder(title: &'static str, start: &str, picked: impl FnOnce(String) + 'static) {
+    let start = PathBuf::from(start.trim());
+    let start = start.ancestors().find(|a| !a.as_os_str().is_empty() && a.is_dir()).map(PathBuf::from);
+    let pick = async move {
+        let mut d = rfd::AsyncFileDialog::new().set_title(title);
+        if let Some(s) = start {
+            d = d.set_directory(s);
+        }
+        if let Some(f) = d.pick_folder().await {
+            picked(f.path().to_string_lossy().into_owned());
+        }
+    };
+    if let Err(e) = slint::spawn_local(pick) {
+        eprintln!("[settings] folder picker: {e}");
+    }
 }
 
 struct Args {
@@ -574,7 +628,9 @@ fn parse_args() -> Result<Args, String> {
                     Some("stop-failed") => 4,
                     // The export dialog (overlay 4).
                     Some("export") => 5,
-                    _ => return Err("--show settings|help|about|stop-failed|export".into()),
+                    // The first-run setup dialog (overlay 6).
+                    Some("setup") => 6,
+                    _ => return Err("--show settings|help|about|stop-failed|export|setup".into()),
                 }
             }
             "-h" | "--help" => return Err("usage: repak-lab".into()),
@@ -649,7 +705,9 @@ fn main() {
     };
     let simulated = sim_cmd.is_some();
 
+    // After config_dir's one-time copy from the old pakon-fx35 folder, so upgraders skip the setup.
     let cfg_dir = settings::config_dir();
+    let first_run = cfg_dir.as_deref().is_some_and(Settings::first_run);
     let loaded = cfg_dir.as_deref().map(Settings::load).unwrap_or_default();
     let win = match AppWindow::new() {
         Ok(w) => w,
@@ -660,11 +718,13 @@ fn main() {
     };
     win.set_firmware_file(loaded.firmware.clone().into());
     win.set_output_root(loaded.output_root.clone().into());
+    win.set_setup_root(loaded.output_root.clone().into());
     scan_keys_to_window(&win, &loaded);
     {
         let g = win.global::<RollState>();
         g.set_sheet_cell(loaded.sheet_cell as f32);
         g.set_export_pattern(loaded.export_name.clone().into());
+        g.set_export_open(loaded.export_open);
         print_to_window(&g, &loaded.print);
     }
     // The start view's recent rolls; a click opens the row shown (after the unsaved-edits
@@ -687,6 +747,8 @@ fn main() {
     win.set_licence_text(help::LICENCE.into());
     refresh_settings_checks(&win, &loaded);
     win.set_overlay(match args.show {
+        // The first start asks where scans go before anything else.
+        0 if first_run => 6,
         4 => 0,
         5 => 4,
         n => n,
@@ -701,8 +763,10 @@ fn main() {
             win.window().set_maximized(true);
         }
     }
-    // The Roll screen works offline on any packed roll; no device is involved.
-    let (roll_ui, _roll_timer) = roll_view::install(&win, cfg_dir.clone(), recent_shown.clone());
+    // The Roll screen works offline on any packed roll; no device is involved. Screenshot runs
+    // leave the recent-rolls list (recent.toml) alone.
+    let recent_dir = cfg_dir.clone().filter(|_| args.shots.is_empty());
+    let (roll_ui, _roll_timer) = roll_view::install(&win, recent_dir, recent_shown.clone());
     if let Some(dir) = &args.roll {
         win.set_screen(1);
         let mut r = roll_ui.borrow_mut();
@@ -917,6 +981,44 @@ fn main() {
         });
     }
 
+    {
+        let weak = win.as_weak();
+        win.on_output_root_browse(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let w2 = win.as_weak();
+            pick_folder("Folder for the scans", &win.get_output_root(), move |p| {
+                if let Some(w) = w2.upgrade() {
+                    w.set_output_root(p.into());
+                }
+            });
+        });
+    }
+
+    // ---- first-run setup: where scans go ----
+    {
+        let weak = win.as_weak();
+        win.on_setup_browse(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let w2 = win.as_weak();
+            pick_folder("Folder for the scans", &win.get_setup_root(), move |p| {
+                if let Some(w) = w2.upgrade() {
+                    w.set_setup_root(p.into());
+                    w.set_setup_note("".into());
+                }
+            });
+        });
+    }
+    {
+        let (app, weak) = (app.clone(), win.as_weak());
+        win.on_setup_done(move |force| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            if setup_done(&win, &mut a, force) {
+                refresh(&win, &a);
+            }
+        });
+    }
+
     // ---- closing: a running job gets its clean stop path first ----
     {
         let (app, worker, weak, ru) = (app.clone(), worker.clone(), win.as_weak(), roll_ui.clone());
@@ -930,6 +1032,10 @@ fn main() {
             if a.remember_window
                 && let Some(w) = weak.upgrade()
             {
+                // Closing the window during the first-run setup accepts the folder shown.
+                if w.get_overlay() == 6 {
+                    setup_done(&w, &mut a, true);
+                }
                 remember_window(&w, &mut a);
             }
             if a.close_forced {

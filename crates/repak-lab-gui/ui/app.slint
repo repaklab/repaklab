@@ -431,10 +431,18 @@ export component AppWindow inherits Window {
     in-out property <string> output-root;
     in property <string> firmware-check;
     in property <string> settings-note;
+    // "Save scans in": the system folder picker (sets output-root).
+    callback output-root-browse();
+    // First-run setup (overlay 6): the scan folder shown, why it cannot be used, the folder
+    // picker, and the answer (force: the dialog was closed, not Continue: accept what is shown).
+    in-out property <string> setup-root;
+    in property <string> setup-note;
+    callback setup-browse();
+    callback setup-done(bool);
     // help
     in property <string> driver-help;
     in property <string> licence-text;
-    // 0 none, 1 settings, 2 driver help, 3 about, 4 export, 5 keyboard shortcuts
+    // 0 none, 1 settings, 2 driver help, 3 about, 4 export, 5 keyboard shortcuts, 6 first-run setup
     in-out property <int> overlay: 0;
     // The context the user chose: 0 scan, 1 roll, 2 the start view (the app opens there).
     in-out property <int> screen: 2;
@@ -1123,9 +1131,17 @@ export component AppWindow inherits Window {
         FormField {
             label: "Save scans in";
             help: "Each scan gets its own new roll file here; nothing is overwritten.";
-            TextField {
-                text <=> root.output-root;
-                edited => { root.settings-edited(); }
+            HorizontalLayout {
+                spacing: Theme.space-2;
+                TextField {
+                    text <=> root.output-root;
+                    horizontal-stretch: 1;
+                    edited => { root.settings-edited(); }
+                }
+                Button {
+                    text: "Choose\u{2026}";
+                    clicked => { root.output-root-browse(); }
+                }
             }
         }
         Section {
@@ -1262,6 +1278,38 @@ export component AppWindow inherits Window {
                 text: "OK";
                 kind: ButtonKind.primary;
                 clicked => { root.dismiss-notice(); }
+            }
+        }
+    }
+    // First start (no settings.toml yet): where scans go. Closing it accepts the folder shown.
+    if root.overlay == 6: Dialog {
+        title: "Welcome to Repak Lab";
+        close => { root.setup-done(true); }
+        Label { text: "Scan film on your Kodak Pakon, then edit and export the frames. One thing first:"; }
+        FormField {
+            label: "Where should scans be saved?";
+            help: "Each scan becomes one roll file (.fx35) in this folder. You can change it later under Settings.";
+            HorizontalLayout {
+                spacing: Theme.space-2;
+                TextField {
+                    text <=> root.setup-root;
+                    font-family: Theme.font-mono;
+                    horizontal-stretch: 1;
+                    accepted => { root.setup-done(false); }
+                }
+                Button {
+                    text: "Choose\u{2026}";
+                    clicked => { root.setup-browse(); }
+                }
+            }
+        }
+        DialogFooter {
+            note: root.setup-note;
+            note-tone: Tone.danger;
+            Button {
+                text: "Continue";
+                kind: ButtonKind.primary;
+                clicked => { root.setup-done(false); }
             }
         }
     }

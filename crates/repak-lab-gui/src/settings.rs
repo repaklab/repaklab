@@ -46,6 +46,8 @@ pub struct Settings {
     /// The export file-name pattern (`frame_%frame%`; empty = that default). See
     /// `export::name_pattern`.
     pub export_name: String,
+    /// The export dialog's "Open folder when done" (off by default).
+    pub export_open: bool,
     /// The export dialog's print-ready pages (docs/design/print.md §3), as `print_*` keys.
     pub print: PrintSettings,
 }
@@ -94,6 +96,7 @@ impl Default for Settings {
             window_max: false,
             sheet_cell: SHEET_CELL,
             export_name: String::new(),
+            export_open: false,
             print: PrintSettings::default(),
         }
     }
@@ -170,6 +173,7 @@ impl Settings {
                 }
                 "window_max" => s.window_max = v == "1",
                 "export_name" => s.export_name = v.clone(),
+                "export_open" => s.export_open = v == "1",
                 // Print panel: values outside the controls' ranges keep the default.
                 "print_paper" if repak_lab::print::paper(&v).is_some() => s.print.paper = v.to_lowercase(),
                 "print_layout" => s.print.layout = choice(2).unwrap_or(0),
@@ -195,7 +199,7 @@ impl Settings {
         let q = |s: &str| toml::Value::String(s.to_string()).to_string();
         format!(
             "# repak-lab GUI settings (Settings dialog, Scan screen choices, window place).\n\
-             firmware = {}\noutput_root = {}\nfilm = {}  # 0 colour C-41, 1 slide, 2 B&W\nbw_c41 = {}\nres = {}  # 0 Base 16, 1 Base 8, 2 Base 4\ndx_raw = {}\nir_clean = {}\ncut_strips = {}\nhot_start = {}\nbatch = {}\nauto_export = {}\ndebug_log = {}\nsheet_cell = {}\nexport_name = {}\n",
+             firmware = {}\noutput_root = {}\nfilm = {}  # 0 colour C-41, 1 slide, 2 B&W\nbw_c41 = {}\nres = {}  # 0 Base 16, 1 Base 8, 2 Base 4\ndx_raw = {}\nir_clean = {}\ncut_strips = {}\nhot_start = {}\nbatch = {}\nauto_export = {}\ndebug_log = {}\nsheet_cell = {}\nexport_name = {}\nexport_open = {}\n",
             q(&self.firmware),
             q(&self.output_root),
             self.film,
@@ -209,7 +213,8 @@ impl Settings {
             self.auto_export,
             self.debug_log,
             self.sheet_cell,
-            q(&self.export_name)
+            q(&self.export_name),
+            self.export_open
         ) + &format!(
             "print_paper = {}\nprint_layout = {}  # 0 one per page, 1 grid, 2 index\nprint_fit = {}  # 0 fill, 1 fit\nprint_border = {}\nprint_bleed = {}\nprint_cell = {}  # grid print size: 0 3.5x5, 1 4x6, 2 5x7, 3 SELPHY card\nprint_cols = {}\nprint_copies = {}\nprint_caption = {}\n",
             q(&self.print.paper),
@@ -234,6 +239,12 @@ impl Settings {
             s.output_root = default_output_root().to_string_lossy().into_owned();
         }
         s
+    }
+
+    /// No settings file yet in `dir`: the first start, which shows the setup dialog. Asked after
+    /// [`config_dir`], so a settings file copied from the old pakon-fx35 folder counts.
+    pub fn first_run(dir: &Path) -> bool {
+        !dir.join(FILE).exists()
     }
 
     /// Write `dir/settings.toml` (as `.part`, then renamed).
@@ -291,7 +302,18 @@ pub fn config_dir() -> Option<PathBuf> {
 
 fn default_output_root() -> PathBuf {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
-    home.unwrap_or_else(|| PathBuf::from(".")).join("Pakon scans")
+    home.unwrap_or_else(|| PathBuf::from(".")).join("Repak Lab scans")
+}
+
+/// The setup dialog's scan folder: trimmed and created if it is not there yet; `Err` says why
+/// it cannot be used.
+pub fn make_output_root(path: &str) -> Result<PathBuf, String> {
+    let p = PathBuf::from(path.trim());
+    if p.as_os_str().is_empty() {
+        return Err("Choose a folder for the scans.".into());
+    }
+    fs::create_dir_all(&p).map_err(|e| format!("{} cannot be created: {e}", p.display()))?;
+    Ok(p)
 }
 
 #[cfg(test)]
@@ -319,6 +341,7 @@ mod tests {
             window_max: true,
             sheet_cell: 320,
             export_name: "%roll%_%no%_%frame%".into(),
+            export_open: true,
             print: PrintSettings {
                 paper: "selphy-postcard".into(),
                 layout: 2,
@@ -352,6 +375,24 @@ mod tests {
         // Unknown keys are ignored; a file that is not TOML gives the defaults.
         assert_eq!(Settings::parse_toml("x = 1\nfirmware = \"a.hex\"").firmware, "a.hex");
         assert_eq!(Settings::parse_toml("junk\nfirmware=a.hex"), Settings::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The first start (no settings file) until the setup dialog saves one; its folder is
+    /// created, and a path that cannot be a folder is refused.
+    #[test]
+    fn first_run_until_the_setup_saves() {
+        let dir = std::env::temp_dir().join(format!("pakon-gui-setup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(Settings::first_run(&dir));
+        let s = Settings::load(&dir);
+        assert!(s.output_root.ends_with("Repak Lab scans") && !s.export_open);
+        let root = make_output_root(&format!(" {} ", dir.join("scans").display())).unwrap();
+        assert!(root.is_dir());
+        Settings { output_root: root.to_string_lossy().into_owned(), ..s }.save(&dir).unwrap();
+        assert!(!Settings::first_run(&dir));
+        assert!(make_output_root("  ").is_err());
+        assert!(make_output_root(&dir.join("settings.toml").join("x").to_string_lossy()).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

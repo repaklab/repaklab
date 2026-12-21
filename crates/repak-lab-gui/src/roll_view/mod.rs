@@ -335,6 +335,8 @@ pub struct RollUi {
     script: Vec<String>,
     export_cancel: Arc<AtomicBool>,
     exporting: bool,
+    /// The running export's folder (opened when it ends, with "Open folder when done").
+    export_dir: Option<PathBuf>,
     /// An export waiting for the answer to "files already exist".
     pending_export: Option<ExportJob>,
     /// Edits not saved yet (Save button, the prompt before leaving the roll).
@@ -438,6 +440,7 @@ impl RollUi {
             script: Vec::new(),
             export_cancel: Arc::new(AtomicBool::new(false)),
             exporting: false,
+            export_dir: None,
             pending_export: None,
             dirty: false,
             leave: None,
@@ -485,6 +488,7 @@ impl RollUi {
         self.epoch += 1;
         self.export_cancel.store(true, Ordering::Relaxed);
         self.exporting = false;
+        self.export_dir = None;
         if let Some(w) = self.win.upgrade() {
             let g = w.global::<RollState>();
             g.set_export_busy(false);
@@ -781,7 +785,8 @@ fn open_asking(u: &Rc<RefCell<RollUi>>, path: String) {
     }
 }
 
-/// Wires the Roll screen into the window. `cfg_dir`: the per-user config folder (recent.toml);
+/// Wires the Roll screen into the window. `cfg_dir`: the per-user config folder (recent.toml;
+/// `None`: the list is not written, as in screenshot runs);
 /// `recent`: the start view's list as shown, updated when a roll opens. Returns the shared state
 /// and the timer that drains the result queue (keep both alive).
 pub fn install(win: &AppWindow, cfg_dir: Option<PathBuf>, recent: Rc<RefCell<Vec<crate::recent::Recent>>>) -> (Rc<RefCell<RollUi>>, slint::Timer) {

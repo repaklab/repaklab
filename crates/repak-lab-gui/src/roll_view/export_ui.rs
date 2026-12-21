@@ -289,6 +289,7 @@ impl RollUi {
         let cancel = Arc::new(AtomicBool::new(false));
         self.export_cancel = cancel.clone();
         self.exporting = true;
+        self.export_dir = Some(job.dir.clone());
         g.set_export_busy(true);
         g.set_export_failed(false);
         g.set_export_progress(0.0);

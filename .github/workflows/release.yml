@@ -75,7 +75,7 @@ jobs:
             | jq -r '.packages[] | select(.name == "slint") | .manifest_path' | xargs dirname)
           cp "$slint_dir/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md" docs-out/SLINT-LICENSE.md
           ls -l docs-out
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         with:
           name: docs
           path: docs-out/
@@ -114,7 +114,7 @@ jobs:
           key: linux-${{ matrix.arch }}
       - name: Build
         run: cargo build --release --locked -p repak-lab-gui
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v7
         with:
           name: docs
           path: docs-in
@@ -134,7 +134,7 @@ jobs:
           mkdir -p out
           tar -czf "out/RepakLab-linux-${{ matrix.arch }}.tar.gz" "$dir"
           ls -l out
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         with:
           name: linux-${{ matrix.arch }}
           path: out/
@@ -160,7 +160,7 @@ jobs:
         run: cargo build --release --locked -p repak-lab-gui --target aarch64-apple-darwin
       - name: Build (Intel)
         run: cargo build --release --locked -p repak-lab-gui --target x86_64-apple-darwin
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v7
         with:
           name: docs
           path: docs-in
@@ -172,7 +172,7 @@ jobs:
             target/aarch64-apple-darwin/release/repak-lab \
             target/x86_64-apple-darwin/release/repak-lab \
             "${{ needs.version.outputs.version }}" docs-in out
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         with:
           name: macos
           path: out/RepakLab-macOS.dmg
@@ -220,7 +220,7 @@ jobs:
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item target\release\repak-lab.exe out\
           Get-ChildItem out
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         with:
           name: windows-${{ matrix.arch }}
           path: out/
@@ -283,7 +283,7 @@ jobs:
           Copy-Item libwdi\COPYING out\docs\LIBWDI-COPYING.txt
           Copy-Item packaging\windows\libwdi\NOTICE.md out\docs\LIBWDI-NOTICE.md
           Get-FileHash out\driver\wdi-simple.exe
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         with:
           name: libwdi
           path: out/
@@ -295,19 +295,19 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v7
         with:
           name: windows-x64
           path: stage/x64
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v7
         with:
           name: windows-arm64
           path: stage/arm64
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v7
         with:
           name: docs
           path: stage/docs
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v7
         with:
           name: libwdi
           path: stage
@@ -327,7 +327,7 @@ jobs:
           & "$env:RUNNER_TEMP\inno\ISCC.exe" /Q "/DAppVersion=${{ needs.version.outputs.version }}" "/DStageDir=$env:GITHUB_WORKSPACE\stage" "/O$env:GITHUB_WORKSPACE\out" packaging\windows\repak-lab.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
           Get-ChildItem out
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         with:
           name: windows-installer
           path: out/RepakLab-Setup.exe
@@ -341,7 +341,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v7
         with:
           path: dl
       - name: Collect and checksum

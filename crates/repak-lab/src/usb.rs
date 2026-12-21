@@ -61,17 +61,24 @@ pub struct Found {
 }
 
 impl Found {
-    /// Open the device and claim interface 0.
+    /// Open the device and claim interface 0. macOS leaves a device that no driver matched (the
+    /// scanner's vendor-class identities) unconfigured, so it has no interface 0 yet: then the
+    /// device is set to its one configuration and the claim tried again. Linux and Windows
+    /// configure the device themselves and never take that path.
     pub fn open(&self) -> Result<Link, UsbError> {
         let device = self
             .info
             .open()
             .wait()
             .map_err(|e| UsbError::Open(Box::new(e)))?;
-        let interface = device
-            .claim_interface(0)
-            .wait()
-            .map_err(|e| UsbError::Claim(Box::new(e)))?;
+        let interface = match device.claim_interface(0).wait() {
+            Err(e) if e.kind() == nusb::ErrorKind::NotFound && device.active_configuration().is_err() => {
+                device.set_configuration(1).wait().map_err(|e| UsbError::Claim(Box::new(e)))?;
+                device.claim_interface(0).wait()
+            }
+            r => r,
+        }
+        .map_err(|e| UsbError::Claim(Box::new(e)))?;
         Ok(Link {
             interface,
             _device: device,

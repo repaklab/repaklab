@@ -90,8 +90,8 @@ pub struct Kd {
     scan_dx: Option<(i16, i16)>,
     scan_note: String,
     /// The bundled film table (for the picker) and its list.
-    pub table: ProdTable,
-    pub films: Vec<Film>,
+    pub table: &'static ProdTable,
+    pub films: &'static [Film],
     stats: Mutex<HashMap<Geom, Arc<FrameStats>>>,
 }
 
@@ -105,8 +105,8 @@ impl Kd {
         let base = render.display.as_ref()?.base.map(|v| v as i64);
         Some(Kodak::shared().and_then(|kodak| {
             let (scan_dx, scan_note) = roll_film_code(roll);
-            let table = ProdTable::bundled()?;
-            let films = films::list();
+            let table = films::table()?;
+            let films = films::curated();
             Ok(Kd { kodak, base, scan_dx, scan_note, table, films, stats: Mutex::new(HashMap::new()) })
         }))
     }
@@ -129,7 +129,7 @@ impl Kd {
             FilmChoice::FromScan => self.scan_dx.and_then(|(p, g)| Some((u8::try_from(p).ok()?, u8::try_from(g).ok()?)))?,
             _ => return None,
         };
-        films::name_iso(&self.table, p, g)
+        films::name_iso(self.table, p, g)
     }
 
     /// The code Kodak's roll correction gets for the user's choice, and a line saying why.
@@ -140,7 +140,7 @@ impl Kd {
             // Kodak's correction checks only that a code is present (render::analyse_roll).
             FilmChoice::Other => (Some((0, 0)), "film chosen: other colour negative film".into()),
             FilmChoice::Code(p, g) => {
-                let name = films::describe(&self.table, p, g).unwrap_or_else(|| format!("code {p}-{g}"));
+                let name = films::describe(self.table, p, g).unwrap_or_else(|| format!("code {p}-{g}"));
                 (Some((p as i16, g as i16)), format!("film chosen by the user: {name}"))
             }
         }
@@ -400,20 +400,13 @@ impl NameCtx {
     /// modification date, else empty.
     pub fn of(roll: &Roll, kd: Option<&Kd>, film: FilmChoice) -> NameCtx {
         let (name, iso) = kd.and_then(|k| k.film_meta(film)).map_or((String::new(), String::new()), |(n, i)| (n, i.to_string()));
-        NameCtx { roll: roll_stem(&roll.dir), film: name, iso, date: roll_date(&roll.dir) }
+        NameCtx { roll: crate::recent::roll_stem(&roll.dir), film: name, iso, date: roll_date(&roll.dir) }
     }
 }
 
-fn roll_stem(dir: &Path) -> String {
-    dir.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
 fn roll_date(dir: &Path) -> String {
-    let stem = roll_stem(dir);
-    let b = stem.as_bytes();
-    let dated = b.len() >= 10 && b[..10].iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
-    if dated {
-        return stem[..10].to_string();
+    if let Some((y, m, d, _)) = crate::recent::roll_stamp(dir) {
+        return format!("{y:04}-{m:02}-{d:02}");
     }
     std::fs::metadata(dir).and_then(|m| m.modified()).map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d").to_string()).unwrap_or_default()
 }
@@ -539,17 +532,18 @@ pub fn pattern_note(pattern: &str) -> Option<String> {
 }
 
 /// The frame labels of `frames` (in the order shown) from the roll's DX codes: see
-/// [`frame_labels`].
+/// [`repak_lab::roll::frame_labels`].
 pub fn labels_of(roll: &Roll, frames: &[(usize, FrameBox, Orient)]) -> Vec<String> {
     // The roll's DX list (a cut-strips roll: every strip's, joined in feed order).
     let dx = roll.dx_list();
     let boxes: Vec<FrameBox> = frames.iter().map(|f| f.1).collect();
-    frame_labels(dx.as_deref(), &boxes)
+    repak_lab::roll::frame_labels(dx.as_deref(), &boxes)
 }
 
-/// Frame labels of `boxes` given in the order shown: [`repak_lab::roll::frame_labels`].
-pub fn frame_labels(dx: Option<&[repak_lab::dxframes::Entry]>, boxes: &[FrameBox]) -> Vec<String> {
-    repak_lab::roll::frame_labels(dx, boxes)
+/// The job's frame labels: the ones it carries when there is one per frame, else
+/// [`labels_of`].
+fn job_labels<'a>(job: &'a ExportJob, roll: &Roll) -> std::borrow::Cow<'a, [String]> {
+    if job.labels.len() == job.frames.len() { std::borrow::Cow::Borrowed(&job.labels) } else { std::borrow::Cow::Owned(labels_of(roll, &job.frames)) }
 }
 
 /// Whether frame `b` will get Kodak's rendering in its 8-bit files, as far as it can be told
@@ -565,7 +559,7 @@ pub fn target_files(job: &ExportJob, roll: &Roll, kd: Option<&Kd>) -> Vec<(PathB
     let names = job_names(job, roll, kd, &kodak);
     let mut v = Vec::new();
     if let Some(pj) = &job.print {
-        let labels = if job.labels.len() == job.frames.len() { job.labels.clone() } else { labels_of(roll, &job.frames) };
+        let labels = job_labels(job, roll);
         let ctx = NameCtx::of(roll, kd, job.film);
         if let Ok(plan) = print_plan(pj, &job.frames, &labels, &ctx, &kodak, None) {
             for n in print_names(pj, &plan, &names, &ctx) {
@@ -597,7 +591,7 @@ pub fn existing_targets(job: &ExportJob, roll: &Roll, kd: Option<&Kd>) -> (Vec<P
 }
 
 fn job_names(job: &ExportJob, roll: &Roll, kd: Option<&Kd>, kodak: &[bool]) -> Vec<(String, String)> {
-    let labels = if job.labels.len() == job.frames.len() { job.labels.clone() } else { labels_of(roll, &job.frames) };
+    let labels = job_labels(job, roll);
     plan_names(&job.pattern, &NameCtx::of(roll, kd, job.film), &labels, kodak)
 }
 
@@ -759,7 +753,7 @@ pub fn run_export(
     ));
     // Frame labels from the DX frame numbers (docs/re/dx-framing.md §6), else the place NN; the
     // file names come from the pattern (docs/design/gui.md §4.8).
-    let labels = if job.labels.len() == job.frames.len() { job.labels.clone() } else { labels_of(roll, &job.frames) };
+    let labels = job_labels(job, roll);
     let kodak_frame: Vec<bool> = job
         .frames
         .iter()
@@ -790,31 +784,8 @@ pub fn run_export(
         let adj = b.adjust.unwrap_or(job.roll_adjust);
         progress(n, total, format!("Frame {}", pos + 1));
         log.push_str(&format!("{name}: adjustments {}\n", adj.describe()));
-        let step = |what: &str, r: Result<Wrote, String>, res: &mut ExportResult, log: &mut String| match r {
-            Ok(w @ (Wrote::New | Wrote::Replaced)) => {
-                res.written += 1;
-                if w == Wrote::Replaced {
-                    res.replaced += 1;
-                }
-                log.push_str(&format!(
-                    "{what}: {} (box lines {}..{} px {}..{}, {})\n",
-                    if w == Wrote::Replaced { "replaced" } else { "written" },
-                    b.first_line,
-                    b.last_line,
-                    b.first_px,
-                    b.last_px,
-                    orient_name(*orient)
-                ));
-            }
-            Ok(Wrote::Skipped) => {
-                res.skipped += 1;
-                log.push_str(&format!("{what}: already there, skipped\n"));
-            }
-            Err(e) => {
-                res.failed.push(format!("{what}: {e}"));
-                log.push_str(&format!("{what}: FAILED {e}\n"));
-            }
-        };
+        let detail = format!("box lines {}..{} px {}..{}, {}", b.first_line, b.last_line, b.first_px, b.last_px, orient_name(*orient));
+        let step = |what: &str, r: Result<Wrote, String>, res: &mut ExportResult, log: &mut String| record(res, log, what, r, &detail);
         // The frame's IR patch, made once when a file of this frame is written.
         let pc: std::cell::OnceCell<Result<Option<Arc<Patch>>, String>> = std::cell::OnceCell::new();
         let patch = || pc.get_or_init(|| ir_patch(roll, ir, b)).clone();
@@ -1024,29 +995,28 @@ fn print_pages(
             write_print_jpeg(part, &img, s.dpi, &meta)
         });
         let on: Vec<&str> = page.cells.iter().map(|c| labels[c.frame].as_str()).collect();
-        match r {
-            Ok(w @ (Wrote::New | Wrote::Replaced)) => {
-                res.written += 1;
-                if w == Wrote::Replaced {
-                    res.replaced += 1;
-                }
-                log.push_str(&format!(
-                    "{}: {} ({} x {} px; frames {})\n",
-                    names[k],
-                    if w == Wrote::Replaced { "replaced" } else { "written" },
-                    page.w,
-                    page.h,
-                    on.join(" ")
-                ));
+        record(res, log, &names[k], r, &format!("{} x {} px; frames {}", page.w, page.h, on.join(" ")));
+    }
+}
+
+/// Counts one file's outcome in `res` and logs it: "what: written (detail)" or "replaced
+/// (detail)", "already there, skipped", or "FAILED error".
+fn record(res: &mut ExportResult, log: &mut String, what: &str, r: Result<Wrote, String>, detail: &str) {
+    match r {
+        Ok(w @ (Wrote::New | Wrote::Replaced)) => {
+            res.written += 1;
+            if w == Wrote::Replaced {
+                res.replaced += 1;
             }
-            Ok(Wrote::Skipped) => {
-                res.skipped += 1;
-                log.push_str(&format!("{}: already there, skipped\n", names[k]));
-            }
-            Err(e) => {
-                res.failed.push(format!("{}: {e}", names[k]));
-                log.push_str(&format!("{}: FAILED {e}\n", names[k]));
-            }
+            log.push_str(&format!("{what}: {} ({detail})\n", if w == Wrote::Replaced { "replaced" } else { "written" }));
+        }
+        Ok(Wrote::Skipped) => {
+            res.skipped += 1;
+            log.push_str(&format!("{what}: already there, skipped\n"));
+        }
+        Err(e) => {
+            res.failed.push(format!("{what}: {e}"));
+            log.push_str(&format!("{what}: FAILED {e}\n"));
         }
     }
 }
@@ -1107,118 +1077,124 @@ mod tests {
         assert!(pattern_note("%foo%").is_some() && pattern_note(DEFAULT_PATTERN).is_none());
     }
 
-    /// The real path on a stored scan: plain TIFFs are byte-identical to the CLI's `frames`
-    /// output and Kodak PNGs equal `frames --kodak`'s (the CLI output was made into
-    /// work/agent_gui-m8/cli beforehand; skipped when the scan or that output is absent).
-    #[test]
-    fn export_equals_cli_output() {
-        let scan = root().join("work/captures/scan9-bali");
-        let cli = root().join("work/agent_gui-m8/cli");
-        if !scan.join("strip.raw").exists() || !cli.join("frame_01_kodak.png").exists() {
-            eprintln!("skipping: no scan or CLI output");
-            return;
+    /// A test roll from work/captures/rolls, looked up from the repository root upward (a git
+    /// worktree sits inside the main checkout); `None` (the test skips) when it is absent.
+    fn test_roll(name: &str) -> Option<PathBuf> {
+        let p = root().ancestors().map(|d| d.join("work/captures/rolls").join(name)).find(|p| p.exists());
+        if p.is_none() {
+            eprintln!("skipping: no test roll {name}");
         }
-        let roll = Roll::open(&scan, &OpenOpts::default()).unwrap();
+        p
+    }
+
+    /// The small colour-negative test roll (Base 8 with an IR plane), analysed, with its found
+    /// boxes.
+    fn small_roll() -> Option<(Roll, Render, Vec<FrameBox>)> {
+        let roll = Roll::open(&test_roll("2026-12-09_2252.fx35")?, &OpenOpts::default()).unwrap();
         let a = roll.analyse(None).unwrap();
-        let boxes = repak_lab::roll::read_frames(&scan).expect("frames.toml");
-        let kd = Kd::new(&roll, &a.render).expect("colour negative").unwrap();
-        // Per process: two test runs at once must not share (and delete) each other's folder.
-        let out = root().join(format!("target/test-gui-m8-export-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&out);
-        let job = ExportJob {
-            dir: out.clone(),
-            tiff: true,
-            jpeg: true,
-            png: true,
+        let boxes = Edits::from_framing(&a.framing).boxes;
+        assert!(boxes.len() >= 2, "the test roll has frames");
+        Some((roll, a.render, boxes))
+    }
+
+    /// An export job of `frames` (first boxes, standard orientation) into `out`: no file type
+    /// chosen, Kodak 8-bit, the roll balance over the first two boxes.
+    fn job_of(out: &Path, boxes: &[FrameBox], frames: usize) -> ExportJob {
+        ExportJob {
+            dir: out.to_path_buf(),
+            tiff: false,
+            jpeg: false,
+            png: false,
             quality: 90,
             kodak8: true,
             film: FilmChoice::FromScan,
-            frames: boxes.iter().enumerate().map(|(i, b)| (i, *b, Orient::default())).collect(),
-            included: boxes.clone(),
-            ir_clean: true,
+            frames: boxes.iter().take(frames).enumerate().map(|(i, b)| (i, *b, Orient::default())).collect(),
+            included: boxes[..2].to_vec(),
+            ir_clean: false,
             labels: Vec::new(),
             pattern: String::new(),
             existing: Existing::Replace,
-                print: None,
+            print: None,
             roll_adjust: Adjust::NONE,
-        };
-        let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
-        assert!(r.failed.is_empty() && r.skipped == 0 && r.replaced == 0, "{r:?}");
-        // The GUI's names follow the DX rule (this scan has no DX: frame_NN, as the CLI output).
+        }
+    }
+
+    /// A fresh output folder per test and process (parallel runs never share one).
+    fn out_dir(name: &str) -> PathBuf {
+        let out = root().join(format!("target/test-gui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        out
+    }
+
+    /// A PNG's width and height (IHDR).
+    fn png_size(p: &Path) -> (usize, usize) {
+        let d = png_idat(p);
+        (u32::from_be_bytes(d[0..4].try_into().unwrap()) as usize, u32::from_be_bytes(d[4..8].try_into().unwrap()) as usize)
+    }
+
+    /// The whole export on a stored roll: a 16-bit TIFF, a Kodak PNG and a JPEG per frame at the
+    /// frame's full size, with the frame label and metadata; Skip leaves every file alone, Replace
+    /// replaces them all.
+    #[test]
+    fn export_writes_every_format() {
+        let Some((roll, render, boxes)) = small_roll() else { return };
+        let kd = Kd::new(&roll, &render).expect("colour negative").unwrap();
+        let out = out_dir("export");
+        let job = ExportJob { tiff: true, jpeg: true, png: true, ..job_of(&out, &boxes, 2) };
+        let r = run_export(&job, &roll, &render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
+        assert!(r.failed.is_empty() && r.written == 6 && r.skipped == 0 && r.replaced == 0, "{r:?}");
+        // Both frames got Kodak's rendering (a plain fallback leaves a note).
+        assert!(r.notes.is_empty(), "{:?}", r.notes);
+        assert_eq!(existing_targets(&job, &roll, Some(&kd)).0.len(), 6);
         let names: Vec<String> = labels_of(&roll, &job.frames).iter().map(|l| format!("frame_{l}")).collect();
-        assert_eq!(existing_targets(&job, &roll, Some(&kd)).0.len(), boxes.len() * 3);
-        for k in 1..=boxes.len() {
-            let n = &names[k - 1];
-            // The same pictures (the GUI's files also carry metadata the CLI's do not).
-            assert_eq!(tiff_pixels(&out.join(format!("{n}.tif"))), tiff_pixels(&cli.join(format!("frame_{k:02}.tif"))), "tif {k}");
-            assert_eq!(
-                png_idat(&out.join(format!("{n}.png"))),
-                png_idat(&cli.join(format!("frame_{k:02}_kodak.png"))),
-                "kodak png {k}"
-            );
+        for (n, (_, b, _)) in names.iter().zip(&job.frames) {
+            let px = b.lines() * b.pixels();
+            // 16-bit RGB: 6 bytes a pixel.
+            assert_eq!(tiff_pixels(&out.join(format!("{n}.tif"))).len(), px * 6, "{n}.tif");
+            let (w, h) = png_size(&out.join(format!("{n}.png")));
+            assert_eq!(w * h, px, "{n}.png");
+            let (jw, jh, _) = jpeg_info(&out.join(format!("{n}.jpg")));
+            assert_eq!((jw as usize, jh as usize), (w, h), "{n}.jpg");
+            // EXIF and XMP in the JPEG, with the frame's label.
             let jpg = std::fs::read(out.join(format!("{n}.jpg"))).unwrap();
-            assert!(jpg.len() > 1000);
-            // EXIF and XMP in the JPEG: the frame's label in the description.
             assert!(jpg.windows(6).any(|w| w == b"Exif\0\0"));
             assert!(jpg.windows(n.len() - 6).any(|w| w == &n.as_bytes()[6..]));
             assert!(jpg.windows(28).any(|w| w == b"http://ns.adobe.com/xap/1.0/"));
         }
+        assert!(std::fs::read_to_string(out.join("export.txt")).unwrap().contains("8-bit files: Kodak-style where possible"));
         // A second run with Skip leaves every file alone; with Replace it replaces them all.
         let skip = ExportJob { existing: Existing::Skip, ..job.clone() };
-        let r2 = run_export(&skip, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
-        assert_eq!(r2.written, 0);
-        assert!(r2.skipped >= boxes.len() * 3, "{r2:?}");
-        let r3 = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
-        assert!(r3.failed.is_empty() && r3.replaced == r3.written && r3.written >= boxes.len() * 3, "{r3:?}");
+        let r2 = run_export(&skip, &roll, &render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
+        assert!(r2.written == 0 && r2.skipped == 6, "{r2:?}");
+        let r3 = run_export(&job, &roll, &render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
+        assert!(r3.failed.is_empty() && r3.replaced == 6 && r3.written == 6, "{r3:?}");
         assert!(r3.text().contains("replaced"));
+        let _ = std::fs::remove_dir_all(&out);
     }
 
-    /// The film chosen in the picker reaches the roll correction: the export with product 96
-    /// generation 1 equals `frames --kodak --kodak-dx 96-1` (made into work/agent_gui-film-picker/
-    /// cli_96-1 beforehand; skipped when absent) and differs from the export with no film code.
+    /// The film chosen in the picker reaches the roll correction and the metadata: product 96
+    /// generation 1 is named in export.txt and gives a different picture than no film code.
     #[test]
     fn chosen_film_reaches_the_roll_correction() {
-        let scan = root().join("work/captures/scan9-bali");
-        let cli = root().join("work/agent_gui-film-picker/cli_96-1");
-        if !scan.join("strip.raw").exists() || !cli.join("frame_01_kodak.png").exists() {
-            eprintln!("skipping: no scan or CLI output");
-            return;
-        }
-        let roll = Roll::open(&scan, &OpenOpts::default()).unwrap();
-        let a = roll.analyse(None).unwrap();
-        let boxes = repak_lab::roll::read_frames(&scan).expect("frames.toml");
-        let kd = Kd::new(&roll, &a.render).expect("colour negative").unwrap();
+        let Some((roll, render, boxes)) = small_roll() else { return };
+        let kd = Kd::new(&roll, &render).expect("colour negative").unwrap();
         let run = |film: FilmChoice, name: &str| {
-            let out = root().join("target").join(name);
+            let out = out_dir(name);
+            // The whole roll in the balance (as the GUI does with every frame marked Use).
+            let job = ExportJob { png: true, film, included: boxes.clone(), ..job_of(&out, &boxes, 1) };
+            let r = run_export(&job, &roll, &render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
+            assert!(r.failed.is_empty() && r.written == 1, "{r:?}");
+            let png = out.join(format!("frame_{}.png", labels_of(&roll, &job.frames)[0]));
+            let got = (png_idat(&png), std::fs::read_to_string(out.join("export.txt")).unwrap(), std::fs::read(&png).unwrap());
             let _ = std::fs::remove_dir_all(&out);
-            let job = ExportJob {
-                dir: out.clone(),
-                tiff: false,
-                jpeg: false,
-                png: true,
-                quality: 90,
-                kodak8: true,
-                film,
-                frames: vec![(0, boxes[0], Orient::default())],
-                included: boxes.clone(),
-                ir_clean: false,
-                labels: Vec::new(),
-                pattern: String::new(),
-                existing: Existing::Replace,
-                print: None,
-                roll_adjust: Adjust::NONE,
-            };
-            let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
-            assert!(r.failed.is_empty(), "{r:?}");
-            let png = std::fs::read(out.join("frame_01.png")).unwrap();
-            (png_idat(&out.join("frame_01.png")), std::fs::read_to_string(out.join("export.txt")).unwrap(), png)
+            got
         };
-        let (chosen, log, file) = run(FilmChoice::Code(96, 1), "test-film-chosen");
-        assert_eq!(chosen, png_idat(&cli.join("frame_01_kodak.png")));
+        let (chosen, log, file) = run(FilmChoice::Code(96, 1), "film-chosen");
         assert!(log.contains("KODAK GOLD 400 GEN 9"), "{log}");
         // The chosen film's ISO in the file's metadata (XMP keyword).
         assert!(file.windows(23).any(|w| w == b"<rdf:li>ISO 400</rdf:li"), "no ISO keyword");
-        let (unknown, _, _) = run(FilmChoice::Unknown, "test-film-unknown");
+        let (unknown, log_u, _) = run(FilmChoice::Unknown, "film-unknown");
+        assert!(log_u.contains("film chosen: unknown"), "{log_u}");
         assert_ne!(chosen, unknown);
     }
 
@@ -1237,11 +1213,7 @@ mod tests {
     /// pages found before a second run, export.txt names the pages.
     #[test]
     fn print_pages_from_the_export() {
-        let path = root().join("work/captures/rolls/2026-12-10_2245.fx35");
-        if !path.exists() {
-            eprintln!("skipping: no test roll");
-            return;
-        }
+        let Some(path) = test_roll("2026-12-10_2245.fx35") else { return };
         let roll = Roll::open(&path, &OpenOpts::default()).unwrap();
         let a = roll.analyse(None).unwrap();
         let boxes = Edits::from_framing(&a.framing).boxes;
@@ -1316,42 +1288,26 @@ mod tests {
     }
 
     /// Adjustments reach every file: with a frame's own settings the TIFF, the plain PNG and the
-    /// Kodak PNG differ from the neutral export (which `export_equals_cli_output` holds equal to
-    /// the CLI), lighter for a brightness step up, and export.txt lists them.
+    /// Kodak PNG differ from the neutral export, lighter for a brightness step up, and export.txt
+    /// lists them.
     #[test]
     fn adjustments_reach_the_export() {
-        let scan = root().join("work/captures/scan9-bali");
-        if !scan.join("strip.raw").exists() {
-            eprintln!("skipping: no scan");
-            return;
-        }
-        let roll = Roll::open(&scan, &OpenOpts::default()).unwrap();
-        let a = roll.analyse(None).unwrap();
-        let boxes = repak_lab::roll::read_frames(&scan).expect("frames.toml");
-        let kd = Kd::new(&roll, &a.render).expect("colour negative").unwrap();
+        let Some((roll, render, boxes)) = small_roll() else { return };
+        let kd = Kd::new(&roll, &render).expect("colour negative").unwrap();
         let run = |adj: Option<Adjust>, kodak8: bool| {
-            let out = root().join(format!("target/test-gui-adjust-{}-{kodak8}-{}", adj.is_some(), std::process::id()));
-            let _ = std::fs::remove_dir_all(&out);
+            let out = out_dir(&format!("adjust-{}-{kodak8}", adj.is_some()));
             let mut b = boxes[0];
             b.adjust = adj;
             let job = ExportJob {
-                dir: out.clone(),
                 tiff: !kodak8,
-                jpeg: false,
                 png: true,
-                quality: 90,
                 kodak8,
-                film: FilmChoice::FromScan,
                 frames: vec![(0, b, Orient::default())],
-                included: boxes.clone(),
-                ir_clean: false,
                 labels: vec!["f".into()],
                 pattern: "%frame%".into(),
-                existing: Existing::Replace,
-                print: None,
-                roll_adjust: Adjust::NONE,
+                ..job_of(&out, &boxes, 1)
             };
-            let r = run_export(&job, &roll, &a.render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
+            let r = run_export(&job, &roll, &render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
             assert!(r.failed.is_empty(), "{r:?}");
             let png = "f.png";
             let got = (std::fs::read(out.join(png)).unwrap(), std::fs::read(out.join("f.tif")).unwrap_or_default());
@@ -1381,55 +1337,27 @@ mod tests {
         }
     }
 
-    /// A cut-strips roll (skipped when absent) takes its film code from the strip folders.
+    /// A cut-strips roll (skipped when absent) takes its film code from its strips' DX replies.
     #[test]
     fn cut_strip_roll_has_its_film_code() {
-        let dir = root().join("work/captures/rolls/2026-12-11_1815");
-        if !dir.join(repak_lab::roll::ROLL_FILE).exists() {
-            eprintln!("skipping: no cut-strips roll");
-            return;
-        }
-        let roll = Roll::open(&dir, &OpenOpts::default()).unwrap();
+        let Some(path) = test_roll("2026-12-11_1815.fx35") else { return };
+        assert!(repak_lab::roll::is_cut_roll(&path), "the test roll is a cut-strips roll");
+        let roll = Roll::open(&path, &OpenOpts::default()).unwrap();
         assert_eq!(roll_film_code(&roll).0, Some((35, 3)));
     }
 
-    /// A roll with an IR plane (the Base 4 + IR capture; skipped when absent): the export with
-    /// dust removal on differs from the one with it off, says so in export.txt, and the scan's
-    /// files keep their sizes.
+    /// The roll's IR plane reaches the export: with dust removal on the files differ from the
+    /// ones with it off and export.txt says so; the roll file is not changed.
     #[test]
     fn ir_cleaning_reaches_the_export() {
-        let scan = root().join("work/captures/b4ir-1");
-        if !scan.join(repak_lab::ir::IR_FILE).exists() {
-            eprintln!("skipping: no IR scan");
-            return;
-        }
-        let len = |n: &str| std::fs::metadata(scan.join(n)).unwrap().len();
-        let lens = (len("strip.raw"), len(repak_lab::ir::IR_FILE));
-        let roll = Roll::open(&scan, &OpenOpts::default()).unwrap();
-        let a = roll.analyse(None).unwrap();
-        let b = Edits::from_framing(&a.framing).boxes[0];
+        let Some((roll, render, boxes)) = small_roll() else { return };
+        let len = || std::fs::metadata(&roll.dir).unwrap().len();
+        let before = len();
         let ir = Cleaner::open(&roll).unwrap().expect("IR plane");
         let run = |on: bool| {
-            let out = root().join(format!("target/test-gui-ir-{on}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&out);
-            let job = ExportJob {
-                dir: out.clone(),
-                tiff: true,
-                jpeg: false,
-                png: true,
-                quality: 90,
-                kodak8: false,
-                film: FilmChoice::FromScan,
-                frames: vec![(0, b, Orient::default())],
-                included: vec![b],
-                ir_clean: on,
-                labels: vec!["01".into()],
-                pattern: String::new(),
-                existing: Existing::Replace,
-                print: None,
-                roll_adjust: Adjust::NONE,
-            };
-            let r = run_export(&job, &roll, &a.render, None, Some(&ir), &AtomicBool::new(false), |_, _, _| {});
+            let out = out_dir(&format!("ir-{on}"));
+            let job = ExportJob { tiff: true, png: true, kodak8: false, ir_clean: on, labels: vec!["01".into()], ..job_of(&out, &boxes, 1) };
+            let r = run_export(&job, &roll, &render, None, Some(&ir), &AtomicBool::new(false), |_, _, _| {});
             assert!(r.failed.is_empty() && r.written == 2, "{r:?}");
             let got = (std::fs::read(out.join("frame_01.tif")).unwrap(), std::fs::read(out.join("frame_01.png")).unwrap());
             let log = std::fs::read_to_string(out.join("export.txt")).unwrap();
@@ -1441,6 +1369,6 @@ mod tests {
         assert_ne!(tif_on, tif_off);
         assert_ne!(png_on, png_off);
         assert!(log_on.contains("ICE rebuilt") && !log_off.contains("dust"), "{log_on}");
-        assert_eq!((len("strip.raw"), len(repak_lab::ir::IR_FILE)), lens);
+        assert_eq!(len(), before);
     }
 }

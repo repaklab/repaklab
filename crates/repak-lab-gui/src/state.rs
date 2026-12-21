@@ -209,6 +209,8 @@ pub struct AppState {
     /// The activity log: timestamped plain-words lines (the Scan screen's panel), at most
     /// [`LOG_MAX`] kept.
     pub log: Vec<String>,
+    /// Bumped by every [`Self::log_line`], so the window copies the log only when it changed.
+    pub log_gen: u64,
     act: job::activity::Activity,
     /// Batch scanning: the batch folder the next roll goes into (as `roll_NN`), once started.
     pub batch_dir: Option<PathBuf>,
@@ -254,6 +256,7 @@ impl Default for AppState {
             dx: DxLive::default(),
             open_roll: None,
             log: Vec::new(),
+            log_gen: 0,
             act: Default::default(),
             batch_dir: None,
             finished_roll: None,
@@ -368,13 +371,13 @@ impl AppState {
 
     // ---- user actions ----
 
-    /// `path`: a firmware file, or `None` for our own embedded firmware.
-    pub fn load_firmware(&mut self, path: Option<PathBuf>) -> Option<Command> {
+    /// Loads [`Self::firmware_path`]: a firmware file, or `None` for our own embedded firmware.
+    pub fn load_firmware(&mut self) -> Option<Command> {
         if !self.can_load_firmware() {
             return None;
         }
         self.begin(JobKind::LoadFirmware, "Starting the scanner...");
-        Some(Command::LoadFirmware { path, verify: false })
+        Some(Command::LoadFirmware { path: self.firmware_path.clone(), verify: false })
     }
 
     pub fn connect(&mut self) -> Option<Command> {
@@ -400,7 +403,7 @@ impl AppState {
         }
         match self.seen {
             Seen::Loaded => self.connect(),
-            Seen::Unloaded => self.load_firmware(self.firmware_path.clone()),
+            Seen::Unloaded => self.load_firmware(),
             _ => None,
         }
     }
@@ -488,6 +491,7 @@ impl AppState {
     /// One activity line, stamped with the local time (also used for export progress).
     pub fn log_line(&mut self, text: &str) {
         self.log.push(format!("{}  {text}", job::activity::now_text()));
+        self.log_gen += 1;
         if self.log.len() > LOG_MAX {
             let cut = self.log.len() - LOG_MAX;
             self.log.drain(..cut);
@@ -1034,16 +1038,17 @@ mod tests {
     fn firmware_load_connect_and_disconnect() {
         let mut s = manual();
         assert_eq!(s.state(), State::NoDevice);
-        assert!(s.load_firmware(None).is_none(), "nothing to load into");
+        assert!(s.load_firmware().is_none(), "nothing to load into");
 
         s.on_event(&Event::Devices(vec![entry(0xF235, "WinUSB")]));
         assert_eq!(s.state(), State::Unloaded);
         assert!(!s.can_connect());
-        let Some(Command::LoadFirmware { verify: false, .. }) = s.load_firmware(Some("Pakon7.hex".into())) else {
+        s.firmware_path = Some("Pakon7.hex".into());
+        let Some(Command::LoadFirmware { verify: false, path: Some(_) }) = s.load_firmware() else {
             panic!("load firmware command")
         };
         assert_eq!(s.state(), State::Loading);
-        assert!(s.load_firmware(None).is_none(), "no second load while loading");
+        assert!(s.load_firmware().is_none(), "no second load while loading");
         s.on_event(&Event::JobStarted(JobKind::LoadFirmware));
         s.on_event(&Event::Job(job::Event::FirmwareProgress { done: 3, total: 10 }));
         assert_eq!(s.fw_progress, Some((3, 10)));
@@ -1095,7 +1100,7 @@ mod tests {
         if cfg!(windows) {
             s.on_event(&Event::Devices(vec![entry(0xF235, "usbccgp")]));
             assert_eq!(s.state(), State::NeedsDriver);
-            assert!(s.load_firmware(None).is_none());
+            assert!(s.load_firmware().is_none());
         }
     }
 

@@ -103,6 +103,17 @@ impl Default for Settings {
 pub const SHEET_CELL: u32 = 204;
 const SHEET_CELL_RANGE: std::ops::RangeInclusive<u32> = 100..=480;
 
+/// The print panel's slider ranges (roll.slint); values outside them keep the default.
+pub const PRINT_COLS: std::ops::RangeInclusive<u32> = 3..=10;
+pub const PRINT_COPIES: std::ops::RangeInclusive<u32> = 1..=10;
+pub const PRINT_BORDER_MM: u32 = 20;
+pub const PRINT_BLEED_MM: u32 = 5;
+
+/// A slider's value rounded and kept within `r`.
+pub fn within(v: f32, r: &std::ops::RangeInclusive<u32>) -> u32 {
+    v.round().clamp(*r.start() as f32, *r.end() as f32) as u32
+}
+
 /// The settings file.
 const FILE: &str = "settings.toml";
 
@@ -164,10 +175,10 @@ impl Settings {
                 "print_layout" => s.print.layout = choice(2).unwrap_or(0),
                 "print_fit" => s.print.fit = choice(1).unwrap_or(0),
                 "print_cell" => s.print.cell = choice(3).unwrap_or(1),
-                "print_border" => s.print.border_mm = v.parse().ok().filter(|n| *n <= 20).unwrap_or(0),
-                "print_bleed" => s.print.bleed_mm = v.parse().ok().filter(|n| *n <= 5).unwrap_or(0),
-                "print_cols" => s.print.cols = v.parse().ok().filter(|n| (3..=10).contains(n)).unwrap_or(6),
-                "print_copies" => s.print.copies = v.parse().ok().filter(|n| (1..=10).contains(n)).unwrap_or(1),
+                "print_border" => s.print.border_mm = v.parse().ok().filter(|n| *n <= PRINT_BORDER_MM).unwrap_or(0),
+                "print_bleed" => s.print.bleed_mm = v.parse().ok().filter(|n| *n <= PRINT_BLEED_MM).unwrap_or(0),
+                "print_cols" => s.print.cols = v.parse().ok().filter(|n| PRINT_COLS.contains(n)).unwrap_or(6),
+                "print_copies" => s.print.copies = v.parse().ok().filter(|n| PRINT_COPIES.contains(n)).unwrap_or(1),
                 "print_caption" => s.print.caption = v.clone(),
                 "sheet_cell" => {
                     if let Some(c) = v.parse::<u32>().ok().filter(|c| SHEET_CELL_RANGE.contains(c)) {

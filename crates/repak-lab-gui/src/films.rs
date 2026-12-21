@@ -12,7 +12,21 @@
 //! are not in it (a code read from the scan, or one saved by an earlier version) are named from
 //! Kodak's bundled product-code table.
 
+use std::sync::OnceLock;
+
 use repak_lab::session::dx::ProdTable;
+
+/// Kodak's bundled film table, loaded once (or why it could not be).
+pub fn table() -> Result<&'static ProdTable, String> {
+    static T: OnceLock<Result<ProdTable, String>> = OnceLock::new();
+    T.get_or_init(ProdTable::bundled).as_ref().map_err(Clone::clone)
+}
+
+/// The curated films ([`list`]), made once.
+pub fn curated() -> &'static [Film] {
+    static L: OnceLock<Vec<Film>> = OnceLock::new();
+    L.get_or_init(list)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Film {

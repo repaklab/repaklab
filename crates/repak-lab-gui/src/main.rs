@@ -20,7 +20,7 @@ mod roll_view;
 mod settings;
 mod state;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -33,7 +33,7 @@ use repak_lab::worker::{Command, Event, EventRx, JobKind, Worker, WorkerOpts};
 use slint::ComponentHandle;
 
 use live::{LiveFeed, LiveMsg};
-use settings::Settings;
+use settings::{PrintSettings, Settings};
 use state::{AppState, CLOSE_WAIT_SECS, Close};
 
 slint::include_modules!();
@@ -72,6 +72,8 @@ struct App {
     /// The batch line's "next:" roll name, for (batch folder, can scan, scan target): looked up
     /// again only when one of them changes (`refresh` runs every tick).
     batch_next: RefCell<Option<BatchNext>>,
+    /// The activity log's generation last copied into the window (`AppState::log_gen`).
+    log_shown: Cell<u64>,
 }
 
 /// (batch folder, can scan, scan target, next roll's name).
@@ -105,7 +107,7 @@ fn draw_dx(win: &AppWindow, a: &mut App) {
 /// than colour negative, so what is asked for is what it shows.
 fn mode_from_window(win: &AppWindow) -> Result<(Mode, bool), &'static str> {
     let (res, film) = (win.get_res_index(), win.get_film_index());
-    scan_choice(res, film, win.get_bw_c41(), res == 2 || ((film == 0 || film == 3) && win.get_ir_clean()))
+    scan_choice(res, film, win.get_bw_c41(), res == 2 || (film == 0 && win.get_ir_clean()))
 }
 
 /// Refused with Base 4 and other films than colour negative (Base 4 always scans IR).
@@ -150,7 +152,7 @@ fn start_scan(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
             return;
         }
     };
-    let root = a.out_root.clone().unwrap_or_else(|| PathBuf::from(a.settings.output_root.trim()));
+    let root = scan_root(a);
     if root.as_os_str().is_empty() {
         a.state.message = "Choose where scans are saved under Settings first.".into();
         win.set_overlay(1);
@@ -233,12 +235,69 @@ fn launch_scan(win: &AppWindow, a: &mut App, worker: &SharedWorker, dir: PathBuf
     false
 }
 
+/// Scan more, then the Scan screen: it shows the live picture while the scan runs (the roll opens
+/// again after).
+fn scan_more_now(win: &AppWindow, a: &mut App, worker: &SharedWorker) {
+    start_scan_more(win, a, worker);
+    win.set_screen(0);
+}
+
+/// Where new rolls go: the hidden `--out-root`, else the settings' folder.
+fn scan_root(a: &App) -> PathBuf {
+    a.out_root.clone().unwrap_or_else(|| PathBuf::from(a.settings.output_root.trim()))
+}
+
 type Shared = Rc<RefCell<App>>;
 type SharedWorker = Rc<RefCell<Option<Worker>>>;
 
 fn send(w: &SharedWorker, c: Command) {
     if let Some(w) = w.borrow().as_ref() {
         w.send(c);
+    }
+}
+
+/// A device-bar button: the state's action, its command to the worker if any, then refresh.
+fn on_cmd(app: &Shared, worker: &SharedWorker, weak: slint::Weak<AppWindow>, f: fn(&mut AppState) -> Option<Command>) -> impl Fn() + 'static {
+    let (app, worker) = (app.clone(), worker.clone());
+    move || {
+        let Some(win) = weak.upgrade() else { return };
+        let mut a = app.borrow_mut();
+        if let Some(c) = f(&mut a.state) {
+            send(&worker, c);
+        }
+        refresh(&win, &a);
+    }
+}
+
+/// A button that only changes the state, then refresh.
+fn on_state(app: &Shared, weak: slint::Weak<AppWindow>, f: fn(&mut AppState)) -> impl Fn() + 'static {
+    let app = app.clone();
+    move || {
+        let Some(win) = weak.upgrade() else { return };
+        let mut a = app.borrow_mut();
+        f(&mut a.state);
+        refresh(&win, &a);
+    }
+}
+
+/// Stop or Done: the state's answer `f`, and if the running job should be told, `tell` on the
+/// worker.
+fn press(a: &mut App, worker: &SharedWorker, f: fn(&mut AppState) -> bool, tell: fn(&Worker)) {
+    if f(&mut a.state)
+        && let Some(w) = worker.borrow().as_ref()
+    {
+        tell(w);
+    }
+}
+
+/// A Stop or Done button: [`press`], then refresh.
+fn on_press(app: &Shared, worker: &SharedWorker, weak: slint::Weak<AppWindow>, f: fn(&mut AppState) -> bool, tell: fn(&Worker)) -> impl Fn() + 'static {
+    let (app, worker) = (app.clone(), worker.clone());
+    move || {
+        let Some(win) = weak.upgrade() else { return };
+        let mut a = app.borrow_mut();
+        press(&mut a, &worker, f, tell);
+        refresh(&win, &a);
     }
 }
 
@@ -267,12 +326,13 @@ fn refresh(win: &AppWindow, app: &App) {
     let mode_err = mode_from_window(win).err();
     let mode_ok = mode_err.is_none();
     // The library scans the F-135 Plus only (it would refuse the F-135 before sending anything).
-    win.set_can_scan(st.can_scan() && mode_ok && st.model != Some(repak_lab::session::Model::F135));
+    let plus_ok = st.model != Some(repak_lab::session::Model::F135);
+    win.set_can_scan(st.can_scan() && mode_ok && plus_ok);
     {
         let rs = win.global::<RollState>();
         let cut = app.roll_is_cut;
         rs.set_is_cut_roll(cut);
-        rs.set_can_scan_more(cut && st.can_scan() && st.model != Some(repak_lab::session::Model::F135));
+        rs.set_can_scan_more(cut && st.can_scan() && plus_ok);
     }
     win.set_scan_phase(st.scan_phase.map_or(-1, |p| p.index()));
     win.set_progress_text(st.progress_text().into());
@@ -283,20 +343,23 @@ fn refresh(win: &AppWindow, app: &App) {
     win.set_dx_code(dx.code.into());
     win.set_dx_tone(dx.tone);
     win.set_dx_soft(dx.soft.into());
-    let note = if st.can_scan() && st.model == Some(repak_lab::session::Model::F135) {
+    let note = if st.can_scan() && !plus_ok {
         "Scanning needs the F-135 Plus; this scanner is an F-135.".to_string()
     } else if let (true, Some(e)) = (st.can_scan(), mode_err) {
         // Why Scan is not available with these settings.
         e.to_string()
     } else if st.can_scan() {
-        let root = app.out_root.clone().unwrap_or_else(|| PathBuf::from(app.settings.output_root.trim()));
-        format!("Each scan is saved as a new roll file (.fx35) in {}.", root.display())
+        format!("Each scan is saved as a new roll file (.fx35) in {}.", scan_root(app).display())
     } else {
         String::new()
     };
     win.set_scan_note(note.into());
     win.set_activity(st.activity.clone().into());
-    win.set_activity_log(st.log_text().into());
+    // The whole log only when a line was added (refresh runs on every tick with events).
+    if app.log_shown.get() != st.log_gen {
+        win.set_activity_log(st.log_text().into());
+        app.log_shown.set(st.log_gen);
+    }
     win.set_warm_text(st.warm_text().into());
     win.set_batch_text(match &st.batch_dir {
         Some(b) => {
@@ -327,28 +390,69 @@ fn refresh_settings_checks(win: &AppWindow, s: &Settings) {
     win.set_firmware_check(s.firmware_check().into());
 }
 
-fn settings_from_window(win: &AppWindow) -> Settings {
-    Settings {
-        firmware: win.get_firmware_file().to_string(),
-        output_root: win.get_output_root().to_string(),
-        film: win.get_film_index(),
-        bw_c41: win.get_bw_c41(),
-        res: win.get_res_index().min(2),
-        dx_raw: win.get_dx_raw(),
-        ir_clean: win.get_ir_clean(),
-        cut_strips: win.get_cut_strips(),
-        hot_start: win.get_hot_start(),
-        batch: win.get_batch(),
-        auto_export: win.get_auto_export(),
-        debug_log: win.get_debug_log(),
-        // The window's place and the sheet size are kept by the caller (remember_window).
-        window: None,
-        window_max: false,
-        sheet_cell: settings::SHEET_CELL,
-        // Kept by the caller until the UI has an export-name field.
-        export_name: String::new(),
-        // Kept by the caller (remember_window reads the print panel at close).
-        print: settings::PrintSettings::default(),
+/// The Scan screen's choices and the Settings dialog's switches into the window.
+fn scan_keys_to_window(win: &AppWindow, s: &Settings) {
+    win.set_film_index(s.film);
+    win.set_bw_c41(s.bw_c41);
+    win.set_res_index(s.res);
+    win.set_dx_raw(s.dx_raw);
+    win.set_ir_clean(s.ir_clean);
+    win.set_cut_strips(s.cut_strips);
+    win.set_hot_start(s.hot_start);
+    win.set_batch(s.batch);
+    win.set_auto_export(s.auto_export);
+    win.set_debug_log(s.debug_log);
+}
+
+/// The Scan screen's choices and the Settings dialog's switches from the window.
+fn scan_keys_from_window(win: &AppWindow, s: &mut Settings) {
+    s.film = win.get_film_index();
+    s.bw_c41 = win.get_bw_c41();
+    s.res = win.get_res_index().min(2);
+    s.dx_raw = win.get_dx_raw();
+    s.ir_clean = win.get_ir_clean();
+    s.cut_strips = win.get_cut_strips();
+    s.hot_start = win.get_hot_start();
+    s.batch = win.get_batch();
+    s.auto_export = win.get_auto_export();
+    s.debug_log = win.get_debug_log();
+}
+
+/// The print panel's choices into the window.
+fn print_to_window(g: &RollState<'_>, p: &PrintSettings) {
+    g.set_print_paper(p.paper.clone().into());
+    g.set_print_layout(p.layout);
+    g.set_print_fit(p.fit);
+    g.set_print_border(p.border_mm as f32);
+    g.set_print_bleed(p.bleed_mm as f32);
+    g.set_print_cell(p.cell);
+    g.set_print_cols(p.cols as f32);
+    g.set_print_copies(p.copies as f32);
+    g.set_print_caption(p.caption.clone().into());
+}
+
+/// The print panel's choices from the window, within the settings' ranges.
+fn print_from_window(g: &RollState<'_>) -> PrintSettings {
+    use settings::within;
+    PrintSettings {
+        paper: g.get_print_paper().to_string(),
+        layout: g.get_print_layout().clamp(0, 2),
+        fit: g.get_print_fit().clamp(0, 1),
+        border_mm: within(g.get_print_border(), &(0..=settings::PRINT_BORDER_MM)),
+        bleed_mm: within(g.get_print_bleed(), &(0..=settings::PRINT_BLEED_MM)),
+        cell: g.get_print_cell().clamp(0, 3),
+        cols: within(g.get_print_cols(), &settings::PRINT_COLS),
+        copies: within(g.get_print_copies(), &settings::PRINT_COPIES),
+        caption: g.get_print_caption().to_string(),
+    }
+}
+
+/// Saves the settings file, reporting a failure on the console.
+fn save_settings(a: &App, what: &str) {
+    if let Some(d) = a.cfg_dir.as_deref()
+        && let Err(e) = a.settings.save(d)
+    {
+        eprintln!("[settings] {what}: {e}");
     }
 }
 
@@ -356,33 +460,17 @@ fn settings_from_window(win: &AppWindow) -> Settings {
 /// settings file (at close), so the next start opens the same way. A maximized window keeps its
 /// last normal size and place.
 fn remember_window(win: &AppWindow, a: &mut App) {
-    a.settings.sheet_cell = win.global::<RollState>().get_sheet_cell().round().clamp(100.0, 480.0) as u32;
-    a.settings.export_name = win.global::<RollState>().get_export_pattern().trim().to_string();
-    {
-        let g = win.global::<RollState>();
-        a.settings.print = settings::PrintSettings {
-            paper: g.get_print_paper().to_string(),
-            layout: g.get_print_layout().clamp(0, 2),
-            fit: g.get_print_fit().clamp(0, 1),
-            border_mm: g.get_print_border().round().clamp(0.0, 20.0) as u32,
-            bleed_mm: g.get_print_bleed().round().clamp(0.0, 5.0) as u32,
-            cell: g.get_print_cell().clamp(0, 3),
-            cols: g.get_print_cols().round().clamp(3.0, 10.0) as u32,
-            copies: g.get_print_copies().round().clamp(1.0, 10.0) as u32,
-            caption: g.get_print_caption().to_string(),
-        };
-    }
+    let g = win.global::<RollState>();
+    a.settings.sheet_cell = g.get_sheet_cell().round().clamp(100.0, 480.0) as u32;
+    a.settings.export_name = g.get_export_pattern().trim().to_string();
+    a.settings.print = print_from_window(&g);
     let w = win.window();
     a.settings.window_max = w.is_maximized();
     if !w.is_maximized() && !w.is_minimized() {
         let (p, s) = (w.position(), w.size());
         a.settings.window = Some((p.x, p.y, s.width, s.height));
     }
-    if let Some(d) = a.cfg_dir.clone()
-        && let Err(e) = a.settings.save(&d)
-    {
-        eprintln!("[settings] window place not saved: {e}");
-    }
+    save_settings(a, "window place not saved");
 }
 
 struct Args {
@@ -572,41 +660,26 @@ fn main() {
     };
     win.set_firmware_file(loaded.firmware.clone().into());
     win.set_output_root(loaded.output_root.clone().into());
-    win.set_film_index(loaded.film);
-    win.set_bw_c41(loaded.bw_c41);
-    win.set_res_index(loaded.res);
-    win.set_dx_raw(loaded.dx_raw);
-    win.set_ir_clean(loaded.ir_clean);
-    win.set_cut_strips(loaded.cut_strips);
-    win.set_hot_start(loaded.hot_start);
-    win.set_batch(loaded.batch);
-    win.set_auto_export(loaded.auto_export);
-    win.set_debug_log(loaded.debug_log);
-    win.global::<RollState>().set_sheet_cell(loaded.sheet_cell as f32);
-    win.global::<RollState>().set_export_pattern(loaded.export_name.clone().into());
+    scan_keys_to_window(&win, &loaded);
     {
-        let (g, p) = (win.global::<RollState>(), &loaded.print);
-        g.set_print_paper(p.paper.clone().into());
-        g.set_print_layout(p.layout);
-        g.set_print_fit(p.fit);
-        g.set_print_border(p.border_mm as f32);
-        g.set_print_bleed(p.bleed_mm as f32);
-        g.set_print_cell(p.cell);
-        g.set_print_cols(p.cols as f32);
-        g.set_print_copies(p.copies as f32);
-        g.set_print_caption(p.caption.clone().into());
+        let g = win.global::<RollState>();
+        g.set_sheet_cell(loaded.sheet_cell as f32);
+        g.set_export_pattern(loaded.export_name.clone().into());
+        print_to_window(&g, &loaded.print);
     }
-    // The start view's recent rolls; a click opens one (after the unsaved-edits prompt).
-    if let Some(d) = settings::config_dir() {
-        win.set_recent(recent::to_model(&recent::load(&d)));
+    // The start view's recent rolls; a click opens the row shown (after the unsaved-edits
+    // prompt). The Roll screen updates the list when it opens a roll.
+    let recent_shown = Rc::new(RefCell::new(cfg_dir.as_deref().map(recent::load).unwrap_or_default()));
+    if cfg_dir.is_some() {
+        win.set_recent(recent::to_model(&recent_shown.borrow()));
     }
     {
-        let weak = win.as_weak();
+        let (weak, shown) = (win.as_weak(), recent_shown.clone());
         win.on_open_recent(move |i| {
             let Some(win) = weak.upgrade() else { return };
-            let Some(d) = settings::config_dir() else { return };
-            if let Some(r) = usize::try_from(i).ok().and_then(|i| recent::load(&d).into_iter().nth(i)) {
-                win.global::<RollState>().invoke_open(r.path.into());
+            let path = usize::try_from(i).ok().and_then(|i| shown.borrow().get(i).map(|r| r.path.clone()));
+            if let Some(p) = path {
+                win.global::<RollState>().invoke_open(p.into());
             }
         });
     }
@@ -629,7 +702,7 @@ fn main() {
         }
     }
     // The Roll screen works offline on any packed roll; no device is involved.
-    let (roll_ui, _roll_timer) = roll_view::install(&win);
+    let (roll_ui, _roll_timer) = roll_view::install(&win, cfg_dir.clone(), recent_shown.clone());
     if let Some(dir) = &args.roll {
         win.set_screen(1);
         let mut r = roll_ui.borrow_mut();
@@ -677,6 +750,7 @@ fn main() {
         remember_window: args.size.is_none() && args.shots.is_empty(),
         roll_is_cut: false,
         batch_next: RefCell::new(None),
+        log_shown: Cell::new(u64::MAX),
         settings: loaded,
         cfg_dir,
         settings_note: String::new(),
@@ -707,78 +781,19 @@ fn main() {
     refresh(&win, &app.borrow());
 
     // ---- device bar ----
-    {
-        let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
-        win.on_load_firmware(move || {
-            let Some(win) = weak.upgrade() else { return };
-            let mut a = app.borrow_mut();
-            let p = a.settings.firmware_path();
-            if let Some(c) = a.state.load_firmware(p) {
-                send(&worker, c);
-            }
-            refresh(&win, &a);
-        });
-    }
-    {
-        let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
-        win.on_connect(move || {
-            let Some(win) = weak.upgrade() else { return };
-            let mut a = app.borrow_mut();
-            if let Some(c) = a.state.connect() {
-                send(&worker, c);
-            }
-            refresh(&win, &a);
-        });
-    }
-    {
-        let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
-        win.on_disconnect(move || {
-            let Some(win) = weak.upgrade() else { return };
-            let mut a = app.borrow_mut();
-            if let Some(c) = a.state.disconnect() {
-                send(&worker, c);
-            }
-            refresh(&win, &a);
-        });
-    }
-    {
-        let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
-        win.on_lamp_off(move || {
-            let Some(win) = weak.upgrade() else { return };
-            let mut a = app.borrow_mut();
-            if let Some(c) = a.state.lamp_off() {
-                send(&worker, c);
-            }
-            refresh(&win, &a);
-        });
-    }
-    {
-        let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
-        win.on_stop(move || {
-            let Some(win) = weak.upgrade() else { return };
-            let mut a = app.borrow_mut();
-            if a.state.stop()
-                && let Some(w) = worker.borrow().as_ref()
-            {
-                w.stop();
-            }
-            refresh(&win, &a);
-        });
-    }
-    {
-        // Cut strips: "Done — finish roll" (the clean stop path; the strip in the gate first).
-        let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
-        win.on_done_roll(move || {
-            let Some(win) = weak.upgrade() else { return };
-            let mut a = app.borrow_mut();
-            if a.state.done()
-                && let Some(w) = worker.borrow().as_ref()
-            {
-                w.done();
-            }
-            refresh(&win, &a);
-        });
-    }
+    // The firmware file comes from `state.firmware_path` (set at start and by Settings > Save).
+    win.on_load_firmware(on_cmd(&app, &worker, win.as_weak(), AppState::load_firmware));
+    win.on_connect(on_cmd(&app, &worker, win.as_weak(), AppState::connect));
+    win.on_disconnect(on_cmd(&app, &worker, win.as_weak(), AppState::disconnect));
+    win.on_lamp_off(on_cmd(&app, &worker, win.as_weak(), AppState::lamp_off));
+    // Eject: until the guide sensors read clear and the tail is out (at most 3 min); Stop ends it.
+    win.on_eject(on_cmd(&app, &worker, win.as_weak(), AppState::eject));
+    win.on_stop(on_press(&app, &worker, win.as_weak(), AppState::stop, Worker::stop));
+    // Cut strips: "Done — finish roll" (the clean stop path; the strip in the gate first).
+    win.on_done_roll(on_press(&app, &worker, win.as_weak(), AppState::done, Worker::done));
+    win.on_new_batch(on_state(&app, win.as_weak(), AppState::new_batch));
+    win.on_dismiss_notice(on_state(&app, win.as_weak(), AppState::dismiss_notice));
+    win.on_dismiss_modal(on_state(&app, win.as_weak(), AppState::dismiss_modal));
     {
         let (app, worker, weak, ru) = (app.clone(), worker.clone(), win.as_weak(), roll_ui.clone());
         win.on_start_scan(move || {
@@ -806,9 +821,7 @@ fn main() {
                 return;
             }
             let mut a = app.borrow_mut();
-            start_scan_more(&win, &mut a, &worker);
-            // The scan view shows the live picture while it runs; the roll opens again after.
-            win.set_screen(0);
+            scan_more_now(&win, &mut a, &worker);
             refresh(&win, &a);
         });
     }
@@ -820,15 +833,13 @@ fn main() {
             let Some(leave) = ru.borrow_mut().take_leave(ans) else { return };
             match leave {
                 roll_view::Leave::Open(p) => ru.borrow_mut().open(&p),
-                roll_view::Leave::StartScan => {
+                roll_view::Leave::StartScan | roll_view::Leave::ScanMore => {
                     let mut a = app.borrow_mut();
-                    start_scan(&win, &mut a, &worker);
-                    refresh(&win, &a);
-                }
-                roll_view::Leave::ScanMore => {
-                    let mut a = app.borrow_mut();
-                    start_scan_more(&win, &mut a, &worker);
-                    win.set_screen(0);
+                    if leave == roll_view::Leave::StartScan {
+                        start_scan(&win, &mut a, &worker);
+                    } else {
+                        scan_more_now(&win, &mut a, &worker);
+                    }
                     refresh(&win, &a);
                 }
                 roll_view::Leave::Close => {
@@ -853,42 +864,17 @@ fn main() {
             // unsaved edits are not saved by this).
             {
                 let mut a = app.borrow_mut();
-                let (film, bw_c41, res, dx_raw, ir_clean) =
-                    (win.get_film_index(), win.get_bw_c41(), win.get_res_index().min(2), win.get_dx_raw(), win.get_ir_clean());
-                let lab = (win.get_cut_strips(), win.get_hot_start(), win.get_batch(), win.get_auto_export());
-                let debug_log = win.get_debug_log();
-                let s = &a.settings;
-                if (s.film, s.bw_c41, s.res, s.dx_raw, s.ir_clean) != (film, bw_c41, res, dx_raw, ir_clean)
-                    || (s.cut_strips, s.hot_start, s.batch, s.auto_export) != lab
-                    || s.debug_log != debug_log
-                {
-                    a.settings.debug_log = debug_log;
-                    a.settings.film = film;
-                    a.settings.bw_c41 = bw_c41;
-                    a.settings.res = res;
-                    a.settings.dx_raw = dx_raw;
-                    a.settings.ir_clean = ir_clean;
-                    (a.settings.cut_strips, a.settings.hot_start, a.settings.batch, a.settings.auto_export) = lab;
-                    if !lab.2 {
+                let mut s = a.settings.clone();
+                scan_keys_from_window(&win, &mut s);
+                if s != a.settings {
+                    if !s.batch {
                         a.state.new_batch();
                     }
-                    if let Some(d) = a.cfg_dir.clone()
-                        && let Err(e) = a.settings.save(&d)
-                    {
-                        eprintln!("[settings] not saved: {e}");
-                    }
+                    a.settings = s;
+                    save_settings(&a, "not saved");
                 }
             }
             refresh(&win, &app.borrow());
-        });
-    }
-    {
-        let (app, weak) = (app.clone(), win.as_weak());
-        win.on_new_batch(move || {
-            let Some(win) = weak.upgrade() else { return };
-            let mut a = app.borrow_mut();
-            a.state.new_batch();
-            refresh(&win, &a);
         });
     }
     {
@@ -900,43 +886,13 @@ fn main() {
             win.invoke_copy_text(a.state.log_text().into());
         });
     }
-    {
-        let (app, worker, weak) = (app.clone(), worker.clone(), win.as_weak());
-        win.on_eject(move || {
-            let Some(win) = weak.upgrade() else { return };
-            let mut a = app.borrow_mut();
-            // Until the guide sensors read clear and the tail is out (at most 3 min); Stop ends it.
-            if let Some(c) = a.state.eject() {
-                send(&worker, c);
-            }
-            refresh(&win, &a);
-        });
-    }
-    {
-        let (app, weak) = (app.clone(), win.as_weak());
-        win.on_dismiss_notice(move || {
-            let Some(win) = weak.upgrade() else { return };
-            let mut a = app.borrow_mut();
-            a.state.dismiss_notice();
-            refresh(&win, &a);
-        });
-    }
-    {
-        let (app, weak) = (app.clone(), win.as_weak());
-        win.on_dismiss_modal(move || {
-            let Some(win) = weak.upgrade() else { return };
-            let mut a = app.borrow_mut();
-            a.state.dismiss_modal();
-            refresh(&win, &a);
-        });
-    }
 
     // ---- settings ----
     {
         let weak = win.as_weak();
         win.on_settings_edited(move || {
             let Some(win) = weak.upgrade() else { return };
-            refresh_settings_checks(&win, &settings_from_window(&win));
+            refresh_settings_checks(&win, &Settings { firmware: win.get_firmware_file().to_string(), ..Settings::default() });
         });
     }
     {
@@ -944,14 +900,13 @@ fn main() {
         win.on_settings_save(move || {
             let Some(win) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();
-            a.settings = Settings {
-                window: a.settings.window,
-                window_max: a.settings.window_max,
-                sheet_cell: a.settings.sheet_cell,
-                export_name: a.settings.export_name.clone(),
-                print: a.settings.print.clone(),
-                ..settings_from_window(&win)
-            };
+            // The dialog's fields and the window's switches; the window place, sheet size,
+            // export name and print panel stay as they are.
+            let mut s = a.settings.clone();
+            s.firmware = win.get_firmware_file().to_string();
+            s.output_root = win.get_output_root().to_string();
+            scan_keys_from_window(&win, &mut s);
+            a.settings = s;
             a.state.firmware_path = a.settings.firmware_path();
             a.settings_note = match a.cfg_dir.as_deref().map(|d| a.settings.save(d)) {
                 Some(Ok(())) => "Saved.".into(),
@@ -1088,11 +1043,7 @@ fn main() {
             if stop_after.is_some_and(|s| t0.elapsed().as_secs_f64() >= s) && a.state.can_stop() {
                 stop_after = None;
                 eprintln!("[sim] Stop pressed (--stop-after)");
-                if a.state.stop()
-                    && let Some(w) = worker.borrow().as_ref()
-                {
-                    w.stop();
-                }
+                press(&mut a, &worker, AppState::stop, Worker::stop);
                 changed = true;
             }
             if close_after.is_some_and(|s| t0.elapsed().as_secs_f64() >= s) {

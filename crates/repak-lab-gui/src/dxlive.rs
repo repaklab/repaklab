@@ -17,8 +17,6 @@
 //!   two more bit cells the reader drops, then a short end bar (about three cells) with three
 //!   data runs. A code read film end first is the same pattern mirrored.
 
-use std::sync::OnceLock;
-
 use repak_lab::dxsoft;
 use repak_lab::session::dx::{self, Code, ProdTable, Reading, Record, Reply};
 use repak_lab::session::dxdiag;
@@ -41,8 +39,7 @@ const BAD_BAR: Rgb8Pixel = Rgb8Pixel { r: 0xc8, g: 0xa0, b: 0x50 }; // Theme.war
 
 /// Kodak's film table (bundled), loaded once.
 fn table() -> Option<&'static ProdTable> {
-    static T: OnceLock<Option<ProdTable>> = OnceLock::new();
-    T.get_or_init(|| ProdTable::bundled().ok()).as_ref()
+    crate::films::table().ok()
 }
 
 /// The DX state of the running (or last) scan.

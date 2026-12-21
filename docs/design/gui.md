@@ -504,7 +504,7 @@ Progress and Cancel in the dialog (cancel between frames).
 **File names and frame order (2026-12-09, docs/re/dx-framing.md §5-6).** Each frame is named after its DX
 frame number as Kodak labels it: `frame_17A.tif`, `frame_17A.png`, …; a frame without a number keeps
 `frame_NN` (its place in the shown order); a repeated name gets `_2`, `_3`, …. The frame labels come from
-`dxframes::naming` over all boxes (`RollView::stems`, `export::frame_labels`), recomputed from the current
+`dxframes::naming` over all boxes (`RollView::stems`, `roll::frame_labels`), recomputed from the current
 boxes.
 
 **User name pattern (2026-12-13).** The file name is built from a pattern (setting `export_name`, empty = the
@@ -609,7 +609,7 @@ roll (roll lines are in feed order); "Reverse order" on it makes an own order. *
 the shown order. **File names**: DX-labelled frames stay
 `frame_<label>`; a frame without a label is `frame_NN` with **NN = its place in the shown order, from 1**
 (the number the frame list and the sheet show), a stem met again further down the order gets `_2`, `_3`
-(`export::frame_labels` and the pattern above). In film order of a forward roll, and of every roll without
+(`roll::frame_labels` and the pattern above). In film order of a forward roll, and of every roll without
 DX, this is exactly the old rule (NN = scan order) and the CLI's `dxframes::naming`; it differs on a backward
 roll's unlabelled frames (now numbered in film order) and in reversed / own orders. Changed 2026-12-10;
 before, NN was always the scan order.

@@ -970,7 +970,7 @@ export component Sprockets inherits Rectangle {
 }
 
 // The edge print over a frame: its number in bold amber mono (the film edge's "17"), the rest of
-// the label smaller ("A" of "17A"); `extra` at the right end.
+// the label smaller ("A" of "17A").
 export component EdgeLabel inherits HorizontalLayout {
     in property <string> label;
     in property <bool> dim;
@@ -991,7 +991,6 @@ export component EdgeLabel inherits HorizontalLayout {
 // (number, then "Use"), the picture, an amber ring when selected; unused frames are dimmed.
 export component Tile inherits Rectangle {
     in property <image> image;
-    in property <bool> has-image;
     in property <string> label;
     in property <bool> selected;
     in property <bool> include: true;

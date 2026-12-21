@@ -69,23 +69,41 @@ fn same_file(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || canon(a) == canon(b)
 }
 
+/// The roll file's name without `.fx35`.
+pub fn roll_stem(path: &Path) -> String {
+    path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Year, month, day and (hour, minute) if present.
+pub type Stamp = (u32, u32, u32, Option<(u32, u32)>);
+
+/// The scan date and time a roll file's name starts with: `YYYY-MM-DD` (year, month, day), then
+/// `_HHMM` (hour, minute) when present. Digits only; the values are not range-checked.
+pub fn roll_stamp(path: &Path) -> Option<Stamp> {
+    let stem = roll_stem(path);
+    let b = stem.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b.get(r.clone()).filter(|s| s.iter().all(u8::is_ascii_digit)).and_then(|_| stem[r].parse::<u32>().ok());
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let (y, m, d) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
+    let time = match (b.get(10), digits(11..13), digits(13..15)) {
+        (Some(b'_'), Some(h), Some(mi)) => Some((h, mi)),
+        _ => None,
+    };
+    Some((y, m, d, time))
+}
+
 /// The scan time from a roll file's name `YYYY-MM-DD_HHMM[...]`: "11 DEC 2026 · 18:15"; else
 /// the file's name without `.fx35`.
 pub fn date_label(path: &Path) -> String {
-    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let b = stem.as_bytes();
-    let num = |r: std::ops::Range<usize>| stem.get(r).and_then(|s| s.parse::<u32>().ok());
     const MON: [&str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
-    if b.len() >= 15
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b[10] == b'_'
-        && let (Some(y), Some(m), Some(d), Some(h), Some(mi)) = (num(0..4), num(5..7), num(8..10), num(11..13), num(13..15))
+    if let Some((y, m, d, Some((h, mi)))) = roll_stamp(path)
         && (1..=12).contains(&m)
     {
         return format!("{d} {} {y} \u{b7} {h:02}:{mi:02}", MON[m as usize - 1]);
     }
-    stem
+    roll_stem(path)
 }
 
 #[cfg(test)]

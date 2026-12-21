@@ -5,7 +5,7 @@
 //   status line
 // All scanner traffic goes through Rust callbacks to the worker. Built only from components.slint.
 import { AboutSlint, Palette, TextEdit } from "std-widgets.slint";
-import { Button, ButtonKind, Canvas, Caption, Check, Dialog, MonoText, Toggle, DialogFooter, EmptyState, FormField, Label, MessageLine, PanelHandle, ProgressBar, Section, Segmented, SidePanel, SliderRow, StatusChip, TextField, Theme, Tone, Toolbar } from "components.slint";
+import { Button, ButtonKind, Canvas, Caption, Check, Dialog, MonoText, Toggle, DialogFooter, EmptyState, FormField, Label, MessageLine, PanelHandle, ProgressBar, Section, Segmented, SidePanel, StatusChip, TextField, Theme, Tone } from "components.slint";
 import { AdjustSection, BoxItem, ExportBar, ExportForm, ExportReplaceForm, FilmReel, FrameItem, FrameSection, MainFrameView, RenderingSection, RollSection, RollState, TileItem } from "roll.slint";
 export { RollState, TileItem, BoxItem, FrameItem }
 
@@ -436,8 +436,7 @@ export component AppWindow inherits Window {
     in property <string> licence-text;
     // 0 none, 1 settings, 2 driver help, 3 about, 4 export, 5 keyboard shortcuts
     in-out property <int> overlay: 0;
-    // The context the user chose: 0 scan, 1 roll (2, the former Export screen, is the roll
-    // context; export lives in its right panel).
+    // The context the user chose: 0 scan, 1 roll, 2 the start view (the app opens there).
     in-out property <int> screen: 2;
     // The start view's recent rolls (newest first).
     in property <[RecentItem]> recent;
@@ -740,13 +739,13 @@ export component AppWindow inherits Window {
                         checked: true;
                         enabled: false;
                     }
-                    if root.res-index != 2 && (root.film-index == 0 || root.film-index == 3): Toggle {
+                    if root.res-index != 2 && root.film-index == 0: Toggle {
                         text: "Infrared dust and scratch removal";
                         checked <=> root.ir-clean;
                         enabled: !root.can-stop;
                         toggled => { root.scan-settings-changed(); }
                     }
-                    if root.res-index != 2 && root.film-index != 0 && root.film-index != 3: Toggle {
+                    if root.res-index != 2 && root.film-index != 0: Toggle {
                         text: "Infrared dust and scratch removal";
                         checked: false;
                         enabled: false;

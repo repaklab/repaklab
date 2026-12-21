@@ -24,8 +24,6 @@ export struct BoxItem {
 export struct FrameItem {
     thumb: image,
     has-thumb: bool,
-    label: string,
-    info: string,
     selected: bool,
     include: bool,
     // Contact sheet: marked (Ctrl/Shift selection), the label (film frame number, else "#N" =
@@ -58,8 +56,6 @@ export global RollState {
     callback sheet-visible(int, int);
     callback sheet-use(bool);
     callback sheet-move(int);
-    callback reverse-order();
-    callback reset-order();
     // Choose an order: 0 film, 1 reversed, 3 as scanned (2, the user's own, comes from a drag).
     callback set-order(int);
     callback set-format(int);
@@ -270,7 +266,6 @@ export global RollState {
     // 2 left/right edge, 3 top/bottom edge, 4 and 5 corners, 6 add box).
     callback hover(float, float);
     in property <int> cursor;
-    callback nudge(int, int, bool);
 }
 
 // The whole strip, scaled down, with a box per frame: click to select, drag to move, drag an edge
@@ -878,7 +873,6 @@ export component FilmReel inherits Canvas {
             y: 6px + Theme.sprocket-band + 4px;
             height: root.tile-h;
             image: f.thumb;
-            has-image: f.has-thumb;
             label: f.film;
             selected: f.selected;
             include: f.include;

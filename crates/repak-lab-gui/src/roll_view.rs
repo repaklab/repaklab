@@ -31,6 +31,8 @@ use crate::{AppWindow, BoxItem, CurvePoint, FrameItem, RollState, TileItem};
 
 /// Quiet time after the last box edit before the roll balance is made again.
 const BALANCE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// Quiet time after the last export-dialog change before the print page preview is drawn again.
+const PRINT_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
 
 /// Overview columns per tile image (tiles stay far below the 4096 px texture limit).
 const TILE_COLS: usize = 1024;
@@ -103,16 +105,19 @@ enum Prep {
     Plain(usize, usize, Vec<f32>),
 }
 
-/// Kodak's film frame label of every box (`DX_ERROR` without DX), from the boxes as they are
-/// now: TLB names frames after they are placed, so a moved or added box is named the same way.
-fn film_labels(ctx: &Ctx, boxes: &[FrameBox]) -> Vec<String> {
+/// Kodak's film frame label of every box (`DX_ERROR` without DX), from the boxes' line spans as
+/// they are now: TLB names frames after they are placed, so a moved or added box is named the
+/// same way.
+fn film_labels(ctx: &Ctx, spans: &[(usize, usize)]) -> Vec<String> {
     use repak_lab::dxframes;
-    let spans: Vec<(usize, usize)> = boxes.iter().map(|b| (b.first_line, b.last_line)).collect();
     match &ctx.dx {
-        Some(list) => dxframes::assign(&spans, list).into_iter().map(dxframes::label).collect(),
-        None => vec![dxframes::NO_DX.to_string(); boxes.len()],
+        Some(list) => dxframes::assign(spans, list).into_iter().map(dxframes::label).collect(),
+        None => vec![dxframes::NO_DX.to_string(); spans.len()],
     }
 }
+
+/// [`film_labels`] for the line spans they were made for (made again only when a span changes).
+type LabelCache = (Vec<(usize, usize)>, Rc<Vec<String>>);
 
 struct Opened {
     epoch: u64,
@@ -586,6 +591,26 @@ struct Loaded {
     marked: Vec<u64>,
     anchor: Option<u64>,
     on_screen: Option<Vec<u64>>,
+    /// The film frame labels of the boxes as last made.
+    labels: RefCell<LabelCache>,
+}
+
+impl Loaded {
+    /// The frame boxes in the shown order.
+    fn boxes(&self) -> Vec<FrameBox> {
+        self.entries.iter().map(|e| e.bx).collect()
+    }
+
+    /// Kodak's film frame label of every box as it is now ([`film_labels`]).
+    fn film_labels(&self) -> Rc<Vec<String>> {
+        let spans: Vec<(usize, usize)> = self.entries.iter().map(|e| (e.bx.first_line, e.bx.last_line)).collect();
+        let mut c = self.labels.borrow_mut();
+        if c.0 != spans || c.1.len() != spans.len() {
+            c.1 = Rc::new(film_labels(&self.ctx, &spans));
+            c.0 = spans;
+        }
+        c.1.clone()
+    }
 }
 
 /// The tile with its rows in reverse order (the overview drawn upside down).
@@ -625,6 +650,26 @@ pub struct RollUi {
     dirty: bool,
     /// The action waiting for the unsaved-edits prompt.
     leave: Option<Leave>,
+    /// The per-user config folder (recent.toml) and the start view's recent rolls as shown.
+    cfg_dir: Option<PathBuf>,
+    recent: Rc<RefCell<Vec<crate::recent::Recent>>>,
+    /// When the print page preview is drawn again (debounced export-dialog changes).
+    preview_due: Option<Instant>,
+    /// The panel's list models, set once and updated in place when their content changes (a new
+    /// model would rebuild the repeaters showing it and reset an open film list).
+    film_items: Rc<VecModel<SharedString>>,
+    grade_zones: Rc<VecModel<SharedString>>,
+    curve_points: Rc<VecModel<CurvePoint>>,
+    curve_lut: Rc<VecModel<i32>>,
+    curve_channels: Rc<VecModel<SharedString>>,
+}
+
+/// Puts `items` into `m` only when they differ from what it holds.
+fn set_if_changed<T: Clone + PartialEq + 'static>(m: &VecModel<T>, items: Vec<T>) {
+    use slint::Model;
+    if m.row_count() != items.len() || m.iter().zip(&items).any(|(a, b)| a != *b) {
+        m.set_vec(items);
+    }
 }
 
 /// What waits for the unsaved-edits prompt ([`RollUi::ask_leave`]).
@@ -681,7 +726,7 @@ fn orient_text(o: Orient, base: Orient) -> String {
 }
 
 impl RollUi {
-    fn new(win: &AppWindow) -> RollUi {
+    fn new(win: &AppWindow, cfg_dir: Option<PathBuf>, recent: Rc<RefCell<Vec<crate::recent::Recent>>>) -> RollUi {
         let (tx, rx) = sync_channel(QUEUE);
         let ui = RollUi {
             win: win.as_weak(),
@@ -705,11 +750,24 @@ impl RollUi {
             pending_export: None,
             dirty: false,
             leave: None,
+            cfg_dir,
+            recent,
+            preview_due: None,
+            film_items: Rc::new(VecModel::default()),
+            grade_zones: Rc::new(VecModel::default()),
+            curve_points: Rc::new(VecModel::default()),
+            curve_lut: Rc::new(VecModel::default()),
+            curve_channels: Rc::new(VecModel::default()),
         };
         let g = win.global::<RollState>();
         g.set_tiles(ModelRc::from(ui.tiles.clone()));
         g.set_boxes(ModelRc::from(ui.boxes.clone()));
         g.set_frames(ModelRc::from(ui.frames.clone()));
+        g.set_film_items(ModelRc::from(ui.film_items.clone()));
+        g.set_grade_zones(ModelRc::from(ui.grade_zones.clone()));
+        g.set_curve_points(ModelRc::from(ui.curve_points.clone()));
+        g.set_curve_lut(ModelRc::from(ui.curve_lut.clone()));
+        g.set_curve_channels(ModelRc::from(ui.curve_channels.clone()));
         ui.publish_flags();
         ui
     }
@@ -1052,6 +1110,25 @@ impl RollUi {
         l.ctx.render.path == ColourPath::Grey
     }
 
+    /// The status line and the opening progress only (the roll timer while a roll opens).
+    fn publish_progress(&self) {
+        if let Some(win) = self.win.upgrade() {
+            Self::progress_to(&win.global::<RollState>(), self);
+        }
+    }
+
+    fn progress_to(g: &RollState<'_>, ui: &RollUi) {
+        g.set_status(ui.status.clone().into());
+        let progress = match ui.opening {
+            Some(_) => {
+                let t = ui.total.load(Ordering::Relaxed).max(1);
+                (ui.done.load(Ordering::Relaxed) as f32 / t as f32).min(1.0)
+            }
+            None => -1.0,
+        };
+        g.set_progress(progress);
+    }
+
     fn publish_flags(&self) {
         let Some(win) = self.win.upgrade() else { return };
         let g = win.global::<RollState>();
@@ -1080,18 +1157,10 @@ impl RollUi {
         );
         let (text, items, cur, note) = l.map_or_else(Default::default, Self::film_view);
         g.set_film_text(text.into());
-        g.set_film_items(ModelRc::new(VecModel::from(items.into_iter().map(SharedString::from).collect::<Vec<_>>())));
+        set_if_changed(&self.film_items, items.into_iter().map(SharedString::from).collect());
         g.set_film_current(cur);
         g.set_film_note(note.into());
-        g.set_status(self.status.clone().into());
-        let progress = match self.opening {
-            Some(_) => {
-                let t = self.total.load(Ordering::Relaxed).max(1);
-                (self.done.load(Ordering::Relaxed) as f32 / t as f32).min(1.0)
-            }
-            None => -1.0,
-        };
-        g.set_progress(progress);
+        Self::progress_to(&g, self);
         if let Some(l) = l {
             let (w, h) = (l.cols as f32 * OV_SCALE, l.rows as f32 * OV_SCALE);
             g.set_ov_width(w);
@@ -1168,8 +1237,12 @@ impl RollUi {
     /// Kodak's film frame label of box `i`, if the scan read DX codes.
     fn film_of(l: &Loaded, i: usize) -> Option<String> {
         l.ctx.dx.as_ref()?;
-        let boxes: Vec<FrameBox> = l.entries.iter().map(|e| e.bx).collect();
-        film_labels(&l.ctx, &boxes).into_iter().nth(i)
+        l.film_labels().get(i).cloned()
+    }
+
+    /// The film labels for the frame rows, when the scan read DX codes.
+    fn row_films(l: &Loaded) -> Option<Rc<Vec<String>>> {
+        l.ctx.dx.as_ref().map(|_| l.film_labels())
     }
 
     fn frame_item(l: &Loaded, i: usize, film: Option<&String>) -> FrameItem {
@@ -1177,10 +1250,6 @@ impl RollUi {
         let thumb = match (Self::want_kodak(l), &e.thumb_k) {
             (true, Some((_, k))) => Some(k.clone()),
             _ => e.thumb_p.clone(),
-        };
-        let label = match film {
-            Some(f) => format!("{}  \u{b7}  film {f}", i + 1),
-            None => format!("{}", i + 1),
         };
         // DX_ERROR (a frame the DX list gives no number) counts as no film number in the sheet.
         let film = film.filter(|f| f.as_str() != repak_lab::dxframes::NO_DX);
@@ -1193,8 +1262,6 @@ impl RollUi {
         FrameItem {
             has_thumb: thumb.is_some(),
             thumb: thumb.unwrap_or_default(),
-            label: label.into(),
-            info: "".into(),
             selected: l.selected == Some(i),
             include: e.bx.include,
             marked: l.marked.contains(&e.uid),
@@ -1209,8 +1276,7 @@ impl RollUi {
         let Some(l) = &self.loaded else { return };
         let n = l.entries.len();
         let bi: Vec<BoxItem> = (0..n).map(|i| Self::box_item(l, i)).collect();
-        // Film labels once for all rows (not per row: every row would label the whole roll).
-        let films: Option<Vec<String>> = l.ctx.dx.as_ref().map(|_| film_labels(&l.ctx, &l.entries.iter().map(|e| e.bx).collect::<Vec<_>>()));
+        let films = Self::row_films(l);
         let fi: Vec<FrameItem> = (0..n).map(|i| Self::frame_item(l, i, films.as_ref().and_then(|f| f.get(i)))).collect();
         use slint::Model;
         if self.boxes.row_count() == n {
@@ -1227,6 +1293,17 @@ impl RollUi {
         } else {
             self.frames.set_vec(fi);
         }
+    }
+
+    /// Frame-list row `i` only (a new thumbnail), else all rows when the count changed.
+    fn refresh_row(&self, i: usize) {
+        let Some(l) = &self.loaded else { return };
+        use slint::Model;
+        if self.frames.row_count() != l.entries.len() || i >= l.entries.len() {
+            return self.refresh_rows();
+        }
+        let films = Self::row_films(l);
+        self.frames.set_row_data(i, Self::frame_item(l, i, films.as_ref().and_then(|f| f.get(i))));
     }
 
     fn refresh_all(&self) {
@@ -1447,6 +1524,8 @@ impl RollUi {
         l.bal_tried = l.bal_gen;
         if boxes.is_empty() {
             l.bal = None;
+            // The Rendering note changes ("Mark at least one frame Use").
+            self.publish_flags();
             return;
         }
         l.bal_busy = true;
@@ -1492,7 +1571,7 @@ impl RollUi {
     /// films matching the filter), the chosen row (-1 none) and the note under it.
     fn film_view(l: &Loaded) -> (String, Vec<String>, i32, String) {
         let Some(kd) = &l.ctx.kd else { return Default::default() };
-        let name = |p: u8, g: u8| crate::films::describe(&kd.table, p, g).unwrap_or_else(|| format!("code {p}-{g}"));
+        let name = |p: u8, g: u8| crate::films::describe(kd.table, p, g).unwrap_or_else(|| format!("code {p}-{g}"));
         let scan = match kd.scan_code() {
             Some((p, g)) => format!("Read from scan: {}", name(p as u8, g as u8)),
             None => "Read from scan (none found)".to_string(),
@@ -1501,7 +1580,7 @@ impl RollUi {
         let other = "Other colour negative film".to_string();
         let mut items = vec![scan.clone(), unknown.clone(), other.clone()];
         // Rows 0-2 are fixed; the films matching the filter follow.
-        let shown = crate::films::filter(&kd.films, &l.film_query);
+        let shown = crate::films::filter(kd.films, &l.film_query);
         items.extend(shown.iter().map(|&i| kd.films[i].title.clone()));
         let (text, cur) = match l.film {
             FilmChoice::FromScan => (scan, 0),
@@ -1548,7 +1627,7 @@ impl RollUi {
             1 => FilmChoice::Unknown,
             2 => FilmChoice::Other,
             n => {
-                let shown = crate::films::filter(&kd.films, &l.film_query);
+                let shown = crate::films::filter(kd.films, &l.film_query);
                 match shown.get(n - 3) {
                     Some(&k) => FilmChoice::Code(kd.films[k].product, kd.films[k].generation),
                     None => return,
@@ -1581,7 +1660,7 @@ impl RollUi {
         let l = self.loaded.as_ref()?;
         Some(Edits {
             roll_orient: l.roll_orient,
-            boxes: l.entries.iter().map(|e| e.bx).collect(),
+            boxes: l.boxes(),
             film: l.film,
             ir_clean: l.ir_on,
             roll_adjust: l.roll_adjust,
@@ -1684,21 +1763,25 @@ impl RollUi {
     /// own box and edits; the selection stays on the same box.
     fn film_sort(l: &mut Loaded) {
         let sel = l.selected.map(|i| l.entries[i].uid);
-        let boxes: Vec<FrameBox> = l.entries.iter().map(|e| e.bx).collect();
-        let idx = l.order.apply(&boxes, &l.ctx.roll.dirs);
+        let idx = l.order.apply(&l.boxes(), &l.ctx.roll.dirs);
         let mut old: Vec<Option<Entry>> = std::mem::take(&mut l.entries).into_iter().map(Some).collect();
         l.entries = idx.into_iter().filter_map(|i| old[i].take()).collect();
         l.selected = sel.and_then(|u| l.entries.iter().position(|e| e.uid == u));
     }
 
     /// Frame label of every entry (display order): the DX label, else NN with NN the place in the
-    /// shown order (export::frame_labels, gui.md §4.8).
+    /// shown order (`roll::frame_labels`, gui.md §4.8).
     fn stems(l: &Loaded) -> Vec<String> {
-        let boxes: Vec<FrameBox> = l.entries.iter().map(|e| e.bx).collect();
-        export::frame_labels(l.ctx.dx.as_deref(), &boxes)
+        roll::frame_labels(l.ctx.dx.as_deref(), &l.boxes())
     }
 
     fn select(&mut self, i: Option<usize>) {
+        self.select_marking(i, None);
+    }
+
+    /// Selects `i` and marks `marking` (the contact sheet's Ctrl/Shift: the frames marked and
+    /// the Shift anchor); `None`: a plain selection marks only this frame.
+    fn select_marking(&mut self, i: Option<usize>, marking: Option<(Vec<u64>, Option<u64>)>) {
         if let Some(l) = self.loaded.as_mut() {
             let i = i.filter(|&i| i < l.entries.len());
             if l.selected != i {
@@ -1706,9 +1789,11 @@ impl RollUi {
                 l.view = None;
                 l.picking = false;
             }
-            // A plain selection marks only this frame (the contact sheet's Ctrl/Shift add more).
-            l.marked = i.map(|i| l.entries[i].uid).into_iter().collect();
-            l.anchor = l.marked.first().copied();
+            (l.marked, l.anchor) = marking.unwrap_or_else(|| {
+                let m: Vec<u64> = i.map(|i| l.entries[i].uid).into_iter().collect();
+                let a = m.first().copied();
+                (m, a)
+            });
         }
         self.queue_view();
         self.refresh_all();
@@ -1761,7 +1846,7 @@ impl RollUi {
         let Some(l) = self.loaded.as_mut() else { return };
         let (line, px) = Self::to_strip(l, x, y);
         let tol = GRAB_PX * l.bin as f64 / OV_SCALE as f64;
-        let bxs: Vec<FrameBox> = l.entries.iter().map(|e| e.bx).collect();
+        let bxs = l.boxes();
         match boxes::hit(&bxs, line, px, tol, tol) {
             Some((i, grab)) => {
                 l.drag = Some(Drag {
@@ -1789,8 +1874,7 @@ impl RollUi {
             None => {
                 let (line, px) = Self::to_strip(l, x, y);
                 let tol = GRAB_PX * l.bin as f64 / OV_SCALE as f64;
-                let bxs: Vec<FrameBox> = l.entries.iter().map(|e| e.bx).collect();
-                boxes::cursor_for(boxes::hit(&bxs, line, px, tol, tol).map(|h| ax.shown(h.1)))
+                boxes::cursor_for(boxes::hit(&l.boxes(), line, px, tol, tol).map(|h| ax.shown(h.1)))
             }
         };
         if let Some(w) = self.win.upgrade() {
@@ -1978,12 +2062,8 @@ impl RollUi {
             v
         };
         let sel = if new.contains(&uid) { Some(i) } else { new.last().and_then(|&u| pos(l, u)) };
-        self.select(sel);
-        if let Some(l) = self.loaded.as_mut() {
-            l.marked = new;
-            l.anchor = if shift { anchor.or(Some(uid)) } else { Some(uid) };
-        }
-        self.refresh_all();
+        let anchor = if shift { anchor.or(Some(uid)) } else { Some(uid) };
+        self.select_marking(sel, Some((new, anchor)));
     }
 
     /// Ctrl+A in the contact sheet: every frame marked.
@@ -2235,9 +2315,35 @@ impl RollUi {
         self.launch_export(job);
     }
 
+    /// The export dialog's previews now: the file names and the print page.
+    fn export_preview(&mut self) {
+        self.preview_due = None;
+        self.name_preview();
+        if let (Some(win), Some(l)) = (self.win.upgrade(), self.loaded.as_ref()) {
+            Self::print_preview(&win.global::<RollState>(), l);
+        }
+    }
+
+    /// A change in the export dialog: the file names at once, the print page (slower: it
+    /// composes a page) once the changes pause for [`PRINT_PREVIEW_DEBOUNCE`].
+    fn export_refresh(&mut self) {
+        self.name_preview();
+        self.preview_due = Some(Instant::now() + PRINT_PREVIEW_DEBOUNCE);
+    }
+
+    /// The print preview, when its debounce time is up (roll timer).
+    fn poll_print_preview(&mut self) {
+        if self.preview_due.is_some_and(|t| Instant::now() >= t) {
+            self.preview_due = None;
+            if let (Some(win), Some(l)) = (self.win.upgrade(), self.loaded.as_ref()) {
+                Self::print_preview(&win.global::<RollState>(), l);
+            }
+        }
+    }
+
     /// The export dialog's file-name preview: the first names the pattern gives, and a note on
     /// unknown variables.
-    fn export_preview(&mut self) {
+    fn name_preview(&self) {
         let Some(win) = self.win.upgrade() else { return };
         let g = win.global::<RollState>();
         let Some(l) = self.loaded.as_ref() else {
@@ -2253,7 +2359,6 @@ impl RollUi {
         let names = export::preview_names(&pattern, &ctx, &labels, if kodak { "kodak" } else { "plain" }, ext, 3);
         g.set_export_preview(names.join("   ").into());
         g.set_export_pattern_note(export::pattern_note(&pattern).unwrap_or_default().into());
-        Self::print_preview(&g, l);
     }
 
     /// The frames an export writes, in the shown order (roll position, box, orientation): every
@@ -2284,7 +2389,7 @@ impl RollUi {
                 let c = print::paper(id).unwrap_or(print::PAPERS[0]);
                 Layout::Grid { cell_w_mm: c.w_mm, cell_h_mm: c.h_mm, gap_mm: 0.0 }
             }
-            2 => Layout::Index { cols: g.get_print_cols().round().clamp(1.0, 20.0) as usize },
+            2 => Layout::Index { cols: crate::settings::within(g.get_print_cols(), &crate::settings::PRINT_COLS) as usize },
             _ => Layout::Single,
         };
         let mut sheet = print::Sheet::new(paper, layout);
@@ -2293,7 +2398,7 @@ impl RollUi {
         sheet.bleed_mm = g.get_print_bleed().round().max(0.0) as f64;
         export::PrintJob {
             sheet,
-            copies: if index { 1 } else { g.get_print_copies().round().clamp(1.0, 99.0) as usize },
+            copies: if index { 1 } else { crate::settings::within(g.get_print_copies(), &crate::settings::PRINT_COPIES) as usize },
             caption: if index { String::new() } else { g.get_print_caption().to_string() },
         }
     }
@@ -2484,7 +2589,7 @@ impl RollUi {
                     if stand_in {
                         self.show_view(i, Level::Thumb, bgen, adj, img, None);
                     }
-                    self.refresh_rows();
+                    self.refresh_row(i);
                 } else if l.selected == Some(i) && (level == Level::Full) == l.zoom_full && bgen == cur {
                     self.show_view(i, level, bgen, adj, img, hist);
                     if !self.script.is_empty() {
@@ -2613,6 +2718,7 @@ impl RollUi {
             marked: Vec::new(),
             anchor: None,
             on_screen: None,
+            labels: RefCell::default(),
         };
         if let Some(e) = &l.ctx.ir_err {
             l.note.push_str(&format!("\nDust removal not available: {e}"));
@@ -2637,8 +2743,10 @@ impl RollUi {
         };
         self.loaded = Some(l);
         if let Some(win) = self.win.upgrade() {
-            if let Some(d) = crate::settings::config_dir() {
-                win.set_recent(crate::recent::to_model(&crate::recent::add(&d, recent)));
+            if let Some(d) = &self.cfg_dir {
+                let list = crate::recent::add(d, recent);
+                win.set_recent(crate::recent::to_model(&list));
+                *self.recent.borrow_mut() = list;
             }
             let g = win.global::<RollState>();
             g.set_export_dest(self.loaded.as_ref().map_or_else(String::new, |l| repak_lab::pack::beside(&l.dir, "export").to_string_lossy().into_owned()).into());
@@ -2695,7 +2803,7 @@ impl RollUi {
             .zip(a.grade.sat)
             .map(|(n, s)| if s != 0 { format!("{n} \u{2022}").into() } else { (*n).into() })
             .collect();
-        g.set_grade_zones(ModelRc::new(VecModel::from(zones)));
+        set_if_changed(&self.grade_zones, zones);
         // B&W: toning (the global zone) as a preset and its strength, the grey's source.
         g.set_tone_preset(Self::tone_preset_of(&a));
         g.set_tone_strength(a.grade.sat[3] as f32);
@@ -2749,9 +2857,9 @@ impl RollUi {
         let active = drag.filter(|d| !d.off).map(|d| d.idx);
         let model: Vec<CurvePoint> =
             pts.iter().enumerate().map(|(i, p)| CurvePoint { x: p.0 as f32 / 255.0, y: p.1 as f32 / 255.0, active: Some(i) == active }).collect();
-        g.set_curve_points(ModelRc::new(VecModel::from(model)));
+        set_if_changed(&self.curve_points, model);
         let lut: Vec<i32> = (0..256).map(|i| (c.eval(i as f32 / 255.0) * 255.0).round() as i32).collect();
-        g.set_curve_lut(ModelRc::new(VecModel::from(lut)));
+        set_if_changed(&self.curve_lut, lut);
         g.set_curve_drag_text(
             match drag {
                 Some(d) if d.off => "Let go to remove the point".into(),
@@ -2775,7 +2883,7 @@ impl RollUi {
             .zip(a.curves)
             .map(|(n, c)| if c.is_identity() { (*n).into() } else { format!("{n} \u{2022}").into() })
             .collect();
-        g.set_curve_channels(ModelRc::new(VecModel::from(names)));
+        set_if_changed(&self.curve_channels, names);
         g.set_curve_edited(!c.is_identity());
     }
 
@@ -3093,8 +3201,6 @@ fn hist_path(bins: &[u32; HIST_BINS]) -> String {
     s
 }
 
-/// Wires the Roll screen into the window. Returns the shared state and the timer that drains the
-/// result queue (keep both alive).
 /// Opens `path` (a picked roll file), after the unsaved-edits prompt if needed.
 fn open_asking(u: &Rc<RefCell<RollUi>>, path: String) {
     let mut r = u.borrow_mut();
@@ -3103,8 +3209,11 @@ fn open_asking(u: &Rc<RefCell<RollUi>>, path: String) {
     }
 }
 
-pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
-    let ui = Rc::new(RefCell::new(RollUi::new(win)));
+/// Wires the Roll screen into the window. `cfg_dir`: the per-user config folder (recent.toml);
+/// `recent`: the start view's list as shown, updated when a roll opens. Returns the shared state
+/// and the timer that drains the result queue (keep both alive).
+pub fn install(win: &AppWindow, cfg_dir: Option<PathBuf>, recent: Rc<RefCell<Vec<crate::recent::Recent>>>) -> (Rc<RefCell<RollUi>>, slint::Timer) {
+    let ui = Rc::new(RefCell::new(RollUi::new(win, cfg_dir, recent)));
     let g = win.global::<RollState>();
     macro_rules! hook {
         ($on:ident, |$ui:ident $(, $a:ident)*| $body:expr) => {{
@@ -3115,11 +3224,10 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
             });
         }};
     }
-    hook!(on_open, |r, p| {
-        if r.ask_leave(Leave::Open(p.to_string())) {
-            r.open(&p)
-        }
-    });
+    {
+        let u = ui.clone();
+        g.on_open(move |p| open_asking(&u, p.into()));
+    }
     hook!(on_save, |r| {
         let _ = r.save();
     });
@@ -3166,7 +3274,6 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
     hook!(on_drag_to, |r, x, y| r.drag_to(x, y));
     hook!(on_release, |r| r.release());
     hook!(on_hover, |r, x, y| r.hover(x, y));
-    hook!(on_nudge, |r, dx, dy, resize| r.nudge(dx, dy, resize));
     hook!(on_set_kodak, |r, on| r.set_kodak(on));
     hook!(on_set_ir, |r, on| r.set_ir(on));
     hook!(on_adjust, |r, k, v| r.set_adjust(k.max(0) as usize, v, false));
@@ -3194,15 +3301,13 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
     hook!(on_sheet_visible, |r, a, b| r.sheet_visible(a, b));
     hook!(on_sheet_use, |r, on| r.sheet_use(on));
     hook!(on_sheet_move, |r, before| r.sheet_move(before.max(0) as usize));
-    hook!(on_reverse_order, |r| r.reverse_order());
-    hook!(on_reset_order, |r| r.reset_order());
     hook!(on_set_order, |r, m| r.set_order(m));
     hook!(on_set_format, |r, k| r.set_format(k.max(0) as usize));
     hook!(on_set_even_light, |r, on| r.set_even_light(on));
     hook!(on_export_start, |r| r.start_export());
     hook!(on_export_cancel, |r| r.cancel_export());
     hook!(on_export_clash, |r, a| r.export_clash(a));
-    hook!(on_export_refresh, |r| r.export_preview());
+    hook!(on_export_refresh, |r| r.export_refresh());
     hook!(on_print_paper_filter, |r, q| r.print_paper_filter(&q));
     hook!(on_print_paper_pick, |r, i| r.print_paper_pick(i.max(0) as usize));
     {
@@ -3236,6 +3341,7 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
         let mut r = u.borrow_mut();
         r.poll_balance();
+        r.poll_print_preview();
         let mut any = false;
         for _ in 0..MSGS_PER_TICK {
             match r.rx.try_recv() {
@@ -3246,8 +3352,10 @@ pub fn install(win: &AppWindow) -> (Rc<RefCell<RollUi>>, slint::Timer) {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
-        if any || r.opening.is_some() {
+        if any {
             r.publish_flags();
+        } else if r.opening.is_some() {
+            r.publish_progress();
         }
     });
     (ui, timer)

@@ -55,6 +55,35 @@ const CURATED: &[(&str, u32, u8, u8)] = &[
     ("Lomography Color Negative 800", 800, 97, 10),
 ];
 
+/// Black-and-white films by the same database, to name a code read from the film; not in the
+/// picker, whose choice only matters for colour negative. Left out: codes the database gives to
+/// films of different speeds (110-10 Kentmere, 110-11 AgfaPhoto APX).
+const BLACK_AND_WHITE: &[(&str, u32, u8, u8)] = &[
+    ("Ilford HP5 Plus", 400, 109, 9),
+    ("Ilford FP4 Plus", 125, 109, 12),
+    ("Ilford Pan F Plus", 50, 109, 13),
+    ("Ilford Delta 100", 100, 109, 15),
+    ("Ilford Delta 400", 400, 109, 8),
+    ("Ilford Delta 3200", 3200, 108, 10),
+    ("Ilford SFX 200", 200, 108, 7),
+    ("Ilford Ortho Plus", 80, 109, 14),
+    ("Ilford XP2 Super", 400, 110, 4),
+    ("Kodak Tri-X 400", 400, 64, 5),
+    ("Kodak T-Max 100", 100, 67, 1),
+    ("Kodak T-Max 400", 400, 67, 2),
+    ("Kodak T-Max P3200", 3200, 67, 9),
+    ("Fomapan 100", 100, 87, 3),
+    ("Fomapan 200", 200, 87, 6),
+    ("Fomapan 400", 400, 87, 7),
+    ("Rollei Retro 80S", 80, 108, 5),
+    ("Bergger Pancro 400", 400, 100, 12),
+];
+
+/// The name and ISO our own lists give a code.
+fn known(product: u8, generation: u8) -> Option<(&'static str, u32)> {
+    CURATED.iter().chain(BLACK_AND_WHITE).find(|c| (c.2, c.3) == (product, generation)).map(|c| (c.0, c.1))
+}
+
 fn curated_title(name: &str, iso: u32) -> String {
     format!("{name} (ISO {iso})")
 }
@@ -82,7 +111,7 @@ pub fn filter(films: &[Film], query: &str) -> Vec<usize> {
 /// name ("Kodak Portra 400"), else Kodak's table's label in title case ("Kodak Gold"); `None`
 /// when neither knows the code.
 pub fn name_iso(t: &ProdTable, product: u8, generation: u8) -> Option<(String, u32)> {
-    if let Some(&(name, iso, ..)) = CURATED.iter().find(|c| (c.2, c.3) == (product, generation)) {
+    if let Some((name, iso)) = known(product, generation) {
         return Some((name.to_string(), iso));
     }
     let iso = t.iso(product, generation)?;
@@ -100,7 +129,7 @@ pub fn name_iso(t: &ProdTable, product: u8, generation: u8) -> Option<(String, u
 
 /// The name of a code: the curated list's, else Kodak's table's; `None` when neither has it.
 pub fn describe(t: &ProdTable, product: u8, generation: u8) -> Option<String> {
-    if let Some(&(name, iso, ..)) = CURATED.iter().find(|c| (c.2, c.3) == (product, generation)) {
+    if let Some((name, iso)) = known(product, generation) {
         return Some(curated_title(name, iso));
     }
     let iso = t.iso(product, generation)?;
@@ -131,5 +160,9 @@ mod tests {
         assert_eq!(describe(&t, 95, 14).unwrap(), "Kodak Portra 160 (ISO 160)");
         assert!(describe(&t, 96, 1).unwrap().contains("KODAK GOLD 400 GEN 9"));
         assert!(describe(&t, 0, 0).is_none());
+        // Black and white: named, but not offered by the picker.
+        assert_eq!(describe(&t, 109, 9).unwrap(), "Ilford HP5 Plus (ISO 400)");
+        assert_eq!(name_iso(&t, 109, 9).unwrap(), ("Ilford HP5 Plus".to_string(), 400));
+        assert!(filter(&l, "ilford").is_empty());
     }
 }

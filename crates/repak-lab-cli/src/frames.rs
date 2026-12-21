@@ -387,7 +387,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         };
         let mut kt = format!(
             "Kodak-style rendering (ours, from the decoded Ansel CN-Enhanced rules; docs/re/ansel.md) with data from {}\n\
-             steps: balance LUT (film LUT identity -> SCPLut -> clamp(v + T + flesh delta)) -> lens falloff (only when the scene exposure level is within [{}, {}]) -> tone ({}{}) -> ICC rpd.pf -> srgb.pf (our trilinear evaluation) -> 8-bit sRGB; PNR noise reduction not reproduced\n\
+             steps: balance LUT (film LUT identity -> SCPLut -> clamp(v + T + flesh delta)) -> FUGC -> lens falloff (only when the scene exposure level is within [{}, {}]) -> tone ({}{}) -> ICC rpd.pf -> srgb.pf (our trilinear evaluation) -> 8-bit sRGB; PNR noise reduction not reproduced\n\
              film base (TLB 12-bit) {:?}\nFOS sba {}\nFOS afterSCPLutSba {}\nSCPLut {:?} (--kodak-scplut builds it), slopes {:?}\n\
              frame    shift(sba)  afterSCP  T (setShifts) | flesh: thr count frac N_f d delta | final | scene exposure level\n",
             kd.origin,

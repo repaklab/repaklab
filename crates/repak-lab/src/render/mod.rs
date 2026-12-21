@@ -29,6 +29,7 @@ pub mod falloff;
 pub mod features;
 pub mod flesh;
 pub mod fos;
+pub mod fugc;
 pub mod icc;
 pub mod pcode;
 pub mod pnr;
@@ -130,6 +131,8 @@ pub struct Kodak {
     pub sba: sba::Sba,
     pub flesh: flesh::Params,
     pub falloff: falloff::Falloff,
+    /// FUGC's table (after the balance, before the falloff).
+    pub fugc: fugc::Fugc,
     pub icc: icc::Chain,
     pub tone: tone::Params,
     /// Noise reduction data (off unless the render is given a [`pnr::Noise`]).
@@ -222,6 +225,7 @@ impl Kodak {
             sba: sba::Sba::load(src)?,
             flesh: flesh::Params::load(src)?,
             falloff: falloff::Falloff::load(src)?,
+            fugc: fugc::Fugc::load(src)?,
             adjust_domain: adjust_domain(&icc),
             icc,
             tone: tone::Params::load(src)?,
@@ -286,10 +290,9 @@ impl Kodak {
     /// Renders one frame in place to 8-bit sRGB (interleaved RGB, same size): balance LUT,
     /// falloff, tone stage (only with `with_tone`), ICC chain.
     ///
-    /// The tone stage is opt-in: compared with Kodak's own saved output of the same film
-    /// (docs/re/ansel.md §11, "Ground truth"), our CNA/DRA/CITRAS curves diverge (light side
-    /// expanded up to 1.8x, shadows lifted), while Kodak's low-pass transfer is close to linear;
-    /// without the stage our output is closer to Kodak's.
+    /// FUGC (docs/re/ansel.md §9a) always follows the balance (folded into the same table). The
+    /// tone stage is Premium-only in Kodak's software and opt-in here: the reference pictures
+    /// we hold are Standard output, where it does not run, so there is nothing to check it against.
     pub fn render(&self, img: &mut Image12, roll: &RollBalance, i: usize, with_tone: bool) -> Result<(Vec<u8>, tone::Op)> {
         self.render_adjusted(img, roll, i, with_tone, &crate::adjust::Adjust::NONE, 1)
     }
@@ -331,7 +334,9 @@ impl Kodak {
         let op = if with_tone {
             // Tone analysis image: the raw frame plus the balance shifts, clipped (no film LUT
             // or SCPLut), resampled to 376 px.
-            let (small, sw, sh) = resample_376(img.w, img.h, |j| (img.data[j] as i64 + b.fin[j % 3]).clamp(0, 4095) as f64);
+            let (mut small, sw, sh) = resample_376(img.w, img.h, |j| (img.data[j] as i64 + b.fin[j % 3]).clamp(0, 4095) as f64);
+            // FUGC's second step: the later steps see the analysis image with FUGC applied.
+            self.fugc.apply(&mut small, roll.base, b.fin);
             tone::analyse(&self.tone, &small, sw, sh)?
         } else {
             tone::Op::None
@@ -340,7 +345,7 @@ impl Kodak {
         // [exposure_min, exposure_max]; without an SBA result the context's initial 0 applies.
         let level = b.pass_a.map_or(0.0, |a| a.exposure);
         self.pnr.run(img, noise, level);
-        Self::balance(img, roll, i);
+        self.balance_fugc(img, roll, i);
         if (self.falloff.exposure_min..=self.falloff.exposure_max).contains(&level) {
             self.falloff.apply(&mut img.data, img.w, img.h);
         }
@@ -351,10 +356,30 @@ impl Kodak {
     /// The balance LUT of frame `i` in place: film LUT (identity) -> SCPLut -> clamp(v + T +
     /// delta), cascaded (the first step of [`Self::render`]; also the neutral picker's values).
     pub fn balance(img: &mut Image12, roll: &RollBalance, i: usize) {
+        Self::apply_luts(img, Self::balance_luts(roll, i));
+    }
+
+    /// [`Self::balance`] followed by FUGC, as one table per channel (the same integers as two
+    /// passes, one lookup per sample).
+    pub fn balance_fugc(&self, img: &mut Image12, roll: &RollBalance, i: usize) {
+        let mut luts = Self::balance_luts(roll, i);
+        let f = self.fugc.luts(roll.base, roll.frames[i].fin);
+        for k in 0..3 {
+            for v in luts[k].iter_mut() {
+                *v = f[k][*v as usize];
+            }
+        }
+        Self::apply_luts(img, luts);
+    }
+
+    fn balance_luts(roll: &RollBalance, i: usize) -> Vec<Vec<u16>> {
         let b = &roll.frames[i];
-        let luts: Vec<Vec<u16>> = (0..3)
+        (0..3)
             .map(|k| (0..4096).map(|v| (roll.lut[k][v] as i64 + b.fin[k]).clamp(0, 4095) as u16).collect())
-            .collect();
+            .collect()
+    }
+
+    fn apply_luts(img: &mut Image12, luts: Vec<Vec<u16>>) {
         for px in img.data.chunks_exact_mut(3) {
             for k in 0..3 {
                 px[k] = luts[k][(px[k] as usize).min(4095)];

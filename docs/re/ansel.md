@@ -17,14 +17,34 @@ The path's export order fixes the steps; each capability is on or off by the pat
 2. Balance LUT: film LUT (identity file) → SCPLut → shift LUT `clamp(v + T + flesh delta, 0, 4095)`.
    Consecutive same-size LUT operands are cascaded as plain table lookups in export order, with
    no clamping or rounding between stages.
+2a. **FUGC** (on in Standard and Premium, every frame; §9a), straight after the balance.
 3. Lens falloff (on; gated by the scene exposure level, §10).
-4. Auto tone: CNA → DRA → ToneHelper → ContrastAdjust → CITRAS or AST (§11).
+4. Auto tone: CNA → DRA → ToneHelper → ContrastAdjust → CITRAS or AST (§11). **Premium only**:
+   in Standard the stage does not run.
 5. User LUT (contrast/brightness/colour sliders; identity at defaults), unsharp mask (only if the
    client sets a sharpness; off by default).
 6. One combined colour transform `rpd.pf` → saturation → B&W effect → `srgb.pf`, 12-bit in, 8-bit
    out (§12).
 
-Off on this path: Fugc, Area, Asea, pedestal filter, adaptive sharpening, defect removal.
+**Switch list** [C] (the path's capability switches at 100043f0; the quality mode is Standard or
+Premium; "1" = on). Corrects the earlier text, which read the Premium switches as always on:
+
+| module | Standard | Premium | note |
+|---|---|---|---|
+| sba, fos, afterSCPLutSba/Fos | on | on | |
+| scplut, filmlut | on | on | the entries are spelled differently from the modules ("scplut" against "scpLut"), and an unknown name is skipped silently, so these two entries have no effect [C]; the modules are declared on |
+| flesh, falloff | on | on | |
+| fugc | on | on | §9a (earlier text: "off": wrong) |
+| noiseTable | on | on | only supplies the table to PNR |
+| nra | on | on | never runs, PNR is taken first |
+| pnr (not in the list) | on | on | gated by ISO and exposure |
+| contrast (not in the list) | on | on | no visible effect in Standard [V] |
+| cna, dra, ast, citras, toneHelper | off | on | auto tone is Premium only (§11) |
+| area, pfd (pedestal), sharpenAdjust, pan | off | on | Premium only (earlier text: "off"); whether they act also depends on their own analysis, not traced |
+| orderOrientation | off | on | Premium only; frame 21 of §13 was probably turned by hand [I] |
+| arf, dtt | off | off | |
+
+Off in both modes: arf, dtt (and defect removal).
 
 **No motion-picture film** [D][C] (ecn2 task, 2026-12-11): the product-code table lists consumer still
 films only, the install's film-dependent data are per source type (colour negative 35 mm / APS / 110 /
@@ -152,6 +172,39 @@ belief/4 over edge pixels (none: 256). Skin = cleaned belief > threshold. Within
 the crop edge): N_f = mean/1.732; delta = trunc(trunc(−(N_f − 2740)·0.69·0.85/1.732) − 0), the same
 on all three channels; 0 when the skin fraction is below 0.00625 or the exposure is below −4.
 
+## 9a. FUGC [C][D][V] (fugc-decode, 2026-12-21; ours: `render/fugc.rs`)
+
+Capability analyse 101fc370, export 101f9330, rule 101f82c0. On in Standard and Premium, for every
+frame, straight after the balance LUT and before the falloff and everything later.
+
+- **Table** [D]: the capability's dpi says mode RGB, so the map is `fugc-rgb-lutMap.map`. Its only
+  active film line is the default, contrast 2.25: `NoShift_fugc-generic0225.lut`. The per-film and
+  per-ISO lines are commented out, so DX code, ISO, film type and exposure play no part. The other
+  tables belong to the neutral mode or other contrasts and are not reached. The file lists rows
+  0..3200 (not 4096) with three equal columns, a header `aTableDmin = 500 500 500`; after
+  3200 our port goes on along the diagonal, where the curve already runs (what Kodak's reader puts
+  there is not known [I]; zeros would turn balanced values above about 3700 near black).
+- **Film base** [C]: d = the roll's film Dmin per channel (12-bit). If any channel is outside 0.2 to
+  2 times its aim (500, 1000, 1000: the dpi's `aFilmAimDmin`), all three are replaced by the aims.
+  A black-and-white base will often fail this and use the aims [I].
+- **Rule per channel** (integers): s = d + shift − 500, shift = the frame's final balance shift
+  (flesh delta included). s ≥ 4096: identity. v < s: out = s. Otherwise out = clamp(table[v − s] +
+  s, 0, 4095); v − s > 4095 passes v through.
+- **Effect**: tones just above the film base go deeper: about −105 codes at the base itself, −80 at
+  50 above, −55 at 100, −19 at 200, −6 at 300, −1 from 500 up (the −1 is in the table). Thin frames
+  change, dense frames do not.
+- **Second step** (101186c0 → 101fa5b0): applies the same table to the 376-px analysis image so that
+  the later steps (area, auto tone) see it. It does not change the table and does nothing in
+  Standard. Skin detection runs before it, on the image without FUGC.
+- **Unused**: the three range metrics are computed (101fa210, 101f8e80) but their multipliers are 0
+  in the dpi. Saturation adjustment is off and belongs to the neutral mode only.
+- **Check** [V]: with each frame's shifts solved from Kodak's own pixels, the median residual in
+  green and blue (12-bit) falls from 21.5/19.0 to 4.6/3.0 on frame 22, 31.2/31.8 to 6.2/2.9 on 24,
+  16.1/11.9 to 3.9/2.5 on 23, and is unchanged on frames it should not touch. With our Rust output
+  (balance as ours) against Kodak's pictures the mean 8-bit difference of frame 22 goes 13.6 → 5.5,
+  frame 24 8.5 → 11.2 and 26 6.9 → 9.7 (they get worse: the FUGC darkening had been hiding a shift
+  error, §13), the bali frames stay put (4.6/4.6, 23.7/24.1, 12.3/12.1, 6.2/6.3).
+
 ## 10. Lens falloff [C]
 
 NEGATIVE_35, not single-use: scale 1250, max 4095, stops 0.70 (0.8 single-use). For a W × H frame
@@ -179,10 +232,17 @@ off on 19, 22, 23, 24, 26 (as Kodak); frame 25 sits exactly on the inclusive −
 of that frame would flip it; the output is nearly invariant to such a scan-level offset because
 the shifts absorb it [I].
 
-## 11. Auto tone [C]
+## 11. Auto tone (Premium only) [C]
+
+**Premium only** (switch list, §1): in Standard the stage does not run. Every earlier comparison of
+this section's code with Kodak's output (§13) used Standard pictures, so none of them says anything
+about whether the code is right; we hold no Premium reference picture. Two points were read from
+code only and stay unverified: the light-side gain limits and which contrast table is used. In
+Premium the analysis image has FUGC (§9a, second step) applied first; ours has it too since the
+FUGC port (after the 376-px resample, with the frame's roll film base and final shift).
 
 On the analysis image of the frame plus the final balance shifts, clipped (no film LUT, SCPLut or
-falloff), 376 px long side, separable linear resample with centre-aligned samples:
+falloff; then FUGC), 376 px long side, separable linear resample with centre-aligned samples:
 
 - **CNA** (`cna/ansel-cna-default-default.dpi`): neutral N = (R+G+B+1)/3, 4-neighbour Laplacian;
   the edge threshold from the peak of the smoothed Laplacian histogram's second difference
@@ -234,12 +294,13 @@ evaluation (per-pixel Newton), compared with our 12-bit image before the tone st
 - **ICC chain**: our rpd.pf → srgb.pf evaluation inverts Kodak's pixels consistently; no sign of
   a different profile or intent.
 - **Falloff**: per-frame gate, see §10.
-- **Tone stage**: Kodak's low-pass transfer from our pre-tone image is close to linear
-  (slope 1.02..1.27 about 1550 after the falloff gate, no knee); our CNA → DRA → constrainSlope
-  curves are strongly non-linear on the same frames (light side up to ×1.8: 1750 → 1824..1892,
-  dark side lifted on some: 1150 → 1233), which gives the washed-out look. Our tone decode (§11)
-  does not reproduce what Kodak applied; cause not found. Our renderer therefore runs it only
-  on request (`frames --kodak-tone`).
+- **Tone stage** (CORRECTED 2026-12-21): this bullet and the "Remaining lightness gap" notes below
+  compared our auto-tone code with Kodak's output of a **Standard** run, where the auto tone does
+  not run (§1, §11): the comparison was made with the wrong mode, so it neither shows that our
+  decode is wrong nor that it is right. What was measured was Kodak's low-pass transfer from our
+  pre-tone image: close to linear (slope 1.02..1.27 about 1550 after the falloff gate, no knee);
+  what Kodak applied there is FUGC (§9a), a fixed curve on the film base, not an auto tone. Our
+  renderer keeps the auto tone behind `frames --kodak-tone` (Premium; no Premium reference).
 - **Colour**: Kodak's blue is +42..+98 (12-bit) relative to red/green against ours on every frame.
   Our pixels without the SCPLut slopes (same shifts T) match Kodak's B − R within about 4 levels
   of 8-bit on all eight frames; pass B on SCPLut'd blocks (§2, the older reading) gets half of the
@@ -324,7 +385,12 @@ evaluation (per-pixel Newton), compared with our 12-bit image before the tone st
     dy 0), except frame 21, which is our frame mirrored left-right (dx = dy = 0), i.e. turned by 180°
     relative to the others (presumably the CN-Enhanced OrderOrientation capability [I]; not modelled).
 - **Remaining lightness gap** (kodak-lightness, 2026-12-06; default render: SCPLut identity, no tone,
-  exposure-gated falloff). Method: Kodak's frames through the inverse of our ICC evaluation to
+  exposure-gated falloff). "Kodak's tone" below (the bullet with the two-slope curves and the
+  decode variants) **is FUGC** (§9a, 2026-12-21), not an auto tone: the decode variants were tried
+  against the wrong mode. The per-frame offsets that remain after FUGC are one neutral number per
+  frame from the balance (fugc-decode: 3.1 levels of 8-bit left when the shifts are taken from
+  Kodak's pixels), likely skin found by Kodak on frame 24 and bali 2 and a small error in the
+  neutral estimate elsewhere [I]. Method: Kodak's frames through the inverse of our ICC evaluation to
   12-bit, paired pixel by pixel with our pre-tone image, the difference binned by our own CITRAS
   pedestal of that image (so a tone LUT applied by CITRAS shows up as T(p) − p).
   - [V] Frame 25: Kodak minus ours goes from +20 (12-bit) at the centre to −130 at the corners, the

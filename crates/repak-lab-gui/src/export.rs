@@ -218,7 +218,7 @@ impl Kd {
         let i = bal.index_of(b).ok_or("the frame is not part of the roll balance")?;
         let sb = sample_box(b, line, px);
         let mut img = frame12(roll, render, &sb, 1, None)?;
-        Kodak::balance(&mut img, &bal.rb, i);
+        self.kodak.balance_fugc(&mut img, &bal.rb, i);
         Ok(mean3(img.data.iter().map(|&v| v as f32)))
     }
 }

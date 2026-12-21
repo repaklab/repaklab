@@ -29,6 +29,7 @@ Source paths are relative to the install's `F-X35 COM SERVER` directory.
 | `dataPathItems/flesh/CondProbTables/condProbTbl-s.tbl` | 262 | `ea0b7cd74f02cedca1e6803d791f641d6160a921fa883afac83a5d91dac2cc8f` | `anselinstalldir/dataPathItems/flesh/CondProbTables/condProbTbl-s.tbl` |
 | `dataPathItems/flesh/CondProbTables/condProbTbl-t.tbl` | 262 | `fb0abf10ca888065a34be04cf4c367f52f2547da04748ceae359e9f98fccf1dd` | `anselinstalldir/dataPathItems/flesh/CondProbTables/condProbTbl-t.tbl` |
 | `dataPathItems/flesh/FleshDPI/flesh-srcType-metric-default-default.dpi` | 1285 | `1facaaac88670b79a331e2c521b0d789041f279e1b39b644546ddedcbc4e79b7` | `anselinstalldir/dataPathItems/flesh/FleshDPI/flesh-srcType-metric-default-default.dpi` |
+| `dataPathItems/fugc/NoShift_fugc-generic0225.lut` | 134777 | `7739e170b177140a402295f8b6375693438ae15e7a027ea240b4ac208dcf9ad8` | `anselinstalldir/dataPathItems/fugc/NoShift_fugc-generic0225.lut` |
 | `dataPathItems/noiseTable/negative35-0100.tbl` | 147606 | `8e0e403d69e6a99c7e93f08aa80eaa9a55cd6e663c59b58f46f1c444f9c3f5b0` | `anselinstalldir/dataPathItems/noiseTable/negative35-0100.tbl` |
 | `dataPathItems/noiseTable/negative35-0200.tbl` | 147606 | `9d5770624c049aad297899255d94d9655a0a3c58814589e51fb23c82ef6037ed` | `anselinstalldir/dataPathItems/noiseTable/negative35-0200.tbl` |
 | `dataPathItems/noiseTable/negative35-0400.tbl` | 147606 | `4a8862d036094c154e3291bfe7721e2eeed166fdc04a02559a205c54a90f9e67` | `anselinstalldir/dataPathItems/noiseTable/negative35-0400.tbl` |
@@ -49,4 +50,4 @@ Source paths are relative to the install's `F-X35 COM SERVER` directory.
 | `dataPathItems/sba/Sfs/sfsTable35` | 67 | `12897ce8bd27ec5dedf9851e6cc6636d004ccbafe32fe73a5de912624170109b` | `anselinstalldir/dataPathItems/sba/Sfs/sfsTable35` |
 | `pakonimau.tables` | 6142 | `421bd2c8c471472034f28b540a9bc01d54358d02de7e6e2c626fca883b60275a` | `PakonIMAu.dll (numbers only)` |
 
-33 files, 866511 bytes.
+34 files, 1001288 bytes.

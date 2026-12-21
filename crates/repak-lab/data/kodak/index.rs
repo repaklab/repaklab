@@ -14,6 +14,7 @@ pub static BUNDLE: &[(&str, &[u8])] = &[
     ("dataPathItems/flesh/CondProbTables/condProbTbl-s.tbl", include_bytes!("dataPathItems/flesh/CondProbTables/condProbTbl-s.tbl")),
     ("dataPathItems/flesh/CondProbTables/condProbTbl-t.tbl", include_bytes!("dataPathItems/flesh/CondProbTables/condProbTbl-t.tbl")),
     ("dataPathItems/flesh/FleshDPI/flesh-srcType-metric-default-default.dpi", include_bytes!("dataPathItems/flesh/FleshDPI/flesh-srcType-metric-default-default.dpi")),
+    ("dataPathItems/fugc/NoShift_fugc-generic0225.lut", include_bytes!("dataPathItems/fugc/NoShift_fugc-generic0225.lut")),
     ("dataPathItems/noiseTable/negative35-0100.tbl", include_bytes!("dataPathItems/noiseTable/negative35-0100.tbl")),
     ("dataPathItems/noiseTable/negative35-0200.tbl", include_bytes!("dataPathItems/noiseTable/negative35-0200.tbl")),
     ("dataPathItems/noiseTable/negative35-0400.tbl", include_bytes!("dataPathItems/noiseTable/negative35-0400.tbl")),

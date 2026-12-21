@@ -649,10 +649,11 @@ mod tests {
         }
         let tmp = std::env::temp_dir().join(format!("pakon-gui-live-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        let (src, out) = (tmp.join("src"), tmp.join("out"));
-        // A stored Base-16 scan: flat tables, 40 + 1200 lines with a little structure.
+        let (src, out) = (tmp.join("src.fx35"), tmp.join("out.fx35"));
+        // A stored Base-16 scan (a packed roll): flat tables, 40 + 1200 lines with a little
+        // structure.
         Sim::write_flat_scan(&src, 1240).unwrap();
-        let raw = std::fs::read(src.join("strip.raw")).unwrap();
+        let raw = repak_lab::pack::read(&src.join("strip.raw")).unwrap();
         let mode = Mode { res: Resolution::Base16, film: FilmType::Negative };
         let sim = Sim::open(&SimSource { scan_dir: src.clone(), eeprom_dir: ee, first_line: 40, lines: Some(1200) }).unwrap();
 
@@ -681,7 +682,7 @@ mod tests {
         let Some(Event::JobFinished(r)) = done else { panic!("the scan did not finish within 120 s") };
         assert!(matches!(r.outcome, Ok(JobDone::Scanned(_))), "{r:?}");
         assert!(feed.dropped() > 0, "1200 lines are 19 blocks, the feed holds 1");
-        let got = std::fs::read(out.join("strip.raw")).unwrap();
+        let got = repak_lab::pack::read(&out.join("strip.raw")).unwrap();
         assert!(got == raw[40 * LINE_BYTES..(40 + 1200) * LINE_BYTES], "strip.raw differs from the served range");
         assert!(w.shutdown(Duration::from_secs(10)));
         let _ = std::fs::remove_dir_all(&tmp);

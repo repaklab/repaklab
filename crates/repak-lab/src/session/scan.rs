@@ -1692,7 +1692,7 @@ where
 /// Quick-look picture of a strip: per sample TLB's 14-bit correction ([`correct14`]), channel
 /// registration (G from line j + stagger, B from j + 2 × stagger), `bin × bin` averaging of
 /// the corrected values, then the film colour's [`colour::Render`]: for colour negative TLB's
-/// colour path ([`colour::Kodak`]: density LUT and the unit's NegMatrix, 12-bit) and our display step
+/// colour path ([`colour::Tlb`]: density LUT and the unit's NegMatrix, 12-bit) and our display step
 /// ([`Display`]: film base removed per channel, one common span); B&W the same then grey;
 /// positive linear transmission (TLB's positive path is not decoded). Gamma 1 / [`GAMMA`], 8
 /// bits. Film travel runs along the image width. Test-only: the replay tests develop the

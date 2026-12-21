@@ -217,24 +217,35 @@ impl FrameBox {
     }
 }
 
-/// Which film code Kodak's roll correction uses (this unit cannot read DX codes itself).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The film of a roll: its name, and the code Kodak's roll correction uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum FilmChoice {
     /// The code the scan read (scan.toml [dx]), if any: the default.
     #[default]
     FromScan,
-    /// No code: the roll correction runs without the film-based step.
+    /// No code: the roll correction runs without the film-based step. No longer offered; read
+    /// from older rolls.
     Unknown,
-    /// A colour negative film that is not in the list: the roll correction runs with its film
-    /// step, which needs a code to be present but does not depend on which (`render::analyse_roll`).
+    /// A film that is not in the list, so without a name. On colour negative the roll correction
+    /// runs with its film step, which needs a code to be present but does not depend on which
+    /// (`render::analyse_roll`).
     Other,
-    /// A product / generation code from the film list, chosen by the user.
-    Code(u8, u8),
+    /// A film from the film list, chosen by the user: its product / generation code, and its name
+    /// as chosen (several films share some codes). `None`: files that keep only the code.
+    Code(u8, u8, Option<FilmName>),
+}
+
+/// The name of a chosen film and its speed, if known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilmName {
+    pub name: String,
+    pub iso: Option<u32>,
 }
 
 impl FilmChoice {
-    /// The edits.toml word (`film = ...`); a code's numbers go in `film_code`.
-    pub fn name(self) -> &'static str {
+    /// The edits.toml word (`film = ...`); a code's numbers go in `film_code`, the chosen name in
+    /// `film_name` and `film_iso`.
+    pub fn name(&self) -> &'static str {
         match self {
             FilmChoice::FromScan => "scan",
             FilmChoice::Unknown => "unknown",
@@ -442,8 +453,14 @@ impl Edits {
             self.ir_clean
         );
         t.push_str(&format!("film = \"{}\"\n", self.film.name()));
-        if let FilmChoice::Code(p, g) = self.film {
+        if let FilmChoice::Code(p, g, named) = &self.film {
             t.push_str(&format!("film_code = [{p}, {g}]  # DX product, generation\n"));
+            if let Some(n) = named {
+                t.push_str(&format!("film_name = {}\n", crate::meta::toml_str(&n.name)));
+                if let Some(iso) = n.iso {
+                    t.push_str(&format!("film_iso = {iso}\n"));
+                }
+            }
         }
         t.push_str(&format!("roll_adjust = {}\n", adjust_toml(&self.roll_adjust)));
         for b in &self.boxes {
@@ -491,7 +508,9 @@ impl Edits {
             Some("code") => {
                 let c = t.get("film_code").and_then(toml::Value::as_array).ok_or("film_code missing")?;
                 let n = |i: usize, max: i64| c.get(i).and_then(toml::Value::as_integer).filter(|x| (0..=max).contains(x)).ok_or("film_code: [product 0..127, generation 0..15]");
-                FilmChoice::Code(n(0, 127)? as u8, n(1, 15)? as u8)
+                let iso = t.get("film_iso").and_then(toml::Value::as_integer).and_then(|x| u32::try_from(x).ok());
+                let named = s("film_name").filter(|x| !x.is_empty()).map(|x| FilmName { name: x.into(), iso });
+                FilmChoice::Code(n(0, 127)? as u8, n(1, 15)? as u8, named)
             }
             Some(x) => FilmChoice::parse_plain(x).ok_or(format!("film {x:?}"))?,
         };
@@ -672,7 +691,7 @@ mod tests {
             runs: vec![],
         });
         e.roll_orient = Orient::default().rotated(true).mirrored();
-        e.film = FilmChoice::Code(96, 1);
+        e.film = FilmChoice::Code(96, 1, None);
         let mut b = e.boxes[0];
         b.first_line = 3300;
         b.last_line = 6299;
@@ -703,7 +722,7 @@ mod tests {
         e.format = Choice::parse("half").unwrap();
         e.even_light = false;
         e.ir_clean = false;
-        for film in [FilmChoice::Code(35, 3), FilmChoice::Unknown, FilmChoice::Other, FilmChoice::FromScan] {
+        for film in [FilmChoice::Code(35, 3, None), FilmChoice::Unknown, FilmChoice::Other, FilmChoice::FromScan] {
             e.film = film;
             let t = e.to_toml();
             assert_eq!(Edits::from_toml(&t).unwrap(), e, "{t}");
@@ -749,6 +768,24 @@ mod tests {
         // The overview's vertical flip: forward standard flips the rows, backward standard not.
         assert!(Orient::standard(false).flips_rows());
         assert!(!Orient::standard(true).flips_rows());
+    }
+
+    /// The chosen film's name and ISO go beside its code (two films share 110-10); a choice
+    /// without a name is written and read as before names were kept.
+    #[test]
+    fn chosen_film_name_round_trip() {
+        let film = |t: &str| Edits::from_toml(t).unwrap().film;
+        let named = |name: &str, iso| FilmChoice::Code(110, 10, Some(FilmName { name: name.into(), iso }));
+        for f in [named("Kentmere 400", Some(400)), named("A \"new\" film", None)] {
+            assert_eq!(film(&Edits { film: f.clone(), ..Edits::default() }.to_toml()), f);
+        }
+        let t = Edits { film: named("Kentmere 400", Some(400)), ..Edits::default() }.to_toml();
+        let names = "film_name = \"Kentmere 400\"\nfilm_iso = 400\n";
+        let old = t.replace(names, "");
+        assert!(t.contains(names) && old.contains("film = \"code\"\nfilm_code = [110, 10]  # DX product, generation\nroll_adjust = {}\n"), "{t}");
+        let e = Edits::from_toml(&old).unwrap();
+        assert_eq!(e.film, FilmChoice::Code(110, 10, None));
+        assert_eq!(e.to_toml(), old);
     }
 
     /// Order, format and even light round-trip; a file without those keys reads as film order,

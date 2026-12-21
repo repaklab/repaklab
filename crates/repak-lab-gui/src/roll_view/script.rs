@@ -23,6 +23,9 @@ impl RollUi {
         let text: slint::SharedString = match name {
             "left" => Key::LeftArrow.into(),
             "right" => Key::RightArrow.into(),
+            "up" => Key::UpArrow.into(),
+            "down" => Key::DownArrow.into(),
+            "enter" => Key::Return.into(),
             "home" => Key::Home.into(),
             "end" => Key::End.into(),
             "f1" => Key::F1.into(),
@@ -90,7 +93,7 @@ impl RollUi {
                 }
                 "nudge" => self.nudge(num(1) as i32, num(2) as i32, p.get(3) == Some(&"resize")),
                 // key:NAME: a key press and release through the window, as typed (the window's
-                // shortcuts): left, right, home, end, f1, escape, backslash, or one character;
+                // shortcuts): left, right, up, down, enter, home, end, f1, escape, backslash, or one character;
                 // `shift+` / `ctrl+` prefixes hold that modifier.
                 // Sent from the event loop (the handlers borrow this view again), 100 ms apart.
                 "key" => {
@@ -165,22 +168,22 @@ impl RollUi {
                 "cdouble" => self.curve_double(num(1), num(2)),
                 "creset" => self.curve_reset(),
                 "zone" => self.grade_select(num(1) as usize),
-                // film:scan | film:unknown | film:P-G | film:filter=TEXT (types in the picker's filter)
+                // film:scan | film:unknown | film:other | film:P-G (the code alone); the dialog:
+                // film:dialog (opens it), film:search:TEXT, film:tab:0-3, film:brand:ROW,
+                // film:select:ROW (headings count), film:use.
                 "film" => match p.get(1).copied().unwrap_or("") {
                     "scan" => self.set_film(FilmChoice::FromScan),
                     "unknown" => self.set_film(FilmChoice::Unknown),
                     "other" => self.set_film(FilmChoice::Other),
-                    "open" => {
-                        if let Some(w) = self.win.upgrade() {
-                            w.global::<RollState>().set_film_popup(true);
-                        }
-                    }
-                    s => match s.strip_prefix("filter=") {
-                        Some(q) => self.film_filter(q),
-                        None => match s.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
-                            Some((a, b)) => self.set_film(FilmChoice::Code(a, b)),
-                            None => eprintln!("[roll] bad film action {s:?}"),
-                        },
+                    "dialog" => self.film_open(),
+                    "search" => self.film_search(p.get(2).copied().unwrap_or("")),
+                    "tab" => self.film_tab(num(2) as usize),
+                    "brand" => self.film_brand(num(2) as usize),
+                    "select" => self.film_select(num(2) as usize),
+                    "use" => self.film_use(),
+                    s => match s.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
+                        Some((a, b)) => self.set_film(FilmChoice::Code(a, b, None)),
+                        None => eprintln!("[roll] bad film action {s:?}"),
                     },
                 },
                 // print:LAYOUT:PAPER[:CAPTION]: the export dialog's PRINT on, layout 0-2, a

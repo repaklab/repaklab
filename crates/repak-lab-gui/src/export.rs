@@ -19,7 +19,7 @@ use repak_lab::print;
 use repak_lab::roll::{FilmChoice, FrameBox, Orient, Rgb8, Roll, export as wr};
 use repak_lab::session::dx::ProdTable;
 
-use crate::films::{self, Film};
+use crate::films;
 
 /// A box's geometry: first line, last line, first pixel, last pixel.
 pub type Geom = [usize; 4];
@@ -89,9 +89,8 @@ pub struct Kd {
     /// The film code the scan read (scan.toml [dx]) and what it said.
     scan_dx: Option<(i16, i16)>,
     scan_note: String,
-    /// The bundled film table (for the picker) and its list.
-    pub table: &'static ProdTable,
-    pub films: &'static [Film],
+    /// Kodak's bundled film table (names in the notes).
+    table: &'static ProdTable,
     stats: Mutex<HashMap<Geom, Arc<FrameStats>>>,
 }
 
@@ -106,8 +105,7 @@ impl Kd {
         Some(Kodak::shared().and_then(|kodak| {
             let (scan_dx, scan_note) = roll_film_code(roll);
             let table = films::table()?;
-            let films = films::curated();
-            Ok(Kd { kodak, base, scan_dx, scan_note, table, films, stats: Mutex::new(HashMap::new()) })
+            Ok(Kd { kodak, base, scan_dx, scan_note, table, stats: Mutex::new(HashMap::new()) })
         }))
     }
 
@@ -116,20 +114,18 @@ impl Kd {
         self.kodak.adjust_domain
     }
 
-    /// The film code the scan itself read, if any.
-    pub fn scan_code(&self) -> Option<(i16, i16)> {
-        self.scan_dx
-    }
-
     /// The code Kodak's roll correction gets for the user's choice, and a line saying why.
-    pub fn resolve(&self, c: FilmChoice) -> (Option<(i16, i16)>, String) {
-        match c {
+    pub fn resolve(&self, c: &FilmChoice) -> (Option<(i16, i16)>, String) {
+        match *c {
             FilmChoice::FromScan => (self.scan_dx, self.scan_note.clone()),
             FilmChoice::Unknown => (None, "film chosen: unknown (no film code)".into()),
             // Kodak's correction checks only that a code is present (render::analyse_roll).
             FilmChoice::Other => (Some((0, 0)), "film chosen: other colour negative film".into()),
-            FilmChoice::Code(p, g) => {
-                let name = films::describe(self.table, p, g).unwrap_or_else(|| format!("code {p}-{g}"));
+            FilmChoice::Code(p, g, ref named) => {
+                let name = match named {
+                    Some(n) => films::title(&n.name, n.iso),
+                    None => films::describe(self.table, p, g).unwrap_or_else(|| format!("code {p}-{g}")),
+                };
                 (Some((p as i16, g as i16)), format!("film chosen by the user: {name}"))
             }
         }
@@ -228,15 +224,23 @@ impl Kd {
 }
 
 /// The film's name and ISO (roll head, recent rolls, file names, the exported files' metadata),
-/// for every kind of film: the user's choice, or the code the scan read; `None` for unknown or
-/// other film (no code to name) and codes no list knows.
-pub fn film_meta(roll: &Roll, c: FilmChoice) -> Option<(String, u32)> {
+/// for every kind of film: the user's choice (by its chosen name, else its code's), or the code
+/// the scan read; `None` for unknown or other film (no code to name) and codes no list knows. No
+/// ISO when it is not known or the films on the code differ in speed.
+pub fn film_meta(roll: &Roll, c: &FilmChoice) -> Option<(String, Option<u32>)> {
     let (p, g) = match c {
-        FilmChoice::Code(p, g) => (p, g),
-        FilmChoice::FromScan => roll_film_code(roll).0.and_then(|(p, g)| Some((u8::try_from(p).ok()?, u8::try_from(g).ok()?)))?,
-        _ => return None,
+        FilmChoice::Code(_, _, Some(n)) => return Some((n.name.clone(), n.iso)),
+        FilmChoice::Code(p, g, None) => (*p, *g),
+        FilmChoice::FromScan => detected_code(roll)?,
+        FilmChoice::Unknown | FilmChoice::Other => return None,
     };
     films::name_iso(films::table().ok()?, p, g)
+}
+
+/// The product / generation code read from the film ([`roll_film_code`]), as the film table has it.
+pub fn detected_code(roll: &Roll) -> Option<(u8, u8)> {
+    let (p, g) = roll_film_code(roll).0?;
+    Some((u8::try_from(p).ok()?, u8::try_from(g).ok()?))
 }
 
 /// The roll's film code: each strip's ([`repak_lab::roll::Part::film_code`]) in turn (an
@@ -399,8 +403,9 @@ impl NameCtx {
     /// scan date. The scan time is not stored in scan.toml: the date is the one the roll file's
     /// name starts with (new rolls are named `YYYY-MM-DD_HHMM.fx35`), else the roll file's
     /// modification date, else empty.
-    pub fn of(roll: &Roll, film: FilmChoice) -> NameCtx {
-        let (name, iso) = film_meta(roll, film).map_or((String::new(), String::new()), |(n, i)| (n, i.to_string()));
+    pub fn of(roll: &Roll, film: &FilmChoice) -> NameCtx {
+        let (name, iso) = film_meta(roll, film).unwrap_or_default();
+        let iso = iso.map(|i| i.to_string()).unwrap_or_default();
         NameCtx { roll: crate::recent::roll_stem(&roll.dir), film: name, iso, date: roll_date(&roll.dir) }
     }
 }
@@ -561,7 +566,7 @@ pub fn target_files(job: &ExportJob, roll: &Roll, kd: Option<&Kd>) -> Vec<(PathB
     let mut v = Vec::new();
     if let Some(pj) = &job.print {
         let labels = job_labels(job, roll);
-        let ctx = NameCtx::of(roll, job.film);
+        let ctx = NameCtx::of(roll, &job.film);
         if let Ok(plan) = print_plan(pj, &job.frames, &labels, &ctx, &kodak, None) {
             for n in print_names(pj, &plan, &names, &ctx) {
                 let p = job.dir.join(n);
@@ -593,7 +598,7 @@ pub fn existing_targets(job: &ExportJob, roll: &Roll, kd: Option<&Kd>) -> (Vec<P
 
 fn job_names(job: &ExportJob, roll: &Roll, kodak: &[bool]) -> Vec<(String, String)> {
     let labels = job_labels(job, roll);
-    plan_names(&job.pattern, &NameCtx::of(roll, job.film), &labels, kodak)
+    plan_names(&job.pattern, &NameCtx::of(roll, &job.film), &labels, kodak)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -723,7 +728,7 @@ pub fn run_export(
     let bal: Option<Result<Bal, String>> = match kd {
         Some(kd) if job.kodak8 && want8 && !job.included.is_empty() => {
             progress(0, job.frames.len(), "Balancing the roll...".into());
-            Some(kd.balance(roll, render, &job.included, kd.resolve(job.film).0))
+            Some(kd.balance(roll, render, &job.included, kd.resolve(&job.film).0))
         }
         _ => None,
     };
@@ -738,7 +743,7 @@ pub fn run_export(
         if job.kodak8 { "Kodak-style where possible" } else { "plain" }
     ));
     if let Some(kd) = kd {
-        log.push_str(&format!("{}\n", kd.resolve(job.film).1));
+        log.push_str(&format!("{}\n", kd.resolve(&job.film).1));
     }
     if ir.is_some() {
         log.push_str(&format!(
@@ -760,7 +765,7 @@ pub fn run_export(
         .iter()
         .map(|f| job.kodak8 && want8 && matches!((&bal, kd), (Some(Ok(bl)), Some(_)) if bl.index_of(&f.1).is_some()))
         .collect();
-    let ctx = NameCtx::of(roll, job.film);
+    let ctx = NameCtx::of(roll, &job.film);
     let names = plan_names(&job.pattern, &ctx, &labels, &kodak_frame);
     // The print pages, planned before any file is written (their count joins the progress).
     let print_plan = job.print.as_ref().map(|pj| print_plan(pj, &job.frames, &labels, &ctx, &kodak_frame, None));
@@ -770,9 +775,9 @@ pub fn run_export(
     };
     let total = total + pages;
     // The film's name and ISO for every file's metadata (the DX code or the user's choice).
-    let (film, iso) = film_meta(roll, job.film).map_or((None, None), |(n, i)| (Some(n), Some(i)));
+    let (film, iso) = film_meta(roll, &job.film).map_or((None, None), |(n, i)| (Some(n), i));
     if let Some(f) = &film {
-        log.push_str(&format!("metadata: film {f}, ISO {}\n", iso.unwrap_or_default()));
+        log.push_str(&format!("metadata: film {f}{}\n", iso.map(|i| format!(", ISO {i}")).unwrap_or_default()));
     }
     for (n, (pos, b, orient)) in job.frames.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -890,7 +895,7 @@ pub fn run_export(
         let ctx = PrintCtx { job, roll, render, kd, ir, bal: bal.as_ref().and_then(|b| b.as_ref().ok()), kodak: &kodak_frame, film: film.clone(), iso };
         match plan {
             Ok(plan) if !res.cancelled => {
-                let names = print_names(pj, &plan, &names, &NameCtx::of(roll, job.film));
+                let names = print_names(pj, &plan, &names, &NameCtx::of(roll, &job.film));
                 print_pages(&ctx, pj, &plan, &names, &labels, cancel, &mut res, &mut log, &mut |k| {
                     progress(job.frames.len() + k, total, format!("Print page {} of {}", k + 1, pages));
                 });
@@ -1216,10 +1221,16 @@ mod tests {
             let _ = std::fs::remove_dir_all(&out);
             got
         };
-        let (chosen, log, file) = run(FilmChoice::Code(96, 1), "film-chosen");
+        let (chosen, log, file) = run(FilmChoice::Code(96, 1, None), "film-chosen");
         assert!(log.contains("film chosen by the user: Kodak UltraMax 400"), "{log}");
         // The chosen film's ISO in the file's metadata (XMP keyword).
         assert!(file.windows(23).any(|w| w == b"<rdf:li>ISO 400</rdf:li"), "no ISO keyword");
+        // The same code by its chosen name: the picture is the same, the name and ISO are the chosen.
+        let named = repak_lab::roll::FilmName { name: "Some Film 320".into(), iso: Some(320) };
+        let (same, log_n, file_n) = run(FilmChoice::Code(96, 1, Some(named)), "film-named");
+        assert_eq!(same, chosen);
+        assert!(log_n.contains("film chosen by the user: Some Film 320 (ISO 320)") && log_n.contains("metadata: film Some Film 320, ISO 320\n"), "{log_n}");
+        assert!(file_n.windows(23).any(|w| w == b"<rdf:li>ISO 320</rdf:li"));
         let (unknown, log_u, _) = run(FilmChoice::Unknown, "film-unknown");
         assert!(log_u.contains("film chosen: unknown"), "{log_u}");
         assert_ne!(chosen, unknown);
@@ -1378,11 +1389,11 @@ mod tests {
     #[test]
     fn black_and_white_roll_has_its_film_name() {
         let Some((mut roll, render, _)) = small_roll() else { return };
-        let colour = NameCtx::of(&roll, FilmChoice::FromScan);
+        let colour = NameCtx::of(&roll, &FilmChoice::FromScan);
         assert_eq!(colour.iso, "200");
         roll.mode.film = repak_lab::session::mode::FilmType::Bw;
         assert!(Kd::new(&roll, &render).is_none());
-        let bw = NameCtx::of(&roll, FilmChoice::FromScan);
+        let bw = NameCtx::of(&roll, &FilmChoice::FromScan);
         assert_eq!((&bw.film, &bw.iso), (&colour.film, &colour.iso));
         assert!(!bw.film.is_empty());
     }

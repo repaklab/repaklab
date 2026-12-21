@@ -10,7 +10,7 @@
 //!
 //! The `RollUi` methods are split by concern: `view` (what is published and queued for
 //! rendering), `pointer` (box edits on the overview), `sheet` (contact sheet, order, format),
-//! `adjust` (adjustment panel), `export_ui` (export dialog), `results` (messages from the
+//! `adjust` (adjustment panel), `film` (the roll's film and its dialog), `export_ui` (export dialog), `results` (messages from the
 //! threads), `script` (hidden script actions); `pool` and `open` are the worker side.
 
 use std::cell::RefCell;
@@ -32,10 +32,11 @@ use slint::{ComponentHandle, Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, Share
 
 use crate::boxes::{self, Grab, Limits};
 use crate::export::{self, Bal, ExportJob, ExportResult, Kd};
-use crate::{AppWindow, BoxItem, CurvePoint, FrameItem, RollState, TileItem};
+use crate::{AppWindow, BoxItem, CurvePoint, FilmBrand, FilmRow, FrameItem, RollState, TileItem};
 
 mod adjust;
 mod export_ui;
+mod film;
 mod open;
 mod pointer;
 mod pool;
@@ -247,9 +248,8 @@ struct Loaded {
     bal_tried: u64,
     bal_err: Option<String>,
     cache: Vec<Cached>,
-    /// The film choice of this roll (saved in edits.toml) and the picker's filter text.
+    /// The film choice of this roll (saved in edits.toml).
     film: FilmChoice,
-    film_query: String,
     /// Dust and scratch removal (IR) chosen for this roll (saved in edits.toml; used only when
     /// the roll has an IR plane).
     ir_on: bool,
@@ -348,9 +348,12 @@ pub struct RollUi {
     recent: Rc<RefCell<Vec<crate::recent::Recent>>>,
     /// When the print page preview is drawn again (debounced export-dialog changes).
     preview_due: Option<Instant>,
-    /// The panel's list models, set once and updated in place when their content changes (a new
-    /// model would rebuild the repeaters showing it and reset an open film list).
-    film_items: Rc<VecModel<SharedString>>,
+    /// The "Choose film" dialog while it is open.
+    film_dialog: Option<film::FilmDialog>,
+    /// List models, set once and updated in place when their content changes (a new model would
+    /// rebuild the repeaters showing it).
+    film_rows: Rc<VecModel<FilmRow>>,
+    film_brands: Rc<VecModel<FilmBrand>>,
     grade_zones: Rc<VecModel<SharedString>>,
     curve_points: Rc<VecModel<CurvePoint>>,
     curve_lut: Rc<VecModel<i32>>,
@@ -447,7 +450,9 @@ impl RollUi {
             cfg_dir,
             recent,
             preview_due: None,
-            film_items: Rc::new(VecModel::default()),
+            film_dialog: None,
+            film_rows: Rc::new(VecModel::default()),
+            film_brands: Rc::new(VecModel::default()),
             grade_zones: Rc::new(VecModel::default()),
             curve_points: Rc::new(VecModel::default()),
             curve_lut: Rc::new(VecModel::default()),
@@ -457,7 +462,8 @@ impl RollUi {
         g.set_tiles(ModelRc::from(ui.tiles.clone()));
         g.set_boxes(ModelRc::from(ui.boxes.clone()));
         g.set_frames(ModelRc::from(ui.frames.clone()));
-        g.set_film_items(ModelRc::from(ui.film_items.clone()));
+        g.set_film_rows(ModelRc::from(ui.film_rows.clone()));
+        g.set_film_brands(ModelRc::from(ui.film_brands.clone()));
         g.set_grade_zones(ModelRc::from(ui.grade_zones.clone()));
         g.set_curve_points(ModelRc::from(ui.curve_points.clone()));
         g.set_curve_lut(ModelRc::from(ui.curve_lut.clone()));
@@ -496,6 +502,7 @@ impl RollUi {
             g.set_export_text("".into());
         }
         self.loaded = None;
+        self.film_close();
         self.tiles.set_vec(vec![]);
         self.boxes.set_vec(vec![]);
         self.frames.set_vec(vec![]);
@@ -529,104 +536,13 @@ impl RollUi {
         self.script = s.split(';').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).rev().collect();
     }
 
-    /// What the picker shows: button text, listed rows (Read from scan, Unknown, Other, then the
-    /// films matching the filter), the chosen row (-1 none) and the note under it. Without Kodak's
-    /// colour (black and white, slides) there is nothing to choose: only the film read.
-    fn film_view(l: &Loaded) -> (String, Vec<String>, i32, String) {
-        let name = |p: u8, g: u8| {
-            crate::films::table().ok().and_then(|t| crate::films::describe(t, p, g)).unwrap_or_else(|| format!("code {p}-{g}"))
-        };
-        let scan = match export::roll_film_code(&l.ctx.roll).0 {
-            Some((p, g)) => format!("Read from scan: {}", name(p as u8, g as u8)),
-            None => "Read from scan (none found)".to_string(),
-        };
-        let Some(kd) = &l.ctx.kd else { return (scan, Vec::new(), -1, String::new()) };
-        let unknown = "Unknown (no film code)".to_string();
-        let other = "Other colour negative film".to_string();
-        let mut items = vec![scan.clone(), unknown.clone(), other.clone()];
-        // Rows 0-2 are fixed; the films matching the filter follow.
-        let shown = crate::films::filter(kd.films, &l.film_query);
-        items.extend(shown.iter().map(|&i| kd.films[i].title.clone()));
-        let (text, cur) = match l.film {
-            FilmChoice::FromScan => (scan, 0),
-            FilmChoice::Unknown => (unknown, 1),
-            FilmChoice::Other => (other, 2),
-            FilmChoice::Code(p, g) => {
-                let row = shown.iter().position(|&i| (kd.films[i].product, kd.films[i].generation) == (p, g));
-                (name(p, g), row.map_or(-1, |r| r as i32 + 3))
-            }
-        };
-        let has_code = match l.film {
-            FilmChoice::FromScan => kd.scan_code().is_some(),
-            FilmChoice::Unknown => false,
-            FilmChoice::Other | FilmChoice::Code(..) => true,
-        };
-        let note = if has_code {
-            match l.film {
-                FilmChoice::Code(..) | FilmChoice::Other => "Kodak's roll correction runs its film step for the film you chose.",
-                _ => "Kodak's roll correction uses the film code the scan read.",
-            }
-        } else {
-            "Without a film code Kodak's roll correction skips its film step, which leaves strong colour casts. Choose the film to restore it."
-        };
-        (text, items, cur, note.to_string())
-    }
-
-    /// The picker's filter text changed: list the matching films.
-    fn film_filter(&mut self, q: &str) {
-        if let Some(l) = self.loaded.as_mut() {
-            l.film_query = q.to_string();
-        }
-        if let Some(win) = self.win.upgrade() {
-            win.global::<RollState>().set_film_query(q.into());
-        }
-        self.publish_flags();
-    }
-
-    /// Row `i` of the picker's list was chosen.
-    fn film_pick(&mut self, i: usize) {
-        let Some(l) = self.loaded.as_ref() else { return };
-        let Some(kd) = &l.ctx.kd else { return };
-        let choice = match i {
-            0 => FilmChoice::FromScan,
-            1 => FilmChoice::Unknown,
-            2 => FilmChoice::Other,
-            n => {
-                let shown = crate::films::filter(kd.films, &l.film_query);
-                match shown.get(n - 3) {
-                    Some(&k) => FilmChoice::Code(kd.films[k].product, kd.films[k].generation),
-                    None => return,
-                }
-            }
-        };
-        self.set_film(choice);
-    }
-
-    /// The film choice changes: saved with the roll's edits, the roll balance is made again.
-    fn set_film(&mut self, choice: FilmChoice) {
-        let Some(l) = self.loaded.as_mut() else { return };
-        l.film_query.clear();
-        if let Some(win) = self.win.upgrade() {
-            win.global::<RollState>().set_film_query("".into());
-        }
-        if l.film != choice {
-            l.film = choice;
-            self.mark_dirty();
-            self.geometry_changed();
-            if let Some(l) = self.loaded.as_mut() {
-                l.bal_due = Some(Instant::now());
-            }
-        }
-        self.publish_flags();
-    }
-
     /// The roll's edits as they stand (what Save writes to edits.toml).
     fn current_edits(&self) -> Option<Edits> {
         let l = self.loaded.as_ref()?;
         Some(Edits {
             roll_orient: l.roll_orient,
             boxes: l.boxes(),
-            film: l.film,
+            film: l.film.clone(),
             ir_clean: l.ir_on,
             roll_adjust: l.roll_adjust,
             order: l.order,
@@ -668,8 +584,25 @@ impl RollUi {
         if r.is_ok() {
             self.dirty = false;
             self.publish_dirty();
+            self.remember_recent();
         }
         r
+    }
+
+    /// Puts the roll shown first in the start view's recent rolls, with its film and frames as
+    /// they stand.
+    fn remember_recent(&self) {
+        let (Some(l), Some(d), Some(win)) = (&self.loaded, &self.cfg_dir, self.win.upgrade()) else { return };
+        let recent = crate::recent::Recent {
+            path: l.dir.to_string_lossy().into_owned(),
+            date: crate::recent::date_label(&l.dir),
+            film: export::film_meta(&l.ctx.roll, &l.film).map_or_else(String::new, |(n, iso)| crate::films::dotted(&n, iso)),
+            frames: l.entries.len(),
+            base: l.ctx.roll.mode.res.name().to_string(),
+        };
+        let list = crate::recent::add(d, recent);
+        win.set_recent(crate::recent::to_model(&list));
+        *self.recent.borrow_mut() = list;
     }
 
     /// The unsaved edits are dropped (the caller leaves the roll).
@@ -873,8 +806,17 @@ pub fn install(win: &AppWindow, cfg_dir: Option<PathBuf>, recent: Rc<RefCell<Vec
     hook!(on_curve_reset, |r| r.curve_reset());
     hook!(on_grade_select, |r, z| r.grade_select(z.max(0) as usize));
     hook!(on_tone_pick, |r, i| r.tone_pick(i.max(0) as usize));
-    hook!(on_film_filter, |r, q| r.film_filter(&q));
-    hook!(on_film_pick, |r, i| r.film_pick(i.max(0) as usize));
+    hook!(on_film_open, |r| r.film_open());
+    hook!(on_film_close, |r| r.film_close());
+    hook!(on_film_use_detected, |r| r.set_film(FilmChoice::FromScan));
+    hook!(on_film_search_edited, |r, t| r.film_search(&t));
+    hook!(on_film_set_tab, |r, i| r.film_tab(i.max(0) as usize));
+    hook!(on_film_set_brand, |r, i| r.film_brand(i.max(0) as usize));
+    hook!(on_film_select, |r, i| r.film_select(i.max(0) as usize));
+    hook!(on_film_step, |r, down| r.film_step(down));
+    hook!(on_film_side, |r, brands| r.film_side(brands));
+    hook!(on_film_use, |r| r.film_use());
+    hook!(on_film_not_listed, |r| r.film_not_listed());
     hook!(on_sheet_click, |r, i, ctrl, shift| r.sheet_click(i.max(0) as usize, ctrl, shift));
     hook!(on_sheet_all, |r| r.sheet_all());
     hook!(on_sheet_open, |r, i| r.sheet_open(i.max(0) as usize));

@@ -6,7 +6,7 @@
 // All scanner traffic goes through Rust callbacks to the worker. Built only from components.slint.
 import { AboutSlint, Palette, TextEdit } from "std-widgets.slint";
 import { Button, ButtonKind, Canvas, Caption, Check, Dialog, MonoText, Toggle, DialogFooter, EmptyState, FormField, Label, MessageLine, PanelHandle, ProgressBar, Section, Segmented, SidePanel, StatusChip, TextField, Theme, Tone } from "components.slint";
-import { AdjustSection, BoxItem, ExportBar, ExportForm, ExportReplaceForm, FilmReel, FrameItem, FrameSection, MainFrameView, RenderingSection, RollSection, RollState, TileItem } from "roll.slint";
+import { AdjustSection, BoxItem, ExportBar, ExportForm, ExportReplaceForm, FilmChooser, FilmReel, FilmSection, FrameItem, FrameSection, MainFrameView, RenderingSection, RollSection, RollState, TileItem } from "roll.slint";
 export { RollState, TileItem, BoxItem, FrameItem }
 
 // The app's mark (a film frame with sprocket holes) and name; a click goes home (the start view).
@@ -494,7 +494,7 @@ export component AppWindow inherits Window {
     // keeps its typing. Dialogs sit outside it, so no shortcut fires while one is open.
     forward-focus: keys;
     // Any dialog open; when the last one closes the focus comes back here.
-    property <bool> any-dialog: root.overlay != 0 || RollState.export-clash-text != ""
+    property <bool> any-dialog: root.overlay != 0 || RollState.film-dialog || RollState.export-clash-text != ""
         || RollState.leave-prompt != "" || root.notice-text != "" || root.modal-text != "";
     changed any-dialog => { if (!root.any-dialog) { keys.focus(); } }
     // Before/after shown because \ is held (not the checkbox).
@@ -772,6 +772,7 @@ export component AppWindow inherits Window {
             if root.context == 1 && root.left-open: SidePanel {
                 panel-width: Theme.left-panel-width;
                 RollSection { }
+                if RollState.has-roll: FilmSection { }
                 RenderingSection { }
                 FrameSection { }
             }
@@ -1199,6 +1200,14 @@ export component AppWindow inherits Window {
         ExportForm {
             close => { root.overlay = 0; }
         }
+    }
+    if RollState.film-dialog: Dialog {
+        title: "Choose film";
+        max-card-width: 860px;
+        card-height: 720px;
+        take-focus: false;
+        close => { RollState.film-close(); }
+        FilmChooser { }
     }
     // An export found files already in its folder: replace, skip them, or cancel the export.
     if RollState.export-clash-text != "": Dialog {

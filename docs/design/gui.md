@@ -496,7 +496,7 @@ order = "film"                        film | reversed | manual | scanned (§4.8)
 picture_format = "auto"               auto | full | half | xpan (frame-geometry.md §1)
 even_light = true                     (frame-geometry.md §3)
 ir_clean = true                       (§7.7)
-film = "scan"                         scan | unknown | other | code (+ film_code = [P, G])
+film = "scan"                         scan | unknown | other | code (+ film_code = [P, G], film_name, film_iso; §7.6)
 roll_adjust = { brightness = 2, red = -1 }                (§7.8; {} = none)
 
 [[box]]
@@ -806,7 +806,8 @@ The fixed set; screens use nothing else (plus layouts, and `Image` elements insi
 - `ProgressBar` (thin, accent), `Tile` (film-reel thumbnail: image, number, "Use" check, accent ring when
   selected; excluded frames dimmed).
 - `Dialog` (scrim, card sized to its content up to the window, header with title and close button, Escape closes
-  unless `closable: false`) and `DialogFooter` (note left, actions right; primary action rightmost).
+  unless `closable: false`; `card-height` for a fixed height that the body fills, as the film dialog) and `ListRow`
+  (a selectable list row: text, a small tag, a mono value at the right) and `DialogFooter` (note left, actions right; primary action rightmost).
 
 ### 7.3 Layout and context
 
@@ -899,18 +900,43 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
   unchanged, once the served lines reach them, raising FX2 STATUS bit 7 and PicL flag 0x20 so the session drains
   them as on hardware.
 
-### 7.6 Film picker (Colour section)
+### 7.6 Film section and the "Choose film" dialog (2026-12-21, user request)
 
-- This unit cannot read DX codes, and without a film code Kodak's roll correction skips its film step (strong
-  casts). The Colour section has a "Film" drop-down (component `Picker`: button, popup with a filter field and a
-  list): "Read from scan" (the voted code of scan.toml `[dx]`, else our decoder's, if any; default), "Unknown" (no code), and the products of
-  the bundled `common-ProdCodeTable.dpi`, one row per product and film speed ("ISO 400 - KODAK GOLD 400 GEN 9
-  (96-1)"; only the table's own labels, "Product N" where it has none; the lowest generation of a speed stands for
-  the others). Kodak's roll correction only tests that a code is present; the product/generation value does not
-  change the result, the choice matters as present / absent (checked in `render/sba.rs` `pass_refs`).
-- Saved per roll as the `film` key of `edits.toml` (`scan` / `unknown` / `other` / `code` with `film_code`),
-  read by `roll::Edits::film` (`FilmChoice`). Changing it saves and makes the roll balance again in the background;
-  export uses the same choice (and says so in export.txt).
+Replaces the "Film" drop-down of the Colour section (`src/roll_view/film.rs`, `FilmSection` and `FilmChooser` in
+`ui/roll.slint`).
+
+- **Film section** (left panel, under Roll; every kind of film). The film's name and ISO, and under it one word:
+  "Detected" (the code read from the film: scan.toml `[dx]`'s voted code, else our decoder's) or "Chosen". Nothing
+  read or chosen: "No film detected". Films that share a code get their common name ("Kentmere 100 or 400").
+  Button "Change…" ("Choose film…" without one), and "Use detected" when a film is chosen on a roll whose film was
+  read. On colour negative a note says what the film does to Kodak's roll correction: the correction only tests
+  that a code is present, without one it skips its film step (strong casts); which code it is does not change the
+  result (`render/sba.rs` `pass_refs`).
+- **Dialog.** A search field (focused), the types All / Colour negative / B&W / Slide (opens on the type the roll
+  was scanned as; films whose type the table does not know are under All only), the brands on the left and the
+  selected brand's films on the right, by type, with the ISO. Every film of the table is always listed (user
+  decision 2026-12-21: no "discontinued" switch or marks). Brands: the well-known makers first
+  (`films::MAKERS`), a divider, the others by the alphabet. Films: by line, a line's speeds in order before its
+  variants (Gold 100, 200, ... then Gold II 100), models that are only a number last and shown with their brand.
+  It opens on the brand of the film detected or chosen, with that film selected; every film on the code read is
+  marked "Detected".
+- **Search** covers all types and brands, whatever was shown before; matches are listed by brand. A type tab or a
+  brand then narrows it; clearing the text goes back to browsing. The first match is selected.
+- **Keys and pointer.** Up / down move in the films; left goes to the brand list, right back (with an empty search
+  field, else the arrows are the text's); Enter or a double click uses the film, Escape closes. "My film isn't
+  listed" is `other`: no film name, and on colour negative the film step still runs.
+- **Saved** per roll in `edits.toml`: `film` = `scan` / `other` / `code` with `film_code`, and the chosen film's
+  `film_name` and `film_iso`, since several films share some codes. The two name keys are optional: a file without
+  them reads and is written as before, and older versions of the app ignore them (they name the film by its code).
+  `unknown` (no code, shown as "No film") is no longer offered but still read. Using the film that was read keeps
+  `scan`.
+- The name chosen is used wherever the film is named (`export::film_meta`): roll head, recent rolls (updated by
+  Save too), `%film%` / `%iso%`, the files' metadata, index sheets, export.txt. Colour depends on the code only;
+  a change makes the roll balance again in the background.
+- The lists are made once per change of search, type or brand (`FilmDialog::update`) and shown in virtualised
+  `ListView`s with rows of one height.
+- Script actions (`--roll-do`): `film:scan|unknown|other|P-G`, `film:dialog`, `film:search:TEXT`, `film:tab:0-3`,
+  `film:brand:ROW`, `film:select:ROW`, `film:use`.
 
 ### 7.7 Infrared dust and scratch removal (2026-12-09)
 

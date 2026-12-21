@@ -1,5 +1,5 @@
 //! The films the app knows by their DX product / generation code: names for a code read from the
-//! film, and the list the film picker shows and searches.
+//! film, and the list the "Choose film" dialog shows and searches (`roll_view/film.rs`).
 //!
 //! The table (`data/films/films.tsv`, one film per line, and `shared.tsv`, the names of codes
 //! several films share) is made by `data/films/make_films.py` from The Big Film Database
@@ -21,39 +21,6 @@ pub fn table() -> Result<&'static ProdTable, String> {
     T.get_or_init(ProdTable::bundled).as_ref().map_err(Clone::clone)
 }
 
-/// The drop-down's films ([`list`]), made once.
-pub fn curated() -> &'static [Film] {
-    static L: OnceLock<Vec<Film>> = OnceLock::new();
-    L.get_or_init(list)
-}
-
-/// A row of the drop-down.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Film {
-    pub product: u8,
-    pub generation: u8,
-    pub title: String,
-}
-
-/// The drop-down's colour negative films, by code and in list order.
-const PICKER: &[(u8, u8)] = &[
-    (95, 14),
-    (95, 13),
-    (79, 14),
-    (95, 11),
-    (78, 2),
-    (95, 15),
-    (79, 7),
-    (78, 9),
-    (39, 1),
-    (39, 4),
-    (105, 1),
-    (105, 3),
-    (87, 11),
-    (97, 9),
-    (97, 10),
-];
-
 /// What kind of film it is. Black and white includes the films for the colour process (Ilford
 /// XP2, Kodak BW400CN) and black-and-white slide film.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -65,10 +32,7 @@ pub enum FilmType {
     Unknown,
 }
 
-#[allow(dead_code)] // for the film dialog
 impl FilmType {
-    pub const ALL: [FilmType; 4] = [FilmType::ColourNegative, FilmType::BlackAndWhite, FilmType::Slide, FilmType::Unknown];
-
     pub fn label(self) -> &'static str {
         match self {
             FilmType::ColourNegative => "Colour negative",
@@ -95,15 +59,20 @@ pub struct Model {
 }
 
 impl Model {
-    /// With the brand: "Kodak Portra 400"; a name that carries it stands alone ("Fomapan 100").
-    pub fn full_name(&self) -> String {
-        let stem = if self.brand == "Fujifilm" { "fuji" } else { &self.brand.to_lowercase() };
-        if self.name.to_lowercase().starts_with(stem) {
-            self.name.to_string()
-        } else {
-            format!("{} {}", self.brand, self.name)
-        }
+    pub fn code(&self) -> (u8, u8) {
+        (self.product, self.generation)
     }
+
+    pub fn full_name(&self) -> String {
+        full_name(self.brand, self.name)
+    }
+}
+
+/// A film's name with the brand: "Kodak Portra 400"; a name that carries it stands alone
+/// ("Fomapan 100").
+pub fn full_name(brand: &str, name: &str) -> String {
+    let stem = if brand == "Fujifilm" { "fuji" } else { &brand.to_lowercase() };
+    if name.to_lowercase().starts_with(stem) { name.to_string() } else { format!("{brand} {name}") }
 }
 
 struct Table {
@@ -147,7 +116,6 @@ fn films() -> &'static Table {
 }
 
 /// Every film of the table, by code.
-#[allow(dead_code)] // for the film dialog
 pub fn models() -> &'static [Model] {
     &films().models
 }
@@ -158,24 +126,21 @@ pub fn named(product: u8, generation: u8) -> Option<(&'static str, Option<u32>)>
     films().names.get(&(product, generation)).map(|(n, i)| (n.as_str(), *i))
 }
 
-/// What the film dialog lists: the films that have every word of `text`, of one type, still sold.
-#[allow(dead_code)] // for the film dialog
+/// What the film dialog lists: the films that have every word of `text`, of one type.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Search {
     /// Words of the brand, the model, the ISO, or a code as printed on the film ("109-9").
     pub text: String,
     pub kind: Option<FilmType>,
-    pub current_only: bool,
 }
 
-#[allow(dead_code)] // for the film dialog
 impl Search {
     /// The matching films, by code; [`group`] sorts them for the list.
     pub fn run(&self) -> Vec<&'static Model> {
         let words: Vec<String> = self.text.split_whitespace().map(str::to_lowercase).collect();
         models()
             .iter()
-            .filter(|m| self.kind.is_none_or(|k| k == m.kind) && (m.current || !self.current_only) && has_words(m, &words))
+            .filter(|m| self.kind.is_none_or(|k| k == m.kind) &&has_words(m, &words))
             .collect()
     }
 }
@@ -205,7 +170,6 @@ fn has_words(m: &Model, words: &[String]) -> bool {
 }
 
 /// A brand's films, by type.
-#[allow(dead_code)] // for the film dialog
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrandGroup {
     pub brand: &'static str,
@@ -214,40 +178,47 @@ pub struct BrandGroup {
 }
 
 /// A film in the dialog's list: one line for all its codes.
-#[allow(dead_code)] // for the film dialog
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub name: &'static str,
     pub iso: Option<u32>,
-    /// Still sold under at least one of the codes.
-    pub current: bool,
     /// Never empty; the first is the one to take when the user picks the film (still sold, then
     /// one that [`named`] gives this film's name).
     pub codes: Vec<(u8, u8)>,
 }
 
-/// Films as brand -> type -> model, each in alphabetical order (numbers by value).
-#[allow(dead_code)] // for the film dialog
+/// The well-known makers, listed before the other brands.
+const MAKERS: [&str; 12] =
+    ["Kodak", "Fujifilm", "Ilford", "Agfa", "AgfaPhoto", "Konica", "Foma", "Kentmere", "Harman", "Lomography", "Rollei", "Ferrania"];
+
+/// One of the well-known makers.
+pub fn is_maker(brand: &str) -> bool {
+    MAKERS.contains(&brand)
+}
+
+/// Films as brand -> type -> model: the well-known makers first, then the other brands by the
+/// alphabet; the models so that a film line stays together ([`line_key`]).
 pub fn group(found: &[&'static Model]) -> Vec<BrandGroup> {
     type Codes = Vec<(bool, bool, (u8, u8))>;
     type Films = HashMap<(&'static str, Option<u32>), Codes>;
-    let mut brands: BTreeMap<(String, &'static str), BTreeMap<FilmType, Films>> = BTreeMap::new();
+    let mut brands: BTreeMap<(usize, String, &'static str), BTreeMap<FilmType, Films>> = BTreeMap::new();
     for m in found {
-        let c = (m.product, m.generation);
+        let c = m.code();
         let own_name = named(c.0, c.1).is_some_and(|(n, _)| n == m.full_name());
-        let types = brands.entry((m.brand.to_lowercase(), m.brand)).or_default();
+        let rank = MAKERS.iter().position(|b| *b == m.brand).unwrap_or(MAKERS.len());
+        let types = brands.entry((rank, m.brand.to_lowercase(), m.brand)).or_default();
         types.entry(m.kind).or_default().entry((m.name, m.iso)).or_default().push((!m.current, !own_name, c));
     }
     let entry = |((name, iso), mut codes): ((&'static str, Option<u32>), Codes)| {
         codes.sort_unstable();
-        Entry { name, iso, current: !codes[0].0, codes: codes.into_iter().map(|c| c.2).collect() }
+        Entry { name, iso, codes: codes.into_iter().map(|c| c.2).collect() }
     };
     brands
         .into_iter()
-        .map(|((_, brand), types)| {
+        .map(|((_, _, brand), types)| {
             let types = types.into_iter().map(|(kind, films)| {
                 let mut films: Vec<Entry> = films.into_iter().map(entry).collect();
-                films.sort_by_cached_key(|e| (natural(e.name), e.iso));
+                films.sort_by_cached_key(|e| (line_key(e.name), e.iso));
                 (kind, films)
             });
             BrandGroup { brand, types: types.collect() }
@@ -255,8 +226,10 @@ pub fn group(found: &[&'static Model]) -> Vec<BrandGroup> {
         .collect()
 }
 
-/// Sort key: text without case, numbers by value (Delta 100, Delta 400, Delta 3200).
-fn natural(s: &str) -> Vec<(u32, char)> {
+/// Sort key of a model: text without case, numbers by value and before letters, so that a line's
+/// speeds come in order ahead of its variants (Gold 100, Gold 200, Gold 1600, Gold II 100). Names
+/// that are only a number ("200") come after the named lines.
+fn line_key(s: &str) -> (bool, Vec<(bool, u32)>) {
     let mut key = Vec::new();
     let mut number = None;
     for c in s.to_lowercase().chars() {
@@ -264,44 +237,29 @@ fn natural(s: &str) -> Vec<(u32, char)> {
             number = Some(number.unwrap_or(0u32).saturating_mul(10).saturating_add(d));
             continue;
         }
-        key.extend(number.take().map(|n| (n, '0')));
-        key.push((0, c));
+        key.extend(number.take().map(|n| (false, n)));
+        key.push((true, c as u32));
     }
-    key.extend(number.map(|n| (n, '0')));
-    key
+    key.extend(number.map(|n| (false, n)));
+    (s.starts_with(|c: char| c.is_ascii_digit()), key)
 }
 
-fn title(name: &str, iso: Option<u32>) -> String {
+/// "Kodak Portra 400 (ISO 400)".
+pub fn title(name: &str, iso: Option<u32>) -> String {
     iso.map_or_else(|| name.to_string(), |i| format!("{name} (ISO {i})"))
 }
 
-/// The drop-down's films, in list order.
-pub fn list() -> Vec<Film> {
-    PICKER
-        .iter()
-        .filter_map(|&(product, generation)| {
-            let (name, iso) = named(product, generation)?;
-            Some(Film { product, generation, title: title(name, iso) })
-        })
-        .collect()
+/// "Kodak Portra 400 · ISO 400" (roll head, recent rolls).
+pub fn dotted(name: &str, iso: Option<u32>) -> String {
+    iso.map_or_else(|| name.to_string(), |i| format!("{name} \u{b7} ISO {i}"))
 }
 
-/// Indices of the films whose title contains every word of `query` (case-insensitive).
-pub fn filter(films: &[Film], query: &str) -> Vec<usize> {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    (0..films.len())
-        .filter(|&i| {
-            let t = films[i].title.to_lowercase();
-            words.iter().all(|w| t.contains(w))
-        })
-        .collect()
-}
-
-/// The film's name without the ISO and its ISO, for exported files' metadata: the film table's
-/// ("Kodak Portra 400"), else Kodak's table's label in title case ("Kodak Gold"), which also
-/// serves the codes our table has no single speed for; `None` when neither gives an ISO.
-pub fn name_iso(t: &ProdTable, product: u8, generation: u8) -> Option<(String, u32)> {
-    if let Some((name, Some(iso))) = named(product, generation) {
+/// The film's name without the ISO and its ISO, wherever the film is named: the film table's
+/// ("Kodak Portra 400"; the common name of films that share the code, without an ISO when their
+/// speeds differ), else Kodak's table's label in title case ("Kodak Gold"); `None` when neither
+/// has the code.
+pub fn name_iso(t: &ProdTable, product: u8, generation: u8) -> Option<(String, Option<u32>)> {
+    if let Some((name, iso)) = named(product, generation) {
         return Some((name.to_string(), iso));
     }
     let iso = t.iso(product, generation)?;
@@ -314,7 +272,7 @@ pub fn name_iso(t: &ProdTable, product: u8, generation: u8) -> Option<(String, u
         })
         .collect();
     let name = if words.is_empty() { format!("Film {product}-{generation}") } else { words.join(" ") };
-    Some((name, iso))
+    Some((name, Some(iso)))
 }
 
 /// The name of a code: the film table's, else Kodak's table's; `None` when neither has it.
@@ -381,21 +339,16 @@ mod tests {
         for &(name, iso, p, g) in KEPT {
             assert_eq!(named(p, g), Some((name, Some(iso))));
         }
-        // The drop-down still lists the first 15 of them, in this order.
-        let titles: Vec<String> = KEPT[..15].iter().map(|&(name, iso, ..)| title(name, Some(iso))).collect();
-        assert_eq!(list().into_iter().map(|f| f.title).collect::<Vec<_>>(), titles);
-        assert_eq!(filter(&list(), "portra 160"), [0]);
-        assert!(filter(&list(), "ilford").is_empty());
     }
 
     #[test]
     fn names_of_codes() {
         let t = ProdTable::bundled().unwrap();
         assert_eq!(describe(&t, 109, 9).unwrap(), "Ilford HP5 Plus (ISO 400)");
-        assert_eq!(name_iso(&t, 109, 9).unwrap(), ("Ilford HP5 Plus".to_string(), 400));
+        assert_eq!(name_iso(&t, 109, 9).unwrap(), ("Ilford HP5 Plus".to_string(), Some(400)));
         // Films of different speeds on one code: a common name and no ISO.
         assert_eq!(describe(&t, 110, 10).unwrap(), "Kentmere 100 or 400");
-        assert!(name_iso(&t, 110, 10).is_none());
+        assert_eq!(name_iso(&t, 110, 10).unwrap(), ("Kentmere 100 or 400".to_string(), None));
         // Only in Kodak's table; in neither.
         assert!(named(33, 0).is_none());
         assert!(describe(&t, 33, 0).unwrap().starts_with("ISO 800 - FUJI"));
@@ -409,18 +362,26 @@ mod tests {
         assert!(find("ilford 400 hp5").contains(&hp5[0]));
         assert!(!find("tmax 3200").is_empty());
         assert!(find("no such film").is_empty());
-        // Only black-and-white films still sold, grouped.
-        let now = Search { text: "ilford".into(), kind: Some(FilmType::BlackAndWhite), current_only: true };
-        let g = group(&now.run());
+        // Only black-and-white films, grouped.
+        let bw = Search { text: "ilford".into(), kind: Some(FilmType::BlackAndWhite) };
+        let g = group(&bw.run());
         assert_eq!(g.len(), 1);
         assert_eq!((g[0].brand, g[0].types.len(), g[0].types[0].0), ("Ilford", 1, FilmType::BlackAndWhite));
         let names: Vec<&str> = g[0].types[0].1.iter().map(|e| e.name).collect();
-        assert_eq!(names[..3], ["Delta 100", "Delta 400", "Delta 3200"]);
-        assert!(!names.contains(&"HP5"));
+        let at = names.iter().position(|n| *n == "Delta 100").unwrap();
+        assert_eq!(names[at..at + 3], ["Delta 100", "Delta 400", "Delta 3200"]);
         // One line for a film with several codes, the one still sold first.
         let kodak = group(&find("kodak gold"));
         let gold = kodak[0].types[0].1.iter().find(|e| e.name == "Gold 200").unwrap();
-        assert!(gold.current && gold.codes.len() > 1);
+        assert!(gold.codes.len() > 1);
         assert_eq!(gold.codes[0], (78, 2));
+        let golds: Vec<&str> = kodak[0].types[0].1.iter().map(|e| e.name).filter(|n| n.starts_with("Gold")).collect();
+        assert_eq!(golds[..6], ["Gold 100", "Gold 200", "Gold 400", "Gold 800", "Gold 1600", "Gold II 100"]);
+        // Every brand, the well-known makers first, the others by the alphabet.
+        let all: Vec<&str> = group(&find("")).iter().map(|g| g.brand).collect();
+        assert!(all.len() > 150);
+        assert_eq!(all[..3], ["Kodak", "Fujifilm", "Ilford"]);
+        let rest = &all[all.iter().position(|b| !is_maker(b)).unwrap()..];
+        assert!(rest.iter().all(|b| !is_maker(b)) && rest.is_sorted_by_key(|b| b.to_lowercase()));
     }
 }

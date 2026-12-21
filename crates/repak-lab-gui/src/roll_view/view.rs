@@ -54,11 +54,13 @@ impl RollUi {
             }
             .into(),
         );
-        let (text, items, cur, note) = l.map_or_else(Default::default, Self::film_view);
-        g.set_film_text(text.into());
-        set_if_changed(&self.film_items, items.into_iter().map(SharedString::from).collect());
-        g.set_film_current(cur);
-        g.set_film_note(note.into());
+        let film = l.map_or_else(Default::default, Self::film_panel);
+        g.set_film_name(film.name.into());
+        g.set_film_iso(film.iso.into());
+        g.set_film_tag(film.tag.into());
+        g.set_has_film(film.has_film);
+        g.set_film_can_use_detected(film.use_detected);
+        g.set_film_note(film.note.into());
         Self::progress_to(&g, self);
         if let Some(l) = l {
             let (w, h) = (l.cols as f32 * OV_SCALE, l.rows as f32 * OV_SCALE);
@@ -67,7 +69,7 @@ impl RollUi {
             let n = l.entries.len();
             // The panel's head: when the roll was scanned, then its facts in mono capitals.
             g.set_roll_title(crate::recent::date_label(&l.dir).into());
-            let film = export::film_meta(&l.ctx.roll, l.film).map(|(f, iso)| format!("{f} \u{b7} ISO {iso}\n"));
+            let film = export::film_meta(&l.ctx.roll, &l.film).map(|(f, iso)| crate::films::dotted(&f, iso) + "\n");
             g.set_roll_facts(
                 format!(
                     "{}{} \u{b7} {n} FRAME{} \u{b7} {} USED",
@@ -428,7 +430,7 @@ impl RollUi {
             return;
         }
         l.bal_busy = true;
-        let dx = kd.resolve(l.film).0;
+        let dx = kd.resolve(&l.film).0;
         let (ctx, tx, epoch, bgen) = (l.ctx.clone(), self.tx.clone(), self.epoch, l.bal_gen);
         std::thread::spawn(move || {
             let t0 = Instant::now();

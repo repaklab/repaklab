@@ -179,7 +179,6 @@ impl RollUi {
             bal_err: None,
             cache: Vec::new(),
             film: o.edits.film,
-            film_query: String::new(),
             ir_on: o.edits.ir_clean,
             roll_adjust: o.edits.roll_adjust,
             before: false,
@@ -213,21 +212,9 @@ impl RollUi {
         for i in 0..l.entries.len() {
             Self::queue(&mut l, epoch, i, Level::Thumb);
         }
-        // The start view's recent rolls: this one first.
-        let recent = crate::recent::Recent {
-            path: l.dir.to_string_lossy().into_owned(),
-            date: crate::recent::date_label(&l.dir),
-            film: export::film_meta(&l.ctx.roll, l.film).map_or_else(String::new, |(n, iso)| format!("{n} \u{b7} ISO {iso}")),
-            frames: l.entries.len(),
-            base: l.ctx.roll.mode.res.name().to_string(),
-        };
         self.loaded = Some(l);
+        self.remember_recent();
         if let Some(win) = self.win.upgrade() {
-            if let Some(d) = &self.cfg_dir {
-                let list = crate::recent::add(d, recent);
-                win.set_recent(crate::recent::to_model(&list));
-                *self.recent.borrow_mut() = list;
-            }
             let g = win.global::<RollState>();
             g.set_export_dest(self.loaded.as_ref().map_or_else(String::new, |l| repak_lab::pack::beside(&l.dir, "export").to_string_lossy().into_owned()).into());
             g.set_export_text("".into());

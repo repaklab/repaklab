@@ -2,8 +2,8 @@
 // view with the strip band (frame boxes), the film reel, and the side-panel sections for the roll
 // and the selected frame. Driven from Rust through the RollState global; built only from
 // components.slint.
-import { ScrollView } from "std-widgets.slint";
-import { Button, ButtonKind, Canvas, Caption, Check, CurveEditor, CurvePoint, EdgeLabel, EmptyState, FormField, Label, MessageLine, MonoText, Picker, ProgressBar, Section, Segmented, Slider, SliderRow, Sprockets, TextField, Theme, Tile, Toggle, Toolbar, Tone } from "components.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Button, ButtonKind, Canvas, Caption, Check, CurveEditor, CurvePoint, EdgeLabel, EmptyState, FormField, Label, ListRow, MessageLine, MonoText, Picker, ProgressBar, Section, Segmented, Slider, SliderRow, Sprockets, TextField, Theme, Tile, Toggle, Toolbar, Tone } from "components.slint";
 
 export struct TileItem {
     image: image,
@@ -31,6 +31,21 @@ export struct FrameItem {
     marked: bool,
     film: string,
     own: bool,
+}
+
+// The film dialog's lists: a brand with the number of its films listed (`divider`: a line above
+// it, where the well-known makers end); a film, or a heading over the films after it.
+export struct FilmBrand {
+    name: string,
+    count: int,
+    divider: bool,
+}
+
+export struct FilmRow {
+    head: bool,
+    text: string,
+    iso: string,
+    detected: bool,
 }
 
 export global RollState {
@@ -98,16 +113,27 @@ export global RollState {
     in property <bool> ir-available;
     in-out property <bool> ir-on;
     in property <string> ir-note;
-    // Film choice: the button text, the listed rows (Read from scan, Unknown, then the films that
-    // match the filter), the chosen row, and the filter text (kept by the popup's field).
-    in property <string> film-text;
-    in property <[string]> film-items;
-    in property <int> film-current: -1;
-    in-out property <string> film-query;
-    // Development: opens the film popup (script action film:open).
-    in property <bool> film-popup;
-    // Says what the choice does to the colour.
+    // The roll's film: name, ISO, "Detected" / "Chosen" (or empty), whether it has one, whether
+    // the one read can be taken again, and what it does to the colour.
+    in property <string> film-name;
+    in property <string> film-iso;
+    in property <string> film-tag;
+    in property <bool> has-film;
+    in property <bool> film-can-use-detected;
     in property <string> film-note;
+    // The "Choose film" dialog (roll_view/film.rs): open, the search text, the type tab, the lists
+    // (film-lists counts their changes), the brand and film rows selected (-1 none), whether the
+    // arrow keys are in the brand list, and the words over an empty list.
+    in property <bool> film-dialog;
+    in-out property <string> film-search;
+    in property <int> film-tab;
+    in property <[FilmBrand]> film-brands;
+    in property <[FilmRow]> film-rows;
+    in property <int> film-lists;
+    in property <int> film-brand-row: -1;
+    in property <int> film-row: -1;
+    in property <bool> film-in-brands;
+    in property <string> film-empty;
     // Export section.
     // JPEG only by default; TIFF and PNG on request.
     in-out property <bool> export-tiff: false;
@@ -233,8 +259,19 @@ export global RollState {
 
     callback set-kodak(bool);
     callback set-ir(bool);
-    callback film-filter(string);
-    callback film-pick(int);
+    callback film-open();
+    callback film-close();
+    callback film-use-detected();
+    callback film-search-edited(string);
+    callback film-set-tab(int);
+    callback film-set-brand(int);
+    callback film-select(int);
+    // Arrow keys: down / up, and into the brand list / back.
+    callback film-step(bool);
+    callback film-side(bool);
+    // Use the selected film; the film is not in the list.
+    callback film-use();
+    callback film-not-listed();
     callback export-browse();
     callback export-start();
     callback export-cancel();
@@ -1351,6 +1388,207 @@ export component AdjustSection inherits Section {
     }
 }
 
+// Left panel while reviewing: the roll's film, read from its edge or chosen.
+export component FilmSection inherits Section {
+    title: "Film";
+    HorizontalLayout {
+        spacing: Theme.space-2;
+        Label {
+            text: RollState.film-name;
+            strong: RollState.has-film;
+            secondary: !RollState.has-film;
+            horizontal-stretch: 1;
+        }
+        if RollState.film-iso != "": MonoText {
+            text: RollState.film-iso;
+        }
+    }
+    if RollState.film-tag != "": Label {
+        text: RollState.film-tag;
+        secondary: true;
+        small: true;
+    }
+    HorizontalLayout {
+        spacing: Theme.space-2;
+        Button {
+            text: RollState.has-film ? "Change\u{2026}" : "Choose film\u{2026}";
+            horizontal-stretch: 1;
+            clicked => { RollState.film-open(); }
+        }
+        if RollState.film-can-use-detected: Button {
+            text: "Use detected";
+            horizontal-stretch: 1;
+            clicked => { RollState.film-use-detected(); }
+        }
+    }
+    if RollState.film-note != "": Label {
+        text: RollState.film-note;
+        secondary: true;
+        small: true;
+    }
+}
+
+// The "Choose film" dialog's body: search, type, brands on the left, films on the right. The keys
+// stay in the search field: up / down move in the films (or the brands, after left; right goes
+// back), Enter uses the film.
+export component FilmChooser inherits FocusScope {
+    capture-key-pressed(e) => {
+        if (e.text == Key.UpArrow || e.text == Key.DownArrow) {
+            RollState.film-step(e.text == Key.DownArrow);
+            return accept;
+        }
+        // While there is text, left and right belong to it.
+        if (RollState.film-search == "" && (e.text == Key.LeftArrow || e.text == Key.RightArrow)) {
+            RollState.film-side(e.text == Key.LeftArrow);
+            return accept;
+        }
+        reject
+    }
+    // Once, when the lists have been laid out: scroll to the roll's film.
+    property <bool> placed;
+    Timer {
+        interval: 20ms;
+        running: !root.placed;
+        triggered => {
+            root.placed = true;
+            brands.reveal();
+            films.show();
+        }
+    }
+    VerticalLayout {
+        spacing: Theme.space-3;
+        field := TextField {
+            placeholder-text: "Search by name, brand, ISO or DX code";
+            text <=> RollState.film-search;
+            edited(t) => { RollState.film-search-edited(t); }
+            accepted => { RollState.film-use(); }
+            init => { self.focus(); }
+        }
+        HorizontalLayout {
+            Segmented {
+                items: ["All", "Colour negative", "B&W", "Slide"];
+                current: RollState.film-tab;
+                selected(i) => { RollState.film-set-tab(i); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: Theme.space-3;
+            Canvas {
+                width: 200px;
+                border-radius: Theme.radius;
+                brands := ListView {
+                    property <int> gen: RollState.film-lists;
+                    property <int> at: RollState.film-brand-row;
+                    property <length> room: self.visible-height;
+                    public function reveal() {
+                        if (self.at >= 0 && self.room > 0px) {
+                            self.ensure-row-visible(self.at, ScrollBehavior.instant);
+                        }
+                    }
+                    changed gen => { self.reveal(); }
+                    changed at => { self.reveal(); }
+                    changed room => { self.reveal(); }
+                    for b[i] in RollState.film-brands: Rectangle {
+                        height: Theme.control-height;
+                        ListRow {
+                            width: parent.width;
+                            text: b.name;
+                            value: b.count;
+                            selected: i == RollState.film-brand-row;
+                            active: RollState.film-in-brands;
+                            clicked => { RollState.film-set-brand(i); }
+                        }
+                        if b.divider: Rectangle {
+                            y: 0;
+                            height: 1px;
+                            background: Theme.border;
+                        }
+                    }
+                }
+            }
+            Canvas {
+                horizontal-stretch: 1;
+                border-radius: Theme.radius;
+                films := ListView {
+                    property <int> gen: RollState.film-lists;
+                    property <int> at: RollState.film-row;
+                    property <length> room: self.visible-height;
+                    function reveal() {
+                        if (self.at >= 0 && self.room > 0px) {
+                            self.ensure-row-visible(self.at, ScrollBehavior.instant);
+                        }
+                    }
+                    // Other films: from the top, or where the selected one is, with some of the
+                    // films after it.
+                    public function show() {
+                        self.content-y = 0px;
+                        if (self.at >= 0 && self.room > 0px) {
+                            self.ensure-row-visible(min(self.at + 4, RollState.film-rows.length - 1), ScrollBehavior.instant);
+                        }
+                        self.reveal();
+                    }
+                    changed gen => { self.show(); }
+                    changed at => { self.reveal(); }
+                    changed room => { self.reveal(); }
+                    for f[i] in RollState.film-rows: Rectangle {
+                        height: Theme.control-height;
+                        if f.head: HorizontalLayout {
+                            padding-left: Theme.space-3;
+                            padding-top: Theme.space-1;
+                            Caption {
+                                text: f.text;
+                                overflow: elide;
+                            }
+                        }
+                        if !f.head: ListRow {
+                            width: parent.width;
+                            text: f.text;
+                            value: f.iso;
+                            tag: f.detected ? "Detected" : "";
+                            selected: i == RollState.film-row;
+                            active: !RollState.film-in-brands;
+                            clicked => { RollState.film-select(i); }
+                            double-clicked => {
+                                RollState.film-select(i);
+                                RollState.film-use();
+                            }
+                        }
+                    }
+                }
+                if RollState.film-empty != "": Label {
+                    x: Theme.space-6;
+                    width: parent.width - 2 * Theme.space-6;
+                    text: RollState.film-empty;
+                    secondary: true;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: Theme.space-2;
+            Button {
+                text: "My film isn't listed";
+                kind: ButtonKind.quiet;
+                clicked => { RollState.film-not-listed(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Cancel";
+                kind: ButtonKind.quiet;
+                clicked => { RollState.film-close(); }
+            }
+            Button {
+                text: "Use this film";
+                kind: ButtonKind.primary;
+                enabled: RollState.film-row >= 0;
+                clicked => { RollState.film-use(); }
+            }
+        }
+    }
+}
+
 // Left panel while reviewing: how the frames are coloured.
 export component RenderingSection inherits Section {
     title: "Colour";
@@ -1364,25 +1602,6 @@ export component RenderingSection inherits Section {
         text: RollState.kodak-on ? RollState.kodak-note : RollState.kodak-available ? "Plain shows the scan with our own film-base and tone step, without Kodak's colour balance." : RollState.kodak-note;
         secondary: true;
         small: true;
-    }
-    FormField {
-        label: "Film";
-        Picker {
-            text: RollState.film-text;
-            items: RollState.film-items;
-            current: RollState.film-current;
-            query <=> RollState.film-query;
-            open-now: RollState.film-popup;
-            enabled: RollState.has-roll && RollState.kodak-available;
-            query-edited(t) => { RollState.film-filter(t); }
-            picked(i) => { RollState.film-pick(i); }
-        }
-    }
-    Label {
-        text: RollState.film-note;
-        secondary: true;
-        small: true;
-        visible: RollState.kodak-available;
     }
     if RollState.ir-available: Toggle {
         text: "Dust removal (IR)";

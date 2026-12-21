@@ -570,6 +570,57 @@ export component Picker inherits Rectangle {
     }
 }
 
+// One row of a list: the text, a small amber word after it (`tag`) and a mono value at the right
+// end. `active`: the arrow keys are in this list, so the selected row is drawn stronger.
+export component ListRow inherits Rectangle {
+    in property <string> text;
+    in property <string> tag;
+    in property <string> value;
+    in property <bool> selected;
+    in property <bool> active: true;
+    callback clicked();
+    callback double-clicked();
+    height: Theme.control-height;
+    border-radius: Theme.radius-small;
+    background: selected ? (active ? Theme.accent-subtle : Theme.raised-hover) : ta.has-hover ? Theme.raised-hover : transparent;
+    accessible-role: list-item;
+    accessible-label: text;
+    accessible-item-selected: selected;
+    accessible-action-default => { clicked(); }
+    if root.selected && root.active: Rectangle {
+        x: 0;
+        width: Theme.select-width;
+        background: Theme.accent;
+    }
+    HorizontalLayout {
+        padding-left: Theme.space-3;
+        padding-right: Theme.space-3;
+        spacing: Theme.space-2;
+        Text {
+            text: root.text;
+            color: root.selected && root.active ? Theme.accent : Theme.text;
+            font-size: Theme.font-body;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.tag != "": Text {
+            text: root.tag;
+            color: Theme.accent;
+            font-size: Theme.font-small;
+            vertical-alignment: center;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        MonoText {
+            text: root.value;
+            horizontal-alignment: right;
+        }
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+        double-clicked => { root.double-clicked(); }
+    }
+}
+
 // A check box with a label.
 export component Check inherits Rectangle {
     in property <string> text;
@@ -1062,6 +1113,11 @@ export component Dialog inherits Rectangle {
     // A question that can lose work (replace files): a warning-coloured frame.
     in property <bool> warning;
     in property <length> max-card-width: 560px;
+    // Above 0: the card is this high (up to the window) whatever it holds, and the body fills it
+    // (a dialog with a long list).
+    in property <length> card-height: 0px;
+    // The dialog takes the keyboard focus when it opens; false: an input in it does.
+    in property <bool> take-focus: true;
     callback close();
     background: Theme.scrim;
     TouchArea { }
@@ -1075,7 +1131,7 @@ export component Dialog inherits Rectangle {
         }
         Rectangle {
             width: min(root.width - 2 * Theme.space-6, root.max-card-width);
-            height: min(root.height - 2 * Theme.space-6, card.preferred-height);
+            height: min(root.height - 2 * Theme.space-6, root.card-height > 0px ? root.card-height : card.preferred-height);
             background: Theme.overlay;
             border-radius: Theme.radius-large;
             border-width: Theme.border-width;
@@ -1084,7 +1140,7 @@ export component Dialog inherits Rectangle {
             accessible-role: groupbox;
             accessible-label: root.title;
             card := VerticalLayout {
-                alignment: start;
+                alignment: root.card-height > 0px ? LayoutAlignment.stretch : LayoutAlignment.start;
                 Rectangle {
                     height: Theme.bar-height;
                     HorizontalLayout {
@@ -1120,7 +1176,7 @@ export component Dialog inherits Rectangle {
             }
         }
     }
-    init => { keys.focus(); }
+    init => { if (root.take-focus) { keys.focus(); } }
 }
 
 // The action row at the end of a dialog body: optional note on the left, buttons on the right.

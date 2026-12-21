@@ -451,7 +451,7 @@ impl Roll {
                 let n = scale.min(fh - y * scale).max(1);
                 let mut acc = [0u32; 3];
                 for k in 0..n {
-                    let o = render.kodak.pixel(line[y * scale + k]);
+                    let o = render.tlb.pixel(line[y * scale + k]);
                     for c in 0..3 {
                         acc[c] += o[c] as u32;
                     }

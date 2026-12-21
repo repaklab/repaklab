@@ -90,9 +90,76 @@ pub struct DraParams {
     high: Ttc,
 }
 
+/// CNA's settings from `ansel-cna-default-default.dpi`. The `[0]`/`[1]` pairs are the dark and
+/// light halves of the tone scale.
+#[derive(Debug, Clone)]
+struct CnaParams {
+    hist_size: usize,
+    bucket: usize,
+    pivot: usize,
+    smoothing_factor: f64,
+    lap_sigma: f64,
+    threshold_mult: f64,
+    min_lap_ratio: f64,
+    min_pos_threshold: i64,
+    threshold_reduction: f64,
+    min_pivot_pct: f64,
+    max_pivot_pct: f64,
+    coarse_sigma: f64,
+    blend: f64,
+    mean_sigma: [f64; 2],
+    max_contrast_gain: [f64; 2],
+    min_gauss_sigma: f64,
+    max_gauss_sigma: f64,
+    min_slope: f64,
+    max_slope: f64,
+    tone_sigma: f64,
+    elmo_critical_pct: f64,
+    elmo_sat_threshold: i64,
+    elmo_limits: [i64; 4],
+}
+
+impl CnaParams {
+    fn read(d: &Dpi) -> Result<CnaParams> {
+        if d.int("redShift")? != 0 || d.int("greenShift")? != 0 || d.int("blueShift")? != 0 {
+            return Err("cna dpi: only zero channel shifts are implemented".into());
+        }
+        Ok(CnaParams {
+            hist_size: d.int("histSize")? as usize,
+            bucket: d.int("bucketSize")? as usize,
+            pivot: d.int("pivot")? as usize,
+            smoothing_factor: d.num("smoothingSizeFactor")?,
+            lap_sigma: d.num("laplacianHistSmoothingSigma")?,
+            threshold_mult: d.num("thresholdMultiplier")?,
+            min_lap_ratio: d.num("minLapPixelRatio")?,
+            min_pos_threshold: d.int("minPosThreshold")?,
+            threshold_reduction: d.num("thresholdReductionFactor")?,
+            min_pivot_pct: d.num("minPivotPercentile")?,
+            max_pivot_pct: d.num("maxPivotPercentile")?,
+            coarse_sigma: d.num("coarseHistSmoothingSigma")?,
+            blend: d.num("blend")?,
+            mean_sigma: [d.num("darkMeanSigma")?, d.num("lightMeanSigma")?],
+            max_contrast_gain: [d.num("darkMaxContrastGain")?, d.num("lightMaxContrastGain")?],
+            min_gauss_sigma: d.num("minGaussSigma")?,
+            max_gauss_sigma: d.num("maxGaussSigma")?,
+            min_slope: d.num("minSlope")?,
+            max_slope: d.num("maxSlope")?,
+            tone_sigma: d.num("toneScaleSmoothingSigma")?,
+            elmo_critical_pct: d.num("elmoCriticalPercent")?,
+            elmo_sat_threshold: d.int("elmoSatThreshold")?,
+            elmo_limits: [
+                d.int("elmoRedLimit")?,
+                d.int("elmoGreenLimit")?,
+                d.int("elmoBlueLimit")?,
+                d.int("elmoNeutralLimit")?,
+            ],
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Params {
-    cna: Dpi,
+    cna: CnaParams,
     pub dra: DraParams,
     cs_fixed: usize,
     cs_lut: usize,
@@ -106,10 +173,7 @@ pub struct Params {
 impl Params {
     pub fn load(src: &Source) -> Result<Params> {
         let dp = "dataPathItems";
-        let cna = Dpi::read(src, &format!("{dp}/cna/ansel-cna-default-default.dpi"))?;
-        if cna.int("redShift")? != 0 || cna.int("greenShift")? != 0 || cna.int("blueShift")? != 0 {
-            return Err("cna dpi: only zero channel shifts are implemented".into());
-        }
+        let cna = CnaParams::read(&Dpi::read(src, &format!("{dp}/cna/ansel-cna-default-default.dpi"))?)?;
         let dd = format!("{dp}/dra");
         let d = Dpi::read(src, &format!("{dd}/ansel-dra-default-default.dpi"))?;
         let f = |k: &str| -> Result<f32> { Ok(d.num(k)? as f32) };
@@ -313,10 +377,7 @@ pub struct Cna {
 /// CNA on the analysis image (interleaved RGB, `w` × `h`).
 pub fn cna(small: &[i32], w: usize, h: usize, p: &Params) -> Result<Cna> {
     let d = &p.cna;
-    let hist_size = d.int("histSize")? as usize;
-    let bucket = d.int("bucketSize")? as usize;
-    let mut pivot = d.int("pivot")? as usize;
-    let sf = d.num("smoothingSizeFactor")?;
+    let (hist_size, bucket, mut pivot, sf) = (d.hist_size, d.bucket, d.pivot, d.smoothing_factor);
     let nn: Vec<i64> = small.chunks_exact(3).map(|c| (c[0] as i64 + c[1] as i64 + c[2] as i64 + 1) / 3).collect();
     let (iw, ih) = (w - 2, h - 2);
     let mut lap = Vec::with_capacity(iw * ih);
@@ -352,7 +413,7 @@ pub fn cna(small: &[i32], w: usize, h: usize, p: &Params) -> Result<Cna> {
             lh[(l + half) as usize] += 1.0;
         }
     }
-    let lhs: Vec<f64> = smooth(&lh, d.num("laplacianHistSmoothingSigma")?, sf).iter().map(|&v| v as f64).collect();
+    let lhs: Vec<f64> = smooth(&lh, d.lap_sigma, sf).iter().map(|&v| v as f64).collect();
     let (mut peak, mut best) = (half as usize + 1, f64::NEG_INFINITY);
     for i in half as usize + 1..hist_size - 2 {
         let d2 = lhs[i + 1] + lhs[i - 1] - 2.0 * lhs[i];
@@ -361,10 +422,10 @@ pub fn cna(small: &[i32], w: usize, h: usize, p: &Params) -> Result<Cna> {
             peak = i;
         }
     }
-    let mut t = ftol((peak as i64 - half) as f64 * d.num("thresholdMultiplier")? + 0.5);
-    let min_pix = ftol((iw * ih) as f64 * d.num("minLapPixelRatio")? + 0.5);
-    let min_pos = d.int("minPosThreshold")?;
-    let red = d.num("thresholdReductionFactor")?;
+    let mut t = ftol((peak as i64 - half) as f64 * d.threshold_mult + 0.5);
+    let min_pix = ftol((iw * ih) as f64 * d.min_lap_ratio + 0.5);
+    let min_pos = d.min_pos_threshold;
+    let red = d.threshold_reduction;
     let identity = |t: i64| Cna {
         lut: (0..hist_size as i64).collect(),
         identity: true,
@@ -391,7 +452,7 @@ pub fn cna(small: &[i32], w: usize, h: usize, p: &Params) -> Result<Cna> {
         }
     }
     let mut frac = eh[..=pivot].iter().sum::<i64>() as f64 / cnt as f64;
-    let (pmin, pmax) = (d.num("minPivotPercentile")?, d.num("maxPivotPercentile")?);
+    let (pmin, pmax) = (d.min_pivot_pct, d.max_pivot_pct);
     if frac < pmin || frac > pmax {
         frac = if frac < pmin { pmin } else { pmax };
         let tg = ftol(cnt as f64 * frac + 0.5);
@@ -399,7 +460,7 @@ pub fn cna(small: &[i32], w: usize, h: usize, p: &Params) -> Result<Cna> {
     }
     let n = hist_size / bucket;
     let coarse_f: Vec<f64> = (0..n).map(|i| eh[i * bucket..(i + 1) * bucket].iter().sum::<i64>() as f32 as f64).collect();
-    let coarse: Vec<i64> = smooth(&coarse_f, d.num("coarseHistSmoothingSigma")?, sf).iter().map(|&v| ftol(v as f64 + 0.5)).collect();
+    let coarse: Vec<i64> = smooth(&coarse_f, d.coarse_sigma, sf).iter().map(|&v| ftol(v as f64 + 0.5)).collect();
     let p = pivot / bucket;
     let norm = |h: &[i64]| -> Vec<f32> {
         let s = h.iter().sum::<i64>() as f32 as f64;
@@ -408,26 +469,26 @@ pub fn cna(small: &[i32], w: usize, h: usize, p: &Params) -> Result<Cna> {
     let a = norm(&coarse);
     let mut lutf = vec![0f64; n];
     let mut light = (0.0, 0.0);
-    for (name, down) in [("dark", true), ("light", false)] {
+    for (half, down) in [(0, true), (1, false)] {
         let (s_in, s_out, tgt) = target_hist(
             &coarse,
             p,
-            d.num("blend")?,
-            d.num(&format!("{name}MeanSigma"))? / bucket as f64,
-            d.num(&format!("{name}MaxContrastGain"))?,
-            d.num("minGaussSigma")?,
-            d.num("maxGaussSigma")?,
+            d.blend,
+            d.mean_sigma[half] / bucket as f64,
+            d.max_contrast_gain[half],
+            d.min_gauss_sigma,
+            d.max_gauss_sigma,
             sf,
         );
         let tg = ftol(tgt.iter().sum::<i64>() as f64 * frac + 0.5);
         let q = argmax_ge(&cumsum(&tgt), tg);
         let b = norm(&tgt);
-        specify(&mut lutf, &a, &b, p, q, d.num("minSlope")?, d.num("maxSlope")?, down);
+        specify(&mut lutf, &a, &b, p, q, d.min_slope, d.max_slope, down);
         if !down {
             light = (s_in * bucket as f64, s_out * bucket as f64);
         }
     }
-    let lutf = smooth(&lutf, d.num("toneScaleSmoothingSigma")?, sf);
+    let lutf = smooth(&lutf, d.tone_sigma, sf);
     let mut lut = expand(&lutf, hist_size);
     let off = pivot as i64 - lut[pivot];
     for v in &mut lut {
@@ -436,10 +497,10 @@ pub fn cna(small: &[i32], w: usize, h: usize, p: &Params) -> Result<Cna> {
     // ELMO: share of saturated dark red/green/blue pixels, only when the light half was
     // compressed.
     let mut elmo = false;
-    let crit = d.num("elmoCriticalPercent")?;
+    let crit = d.elmo_critical_pct;
     if light.1 < light.0 && crit < 100.0 {
-        let lim = d.int("elmoSatThreshold")?;
-        let (rl, gl, bl, nl) = (d.int("elmoRedLimit")?, d.int("elmoGreenLimit")?, d.int("elmoBlueLimit")?, d.int("elmoNeutralLimit")?);
+        let lim = d.elmo_sat_threshold;
+        let [rl, gl, bl, nl] = d.elmo_limits;
         let hits = small
             .chunks_exact(3)
             .filter(|c| {

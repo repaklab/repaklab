@@ -375,8 +375,7 @@ mod tests {
     /// one tinted pixel keeps it RGB.
     #[test]
     fn neutral_images_written_grey() {
-        let dir = std::env::temp_dir().join(format!("pakon-grey-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::pack::scratch("grey");
         let rgb: Vec<u16> = [100u16, 100, 100, 7000, 7000, 7000].to_vec();
         let g = neutral(&rgb).expect("neutral");
         assert_eq!(g, [100, 7000]);
@@ -396,8 +395,7 @@ mod tests {
 
     #[test]
     fn tiff_and_png_have_expected_layout() {
-        let dir = std::env::temp_dir().join(format!("pakon-export-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::pack::scratch("export");
         let rgb16: Vec<u16> = (0..2 * 2 * 3).map(|i| i as u16 * 1000).collect();
         let t = dir.join("a.tif");
         let meta = ImageMeta { film: Some("Kodak Portra 400".into()), iso: Some(400), frame: Some("17A".into()) };

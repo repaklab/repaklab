@@ -232,6 +232,23 @@ pub enum FilmChoice {
     Code(u8, u8),
 }
 
+impl FilmChoice {
+    /// The edits.toml word (`film = ...`); a code's numbers go in `film_code`.
+    pub fn name(self) -> &'static str {
+        match self {
+            FilmChoice::FromScan => "scan",
+            FilmChoice::Unknown => "unknown",
+            FilmChoice::Other => "other",
+            FilmChoice::Code(..) => "code",
+        }
+    }
+
+    /// The choice for an edits.toml word other than "code" (which needs `film_code`).
+    fn parse_plain(s: &str) -> Option<FilmChoice> {
+        [FilmChoice::FromScan, FilmChoice::Unknown, FilmChoice::Other].into_iter().find(|f| f.name() == s)
+    }
+}
+
 /// The order the frames of a roll are shown, exported and (where names are positional) named in
 /// (ours, docs/design/gui.md §4.8). Presentation only: every box keeps its own edits whatever its
 /// place.
@@ -252,6 +269,22 @@ pub enum Order {
 }
 
 impl Order {
+    const ALL: [Order; 4] = [Order::Film, Order::Reversed, Order::Manual, Order::Scanned];
+
+    /// The edits.toml word (`order = ...`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Order::Film => "film",
+            Order::Reversed => "reversed",
+            Order::Manual => "manual",
+            Order::Scanned => "scanned",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Order> {
+        Order::ALL.into_iter().find(|o| o.name() == s)
+    }
+
     /// Indices into `boxes` in the order they are shown (`dirs`: which way the roll and each of
     /// its strips were read).
     pub fn apply(self, boxes: &[FrameBox], dirs: &Directions) -> Vec<usize> {
@@ -403,21 +436,15 @@ impl Edits {
              # `adjust` takes the roll's; `adjust = {{}}` is its own, all neutral.\n\
              format = \"{FORMAT}\"\nversion = 1\n\nroll_orient = {}\norder = \"{}\"\npicture_format = \"{}\"\neven_light = {}\nir_clean = {}\n",
             orient_toml(self.roll_orient),
-            match self.order {
-                Order::Film => "film",
-                Order::Reversed => "reversed",
-                Order::Manual => "manual",
-                Order::Scanned => "scanned",
-            },
+            self.order.name(),
             self.format.name(),
             self.even_light,
             self.ir_clean
         );
-        match self.film {
-            FilmChoice::FromScan => t.push_str("film = \"scan\"\n"),
-            FilmChoice::Unknown => t.push_str("film = \"unknown\"\n"),
-            FilmChoice::Other => t.push_str("film = \"other\"\n"),
-            FilmChoice::Code(p, g) => t.push_str(&format!("film = \"code\"\nfilm_code = [{p}, {g}]  # DX product, generation\n")),        }
+        t.push_str(&format!("film = \"{}\"\n", self.film.name()));
+        if let FilmChoice::Code(p, g) = self.film {
+            t.push_str(&format!("film_code = [{p}, {g}]  # DX product, generation\n"));
+        }
         t.push_str(&format!("roll_adjust = {}\n", adjust_toml(&self.roll_adjust)));
         for b in &self.boxes {
             t.push_str(&format!(
@@ -451,27 +478,22 @@ impl Edits {
         if let Some(v) = t.get("roll_orient") {
             e.roll_orient = orient_from(v)?;
         }
-        e.order = match s("order") {
-            None | Some("film") => Order::Film,
-            Some("reversed") => Order::Reversed,
-            Some("manual") => Order::Manual,
-            Some("scanned") => Order::Scanned,
-            Some(x) => return Err(format!("order {x:?}")),
-        };
+        if let Some(x) = s("order") {
+            e.order = Order::parse(x).ok_or(format!("order {x:?}"))?;
+        }
         if let Some(f) = s("picture_format") {
             e.format = Choice::parse(f).ok_or(format!("picture_format {f:?}"))?;
         }
         e.even_light = b("even_light", true);
         e.ir_clean = b("ir_clean", true);
         e.film = match s("film") {
-            None | Some("scan") => FilmChoice::FromScan,
-            Some("unknown") => FilmChoice::Unknown,
-            Some("other") => FilmChoice::Other,
+            None => FilmChoice::FromScan,
             Some("code") => {
                 let c = t.get("film_code").and_then(toml::Value::as_array).ok_or("film_code missing")?;
                 let n = |i: usize, max: i64| c.get(i).and_then(toml::Value::as_integer).filter(|x| (0..=max).contains(x)).ok_or("film_code: [product 0..127, generation 0..15]");
                 FilmChoice::Code(n(0, 127)? as u8, n(1, 15)? as u8)
-            }            Some(x) => return Err(format!("film {x:?}")),
+            }
+            Some(x) => FilmChoice::parse_plain(x).ok_or(format!("film {x:?}"))?,
         };
         if let Some(a) = t.get("roll_adjust") {
             e.roll_adjust = adjust_from(a.as_table().ok_or("roll_adjust: not a table")?).map_err(|x| format!("roll_adjust: {x}"))?;

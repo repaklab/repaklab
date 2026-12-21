@@ -142,8 +142,9 @@ impl Tables {
             return Err(format!("PakonIMAu.dll sha256 {digest}: not the known build (its tables are read at fixed addresses)"));
         }
         let nb = super::features::NB;
-        let t = dll.read(MODE1_TABLE_VA, 44)?;
-        let mode1 = std::array::from_fn(|i| u16::from_le_bytes([t[2 * i], t[2 * i + 1]]));
+        let mode1 = crate::bytes::u16s_from_le(&dll.read(MODE1_TABLE_VA, 44)?)
+            .try_into()
+            .map_err(|_| "PakonIMAu.dll: mode1 table cut short".to_string())?;
         let weight = dll.read(TABS_UNKNOWN_VA.0, nb)?.iter().map(|&b| b as i8).collect();
         let mask = crate::bytes::u32s_from_le(&dll.read(TABS_UNKNOWN_VA.1, nb * 4)?);
         Ok(Tables { mode1, weight, mask })

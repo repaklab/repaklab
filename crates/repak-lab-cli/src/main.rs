@@ -306,63 +306,8 @@ enum Command {
         /// The packed roll (`.fx35`; the scan's dark_/bright_ tables and negmatrix.txt are used
         /// if it kept them).
         dir: PathBuf,
-        /// A led-cal output directory whose tables to use when the scan kept none (without
-        /// either, gains are derived from the strip's own film base).
-        #[arg(long)]
-        tables: Option<PathBuf>,
-        /// An eeprom-backup directory to take the unit's NegMatrix from (for scans that did
-        /// not save negmatrix.txt; overrides it if both exist).
-        #[arg(long)]
-        eeprom: Option<PathBuf>,
-        /// Output directory (default <stem>_frames beside the roll).
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Write TLB's 12-bit colour output (x 16) to the TIFFs instead of the display values.
-        #[arg(long)]
-        kodak12: bool,
-        /// Also render each colour-negative frame the way Kodak's software does (our
-        /// implementation of its decoded rules, docs/design/session.md §12) to
-        /// frame_NN_kodak.png (8-bit sRGB), with the roll's balance numbers in kodak.txt.
-        /// Kodak's data files are bundled with the program.
-        #[arg(long)]
-        kodak: bool,
-        /// As --kodak, but read Kodak's data files from this install (e.g.
-        /// original/iso/fx35install) instead of the bundle (verification override).
-        #[arg(long)]
-        kodak_install: Option<PathBuf>,
-        /// With --kodak: also run our decoded auto-tone stage (CNA, DRA, CITRAS/AST).
-        /// Off by default: compared with Kodak's real output it diverges (washed-out look).
-        #[arg(long)]
-        kodak_tone: bool,
-        /// With --kodak: balance only frames FIRST-LAST (1-based, inclusive) as one roll
-        /// and render only those, as the original software does with the frames of one scan.
-        #[arg(long, value_parser = parse_range)]
-        kodak_roll: Option<(usize, usize)>,
-        /// With --kodak: build the SCPLut from the roll's FOS line as decoded. Off by
-        /// default: Kodak's own output of the same film shows an identity SCPLut (the built
-        /// table gives a yellow cast).
-        #[arg(long)]
-        kodak_scplut: bool,
-        /// With --kodak: the film's DX code PRODUCT-GEN as the original software would
-        /// have read it. Default: none (our scans read no DX); Kodak then has no FOS (no
-        /// illuminant line, identity SCPLut), which is what its output of DX-less films shows.
-        #[arg(long, value_parser = parse_dx)]
-        kodak_dx: Option<(i16, i16)>,
-        /// IR scans: also write each frame cleaned of dust and scratches found in the
-        /// IR plane (frame_NN_clean.tif/png) and the defect mask (frame_NN_mask.png); ours,
-        /// docs/design/ir-clean.md. The uncleaned frames are written as always.
-        #[arg(long)]
-        ir_clean: bool,
-        /// Picture format: auto (full frame, half frame or XPan panorama from the strip; full
-        /// frames and panoramas may mix), or full (exactly the original's framing), half,
-        /// xpan for the whole strip (ours, docs/design/frame-geometry.md).
-        #[arg(long, default_value = "auto", value_parser = parse_format)]
-        format: repak_lab::frames::Choice,
-        /// Leave out the even-light step across the line (colour negative: gains from the
-        /// scan's own film base that undo the falloff towards the line ends; ours,
-        /// docs/design/frame-geometry.md §3). strip.raw is never changed either way.
-        #[arg(long)]
-        no_flatten: bool,
+        #[command(flatten)]
+        opts: frames::Opts,
     },
     /// The IR plane of an IR scan (offline, no USB): writes <stem>_ir/ir.png beside the roll (the
     /// IR plane corrected with its dark/bright tables), ir-mask.png (the dust and scratch mask)
@@ -393,52 +338,8 @@ enum Command {
     PrintSheets {
         /// The packed roll (`.fx35`).
         roll: PathBuf,
-        /// Paper: 4x6, 5x7, 8x10, 3.5x5, a6, a5, a4, letter, selphy-postcard, selphy-l,
-        /// selphy-card, selphy-square.
-        #[arg(long, default_value = "4x6")]
-        paper: String,
-        /// single, grid or index.
-        #[arg(long, default_value = "single")]
-        layout: String,
-        /// Grid: the print size, a paper name (e.g. 4x6).
-        #[arg(long, default_value = "4x6")]
-        cell: String,
-        /// Index: frames across.
-        #[arg(long, default_value_t = 6)]
-        cols: usize,
-        /// fill (crop to the edge) or fit (whole frame); default fill, fit on selphy-l.
-        #[arg(long)]
-        fit: Option<String>,
-        /// White border (single) or outer margin (grid, index), mm.
-        #[arg(long, default_value_t = 0.0)]
-        border: f64,
-        /// Bleed past the paper edge, mm (default: the paper's, 2 on SELPHY sizes).
-        #[arg(long)]
-        bleed: Option<f64>,
-        /// auto, portrait or landscape.
-        #[arg(long, default_value = "auto")]
-        orientation: String,
-        /// Never turn a frame to fit its print.
-        #[arg(long)]
-        no_rotate: bool,
-        /// No cut marks on grid sheets.
-        #[arg(long)]
-        no_cut_marks: bool,
-        /// Caption under each print (needs a border or gap): %frame%, %no%, %roll%.
-        #[arg(long, default_value = "")]
-        caption: String,
-        /// Prints of each frame (single, grid).
-        #[arg(long, default_value_t = 1)]
-        copies: usize,
-        /// Every frame, not only those marked Use.
-        #[arg(long)]
-        all: bool,
-        /// JPEG quality.
-        #[arg(long, default_value_t = 95)]
-        quality: u8,
-        /// Output directory (default <stem>_print beside the roll).
-        #[arg(long)]
-        out: Option<PathBuf>,
+        #[command(flatten)]
+        opts: print_sheets::Opts,
     },
     /// Write the Kodak data bundle (crates/repak-lab/data/kodak) from a Kodak install:
     /// the data files the renderer and the DX table read, plus the numbers taken from
@@ -567,78 +468,10 @@ fn main() -> Result<()> {
                 dx_diag(dry_run)
             }
         }
-        Command::Frames {
-            dir,
-            tables,
-            eeprom,
-            out,
-            kodak12,
-            kodak,
-            kodak_install,
-            kodak_tone,
-            kodak_roll,
-            kodak_scplut,
-            kodak_dx,
-            ir_clean,
-            format,
-            no_flatten,
-        } => frames::frames(
-            &dir,
-            &frames::Opts {
-                tables: tables.as_deref(),
-                eeprom: eeprom.as_deref(),
-                out: out.as_deref(),
-                kodak12,
-                kodak,
-                kodak_install: kodak_install.as_deref(),
-                kodak_tone,
-                kodak_roll,
-                kodak_scplut,
-                kodak_dx,
-                ir_clean,
-                format,
-                no_flatten,
-            },
-        ),
+        Command::Frames { dir, opts } => frames::frames(&dir, &opts),
         Command::Ir { dir, out } => ir::ir(&dir, out.as_deref()),
         Command::DxDecode { path, levels, codes } => dx_decode::run(&path, levels.as_deref(), codes),
-        Command::PrintSheets {
-            roll,
-            paper,
-            layout,
-            cell,
-            cols,
-            fit,
-            border,
-            bleed,
-            orientation,
-            no_rotate,
-            no_cut_marks,
-            caption,
-            copies,
-            all,
-            quality,
-            out,
-        } => print_sheets::run(
-            &roll,
-            &print_sheets::Opts {
-                paper,
-                layout,
-                cell,
-                cols,
-                fit,
-                border,
-                bleed,
-                orientation,
-                no_rotate,
-                no_cut_marks,
-                caption,
-                copies,
-                all,
-                quality,
-                out,
-            },
-        ),
+        Command::PrintSheets { roll, opts } => print_sheets::run(&roll, &opts),
         Command::KodakData { install, out } => kodak_data::kodak_data(&install, &out),
         Command::Stage1Hex => {
             print!("{}", repak_lab::stage1::to_hex());
@@ -785,6 +618,32 @@ fn load_firmware(source: &FirmwareSource, dry_run: bool, verify: bool) -> Result
     Ok(())
 }
 
+/// Creates `path` for writing; an existing file is never overwritten.
+fn create_new(path: &Path) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("creating {} (existing files are never overwritten)", path.display()))
+}
+
+/// Creates `dir` (if missing) and every file of `names` in it, before any USB access.
+fn create_outputs(dir: &Path, names: &[&str]) -> Result<Vec<std::fs::File>> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    names.iter().map(|n| create_new(&dir.join(n))).collect()
+}
+
+/// Writes `data` to a new file at `path`; an existing file is never overwritten.
+fn write_new(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(data))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
 fn eeprom_backup(out: &Path, dry_run: bool) -> Result<()> {
     if dry_run {
         println!(
@@ -819,39 +678,18 @@ fn eeprom_backup(out: &Path, dry_run: bool) -> Result<()> {
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let mut summary = String::new();
     for r in &results {
-        use std::io::Write;
-        let path = out.join(r.copy.file);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .and_then(|mut f| f.write_all(&r.raw))
-            .with_context(|| format!("writing {}", path.display()))?;
+        write_new(&out.join(r.copy.file), &r.raw)?;
         summary.push_str(&r.summary_line());
         summary.push('\n');
     }
-    let path = out.join("summary.txt");
-    {
-        use std::io::Write;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .and_then(|mut f| f.write_all(summary.as_bytes()))
-            .with_context(|| format!("writing {}", path.display()))?;
-    }
+    write_new(&out.join("summary.txt"), summary.as_bytes())?;
     print!("{summary}");
     Ok(())
 }
 
 fn probe(fx2_only: bool, diag: bool, watch: Option<u64>, dry_run: bool) -> Result<()> {
     if dry_run {
-        println!(
-            "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each.",
-            session::EP_OUT,
-            session::EP_IN,
-            session::TIMEOUT.as_millis()
-        );
+        print_dry_run_header(".");
         if fx2_only {
             println!("\nFX2 node only (0x10), nothing to the PICs:");
             for (i, r) in session::FX2_ONLY_PLAN.iter().enumerate() {
@@ -974,6 +812,28 @@ where
     Ok(())
 }
 
+/// The first line of a dry run on the command channel; `tail` ends the sentence.
+fn print_dry_run_header(tail: &str) {
+    println!(
+        "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each{tail}",
+        session::EP_OUT,
+        session::EP_IN,
+        session::TIMEOUT.as_millis()
+    );
+}
+
+/// The forbidden command bytes as `0x..` joined by `/`, for the dry runs.
+fn forbidden_list() -> String {
+    session::init::FORBIDDEN_CMDS.iter().map(|c| format!("{c:#04x}")).collect::<Vec<_>>().join("/")
+}
+
+/// An event callback that prints the steps (sent request, reply) and nothing else.
+fn print_step_event(e: Event) {
+    if let Event::Step(s) = e {
+        print_step(&s)
+    }
+}
+
 fn print_request(prefix: &str, r: &session::Request) {
     println!("  {prefix:>2}  {:<26} {}", r.packet.to_string(), r.name);
     println!("      {:<26} from {}", "", r.source);
@@ -993,12 +853,7 @@ fn print_write(prefix: &str, r: &session::Request) {
 fn init(dry_run: bool) -> Result<()> {
     use session::init::{self as init, Planned};
     if dry_run {
-        println!(
-            "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each.",
-            session::EP_OUT,
-            session::EP_IN,
-            session::TIMEOUT.as_millis()
-        );
+        print_dry_run_header(".");
         println!(
             "Every WRITE/COMMAND must be answered 07 02 addr 00; the init stops at the first error, busy timeout or unexpected reply."
         );
@@ -1027,11 +882,7 @@ fn init(dry_run: bool) -> Result<()> {
         }
         println!(
             "\nThe 0x44 ping is sent at most twice; 0x24 only if 0x44 gave NoAck both times. Bootloader addresses are never addressed; no WRITE/COMMAND uses {}.",
-            init::FORBIDDEN_CMDS
-                .iter()
-                .map(|c| format!("{c:#04x}"))
-                .collect::<Vec<_>>()
-                .join("/")
+            forbidden_list()
         );
         return Ok(());
     }
@@ -1071,12 +922,7 @@ fn print_off_check(prefix: &str, r: &session::Request) {
 /// `lamp-off` and `lamp-check-on` dry run: the packets, no USB access.
 fn lamp_cmd_dry_run(check_on: Option<[u32; 3]>) {
     use session::{init, lamp};
-    println!(
-        "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each.",
-        session::EP_OUT,
-        session::EP_IN,
-        session::TIMEOUT.as_millis()
-    );
+    print_dry_run_header(".");
     for model in session::Model::ALL {
         println!("\nIf PicM answers as {model}:");
         let m = usize::from(model != session::Model::Plus);
@@ -1109,11 +955,7 @@ fn lamp_cmd_dry_run(check_on: Option<[u32; 3]>) {
     }
     println!(
         "\nNo WRITE/COMMAND uses {}; no bootloader address is ever addressed. Init's zero-currents write: {}",
-        init::FORBIDDEN_CMDS
-            .iter()
-            .map(|c| format!("{c:#04x}"))
-            .collect::<Vec<_>>()
-            .join("/"),
+        forbidden_list(),
         init::ZERO_CURRENTS[0].packet
     );
 }
@@ -1138,11 +980,7 @@ fn advance_cmd(ms: u32, reverse: bool, dry_run: bool) -> Result<()> {
     let stop = stop_flag()?;
     println!("{way} the film for up to {ms} ms; press Enter or Ctrl-C to stop (the motor stop still runs)");
     let mut c = job::open_loaded()?;
-    let result = job::advance_film(&mut c, ms, reverse, &stop, &mut |e| {
-        if let Event::Step(s) = e {
-            print_step(&s)
-        }
-    });
+    let result = job::advance_film(&mut c, ms, reverse, &stop, &mut print_step_event);
     drop(c);
     let a = result?;
     println!(
@@ -1177,11 +1015,7 @@ fn eject_cmd(dry_run: bool) -> Result<()> {
     let stop = stop_flag()?;
     println!("ejecting the film; press Enter or Ctrl-C to stop (the motor stop still runs)");
     let mut c = job::open_loaded()?;
-    let result = job::eject_film(&mut c, &stop, &mut |e| {
-        if let Event::Step(s) = e {
-            print_step(&s)
-        }
-    });
+    let result = job::eject_film(&mut c, &stop, &mut print_step_event);
     drop(c);
     let a = result?;
     let how = match (a.stopped, a.out) {
@@ -1199,11 +1033,7 @@ fn lamp_off_cmd(dry_run: bool) -> Result<()> {
         return Ok(());
     }
     let mut c = job::open_loaded()?;
-    let result = job::lamp_off(&mut c, &mut |e| {
-        if let Event::Step(s) = e {
-            print_step(&s)
-        }
-    });
+    let result = job::lamp_off(&mut c, &mut print_step_event);
     drop(c);
     let job::LampOff { model, reads } = result?;
     println!("lamp off: {model}, all LED currents zero (status bit 4 set at read {reads})");
@@ -1443,13 +1273,19 @@ fn dx_watch_running(secs: u32, speed: u16, out: Option<&Path>, dry_run: bool) ->
 /// loop sees it and takes its clean stop path (LEDs off, motor stop), so Ctrl-C never kills the
 /// process with the LEDs lit or the motor running. EOF on stdin (no console) does not stop.
 fn stop_flag() -> Result<job::StopToken> {
-    let stop = job::StopToken::new();
+    Ok(stop_flags(false)?.0)
+}
+
+/// The (stop, done) flags: Ctrl-C sets stop; Enter on stdin sets done if `enter_means_done`
+/// (and says so), else stop. Only flags: the command takes its own clean stop path.
+fn stop_flags(enter_means_done: bool) -> Result<(job::StopToken, job::StopToken)> {
+    let (stop, done) = (job::StopToken::new(), job::StopToken::new());
     {
-        let stop = stop.clone();
+        let enter = if enter_means_done { done.clone() } else { stop.clone() };
         std::thread::spawn(move || {
             let mut line = String::new();
-            if matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) {
-                stop.request();
+            if matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) && enter.request() && enter_means_done {
+                println!("Enter: finishing the roll (after the strip in the gate, if any)...");
             }
         });
     }
@@ -1462,7 +1298,7 @@ fn stop_flag() -> Result<job::StopToken> {
         })
         .context("installing the Ctrl-C handler")?;
     }
-    Ok(stop)
+    Ok((stop, done))
 }
 
 fn print_step(s: &session::Step) {
@@ -1482,12 +1318,7 @@ fn print_step(s: &session::Step) {
 fn lamp_test(seconds: u64, dry_run: bool) -> Result<()> {
     use session::lamp::{self, Planned};
     if dry_run {
-        println!(
-            "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each.",
-            session::EP_OUT,
-            session::EP_IN,
-            session::TIMEOUT.as_millis()
-        );
+        print_dry_run_header(".");
         println!(
             "Writes as in `init`: 07 02 addr 00 required, then STATUS polls for a PIC (at most {}). Any error stops the test; the lamp-off write is sent after the loop in every case once stage 2 has completed.",
             session::init::READY_POLLS
@@ -1531,11 +1362,7 @@ fn lamp_test(seconds: u64, dry_run: bool) -> Result<()> {
         }
         println!(
             "\nNo WRITE/COMMAND uses {}; no bootloader address is ever addressed.",
-            session::init::FORBIDDEN_CMDS
-                .iter()
-                .map(|c| format!("{c:#04x}"))
-                .collect::<Vec<_>>()
-                .join("/")
+            forbidden_list()
         );
         return Ok(());
     }
@@ -1630,12 +1457,7 @@ fn print_tick(t: &session::lamp::Tick) {
 fn dark_read(lines: usize, out: Option<&Path>, dry_run: bool) -> Result<()> {
     use session::capture::{self as cap, Planned};
     if dry_run {
-        println!(
-            "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each.",
-            session::EP_OUT,
-            session::EP_IN,
-            session::TIMEOUT.as_millis()
-        );
+        print_dry_run_header(".");
         println!(
             "Writes as in `init`: 07 02 addr 00 required, then STATUS polls for a PIC (at most {}). The LEDs are never switched on. Once stage 2 has completed, the clean-up (EP6 cancel, acquire off, FIFO reset) runs in every case.",
             session::init::READY_POLLS
@@ -1706,31 +1528,13 @@ fn dark_read(lines: usize, out: Option<&Path>, dry_run: bool) -> Result<()> {
         println!(
             "\nLines are cut as TLB's bGetScanLines does: skip to the first sample with LSB 1, take {} samples (R,G,B per pixel), repeat. No WRITE/COMMAND uses {}; no bootloader address is ever addressed.",
             cap::PIXELS * cap::CHANNELS,
-            session::init::FORBIDDEN_CMDS
-                .iter()
-                .map(|c| format!("{c:#04x}"))
-                .collect::<Vec<_>>()
-                .join("/")
+            forbidden_list()
         );
         return Ok(());
     }
 
     // The output file is created before any USB access and never overwritten.
-    let mut file = match out {
-        Some(p) => Some(
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(p)
-                .with_context(|| {
-                    format!(
-                        "creating {} (existing files are never overwritten)",
-                        p.display()
-                    )
-                })?,
-        ),
-        None => None,
-    };
+    let mut file = out.map(create_new).transpose()?;
     println!("dark read, {lines} lines, LEDs off, no motion");
     let (link, mut ch) = usb::open_command_channel()?;
     let mut data = link.data()?;
@@ -1799,12 +1603,7 @@ fn dark_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         )
     };
     if dry_run {
-        println!(
-            "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each.",
-            session::EP_OUT,
-            session::EP_IN,
-            session::TIMEOUT.as_millis()
-        );
+        print_dry_run_header(".");
         println!(
             "Writes as in `init`: 07 02 addr 00 required, then STATUS polls for a PIC (at most {}). The LEDs are never switched on. Once stage 2 has completed, the clean-up (EP6 cancel, acquire off, FPGA reg 4 = 0x3E, FIFO reset) runs in every case.",
             session::init::READY_POLLS
@@ -1907,11 +1706,7 @@ fn dark_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         println!(
             "\nThe only packets built at run time are the AFE offset writes above (PicM 0x84, regs 5-7, values within +-{}). No WRITE/COMMAND uses {}; no bootloader address is ever addressed.",
             dc::OFFSET_LIMIT,
-            session::init::FORBIDDEN_CMDS
-                .iter()
-                .map(|c| format!("{c:#04x}"))
-                .collect::<Vec<_>>()
-                .join("/")
+            forbidden_list()
         );
         return Ok(());
     }
@@ -1924,29 +1719,7 @@ fn dark_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         "dark_b.u16",
         "summary.txt",
     ];
-    let mut files = match out {
-        Some(dir) => {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-            let mut v = Vec::new();
-            for n in NAMES {
-                let p = dir.join(n);
-                v.push(
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&p)
-                        .with_context(|| {
-                            format!(
-                                "creating {} (existing files are never overwritten)",
-                                p.display()
-                            )
-                        })?,
-                );
-            }
-            Some(v)
-        }
-        None => None,
-    };
+    let mut files = out.map(|dir| create_outputs(dir, &NAMES)).transpose()?;
     println!("dark calibration, LEDs off, no motion");
     let (link, mut ch) = usb::open_command_channel()?;
     let entry = base8_entry(&link)?;
@@ -2059,12 +1832,7 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         )
     };
     if dry_run {
-        println!(
-            "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each.",
-            session::EP_OUT,
-            session::EP_IN,
-            session::TIMEOUT.as_millis()
-        );
+        print_dry_run_header(".");
         println!(
             "Writes as in `init`: 07 02 addr 00 required, then STATUS polls for a PIC (at most {}). Once stage 2 has completed, the LEDs are switched off (0x80 = 0) first thing after the calibration on every path (error, fault tick, stop request), then the stage-5 clean-up runs.",
             session::init::READY_POLLS
@@ -2196,11 +1964,7 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
             "\nRun-time packets: AFE offsets (as dark-cal), AFE gains (regs 2-4, <= 63), PicL 0x81 currents (R/G/B <= the model's limits, IR and byte 3 zero) and 0x82 on-times (<= {}, IR and word 3 zero, period {}), each checked before sending. No WRITE/COMMAND uses {}; no bootloader address is ever addressed.",
             lc::max_on_time(session::Model::Plus),
             lc::cal_period(session::Model::Plus),
-            session::init::FORBIDDEN_CMDS
-                .iter()
-                .map(|c| format!("{c:#04x}"))
-                .collect::<Vec<_>>()
-                .join("/")
+            forbidden_list()
         );
         return Ok(());
     }
@@ -2216,29 +1980,7 @@ fn led_cal(out: Option<&Path>, dry_run: bool) -> Result<()> {
         "dark_b.u16",
         "summary.txt",
     ];
-    let mut files = match out {
-        Some(dir) => {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-            let mut v = Vec::new();
-            for n in NAMES {
-                let p = dir.join(n);
-                v.push(
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&p)
-                        .with_context(|| {
-                            format!(
-                                "creating {} (existing files are never overwritten)",
-                                p.display()
-                            )
-                        })?,
-                );
-            }
-            Some(v)
-        }
-        None => None,
-    };
+    let mut files = out.map(|dir| create_outputs(dir, &NAMES)).transpose()?;
     let stop = stop_flag()?;
     println!(
         "LED calibration, no motion, nothing in the film path; press Enter or Ctrl-C to stop early (the LED off still runs)"
@@ -2484,12 +2226,7 @@ fn scan(
             std::array::from_fn(|c| ([971.0, 953.0, 859.0][c] - 0.5) / p16 / 10f64.powf(neg[c]));
         let film_d = sc::film_duties(open_gate, mode.film);
         let p = entry.exact_period(model);
-        println!(
-            "dry run: no USB access. Each request is one bulk OUT on EP {:#04x}, then one bulk IN on EP {:#04x}, {} ms timeout each; writes as in `init`.",
-            session::EP_OUT,
-            session::EP_IN,
-            session::TIMEOUT.as_millis()
-        );
+        print_dry_run_header("; writes as in `init`.");
         let k = mode.res.code();
         println!(
             "Mode: {} ({} px per line), film {} ({} light config).",
@@ -2633,11 +2370,7 @@ fn scan(
         }
         println!(
             "\nThe stop path (acquire off, LEDs off confirmed, ResetFifos, motor stop, front LED) runs on every path once the init has completed, each step attempted even if one fails. PicL 0x91 (DX start) only at Base 16 (0x3C, run 5) and Base 4 + IR (0xC5, run 6), with the captured word. Never sent: PicL 0x92, 0x94, 0x0A, 0x08 or any of {}.",
-            session::init::FORBIDDEN_CMDS
-                .iter()
-                .map(|c| format!("{c:#04x}"))
-                .collect::<Vec<_>>()
-                .join("/")
+            forbidden_list()
         );
         if dx_raw {
             println!(
@@ -2664,7 +2397,8 @@ fn scan(
 
     // Output files are created before any USB access and never overwritten.
     let files = job::ScanFiles::create_for(out, strips.is_some())?;
-    let (stop, done) = if strips.is_some() { stop_done_flags()? } else { (stop_flag()?, job::StopToken::new()) };
+    // Cut strips: Enter = done (finish the roll after the strip in the gate), Ctrl-C = stop.
+    let (stop, done) = stop_flags(strips.is_some())?;
     if strips.is_some() {
         println!(
             "Film scan, CUT STRIPS: the corrections run first and need an open gate (no film in the light path); then the motor starts and waits for the first strip (up to --max-seconds). Feed the strips one after another; after each one the LEDs go off and the motor stops, then both start again for the next strip. Press Enter when the last strip is through (done); Ctrl-C stops at once. Either way the LED off and the motor stop run."
@@ -2767,7 +2501,7 @@ fn scan(
             // failure here does not fail the scan.
             let fo = frames::Opts {
                 kodak,
-                kodak_install,
+                kodak_install: kodak_install.map(Path::to_path_buf),
                 ..Default::default()
             };
             if let Err(e) = frames::frames(d, &fo) {
@@ -2784,31 +2518,6 @@ fn scan(
         sc::End::NoFilm if done.strips > 0 => Ok(()),
         e => bail!("scan ended: {e:?}"),
     }
-}
-
-/// Cut strips: Enter on stdin = done (finish the roll after the strip in the gate), Ctrl-C =
-/// stop at once. Both only set flags; the scan takes its clean stop path.
-fn stop_done_flags() -> Result<(job::StopToken, job::StopToken)> {
-    let (stop, done) = (job::StopToken::new(), job::StopToken::new());
-    {
-        let done = done.clone();
-        std::thread::spawn(move || {
-            let mut line = String::new();
-            if matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) && done.request() {
-                println!("Enter: finishing the roll (after the strip in the gate, if any)...");
-            }
-        });
-    }
-    {
-        let stop = stop.clone();
-        ctrlc::set_handler(move || {
-            if stop.request() {
-                eprintln!("\nCtrl-C: stopping cleanly (LEDs off, motor stop)...");
-            }
-        })
-        .context("installing the Ctrl-C handler")?;
-    }
-    Ok((stop, done))
 }
 
 /// After a scan: the film's DX code (product, generation, ISO, label) and the frame codes read,

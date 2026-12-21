@@ -9,21 +9,54 @@ use anyhow::{Context, Result, anyhow, bail};
 use repak_lab::print::{self, Fit, Layout, Orientation, Sheet};
 use repak_lab::roll::{self, Edits, OpenOpts, Roll};
 
+/// The `print-sheets` command's flags (their doc comments are its help).
+#[derive(clap::Args)]
 pub struct Opts {
+    /// Paper: 4x6, 5x7, 8x10, 3.5x5, a6, a5, a4, letter, selphy-postcard, selphy-l,
+    /// selphy-card, selphy-square.
+    #[arg(long, default_value = "4x6")]
     pub paper: String,
+    /// single, grid or index.
+    #[arg(long, default_value = "single")]
     pub layout: String,
+    /// Grid: the print size, a paper name (e.g. 4x6).
+    #[arg(long, default_value = "4x6")]
     pub cell: String,
+    /// Index: frames across.
+    #[arg(long, default_value_t = 6)]
     pub cols: usize,
+    /// fill (crop to the edge) or fit (whole frame); default fill, fit on selphy-l.
+    #[arg(long)]
     pub fit: Option<String>,
+    /// White border (single) or outer margin (grid, index), mm.
+    #[arg(long, default_value_t = 0.0)]
     pub border: f64,
+    /// Bleed past the paper edge, mm (default: the paper's, 2 on SELPHY sizes).
+    #[arg(long)]
     pub bleed: Option<f64>,
+    /// auto, portrait or landscape.
+    #[arg(long, default_value = "auto")]
     pub orientation: String,
+    /// Never turn a frame to fit its print.
+    #[arg(long)]
     pub no_rotate: bool,
+    /// No cut marks on grid sheets.
+    #[arg(long)]
     pub no_cut_marks: bool,
+    /// Caption under each print (needs a border or gap): %frame%, %no%, %roll%.
+    #[arg(long, default_value = "")]
     pub caption: String,
+    /// Prints of each frame (single, grid).
+    #[arg(long, default_value_t = 1)]
     pub copies: usize,
+    /// Every frame, not only those marked Use.
+    #[arg(long)]
     pub all: bool,
+    /// JPEG quality.
+    #[arg(long, default_value_t = 95)]
     pub quality: u8,
+    /// Output directory (default <stem>_print beside the roll).
+    #[arg(long)]
     pub out: Option<PathBuf>,
 }
 

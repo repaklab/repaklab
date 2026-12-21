@@ -243,14 +243,22 @@ pub struct Framing {
 /// A frame slot in framing lines: start, length, how.
 type Slot = Option<(i64, i64, Found)>;
 
-struct Ctx<'a> {
-    ones: &'a [bool],
+struct Ctx {
+    /// Prefix sum of the picture lines: `pre[k]` counts those before line `k`.
+    pre: Vec<usize>,
     p: i64,
     l: i64,
     slots: Vec<Slot>,
 }
 
-impl Ctx<'_> {
+impl Ctx {
+    /// Picture lines in `[a, b)`, clipped to the strip.
+    fn count(&self, a: i64, b: i64) -> usize {
+        let n = (self.pre.len() - 1) as i64;
+        let (a, b) = (a.clamp(0, n) as usize, b.clamp(0, n) as usize);
+        if b > a { self.pre[b] - self.pre[a] } else { 0 }
+    }
+
     fn put(&mut self, start: i64, len: i64, how: Found) {
         let i = 2 * start / self.p;
         if i >= 0 && (i as usize) < self.slots.len() {
@@ -265,9 +273,7 @@ impl Ctx<'_> {
         let mut best = (0usize, i64::MAX, pos + half);
         for i in 0..gap.max(0) {
             let a = pos + i;
-            let n = (a..a + self.l)
-                .filter(|&k| k >= 0 && (k as usize) < self.ones.len() && self.ones[k as usize])
-                .count();
+            let n = self.count(a, a + self.l);
             let m = (i - half).abs();
             if n > best.0 || (n == best.0 && n > 0 && m < best.1) {
                 best = (n, m, a);
@@ -326,13 +332,13 @@ fn percentile_threshold(hist: &[u32; 256]) -> i64 {
     250
 }
 
-/// Runs of picture lines in `[s, e]` and their counts (nominal, too long, too short), as
-/// `iFramingCreateOnesArray`: nominal = more than 95 % and less than 115 % of `l`.
-fn runs_of(ones: &[bool], s: usize, e: usize, l: i64) -> (Vec<(usize, usize)>, [usize; 3]) {
+/// Runs of picture lines (`stat` above `t`) in `[s, e]` and their counts (nominal, too long,
+/// too short), as `iFramingCreateOnesArray`: nominal = more than 95 % and less than 115 % of `l`.
+fn runs_of(stat: &[u8], t: i64, s: usize, e: usize, l: i64) -> (Vec<(usize, usize)>, [usize; 3]) {
     let mut runs = Vec::new();
     let mut start = None;
-    for (i, &one) in ones.iter().enumerate().take(e + 1).skip(s) {
-        match (one, start) {
+    for (i, &v) in stat.iter().enumerate().take(e + 1).skip(s) {
+        match (v as i64 > t, start) {
             (true, None) => start = Some(i),
             (false, Some(a)) => {
                 runs.push((a, i - a));
@@ -362,16 +368,16 @@ fn runs_of(ones: &[bool], s: usize, e: usize, l: i64) -> (Vec<(usize, usize)>, [
 /// Is there picture content in the direction of travel from `a` towards `b`
 /// (`sub_10006630`)? Extrapolation stops where the film runs out of pictures.
 fn content(runs: &[(usize, usize)], a: i64, b: i64, gap: i64) -> bool {
-    let r: Vec<(i64, i64)> = runs.iter().map(|&(s, n)| (s as i64, n as i64)).collect();
+    let mut r = runs.iter().map(|&(s, n)| (s as i64, n as i64));
     if a < b {
-        match r.iter().find(|&&(s, n)| a <= s + n) {
-            None => r.last().is_some_and(|&(s, n)| b <= s + n),
-            Some(&(s, n)) => s - a <= gap * 20 || s + n < b - 10,
+        match r.clone().find(|&(s, n)| a <= s + n) {
+            None => r.next_back().is_some_and(|(s, n)| b <= s + n),
+            Some((s, n)) => s - a <= gap * 20 || s + n < b - 10,
         }
     } else if b < a {
-        match r.iter().rev().find(|&&(s, _)| s + gap * 2 <= a) {
+        match r.rfind(|&(s, _)| s + gap * 2 <= a) {
             None => false,
-            Some(&(s, n)) => a - n - s <= gap * 20 || 10 < s,
+            Some((s, n)) => a - n - s <= gap * 20 || 10 < s,
         }
     } else {
         false
@@ -404,16 +410,17 @@ pub fn find(stat: &[u8], lines: usize, fmt: &Format) -> Framing {
         for &v in &stat[s..=e] {
             hist[v as usize] += 1;
         }
-        let at = |t: i64| -> (Vec<bool>, Vec<(usize, usize)>, [usize; 3]) {
-            let ones: Vec<bool> = (0..n).map(|i| s <= i && i <= e && stat[i] as i64 > t).collect();
-            let (runs, c) = runs_of(&ones, s, e, l);
-            (ones, runs, c)
-        };
-        let t0 = {
+        let at = |t: i64| runs_of(stat, t, s, e, l);
+        let (t0, (runs0, c0)) = {
             let t = auto_threshold(&hist, e - s + 1);
-            if at(t).1.len() < 2 { percentile_threshold(&hist) } else { t }
+            let r = at(t);
+            if r.0.len() < 2 {
+                let t = percentile_threshold(&hist);
+                (t, at(t))
+            } else {
+                (t, r)
+            }
         };
-        let (_, runs0, c0) = at(t0);
         if !runs0.is_empty() {
             // Raise the threshold while runs are too long, then lower it while runs are too
             // short, keeping the threshold with the most nominal-length runs.
@@ -421,7 +428,7 @@ pub fn find(stat: &[u8], lines: usize, fmt: &Format) -> Framing {
             let (mut t, mut c) = (t0, c0);
             while t > 0 && t < 250 && c[1] > 0 {
                 t += 2;
-                c = at(t).2;
+                c = at(t).1;
                 if c[0] > best {
                     (best, best_t) = (c[0], t);
                 } else if c[0] < best {
@@ -433,17 +440,22 @@ pub fn find(stat: &[u8], lines: usize, fmt: &Format) -> Framing {
             while (26..=255).contains(&t) && !(c[2] < 1 && runs > 1) {
                 t -= 2;
                 let r = at(t);
-                (runs, c) = (r.1.len(), r.2);
+                (runs, c) = (r.0.len(), r.1);
                 if c[0] > best {
                     (best, best_t, last) = (c[0], t, c[0]);
                 } else if c[0] < last {
                     break;
                 }
             }
-            let (ones, runs, _) = at(best_t);
+            let (runs, _) = at(best_t);
             out.threshold = Some(best_t.clamp(0, 255) as u8);
+            let mut pre = Vec::with_capacity(n + 1);
+            pre.push(0usize);
+            for (i, &v) in stat.iter().enumerate() {
+                pre.push(pre[i] + usize::from(s <= i && i <= e && v as i64 > best_t));
+            }
             let mut ctx = Ctx {
-                ones: &ones,
+                pre,
                 p,
                 l,
                 slots: vec![None; nslots],

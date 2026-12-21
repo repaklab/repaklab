@@ -135,14 +135,14 @@ impl NegMatrix {
 }
 
 /// TLB's colour-negative path from 14-bit corrected values to its 12-bit output.
-pub struct Kodak {
+pub struct Tlb {
     lut: Vec<u16>,
     pub matrix: NegMatrix,
 }
 
-impl Kodak {
-    pub fn new(matrix: NegMatrix) -> Kodak {
-        Kodak {
+impl Tlb {
+    pub fn new(matrix: NegMatrix) -> Tlb {
+        Tlb {
             lut: density_lut(),
             matrix,
         }
@@ -191,7 +191,7 @@ fn percentile(hist: &[u64], q: f64) -> usize {
 
 impl Display {
     /// From sampled pixels of 14-bit corrected values (e.g. every 8th line, every 4th pixel).
-    pub fn fit(k: &Kodak, samples: &[[u16; 3]]) -> Display {
+    pub fn fit(k: &Tlb, samples: &[[u16; 3]]) -> Display {
         let mut h = vec![vec![0u64; LUT_LEN]; 3];
         for s in samples {
             for c in 0..3 {
@@ -264,7 +264,7 @@ impl Path {
 /// A film colour's display transform from 14-bit corrected pixels to display values 0..=1.
 pub struct Render {
     pub path: Path,
-    pub kodak: Kodak,
+    pub tlb: Tlb,
     /// Fitted for [`Path::Negative`] and [`Path::Grey`]; `None` for [`Path::Slide`].
     pub display: Option<Display>,
 }
@@ -272,11 +272,11 @@ pub struct Render {
 impl Render {
     /// Fits the display step (if the path has one) on sampled 14-bit pixels.
     pub fn fit(path: Path, matrix: NegMatrix, samples: &[[u16; 3]]) -> Render {
-        let kodak = Kodak::new(matrix);
-        let display = (path != Path::Slide).then(|| Display::fit(&kodak, samples));
+        let tlb = Tlb::new(matrix);
+        let display = (path != Path::Slide).then(|| Display::fit(&tlb, samples));
         Render {
             path,
-            kodak,
+            tlb,
             display,
         }
     }
@@ -286,7 +286,7 @@ impl Render {
     /// as [`Self::x`].
     pub fn x_rgb(&self, x14: [u16; 3]) -> [f32; 3] {
         match &self.display {
-            Some(d) => d.x(self.kodak.pixel(x14)),
+            Some(d) => d.x(self.tlb.pixel(x14)),
             None => x14.map(|v| (v as f32 / OPEN_GATE_X14).clamp(0.0, 1.0)),
         }
     }
@@ -359,7 +359,7 @@ mod tests {
         assert_eq!(m.apply([16383; 3]), [OUT_MAX; 3]); // clamped
 
         // Display: a film base and a darker-than-base patch; the span is common.
-        let k = Kodak::new(m);
+        let k = Tlb::new(m);
         let mut s = vec![[14500u16, 14500, 14500]; 400];
         s.extend(vec![[1450u16, 1450, 1450]; 9600]);
         let disp = Display::fit(&k, &s);

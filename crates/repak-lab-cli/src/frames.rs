@@ -4,7 +4,7 @@
 //! strip, framing, display fit, frame images, TIFF/PNG writers) is `repak_lab::roll`; this file
 //! orders it and prints.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use repak_lab::adjust::Adjust;
@@ -15,41 +15,65 @@ use repak_lab::roll::analysis::NO_TABLES;
 use repak_lab::roll::{Edits, OpenOpts, Roll, export};
 use repak_lab::session::scan as sc;
 
-/// Options of [`frames`].
-#[derive(Default)]
-pub struct Opts<'a> {
-    /// A `led-cal` output directory with correction tables (if the scan kept none).
-    pub tables: Option<&'a Path>,
-    /// An `eeprom-backup` directory to take the NegMatrix from.
-    pub eeprom: Option<&'a Path>,
-    /// Output directory (default `<stem>_frames` beside the roll).
-    pub out: Option<&'a Path>,
-    /// TIFFs hold TLB's 12-bit output × 16 instead of the display values.
+/// Options of [`frames`] (the `frames` command's flags; their doc comments are its help).
+#[derive(clap::Args, Default)]
+pub struct Opts {
+    /// A led-cal output directory whose tables to use when the scan kept none (without
+    /// either, gains are derived from the strip's own film base).
+    #[arg(long)]
+    pub tables: Option<PathBuf>,
+    /// An eeprom-backup directory to take the unit's NegMatrix from (for scans that did
+    /// not save negmatrix.txt; overrides it if both exist).
+    #[arg(long)]
+    pub eeprom: Option<PathBuf>,
+    /// Output directory (default <stem>_frames beside the roll).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Write TLB's 12-bit colour output (x 16) to the TIFFs instead of the display values.
+    #[arg(long)]
     pub kodak12: bool,
-    /// Also write the Kodak-style 8-bit sRGB rendering (`frame_NN_kodak.png`, `kodak.txt`;
-    /// colour negative only) with Kodak's bundled data.
+    /// Also render each colour-negative frame the way Kodak's software does (our
+    /// implementation of its decoded rules, docs/design/session.md §12) to
+    /// frame_NN_kodak.png (8-bit sRGB), with the roll's balance numbers in kodak.txt.
+    /// Kodak's data files are bundled with the program.
+    #[arg(long)]
     pub kodak: bool,
-    /// The same, with Kodak's data read from the user's install instead of the bundle
-    /// (verification override; implies `kodak`).
-    pub kodak_install: Option<&'a Path>,
-    /// Also run our decoded auto-tone stage in the Kodak-style rendering (off by default: it
-    /// diverges from Kodak's real output, docs/re/ansel.md §11).
+    /// As --kodak, but read Kodak's data files from this install (e.g.
+    /// original/iso/fx35install) instead of the bundle (verification override).
+    #[arg(long)]
+    pub kodak_install: Option<PathBuf>,
+    /// With --kodak: also run our decoded auto-tone stage (CNA, DRA, CITRAS/AST).
+    /// Off by default: compared with Kodak's real output it diverges (washed-out look).
+    #[arg(long)]
     pub kodak_tone: bool,
-    /// Balance only frames `first..=last` (1-based) as one Ansel order, as the original
-    /// software does with the frames of one scan (default: all frames of the strip).
+    /// With --kodak: balance only frames FIRST-LAST (1-based, inclusive) as one roll
+    /// and render only those, as the original software does with the frames of one scan.
+    #[arg(long, value_parser = crate::parse_range)]
     pub kodak_roll: Option<(usize, usize)>,
-    /// Build the SCPLut from the roll's FOS line as decoded instead of keeping it identity
-    /// (identity is what Kodak's own output shows, docs/re/ansel.md §13).
+    /// With --kodak: build the SCPLut from the roll's FOS line as decoded. Off by
+    /// default: Kodak's own output of the same film shows an identity SCPLut (the built
+    /// table gives a yellow cast).
+    #[arg(long)]
     pub kodak_scplut: bool,
-    /// The film's DX product and generation code as Kodak would have read them (default: not
-    /// read, as on our scans; Kodak then runs the balance without FOS, docs/re/ansel.md §6).
+    /// With --kodak: the film's DX code PRODUCT-GEN as the original software would
+    /// have read it. Default: none (our scans read no DX); Kodak then has no FOS (no
+    /// illuminant line, identity SCPLut), which is what its output of DX-less films shows.
+    #[arg(long, value_parser = crate::parse_dx)]
     pub kodak_dx: Option<(i16, i16)>,
-    /// IR scans: also write frame_NN_clean.tif/png cleaned under the IR defect mask and
-    /// frame_NN_mask.png (`crate::ir`, ours).
+    /// IR scans: also write each frame cleaned of dust and scratches found in the
+    /// IR plane (frame_NN_clean.tif/png) and the defect mask (frame_NN_mask.png); ours,
+    /// docs/design/ir-clean.md. The uncleaned frames are written as always.
+    #[arg(long)]
     pub ir_clean: bool,
-    /// Picture format(s) to frame with (`repak_lab::frames::find_layout`; default auto).
+    /// Picture format: auto (full frame, half frame or XPan panorama from the strip; full
+    /// frames and panoramas may mix), or full (exactly the original's framing), half,
+    /// xpan for the whole strip (ours, docs/design/frame-geometry.md).
+    #[arg(long, default_value = "auto", value_parser = crate::parse_format)]
     pub format: fr::Choice,
-    /// No even-light step across the line (`repak_lab::flat`): the scan's correction as is.
+    /// Leave out the even-light step across the line (colour negative: gains from the
+    /// scan's own film base that undo the falloff towards the line ends; ours,
+    /// docs/design/frame-geometry.md §3). strip.raw is never changed either way.
+    #[arg(long)]
     pub no_flatten: bool,
 }
 
@@ -100,8 +124,8 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     let roll = Roll::open_strip(
         dir,
         &OpenOpts {
-            tables: o.tables.map(Path::to_path_buf),
-            eeprom: o.eeprom.map(Path::to_path_buf),
+            tables: o.tables.clone(),
+            eeprom: o.eeprom.clone(),
             format: o.format,
             no_flatten: o.no_flatten,
         },
@@ -111,7 +135,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     if o.kodak12 && path == ColourPath::Slide {
         bail!("--kodak12: TLB's positive-film path (PosMatrix, then Kodak's ColRev kernel) is not decoded; there is no 12-bit TLB output to write");
     }
-    let kodak = match o.kodak_install {
+    let kodak = match &o.kodak_install {
         _ if want_kodak && !path.colour_negative() => {
             bail!("--kodak: only the colour-negative rendering (Ansel CN-Enhanced) is implemented")
         }
@@ -156,7 +180,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     let lut8 = sc::display_lut8();
 
     // A packed roll (.fx35): beside it, `<stem>_frames`.
-    let out = o.out.map(Path::to_path_buf).unwrap_or_else(|| repak_lab::pack::beside(dir, "frames"));
+    let out = o.out.clone().unwrap_or_else(|| repak_lab::pack::beside(dir, "frames"));
     std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
     let mut txt = String::new();
     txt.push_str(&format!(

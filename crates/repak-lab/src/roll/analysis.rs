@@ -72,8 +72,8 @@ pub struct Part {
 
 impl Part {
     /// The strip's DX frame numbers in its own line numbering ([`crate::dxframes::for_meta`]).
-    pub fn dx_numbers(&self, fmt: &Format) -> Option<crate::dxframes::Numbers> {
-        crate::dxframes::for_meta(self.meta.as_ref()?, fmt, self.reg_lines, &[])
+    pub fn dx_numbers(&self, fmt: &Format) -> Option<Vec<crate::dxframes::Entry>> {
+        crate::dxframes::for_meta(self.meta.as_ref()?, fmt, self.reg_lines)
     }
 
     /// The strip's film code and where it came from ([`crate::dxsoft::scan_film_code`]).
@@ -167,7 +167,7 @@ impl Roll {
         let keys: Vec<Option<(i32, bool)>> = parts
             .iter()
             .map(|p| {
-                let l = p.dx_numbers(&fmt)?.list;
+                let l = p.dx_numbers(&fmt)?;
                 let mut v: Vec<i32> = l.iter().map(|e| e.value).collect();
                 v.sort_unstable();
                 (!v.is_empty()).then(|| (v[v.len() / 2], crate::dxframes::descending(&l)))
@@ -226,7 +226,7 @@ impl Roll {
         let mut all = Vec::new();
         for p in &self.parts {
             if let Some(n) = p.dx_numbers(&self.fmt) {
-                all.extend(n.list.into_iter().map(|mut e| {
+                all.extend(n.into_iter().map(|mut e| {
                     e.line += p.offset as i64;
                     e
                 }));

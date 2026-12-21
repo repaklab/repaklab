@@ -69,7 +69,7 @@ impl Source {
         }
     }
 
-    pub fn read(&self, rel: &str) -> Result<Vec<u8>> {
+    pub fn read(&self, rel: &str) -> Result<std::borrow::Cow<'static, [u8]>> {
         {
             let mut s = self.seen.lock().unwrap();
             if !s.iter().any(|x| x == rel) {
@@ -80,15 +80,15 @@ impl Source {
             Kind::Embedded => BUNDLE
                 .iter()
                 .find(|(n, _)| *n == rel)
-                .map(|(_, b)| b.to_vec())
+                .map(|(_, b)| std::borrow::Cow::Borrowed(*b))
                 .ok_or_else(|| format!("{rel}: not in the bundled Kodak data")),
             Kind::Dir(com) => {
                 if rel == TABLES_FILE {
                     let dll = Pe::read_file(&com.join("PakonIMAu.dll"))?;
-                    return Ok(Tables::extract(&dll)?.to_text().into_bytes());
+                    return Ok(Tables::extract(&dll)?.to_text().into_bytes().into());
                 }
                 let p = if rel.starts_with("dataPathItems/") { com.join("anselinstalldir").join(rel) } else { com.join(rel) };
-                std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))
+                std::fs::read(&p).map(Into::into).map_err(|e| format!("{}: {e}", p.display()))
             }
         }
     }
@@ -145,11 +145,7 @@ impl Tables {
         let t = dll.read(MODE1_TABLE_VA, 44)?;
         let mode1 = std::array::from_fn(|i| u16::from_le_bytes([t[2 * i], t[2 * i + 1]]));
         let weight = dll.read(TABS_UNKNOWN_VA.0, nb)?.iter().map(|&b| b as i8).collect();
-        let mask = dll
-            .read(TABS_UNKNOWN_VA.1, nb * 4)?
-            .chunks_exact(4)
-            .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
-            .collect();
+        let mask = crate::bytes::u32s_from_le(&dll.read(TABS_UNKNOWN_VA.1, nb * 4)?);
         Ok(Tables { mode1, weight, mask })
     }
 

@@ -76,10 +76,14 @@ pub struct Image12 {
 /// Ansel's analysis image: long side [`ANALYSIS_SIZE`], separable linear resample with
 /// centre-aligned sample positions and replicated edges, rounded half away from zero.
 pub fn analysis_image(img: &Image12) -> (Vec<i32>, usize, usize) {
-    let (w, h) = (img.w, img.h);
+    resample_376(img.w, img.h, |i| img.data[i] as f64)
+}
+
+/// [`analysis_image`] of a `w` x `h` frame whose sample `i` (interleaved RGB index) is `get(i)`.
+fn resample_376(w: usize, h: usize, get: impl Fn(usize) -> f64) -> (Vec<i32>, usize, usize) {
     let long = w.max(h);
     if long == ANALYSIS_SIZE {
-        return (img.data.iter().map(|&v| v as i32).collect(), w, h);
+        return ((0..w * h * 3).map(|i| get(i) as i32).collect(), w, h);
     }
     let s = 1.0 / (long as f64 / ANALYSIS_SIZE as f64);
     let (w2, h2) = ((w as f64 * s + 0.5) as usize, (h as f64 * s + 0.5) as usize);
@@ -99,8 +103,7 @@ pub fn analysis_image(img: &Image12) -> (Vec<i32>, usize, usize) {
     for y in 0..h {
         for (j, &(x0, x1, f)) in ax.iter().enumerate() {
             for c in 0..3 {
-                tmp[(y * w2 + j) * 3 + c] =
-                    img.data[(y * w + x0) * 3 + c] as f64 * (1.0 - f) + img.data[(y * w + x1) * 3 + c] as f64 * f;
+                tmp[(y * w2 + j) * 3 + c] = get((y * w + x0) * 3 + c) * (1.0 - f) + get((y * w + x1) * 3 + c) * f;
             }
         }
     }
@@ -158,7 +161,7 @@ pub struct FrameBalance {
     pub pass_b: Option<sba::PassResult>,
     /// setShifts result T (pass A's shifts if pass B failed; zero if the SBA failed).
     pub t: [i64; 3],
-    pub flesh: flesh::Result_,
+    pub flesh: flesh::Detection,
     /// T + flesh delta: the shifts applied after the SCPLut.
     pub fin: [i64; 3],
 }
@@ -234,7 +237,7 @@ impl Kodak {
     /// `dx`: the film's DX product and generation code, `None` when they were not read. TLB only
     /// puts known codes into Ansel's scene context, and Kodak's FOS needs them: without a DX code
     /// the roll has no valid FOS (no illuminant line, no thin-frame blend, identity SCPLut).
-    pub fn analyse_roll(&self, frames: &[FrameStats], base: [i64; 3], scp_lut: ScpLut, dx: Option<(i16, i16)>) -> RollBalance {
+    pub fn analyse_roll(&self, frames: &[&FrameStats], base: [i64; 3], scp_lut: ScpLut, dx: Option<(i16, i16)>) -> RollBalance {
         let an: Vec<&sba::FrameAnalysis> = frames.iter().map(|f| &f.sba).collect();
         let dx_known = dx.is_some();
         let pass_a = self.sba.pass_refs(&an, base, dx_known);
@@ -265,7 +268,7 @@ impl Kodak {
                 let fl = if let Some(a) = a {
                     flesh::detect(&f.small, f.sw, f.sh, t, &self.flesh, a.exposure)
                 } else {
-                    flesh::Result_::default()
+                    flesh::Detection::default()
                 };
                 FrameBalance { pass_a: a, pass_b: b, t, flesh: fl, fin: t.map(|x| x + fl.delta) }
             })
@@ -306,13 +309,7 @@ impl Kodak {
         let op = if with_tone {
             // Tone analysis image: the raw frame plus the balance shifts, clipped (no film LUT
             // or SCPLut), resampled to 376 px.
-            let shifted = Image12 {
-                w: img.w,
-                h: img.h,
-                data: img.data.iter().enumerate().map(|(j, &v)| (v as i64 + b.fin[j % 3]).clamp(0, 4095) as u16).collect(),
-            };
-            let (small, sw, sh) = analysis_image(&shifted);
-            drop(shifted);
+            let (small, sw, sh) = resample_376(img.w, img.h, |j| (img.data[j] as i64 + b.fin[j % 3]).clamp(0, 4095) as f64);
             tone::analyse(&self.tone, &small, sw, sh)?
         } else {
             tone::Op::None
@@ -414,6 +411,7 @@ mod tests {
             })
             .collect();
         let base = [600, 800, 950];
+        let frames: Vec<&FrameStats> = frames.iter().collect();
         let no_dx = k.analyse_roll(&frames, base, ScpLut::default(), None);
         assert!(no_dx.pass_a.fos.is_none() && no_dx.pass_b.fos.is_none());
         assert!(no_dx.pass_a.fos_error.as_deref().is_some_and(|e| e.contains("DX")));
@@ -450,7 +448,8 @@ mod tests {
                 fr.push(k.frame_stats(&im).unwrap());
                 imgs.push(im);
             }
-            let roll = k.analyse_roll(&fr, [600, 800, 950], ScpLut::Built, Some((0, 0)));
+            let refs: Vec<&FrameStats> = fr.iter().collect();
+            let roll = k.analyse_roll(&refs, [600, 800, 950], ScpLut::Built, Some((0, 0)));
             imgs.iter_mut().enumerate().map(|(i, im)| k.render(im, &roll, i, true).unwrap().0).collect::<Vec<_>>()
         };
         assert!(mk(&ki) == mk(&kb), "bundle and install render differently");

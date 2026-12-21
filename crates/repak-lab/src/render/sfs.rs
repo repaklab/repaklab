@@ -3,7 +3,7 @@
 //! from the install's definition file (`sba/Sfs/sfsTable35`: six rows `hue_start radius hue_end
 //! min_weight`). Rules in our words: `docs/re/ansel.md` §5.
 
-use super::{Result, cdiv};
+use super::{Result, cdiv, rdiv};
 
 /// round(1000 sin(3k°)), k = 0..=30.
 const SIN3: [i64; 31] = [
@@ -100,7 +100,7 @@ fn hue_table(rows: &[[i64; 4]]) -> Vec<[i64; 2]> {
                 let num = sfold(d - j) * rb + sfold(j) * ra;
                 tab[k][0] = cdiv(cdiv(num, 2) + sfold(d) * rb * ra, num);
                 let jd = j * dm;
-                tab[k][1] = cdiv(jd + if jd < 0 { -(d / 2) } else { d / 2 }, d) + ma;
+                tab[k][1] = rdiv(jd, d) + ma;
             }
         }
         if done {

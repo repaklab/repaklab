@@ -236,12 +236,13 @@ impl Kd {
         if let Some(e) = err.into_inner().ok().flatten() {
             return Err(e);
         }
-        let v: Vec<FrameStats> = {
+        let v: Vec<Arc<FrameStats>> = {
             let mut c = self.stats.lock().map_err(|_| "statistics cache poisoned".to_string())?;
             c.retain(|k, _| keys.contains(k));
-            keys.iter().map(|k| c.get(k).map(|a| (**a).clone()).ok_or_else(|| "missing frame statistics".to_string())).collect::<Result<_, _>>()?
+            keys.iter().map(|k| c.get(k).cloned().ok_or_else(|| "missing frame statistics".to_string())).collect::<Result<_, _>>()?
         };
-        let rb = self.kodak.analyse_roll(&v, self.base, ScpLut::Identity, dx);
+        let refs: Vec<&FrameStats> = v.iter().map(|a| &**a).collect();
+        let rb = self.kodak.analyse_roll(&refs, self.base, ScpLut::Identity, dx);
         Ok(Bal { key: keys, rb })
     }
 

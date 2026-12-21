@@ -70,18 +70,15 @@ pub fn from_lines(lines: &[Vec<u16>], px: usize) -> Option<Flat> {
         l[b * bw * 3..(b + 1) * bw * 3].iter().map(|&v| v as f64).sum::<f64>() / (bw * 3) as f64
     };
     let means: Vec<[f64; BANDS]> = lines.iter().map(|l| std::array::from_fn(|b| band(l, b))).collect();
-    let refs: [f64; BANDS] = std::array::from_fn(|b| {
+    let sorted: [Vec<f64>; BANDS] = std::array::from_fn(|b| {
         let mut v: Vec<f64> = means.iter().map(|m| m[b]).collect();
         v.sort_by(f64::total_cmp);
-        v[(v.len() - 1) * 99 / 100]
+        v
     });
+    let refs: [f64; BANDS] = std::array::from_fn(|b| sorted[b][(sorted[b].len() - 1) * 99 / 100]);
     // The clearest lines must stand out from the strip's typical line (film base between
     // pictures); a strip without visible base gives no correction.
-    let typical: [f64; BANDS] = std::array::from_fn(|b| {
-        let mut v: Vec<f64> = means.iter().map(|m| m[b]).collect();
-        v.sort_by(f64::total_cmp);
-        v[v.len() / 2]
-    });
+    let typical: [f64; BANDS] = std::array::from_fn(|b| sorted[b][sorted[b].len() / 2]);
     if (0..BANDS).any(|b| refs[b] < BASE_CONTRAST * typical[b]) {
         return None;
     }

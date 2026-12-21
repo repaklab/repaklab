@@ -101,7 +101,7 @@ pub fn cleanup(m: &[bool], w: usize, h: usize) -> Vec<bool> {
 
 /// Detector diagnostics and the delta.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Result_ {
+pub struct Detection {
     pub delta: i64,
     pub thr: i64,
     pub count: usize,
@@ -112,7 +112,7 @@ pub struct Result_ {
 
 /// Runs the detector on the raw analysis image `small` (interleaved RGB, `w` × `h`) with the
 /// balance shifts `shift`; `exposure` is the scene exposure value (0 on TLB's path).
-pub fn detect(small: &[i32], w: usize, h: usize, shift: [i64; 3], p: &Params, exposure: f64) -> Result_ {
+pub fn detect(small: &[i32], w: usize, h: usize, shift: [i64; 3], p: &Params, exposure: f64) -> Detection {
     let n = w * h;
     let img: Vec<i64> = (0..n * 3).map(|i| (small[i] as i64 + shift[i % 3]).clamp(0, 4095)).collect();
     // Skin belief x255.
@@ -213,7 +213,7 @@ pub fn detect(small: &[i32], w: usize, h: usize, shift: [i64; 3], p: &Params, ex
     if p.darken_only && d > 0.0 {
         delta = 0;
     }
-    Result_ { delta, thr, count, frac, nf, d }
+    Detection { delta, thr, count, frac, nf, d }
 }
 
 #[cfg(test)]

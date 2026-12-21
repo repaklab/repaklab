@@ -3,7 +3,7 @@
 //! outputs. Format and semantics in our words: `docs/re/ansel.md` §3. Arithmetic as Kodak's
 //! interpreter: 32-bit wrapping add/sub/mul, division truncating toward zero.
 
-use super::{Result, cdiv, rot_div};
+use super::{Result, cdiv};
 
 /// Case marker inside a program, bracketed by 0xFE words.
 const MARK_CASE: i64 = 9191;
@@ -64,7 +64,7 @@ impl Pcode {
                     // Percentages of the 864 blocks: a = round(v * 864 / 100), b = the rest.
                     let v = at(i + 2)?;
                     let x = v * 864;
-                    let a = if x >= 0 { (x + 50) / 100 } else { -((-x + 50) / 100) };
+                    let a = super::rdiv(x, 100);
                     let bb = if (100 - v) * 864 >= 0 { (86450 - x) / 100 } else { (86350 - x) / 100 };
                     let (oa, ob) = if t == 0x10 { (0xdc, 0xde) } else { (0xe0, 0xe2) };
                     p.scalars[oa] = Some(a);
@@ -275,9 +275,10 @@ pub fn run_program(code: &[i64], var: &mut [i64], inp: &[i64]) -> Result<usize> 
             }
             0x2a => {
                 let (b, g, r) = (pop!(), pop!(), pop!());
-                st.push(rot_div(r - b, super::ILL_D));
-                st.push(rot_div(2 * g - r - b, super::GM_D));
-                st.push(rot_div(g + r + b, super::N_D));
+                let (n, gm, il) = super::rot(b, g, r);
+                st.push(il);
+                st.push(gm);
+                st.push(n);
             }
             0x30 => {
                 let v = pop!();

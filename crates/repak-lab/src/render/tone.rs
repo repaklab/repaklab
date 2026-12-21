@@ -800,8 +800,7 @@ fn citras(img: &mut Image12, t: &[i64]) {
                     s += n[reflect(y as i64, h) * w + reflect(x as i64, w)];
                 }
             }
-            let hh = (BS * BS / 2) as i64;
-            qb[by * wb + bx] = (if s < 0 { s - hh } else { s + hh }) / (BS * BS) as i64;
+            qb[by * wb + bx] = super::rdiv(s, (BS * BS) as i64);
         }
     }
     // Gaussian blur (normalised kernel, mirror padding), rounded, clipped.

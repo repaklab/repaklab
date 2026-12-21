@@ -62,7 +62,7 @@ impl ShiftParams {
             cmm,
             lo: (button as f64 * under) as i64,
             hi: (button as f64 * over) as i64,
-            p35: cdiv(v + if v >= 0 { 50000 } else { -50000 }, 100000),
+            p35: rdiv(v, 100000),
         }
     }
 }
@@ -78,8 +78,8 @@ fn slopes(s: [i64; 3]) -> (f64, f64, f64) {
 }
 
 /// The balance point (N, GM, ILL) to per-channel shifts (neutral and colour mode 0, as on TLB's
-/// path). Returns (balance RGB, shifts).
-pub fn preference(sba: [i64; 3], p: &ShiftParams) -> ([i64; 3], [i64; 3]) {
+/// path). Returns the shifts per channel.
+pub fn preference(sba: [i64; 3], p: &ShiftParams) -> [i64; 3] {
     let (an, agm, aill) = rotf(p.fpo);
     let ns = sba[0] as f64;
     let (cg, ci) = (sba[1] as f64, sba[2] as f64);
@@ -102,7 +102,7 @@ pub fn preference(sba: [i64; 3], p: &ShiftParams) -> ([i64; 3], [i64; 3]) {
         let n = n * C38;
         [(n - g * C30 - i * C28) as i64, (g * C40 + n) as i64, (n - g * C30 + i * C28) as i64]
     };
-    (inv(p.p35 as f64 - e, ygm, yill), inv(e, -ygm, -yill))
+    inv(e, -ygm, -yill)
 }
 
 /// SCPLut parameters (`SCPLut/SCPLut-scanner-prod-gen-default-default-default.dpi`).
@@ -153,7 +153,6 @@ pub fn set_shifts(s1: [i64; 3], s2: [i64; 3], lut: &[[u16; 4096]]) -> [i64; 3] {
 
 /// Everything the SBA reads from the install and the DLL.
 pub struct Sba {
-    pub dpi: Dpi,
     pub pc: Pcode,
     pub sfs: Sfs,
     pub mode1: [u16; 22],
@@ -236,7 +235,6 @@ impl Sba {
             max_fos: dpi.int("maxFramesToFos")? as usize,
             mff: dpi.int("mff")? as usize,
             fos_on: dpi.int("fosOn")? != 0,
-            dpi,
             pc,
             sfs,
             mode1,
@@ -293,8 +291,6 @@ pub struct FrameAnalysis {
     /// Mode-2 run: flags, input 3 (frame mean N), inputs 4/5, model output 22. `None` if the
     /// feature engine or the model failed (the frame gets no SBA shift).
     pub m2: Option<Mode2>,
-    pub busy_count: i64,
-    pub cand: i64,
 }
 
 #[derive(Clone)]
@@ -318,21 +314,13 @@ impl Sba {
             let outs = self.pc.run(&x).ok()?;
             Some((r2, *outs.get(22)?))
         });
-        let (m2, cand) = match m2 {
-            Some((r2, out22)) => {
-                let cand = r2.rec.cand;
-                (Some(Mode2 { flags: r2.flags, in3: r2.inp[3], mean: (r2.inp[4], r2.inp[5]), out22 }), cand)
-            }
-            None => (None, 0),
-        };
+        let m2 = m2.map(|(r2, out22)| Mode2 { flags: r2.flags, in3: r2.inp[3], mean: (r2.inp[4], r2.inp[5]), out22 });
         Ok(FrameAnalysis {
             mins,
             busy: r1.flags,
             colour: (r1.inp[4], r1.inp[5]),
             alt: (r1.inp[480], r1.inp[481]),
             use_alt,
-            busy_count: r1.rec.busy,
-            cand,
             m2,
             planes,
         })
@@ -356,23 +344,21 @@ impl Sba {
     }
 
     /// SFS colour estimate (GM, ILL relative to the reference), with the FOS line and the
-    /// thin-frame blend when `fos` is given; and the method code (0 line, 100 flat, 200 no FOS).
-    fn sfs_colour(&self, f: &FrameAnalysis, m2: &Mode2, wf: i64, fos: Option<&fos::Record>) -> (i64, i64, i64) {
+    /// thin-frame blend when `fos` is given.
+    fn sfs_colour(&self, f: &FrameAnalysis, m2: &Mode2, wf: i64, fos: Option<&fos::Record>) -> (i64, i64) {
         let pc = &self.pc;
         let (rn, rg, ri) = (self.ref6[3], self.ref6[4], self.ref6[5]);
         let lim_all = pc.sc(0xf0).pow(2);
         let lim_dense = pc.sc(0xf2).pow(2);
         let (mut a, mut b, mut c, mut d) = (0, 0, 0, 0);
-        let (mut line_g, mut line_i, mut method) = (0, 0, 200);
+        let (mut line_g, mut line_i) = (0, 0);
         if let Some(fr) = fos {
             let lim = pc.sc(0x10c);
             if fr[9].abs() > lim || fr[11].abs() > lim {
                 b = fr[1] - rg;
                 d = fr[2] - ri;
-                method = 100;
             } else {
                 (a, b, c, d) = (fr[9], fr[10], fr[11], fr[12]);
-                method = 0;
             }
             let nx = pc.sc(0xf6) + m2.out22;
             line_g = cdiv(a * nx, 10000) + b;
@@ -402,7 +388,7 @@ impl Sba {
         let (den, s) = if cnt < pc.sc(0xee) { (NB as i64 * 100, sa) } else { (cnt * 100, ss) };
         let est_g = rdiv(s[0], den) + line_g;
         let est_i = rdiv(s[1], den) + line_i;
-        let Some(fr) = fos else { return (est_g, est_i, method) };
+        let Some(fr) = fos else { return (est_g, est_i) };
         let c50 = pc.sc(0xfe);
         let dm = [fr[6], fr[7], fr[8]];
         let dgm = rot_div(2 * dm[1] - dm[0] - dm[2], GM_D) - rg;
@@ -410,17 +396,13 @@ impl Sba {
         let blend = |est: i64, mean: i64, dcol: i64| {
             rdiv((1000 - wf) * est, 1000) + rdiv(mean * c50 * wf, 100000) + rdiv((100 - c50) * wf * dcol, 100000)
         };
-        (blend(est_g, m2.mean.0, dgm), blend(est_i, m2.mean.1, dil), method)
+        (blend(est_g, m2.mean.0, dgm), blend(est_i, m2.mean.1, dil))
     }
 }
 
 /// Per-frame result of one balance pass.
 #[derive(Debug, Clone, Copy)]
 pub struct PassResult {
-    pub out22: i64,
-    pub thin: i64,
-    pub wf: i64,
-    pub method: i64,
     /// SBA output: balance point N, GM, ILL (absolute).
     pub sba: [i64; 3],
     pub shift: [i64; 3],
@@ -440,7 +422,6 @@ pub fn exposure_level(n: i64, ref_n: i64) -> f64 {
 pub struct Pass {
     pub fos: Option<fos::Record>,
     pub fos_error: Option<String>,
-    pub dmin: Vec<[i64; 3]>,
     pub res: Vec<Option<PassResult>>,
 }
 
@@ -488,11 +469,11 @@ impl Sba {
             .iter()
             .map(|f| {
                 let m2 = f.m2.as_ref()?;
-                let (mut thin, mut wf) = (0, 0);
+                let mut wf = 0;
                 if let Some(fr) = &fosrec {
                     let nd = rot_div(fr[6] + fr[7] + fr[8], N_D);
                     let thr = self.pc.sc(0x102) + nd;
-                    thin = f.planes[3].iter().filter(|&&n| n < thr).count() as i64;
+                    let thin = f.planes[3].iter().filter(|&&n| n < thr).count() as i64;
                     let (lim, div) = (self.pc.sc(0xe0), self.pc.sc(0xe2));
                     wf = if lim == 0 {
                         1000
@@ -502,14 +483,14 @@ impl Sba {
                         rdiv((thin - lim) * 1000, div)
                     };
                 }
-                let (g, i, method) = self.sfs_colour(f, m2, wf, fosrec.as_ref());
+                let (g, i) = self.sfs_colour(f, m2, wf, fosrec.as_ref());
                 let sba = [m2.out22 + self.ref6[3], g + self.ref6[4], i + self.ref6[5]];
-                let (_, shift) = preference(sba, &self.shift);
+                let shift = preference(sba, &self.shift);
                 let exposure = exposure_level(sba[0], self.ref6[3]);
-                Some(PassResult { out22: m2.out22, thin, wf, method, sba, shift, exposure })
+                Some(PassResult { sba, shift, exposure })
             })
             .collect();
-        Pass { fos: fosrec, fos_error, dmin, res }
+        Pass { fos: fosrec, fos_error, res }
     }
 }
 
@@ -522,7 +503,7 @@ mod tests {
     #[test]
     fn shift_conversion_kodak_dump() {
         let p = ShiftParams::new([1679; 3], [-40; 3], [500; 3], [350; 3], 0, 500, 142, 1679, -2.0, 5.0);
-        assert_eq!(preference([3109, -2, 2], &p).1, [0, 0, -1]);
+        assert_eq!(preference([3109, -2, 2], &p), [0, 0, -1]);
     }
 
     /// SCPLut: zero slopes give the identity; a positive illuminant slope gives c_B < 1 < c_R.

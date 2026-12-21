@@ -3,7 +3,7 @@
 //! pcode programs read. Driven by a 22-word table (from the pcode header, or the fixed mode-1
 //! table in `PakonIMAu.dll`). Rules in our words: `docs/re/ansel.md` §4.
 
-use super::cdiv;
+use super::{cdiv, rdiv};
 use super::pcode::Pcode;
 
 pub const ROWS: usize = 24;
@@ -82,7 +82,7 @@ impl Hist {
     /// Lower edge of the bin before the one where the cumulative count reaches p %.
     fn pct(&self, p: i64) -> i64 {
         let x = self.count * p;
-        let t = cdiv(x + if x >= 0 { 50 } else { -50 }, 100) as i16 as i64;
+        let t = rdiv(x, 100) as i16 as i64;
         let (mut i, mut cum) = (0usize, 0i64);
         if t > 0 {
             while i < self.n {
@@ -108,8 +108,8 @@ impl Hist {
             return None;
         }
         s *= 1000;
-        let m = cdiv(s + if s >= 0 { n / 2 } else { -(n / 2) }, n) * self.w;
-        Some(cdiv(m + if m >= 0 { 500 } else { -500 }, 1000) - self.off)
+        let m = rdiv(s, n) * self.w;
+        Some(rdiv(m, 1000) - self.off)
     }
     fn mode(&self) -> i64 {
         let (mut best, mut bi) = (0, 0);

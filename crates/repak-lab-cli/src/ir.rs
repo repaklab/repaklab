@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use repak_lab::colour::Render;
 use repak_lab::frames as fr;
-use repak_lab::ir::{self, IrFile, IrTables, Params};
+use repak_lab::ir::{self, IrFile, IrTables};
 use repak_lab::roll::{StripFile, export, read_mode};
 use repak_lab::session::scan::Tables;
 
@@ -48,7 +48,6 @@ pub fn ir(dir: &Path, out: Option<&Path>) -> Result<()> {
     let Some((t, _)) = repak_lab::roll::load_tables(dir, None, px)? else {
         bail!("{}: no dark/bright tables (ICE needs the visible planes)", dir.display());
     };
-    let p = Params;
     let lines = (strip.lines.saturating_sub(2 * fmt.decimation)).min(irf.lines.saturating_sub(ir::IR_LINE_OFFSET));
     if lines == 0 {
         bail!("{}: no registered lines", dir.display());
@@ -57,7 +56,7 @@ pub fn ir(dir: &Path, out: Option<&Path>) -> Result<()> {
     let mut first = 0;
     while first < lines {
         let last = (first + CHUNK - 1).min(lines - 1);
-        let d = ir::defects(&strip, &irf, &t, &it, first, last, &p)?;
+        let d = ir::defects(&strip, &irf, &t, &it, first, last)?;
         irv.extend_from_slice(&d.ir);
         mask.extend_from_slice(&d.mask);
         first = last + 1;
@@ -95,7 +94,6 @@ pub fn ir(dir: &Path, out: Option<&Path>) -> Result<()> {
 pub struct Clean {
     irf: IrFile,
     it: IrTables,
-    p: Params,
     pub log: String,
 }
 
@@ -110,7 +108,6 @@ impl Clean {
             log: "IR cleaning: Kodak's Digital ICE reimplemented (docs/re/ice.md), run on each frame rectangle; \
                   frame_NN_clean.tif/png = frame_NN cleaned, frame_NN_mask.png = the pixels ICE rebuilt (white)\n"
                 .to_string(),
-            p: Params,
         })
     }
 
@@ -118,7 +115,7 @@ impl Clean {
     /// in the same orientation and display as `name.tif`.
     #[allow(clippy::too_many_arguments)]
     pub fn frame(&mut self, strip: &StripFile, t: &Tables, render: &Render, f: &fr::Frame, name: &str, out: &Path, lut8: &[u8]) -> Result<()> {
-        let c = ir::clean(strip, &self.irf, t, &self.it, f.first_line, f.last_line, f.first_px, f.last_px, &self.p)?;
+        let c = ir::clean(strip, &self.irf, t, &self.it, f.first_line, f.last_line, f.first_px, f.last_px)?;
         let (w, h, px) = (f.last_line - f.first_line + 1, f.last_px - f.first_px + 1, strip.px);
         let mut img16 = vec![0u16; w * h * 3];
         let mut mask8 = vec![0u8; w * h * 3];

@@ -272,22 +272,18 @@ pub fn assign(frames: &[(usize, usize)], list: &[Entry]) -> Vec<Option<i32>> {
 
 /// Frame numbers of a strip of a packed roll: reads `scan.toml` (film start, IR, DX replies). `None`
 /// when the scan has no DX reading or no film start.
-pub fn for_dir(dir: &Path, fmt: &Format, lines: usize, frames: &[(usize, usize)]) -> Option<Numbers> {
-    for_meta(&crate::meta::ScanMeta::read_dir(dir).ok()?, fmt, lines, frames)
+pub fn for_dir(dir: &Path, fmt: &Format, lines: usize) -> Option<Vec<Entry>> {
+    for_meta(&crate::meta::ScanMeta::read_dir(dir).ok()?, fmt, lines)
 }
 
 /// [`for_dir`] of an already parsed scan.toml.
-pub fn for_meta(scan: &crate::meta::ScanMeta, fmt: &Format, lines: usize, frames: &[(usize, usize)]) -> Option<Numbers> {
+pub fn for_meta(scan: &crate::meta::ScanMeta, fmt: &Format, lines: usize) -> Option<Vec<Entry>> {
     let start = scan.film_start()?;
     let ir = scan.ir();
     let reading = dx::read_meta(scan).ok()??;
     let g = Geometry::new(fmt, ir, start);
     let list = index_list(&reading.codes, &g, lines);
-    if list.is_empty() {
-        return None;
-    }
-    let values = assign(frames, &list);
-    Some(Numbers { list, values })
+    (!list.is_empty()).then_some(list)
 }
 
 /// The roll was fed tail first (barcode down, or a strip entered from its last frame): the DX
@@ -324,12 +320,19 @@ pub fn naming(list: Option<&[Entry]>, spans: &[(usize, usize)]) -> Naming {
         None => (vec![None; n], false),
     };
     let order: Vec<usize> = if back { (0..n).rev().collect() } else { (0..n).collect() };
-    let mut stems = vec![String::new(); n];
-    let mut seen: Vec<String> = Vec::new();
-    for &k in &order {
+    let stems = unique_stems(&labels, &order, |_, k| k + 1);
+    Naming { labels, stems, order }
+}
+
+/// The stems of `labels` (scan order) met along `order`: `frame_<label>`, or `frame_NN` with
+/// NN = `number(position in order, scan index)` from 1; a stem met again gets `_2`, `_3`, ...
+fn unique_stems(labels: &[Option<String>], order: &[usize], number: impl Fn(usize, usize) -> usize) -> Vec<String> {
+    let mut stems = vec![String::new(); labels.len()];
+    let mut seen = std::collections::HashSet::new();
+    for (pos, &k) in order.iter().enumerate() {
         let base = match &labels[k] {
             Some(l) => format!("frame_{l}"),
-            None => format!("frame_{:02}", k + 1),
+            None => format!("frame_{:02}", number(pos, k)),
         };
         let mut stem = base.clone();
         let mut c = 1;
@@ -337,10 +340,10 @@ pub fn naming(list: Option<&[Entry]>, spans: &[(usize, usize)]) -> Naming {
             c += 1;
             stem = format!("{base}_{c}");
         }
-        seen.push(stem.clone());
+        seen.insert(stem.clone());
         stems[k] = stem;
     }
-    Naming { labels, stems, order }
+    stems
 }
 
 /// File stems of frames shown in a chosen order (the GUI's frame order, docs/design/gui.md §4.8):
@@ -350,37 +353,7 @@ pub fn naming(list: Option<&[Entry]>, spans: &[(usize, usize)]) -> Naming {
 /// `_2`, `_3`, ... Returns the stems in scan order. In film order of a roll read forward (and of
 /// any roll without DX) this is exactly [`naming`]'s stems.
 pub fn stems_shown(labels: &[Option<String>], shown: &[usize]) -> Vec<String> {
-    let mut stems = vec![String::new(); labels.len()];
-    let mut seen: Vec<String> = Vec::new();
-    for (pos, &k) in shown.iter().enumerate() {
-        let base = match &labels[k] {
-            Some(l) => format!("frame_{l}"),
-            None => format!("frame_{:02}", pos + 1),
-        };
-        let mut stem = base.clone();
-        let mut c = 1;
-        while seen.contains(&stem) {
-            c += 1;
-            stem = format!("{base}_{c}");
-        }
-        seen.push(stem.clone());
-        stems[k] = stem;
-    }
-    stems
-}
-
-/// Index list and per-frame values.
-#[derive(Debug, Clone)]
-pub struct Numbers {
-    pub list: Vec<Entry>,
-    pub values: Vec<Option<i32>>,
-}
-
-impl Numbers {
-    /// Kodak's label of frame `k` (0-based).
-    pub fn label(&self, k: usize) -> String {
-        label(self.values.get(k).copied().flatten())
-    }
+    unique_stems(labels, shown, |pos, _| pos + 1)
 }
 
 #[cfg(test)]
@@ -519,10 +492,12 @@ mod tests {
             return;
         }
         let f: Vec<(usize, usize)> = frames.iter().map(|b| (b.first_line, b.last_line)).collect();
-        let n = for_dir(&dir, &crate::frames::BASE8, 96_966, &f).expect("dx numbers");
-        let at = |first: usize| n.label(f.iter().position(|s| s.0 == first).unwrap());
+        let list = for_dir(&dir, &crate::frames::BASE8, 96_966).expect("dx numbers");
+        let values = assign(&f, &list);
+        let n = |k: usize| label(values[k]);
+        let at = |first: usize| n(f.iter().position(|s| s.0 == first).unwrap());
         assert_eq!((at(82_902).as_str(), at(80_466).as_str()), ("3", "4"));
-        let film: Vec<String> = (0..f.len()).rev().map(|k| n.label(k)).collect();
+        let film: Vec<String> = (0..f.len()).rev().map(n).collect();
         let want: Vec<String> = ["00", "0"].iter().map(|s| s.to_string()).chain((1..=36).map(|i| i.to_string())).collect();
         assert_eq!(film, want);
     }
@@ -540,12 +515,13 @@ mod tests {
             let dir = root.join(format!("{name}.fx35"));
             let Some(frames) = crate::roll::edits::read_frames(&dir) else { continue };
             let f: Vec<(usize, usize)> = frames.iter().map(|b| (b.first_line, b.last_line)).collect();
-            let n = for_dir(&dir, &fmt, 13_000, &f).expect(name);
-            let labels: Vec<String> = (0..f.len()).map(|k| n.label(k)).collect();
+            let list = for_dir(&dir, &fmt, 13_000).expect(name);
+            let values = assign(&f, &list);
+            let labels: Vec<String> = values.iter().map(|&v| label(v)).collect();
             assert_eq!(labels, want, "{name}");
             for (k, &(a, b)) in f.iter().enumerate() {
                 let c = (a + b) as i64 / 2;
-                let e = n.list.iter().find(|e| Some(e.value) == n.values[k]).unwrap();
+                let e = list.iter().find(|e| Some(e.value) == values[k]).unwrap();
                 assert!((e.line - c).abs() < (fmt.pitch / 8) as i64, "{name} frame {k}: {} vs {c}", e.line);
             }
         }

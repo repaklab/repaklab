@@ -141,7 +141,7 @@ pub enum RollError {
 }
 
 impl RollError {
-    fn io(what: impl Into<String>, source: std::io::Error) -> RollError {
+    pub(crate) fn io(what: impl Into<String>, source: std::io::Error) -> RollError {
         RollError::Io { what: what.into(), source }
     }
 }

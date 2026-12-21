@@ -344,7 +344,7 @@ fn runs_of(ones: &[bool], s: usize, e: usize, l: i64) -> (Vec<(usize, usize)>, [
     if let Some(a) = start {
         runs.push((a, e + 1 - a));
     }
-    let (lo, hi) = (l * 95 / 100, l * 115 / 100);
+    let (lo, hi) = nominal_window(l);
     let mut counts = [0; 3];
     for &(_, n) in &runs {
         let n = n as i64;
@@ -546,8 +546,14 @@ pub struct Layout {
 /// A run of `len` framing lines is of nominal length for a picture of `l` framing lines (the
 /// original's 95..115 % window).
 fn nominal(len: usize, l: usize) -> bool {
-    let (len, l) = (len as i64, l as i64);
-    l * 95 / 100 < len && len < l * 115 / 100
+    let (lo, hi) = nominal_window(l as i64);
+    lo < len as i64 && (len as i64) < hi
+}
+
+/// The original's nominal-length window for a picture of `l` framing lines: more than the first
+/// and less than the second.
+fn nominal_window(l: i64) -> (i64, i64) {
+    (l * 95 / 100, l * 115 / 100)
 }
 
 /// Overlap of two inclusive line spans, in lines.
@@ -666,7 +672,7 @@ pub fn find_layout(stat: &[u8], lines: usize, fmt: &Format, choice: Choice) -> L
 /// between it and the first real one to a short pitch.
 fn find_pictures(ctx: &mut Ctx, runs: &[(usize, usize)], s: i64, e: i64, cut: bool) {
     let (p, l) = (ctx.p, ctx.l);
-    let (lo, hi) = (l * 95 / 100, l * 115 / 100);
+    let (lo, hi) = nominal_window(l);
     let clamp = |a: i64| if a <= s { s + 1 } else { a };
     let fit = |a: i64| if a + l < e { l } else { e - a - 1 };
     for &(start, len) in runs {
@@ -789,9 +795,9 @@ fn blind(n: i64, p: i64, l: i64, nslots: usize) -> Vec<Slot> {
 /// not the original's.
 pub fn base_tables(base: &[Vec<u16>; 3]) -> crate::session::scan::Tables {
     let bright = base
-        .clone()
+        .each_ref()
         .map(|b| b.iter().map(|&v| ((BASE_TARGET << 16) / (v.max(1) as u64)) as u32).collect());
-    let dark = base.clone().map(|b| vec![0u16; b.len()]);
+    let dark = base.each_ref().map(|b| vec![0u16; b.len()]);
     crate::session::scan::Tables { dark, bright }
 }
 

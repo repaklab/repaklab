@@ -744,16 +744,28 @@ pub fn search(rows: &[Sample], base: &Params) -> Decoding {
     }
     for (ck, dc) in [(0usize, 1usize), (2, 3)] {
         let (rc, rd) = (range(rows, ck), range(rows, dc));
-        let mut runs = Vec::new();
-        for (i, fc) in FRACTIONS.iter().enumerate() {
-            for (j, fd) in FRACTIONS.iter().enumerate() {
-                let mut levels = [0u8; 4];
-                levels[ck] = (rc.0 + (rc.1 - rc.0) * fc).round() as u8;
-                levels[dc] = (rd.0 + (rd.1 - rd.0) * fd).round() as u8;
-                let d = run(rows, &Params { levels, ..*base }, Mode::Search);
-                runs.push(((i, j), d));
-            }
-        }
+        // One thread per clock level; the runs are collected in (i, j) order.
+        let runs: Vec<((usize, usize), Decoding)> = std::thread::scope(|s| {
+            let handles: Vec<_> = FRACTIONS
+                .iter()
+                .enumerate()
+                .map(|(i, fc)| {
+                    s.spawn(move || {
+                        FRACTIONS
+                            .iter()
+                            .enumerate()
+                            .map(|(j, fd)| {
+                                let mut levels = [0u8; 4];
+                                levels[ck] = (rc.0 + (rc.1 - rc.0) * fc).round() as u8;
+                                levels[dc] = (rd.0 + (rd.1 - rd.0) * fd).round() as u8;
+                                ((i, j), run(rows, &Params { levels, ..*base }, Mode::Search))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().expect("dx search thread")).collect()
+        });
         let top = runs.iter().map(|(_, d)| score(d)).max().unwrap_or((0, 0, 0));
         if top.0 == 0 {
             continue;
@@ -828,16 +840,20 @@ pub fn read_dir(dir: &Path) -> Result<Option<Both>, String> {
     read_with(dir, crate::meta::ScanMeta::read_dir(dir).ok().and_then(|m| m.dx_levels()))
 }
 
-/// Decode `dir/dx-raw.csv` with `levels`; `None` without a trace.
-fn read_with(dir: &Path, levels: Option<[u8; 4]>) -> Result<Option<Both>, String> {
+/// The samples of `dir/dx-raw.csv`; `None` without a trace.
+fn read_trace(dir: &Path) -> Result<Option<Vec<Sample>>, String> {
     let p = dir.join(crate::session::dxraw::FILE);
     let text = match crate::pack::read_to_string(&p) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", p.display())),
     };
-    let rows = parse_csv(&text).map_err(|e| format!("{}: {e}", p.display()))?;
-    Ok(Some(Both::run(&rows, levels)))
+    parse_csv(&text).map(Some).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// Decode `dir/dx-raw.csv` with `levels`; `None` without a trace.
+fn read_with(dir: &Path, levels: Option<[u8; 4]>) -> Result<Option<Both>, String> {
+    Ok(read_trace(dir)?.map(|rows| Both::run(&rows, levels)))
 }
 
 /// The film code of one strip (product, generation) and a line saying where it came from: the
@@ -848,17 +864,17 @@ fn read_with(dir: &Path, levels: Option<[u8; 4]>) -> Result<Option<Both>, String
 pub fn scan_film_code(dir: &Path) -> (Option<(i16, i16)>, String) {
     match crate::meta::ScanMeta::read_dir(dir) {
         Ok(m) => scan_film_code_meta(dir, &m),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => film_code_from(dir, Ok(None), None),
-        Err(e) => film_code_from(dir, Err(e.to_string()), None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => film_code_from(dir, Ok(None)),
+        Err(e) => film_code_from(dir, Err(e.to_string())),
     }
 }
 
 /// [`scan_film_code`] of a strip whose scan.toml is already parsed.
 pub fn scan_film_code_meta(dir: &Path, m: &crate::meta::ScanMeta) -> (Option<(i16, i16)>, String) {
-    film_code_from(dir, dx::read_meta(m), m.dx_levels())
+    film_code_from(dir, dx::read_meta(m))
 }
 
-fn film_code_from(dir: &Path, chip: Result<Option<dx::Reading>, String>, levels: Option<[u8; 4]>) -> (Option<(i16, i16)>, String) {
+fn film_code_from(dir: &Path, chip: Result<Option<dx::Reading>, String>) -> (Option<(i16, i16)>, String) {
     let chip = match chip {
         Ok(Some(r)) => match r.vote.filter(|v| v.votes >= dx::MIN_VOTES) {
             Some(v) => {
@@ -872,7 +888,8 @@ fn film_code_from(dir: &Path, chip: Result<Option<dx::Reading>, String>, levels:
         Ok(None) => "no film code read".to_string(),
         Err(e) => format!("film code unreadable: {e}"),
     };
-    let ours = read_with(dir, levels).map(|b| b.and_then(|b| b.ours.vote).filter(|v| v.votes >= dx::MIN_VOTES));
+    let ours = read_trace(dir)
+        .map(|rows| rows.and_then(|rows| search(&rows, &Params::default()).vote).filter(|v| v.votes >= dx::MIN_VOTES));
     match ours {
         Ok(Some(v)) => (
             Some((v.product as i16, v.generation as i16)),

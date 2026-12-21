@@ -200,10 +200,10 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     // Film frame numbers from the DX code (Kodak's labels; names only, the framing is the
     // image's), docs/re/dx-framing.md.
     let spans: Vec<(usize, usize)> = r.frames.iter().map(|f| (f.first_line, f.last_line)).collect();
-    let dx_numbers = repak_lab::dxframes::for_dir(dir, fmt, reg_lines, &[]);
+    let dx_numbers = repak_lab::dxframes::for_dir(dir, fmt, reg_lines);
     // File names (frame_<label>, else frame_NN in scan order) and the display order (film
     // order: reversed for a roll read backward), ours.
-    let naming = repak_lab::dxframes::naming(dx_numbers.as_ref().map(|n| n.list.as_slice()), &spans);
+    let naming = repak_lab::dxframes::naming(dx_numbers.as_deref(), &spans);
     let film_label = |k: usize| naming.labels[k].clone().unwrap_or_else(|| repak_lab::dxframes::NO_DX.to_string());
     let render = Render::fit(path, matrix, &samples);
     drop(samples);
@@ -257,8 +257,8 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     match &dx_numbers {
         Some(n) => txt.push_str(&format!(
             "film frame numbers: from the scan's DX replies, {} index entries ({} read), Kodak's labels (DX_ERROR = no number)\n",
-            n.list.len(),
-            n.list.iter().filter(|e| e.read).count()
+            n.len(),
+            n.iter().filter(|e| e.read).count()
         )),
         None => txt.push_str("film frame numbers: none (no DX codes read; Kodak names such frames DX_ERROR)\n"),
     }
@@ -360,7 +360,7 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         // --kodak-dx wins; else the film code the scan read (scan.toml [dx]), if enough codes
         // agree, else our decoder's.
         let dx_code = o.kodak_dx.or_else(|| dx_from_scan(dir));
-        let roll = kd.analyse_roll(&stats[first - 1..last], base, scp_lut, dx_code);
+        let roll = kd.analyse_roll(&stats[first - 1..last].iter().collect::<Vec<_>>(), base, scp_lut, dx_code);
         let fos = |p: &render::sba::Pass| match (&p.fos, &p.fos_error) {
             (Some(r), _) => format!("{r:?}"),
             (None, Some(e)) => format!("invalid ({e})"),

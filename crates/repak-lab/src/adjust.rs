@@ -157,10 +157,16 @@ impl Adjust {
         if render.path != Path::Grey {
             return;
         }
-        let k = self.grey_from.clamp(0, 3) as usize;
         for p in x.chunks_exact_mut(3) {
-            let v = if k == 0 { (p[0] + p[1] + p[2]) / 3.0 } else { p[k - 1] };
-            p.fill(v);
+            p.fill(self.grey_of(p));
+        }
+    }
+
+    /// The grey of one pixel: the mean of its three values, or the channel `grey_from` names.
+    fn grey_of(&self, p: &[f32]) -> f32 {
+        match self.grey_from.clamp(0, 3) as usize {
+            0 => (p[0] + p[1] + p[2]) / 3.0,
+            k => p[k - 1],
         }
     }
 
@@ -454,12 +460,7 @@ impl Adjust {
     pub fn histogram_display(&self, x: &[f32], render: &Render) -> Histogram {
         let d = Domain::plain(render);
         let step = (x.len() / 3 / 200_000).max(1);
-        let k = self.grey_from.clamp(0, 3) as usize;
-        let grey = |p: &[f32]| match (render.path, k) {
-            (Path::Grey, 0) => [(p[0] + p[1] + p[2]) / 3.0; 3],
-            (Path::Grey, k) => [p[k - 1]; 3],
-            _ => [p[0], p[1], p[2]],
-        };
+        let grey = |p: &[f32]| if render.path == Path::Grey { [self.grey_of(p); 3] } else { [p[0], p[1], p[2]] };
         let a = if render.path == Path::Grey { self.for_grey() } else { *self };
         a.histogram_of(x.chunks_exact(3).step_by(step).map(|p| d.to_cv(grey(p))), &d)
     }

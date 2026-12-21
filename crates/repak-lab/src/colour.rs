@@ -12,8 +12,8 @@
 //!    second-order polynomial in the three densities, + 0.5, clamped to 0..=4095: a 12-bit
 //!    output per channel.
 //!
-//! What TLB does after that (Kodak's Ansel scene balance and ICC profiles) is not decoded and
-//! not reproduced. [`Display`] is ours: the 12-bit output still carries the film-base density
+//! What TLB does after that (Kodak's Ansel scene balance and ICC profiles) is our own
+//! reimplementation in [`crate::render`]. [`Display`] is the plain-colour path, ours: the 12-bit output still carries the film-base density
 //! the matrix constants put back, so a viewable positive needs the film base removed; we
 //! subtract the 12-bit value of the film base per channel and scale all three channels by the
 //! same span (no per-channel stretch).
@@ -285,21 +285,19 @@ impl Render {
     /// renderer leaves the grey to `Adjust::grey_step`, which can take one channel); other paths
     /// as [`Self::x`].
     pub fn x_rgb(&self, x14: [u16; 3]) -> [f32; 3] {
-        match (&self.display, self.path) {
-            (Some(d), Path::Grey) => d.x(self.kodak.pixel(x14)),
-            _ => self.x(x14),
+        match &self.display {
+            Some(d) => d.x(self.kodak.pixel(x14)),
+            None => x14.map(|v| (v as f32 / OPEN_GATE_X14).clamp(0.0, 1.0)),
         }
     }
 
     /// Display value 0..=1 per channel of one pixel of 14-bit corrected values.
     pub fn x(&self, x14: [u16; 3]) -> [f32; 3] {
-        match (&self.display, self.path) {
-            (Some(d), Path::Grey) => {
-                let v = d.x(self.kodak.pixel(x14));
-                [(v[0] + v[1] + v[2]) / 3.0; 3]
-            }
-            (Some(d), _) => d.x(self.kodak.pixel(x14)),
-            (None, _) => x14.map(|v| (v as f32 / OPEN_GATE_X14).clamp(0.0, 1.0)),
+        let v = self.x_rgb(x14);
+        if self.display.is_some() && self.path == Path::Grey {
+            [(v[0] + v[1] + v[2]) / 3.0; 3]
+        } else {
+            v
         }
     }
 }

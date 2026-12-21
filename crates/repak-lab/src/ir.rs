@@ -32,10 +32,6 @@ pub const BRIGHT_IR_FILE: &str = "bright_ir.u32";
 /// defects line up with R strip line j (d = 0 best, d = −1 nearly equal), G j + 4, B j + 8].
 pub const IR_LINE_OFFSET: usize = 0;
 
-fn io(what: String, source: std::io::Error) -> RollError {
-    RollError::Io { what, source }
-}
-
 /// Dark / bright tables of the IR plane (same formats as the visible ones).
 #[derive(Debug, Clone)]
 pub struct IrTables {
@@ -46,7 +42,7 @@ pub struct IrTables {
 impl IrTables {
     /// `dark_ir.u16` and `bright_ir.u32` of a strip of a packed roll; `px` entries each.
     pub fn load(dir: &Path, px: usize) -> Result<IrTables, RollError> {
-        let read = |n: &str| crate::pack::read(&dir.join(n)).map_err(|e| io(format!("reading {}", dir.join(n).display()), e));
+        let read = |n: &str| crate::pack::read(&dir.join(n)).map_err(|e| RollError::io(format!("reading {}", dir.join(n).display()), e));
         let dark = crate::bytes::u16s_from_le(&read(DARK_IR_FILE)?);
         let bright = crate::bytes::u32s_from_le(&read(BRIGHT_IR_FILE)?);
         if dark.len() != px || bright.len() != px {
@@ -67,7 +63,7 @@ impl IrFile {
     /// `dir`: a strip of a packed roll (its `strip-ir.raw.zst`, [`crate::pack::open_plane`]).
     pub fn open(dir: &Path, px: usize) -> Result<IrFile, RollError> {
         let p = dir.join(IR_FILE);
-        let f = crate::pack::open_plane(&p).map_err(|e| io(format!("opening {} (a scan with the IR lane writes it)", p.display()), e))?;
+        let f = crate::pack::open_plane(&p).map_err(|e| RollError::io(format!("opening {} (a scan with the IR lane writes it)", p.display()), e))?;
         let len = f.len();
         Ok(IrFile {
             f,
@@ -80,7 +76,7 @@ impl IrFile {
     /// line-major. Positional reads (no shared cursor), so several threads may use one file.
     pub fn corrected14(&self, t: &IrTables, first: usize, count: usize) -> Result<Vec<u16>, RollError> {
         let mut b = vec![0u8; count * self.px * 2];
-        self.f.read_at(&mut b, (first * self.px * 2) as u64).map_err(|e| io(format!("reading {IR_FILE}"), e))?;
+        self.f.read_at(&mut b, (first * self.px * 2) as u64).map_err(|e| RollError::io(format!("reading {IR_FILE}"), e))?;
         Ok(b.chunks_exact(2)
             .enumerate()
             .map(|(i, x)| {
@@ -90,11 +86,6 @@ impl IrFile {
             .collect())
     }
 }
-
-/// Cleaning settings. Kodak's ICE has none (TLB passes fixed values, docs/re/ice.md §1); kept
-/// as a type so callers and logs keep one place for them.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct Params;
 
 /// The IR defects of registered lines `[first, last]`, line-major (`(j − first) × px + p`).
 pub struct Defects {
@@ -127,73 +118,95 @@ fn max_line(strip: &StripFile, irf: &IrFile) -> usize {
 pub struct Cleaned {
     pub x14: Vec<u16>,
     pub defects: Defects,
-    /// Defect pixels left unfilled: always 0 (ICE rebuilds every defect pixel).
-    pub unfilled: usize,
 }
 
-/// Runs ICE on the rectangle lines `[first, last]` × strip pixels `[first_px, last_px]`.
-#[allow(clippy::too_many_arguments)]
-pub fn clean(
-    strip: &StripFile,
-    irf: &IrFile,
-    t: &Tables,
-    it: &IrTables,
+/// The rectangle of a strip that ICE runs on: registered lines `[first, last]` × strip pixels
+/// `[first_px, last_px]`.
+#[derive(Clone, Copy)]
+struct Rect {
     first: usize,
     last: usize,
     first_px: usize,
     last_px: usize,
-    _p: &Params,
-) -> Result<Cleaned, RollError> {
+}
+
+/// ICE's output for a [`Rect`]: the four cleaned planes (R, G, B, IR; the rectangle's size) and
+/// what it found.
+struct Ran {
+    w: usize,
+    h: usize,
+    img: Vec<u16>,
+    /// Defect flags, rectangle-sized.
+    mask: Vec<bool>,
+    /// IR plane as ICE saw it, whole strip width.
+    ir: Vec<u16>,
+    report: ice::Report,
+}
+
+/// Runs ICE on `r`. With `full` (`h × px × 3`) the 14-bit values of every pixel of the lines,
+/// inside the rectangle too, are stored there as the scan has them (before cleaning).
+fn run_ice(strip: &StripFile, irf: &IrFile, t: &Tables, it: &IrTables, r: Rect, mut full: Option<&mut [u16]>) -> Result<Ran, RollError> {
     let max = max_line(strip, irf);
     let px = strip.px;
-    if first > last || last > max {
-        return Err(RollError::Bad(format!("lines {first}..{last}: only {} registered lines with IR", max + 1)));
+    if r.first > r.last || r.last > max {
+        return Err(RollError::Bad(format!("lines {}..{}: only {} registered lines with IR", r.first, r.last, max + 1)));
     }
-    if first_px > last_px || last_px >= px {
-        return Err(RollError::Bad(format!("pixels {first_px}..{last_px} outside the {px}-pixel strip")));
+    if r.first_px > r.last_px || r.last_px >= px {
+        return Err(RollError::Bad(format!("pixels {}..{} outside the {px}-pixel strip", r.first_px, r.last_px)));
     }
-    let (h, w) = (last - first + 1, last_px - first_px + 1);
-    let mut full = vec![0u16; h * px * 3];
-    strip.registered(first, last, |j, raw| {
-        let o = (j - first) * px * 3;
-        for q in 0..px {
-            full[o + q * 3..o + q * 3 + 3].copy_from_slice(&x14(t, raw, q));
+    let (h, w) = (r.last - r.first + 1, r.last_px - r.first_px + 1);
+    let plane = w * h;
+    let ir = irf.corrected14(it, r.first + IR_LINE_OFFSET, h)?;
+    let mut img = vec![0u16; 4 * plane];
+    let (q0, q1) = if full.is_some() { (0, px) } else { (r.first_px, r.last_px + 1) };
+    strip.registered(r.first, r.last, |j, raw| {
+        let y = j - r.first;
+        for q in q0..q1 {
+            let v = x14(t, raw, q);
+            if let Some(f) = full.as_deref_mut() {
+                f[(y * px + q) * 3..(y * px + q) * 3 + 3].copy_from_slice(&v);
+            }
+            if (r.first_px..=r.last_px).contains(&q) {
+                for c in 0..3 {
+                    img[c * plane + y * w + q - r.first_px] = v[c];
+                }
+            }
         }
     })?;
-    let ir = irf.corrected14(it, first + IR_LINE_OFFSET, h)?;
-    let plane = w * h;
-    let mut img = vec![0u16; 4 * plane];
     for y in 0..h {
         for x in 0..w {
-            let s = y * px + first_px + x;
-            for c in 0..3 {
-                img[c * plane + y * w + x] = full[s * 3 + c];
-            }
-            img[3 * plane + y * w + x] = ir[s];
+            img[3 * plane + y * w + x] = ir[y * px + r.first_px + x];
         }
     }
-    let (report, m) = ice::clean(&mut img, w, h);
+    let (report, mask) = ice::clean(&mut img, w, h);
+    Ok(Ran { w, h, img, mask, ir, report })
+}
+
+/// Runs ICE on the rectangle lines `[first, last]` × strip pixels `[first_px, last_px]`.
+#[allow(clippy::too_many_arguments)]
+pub fn clean(strip: &StripFile, irf: &IrFile, t: &Tables, it: &IrTables, first: usize, last: usize, first_px: usize, last_px: usize) -> Result<Cleaned, RollError> {
+    let px = strip.px;
+    let mut full = vec![0u16; (last.saturating_sub(first) + 1) * px * 3];
+    let r = run_ice(strip, irf, t, it, Rect { first, last, first_px, last_px }, Some(&mut full))?;
+    let (w, h) = (r.w, r.h);
+    let plane = w * h;
     let mut mask = vec![false; h * px];
     for y in 0..h {
         for x in 0..w {
             let s = y * px + first_px + x;
-            mask[s] = m[y * w + x];
+            mask[s] = r.mask[y * w + x];
             for c in 0..3 {
-                full[s * 3 + c] = img[c * plane + y * w + x];
+                full[s * 3 + c] = r.img[c * plane + y * w + x];
             }
         }
     }
-    Ok(Cleaned {
-        x14: full,
-        unfilled: 0,
-        defects: Defects { first, lines: h, px, ir, mask, report },
-    })
+    Ok(Cleaned { x14: full, defects: Defects { first, lines: h, px, ir: r.ir, mask, report: r.report } })
 }
 
 /// [`Defects`] of registered lines `[first, last]` over the whole strip width (ICE run on that
 /// band; for the `ir` overview, frames are cleaned on their own rectangle).
-pub fn defects(strip: &StripFile, irf: &IrFile, t: &Tables, it: &IrTables, first: usize, last: usize, p: &Params) -> Result<Defects, RollError> {
-    Ok(clean(strip, irf, t, it, first, last, 0, strip.px - 1, p)?.defects)
+pub fn defects(strip: &StripFile, irf: &IrFile, t: &Tables, it: &IrTables, first: usize, last: usize) -> Result<Defects, RollError> {
+    Ok(clean(strip, irf, t, it, first, last, 0, strip.px - 1)?.defects)
 }
 
 /// The cleaned pixels of one frame box, and only those: each pixel ICE rebuilt with its new
@@ -209,36 +222,34 @@ pub struct Patch {
     x14: Vec<[u16; 3]>,
     /// Rebuilt pixels inside the box.
     pub masked: usize,
-    /// Always 0 ([`Cleaned::unfilled`]).
-    pub unfilled: usize,
     /// What ICE measured on this box.
     pub report: ice::Report,
 }
 
 impl Patch {
-    /// Runs ICE on box `b` ([`clean`]) and keeps the rebuilt pixels.
-    pub fn of_box(strip: &StripFile, irf: &IrFile, t: &Tables, it: &IrTables, b: &FrameBox, p: &Params) -> Result<Patch, RollError> {
+    /// Runs ICE on box `b` and keeps the rebuilt pixels.
+    pub fn of_box(strip: &StripFile, irf: &IrFile, t: &Tables, it: &IrTables, b: &FrameBox) -> Result<Patch, RollError> {
         if b.last_px >= strip.px {
             return Err(RollError::Bad("frame box outside the strip".into()));
         }
-        let c = clean(strip, irf, t, it, b.first_line, b.last_line, b.first_px, b.last_px, p)?;
-        let w = strip.px;
+        let r = Rect { first: b.first_line, last: b.last_line, first_px: b.first_px, last_px: b.last_px };
+        let c = run_ice(strip, irf, t, it, r, None)?;
+        let plane = c.w * c.h;
         let mut patch = Patch {
             first_line: b.first_line,
             starts: Vec::with_capacity(b.lines() + 1),
             px: Vec::new(),
             x14: Vec::new(),
             masked: 0,
-            unfilled: 0,
-            report: c.defects.report,
+            report: c.report,
         };
         for k in 0..b.lines() {
             patch.starts.push(patch.px.len() as u32);
-            for q in b.first_px..=b.last_px {
-                let i = k * w + q;
-                if c.defects.mask[i] {
-                    patch.px.push(q as u16);
-                    patch.x14.push([c.x14[i * 3], c.x14[i * 3 + 1], c.x14[i * 3 + 2]]);
+            for x in 0..c.w {
+                let i = k * c.w + x;
+                if c.mask[i] {
+                    patch.px.push((b.first_px + x) as u16);
+                    patch.x14.push([c.img[i], c.img[plane + i], c.img[2 * plane + i]]);
                 }
             }
         }
@@ -281,7 +292,6 @@ struct IrPart {
 /// once is cleaned once (the second waits for the first).
 pub struct Cleaner {
     parts: Vec<IrPart>,
-    pub params: Params,
     cache: Mutex<HashMap<BoxKey, Slot>>,
 }
 
@@ -296,7 +306,7 @@ impl Cleaner {
                 parts.push(IrPart { offset: p.offset, lines: p.reg_lines, irf: IrFile::open(&p.dir, px)?, it: IrTables::load(&p.dir, px)? });
             }
         }
-        Ok((!parts.is_empty()).then(|| Cleaner { parts, params: Params, cache: Mutex::new(HashMap::new()) }))
+        Ok((!parts.is_empty()).then(|| Cleaner { parts, cache: Mutex::new(HashMap::new()) }))
     }
 
     /// The patch of box `b` in roll lines (cleaned once, then from the cache). Only the box
@@ -322,7 +332,7 @@ impl Cleaner {
             c.entry(key).or_default().clone()
         };
         slot.get_or_init(|| {
-            Patch::of_box(&part.strip, &ip.irf, &roll.tables, &ip.it, &local, &self.params)
+            Patch::of_box(&part.strip, &ip.irf, &roll.tables, &ip.it, &local)
                 .map(|mut p| {
                     p.first_line += ip.offset;
                     Arc::new(p)

@@ -430,7 +430,7 @@ fn sample_live<C: Channel>(
             break;
         }
         if let Some((_, d)) = soft(ch, &req, report)? {
-            v.push([d[0], d[1], d[2], d[3]]);
+            v.push(four(&d));
         }
         ch.delay(gap);
     }
@@ -443,7 +443,24 @@ pub fn read_live<C: Channel>(
     l: u8,
     report: &mut impl FnMut(&Step),
 ) -> Result<Option<[u8; 4]>, ProbeError<C::Error>> {
-    Ok(soft(ch, &live(l), report)?.map(|(_, d)| [d[0], d[1], d[2], d[3]]))
+    Ok(soft(ch, &live(l), report)?.map(|(_, d)| four(&d)))
+}
+
+/// Channels 0-3 of a 0x93 reply.
+fn four(d: &[u8]) -> [u8; 4] {
+    [d[0], d[1], d[2], d[3]]
+}
+
+/// One PicL data-EEPROM byte: select `addr` (0x0B), then fetch it (0x07).
+fn read_ee_byte<C: Channel>(
+    ch: &mut C,
+    model: Model,
+    addr: u8,
+    report: &mut impl FnMut(&Step),
+) -> Result<u8, ProbeError<C::Error>> {
+    let l = model.pic_l();
+    write(ch, model, &ee_select(l, addr), report)?;
+    Ok(step(ch, &ee_fetch(l), report)?.into_data().1[0])
 }
 
 /// One 0x90 read: `(byte 3, records)`; empty queue = `d2 <= 1` and bytes 4..8 zero.
@@ -475,11 +492,7 @@ pub fn set_thresholds<C: Channel>(
     let l = model.pic_l();
     let mut ee = [0u8; 8];
     for (i, a) in (2..=9u8).enumerate() {
-        write(ch, model, &ee_select(l, a), report)?;
-        let Reply::Data { data, .. } = step(ch, &ee_fetch(l), report)? else {
-            unreachable!("interpret rejects host replies to a READ")
-        };
-        ee[i] = data[0];
+        ee[i] = read_ee_byte(ch, model, a, report)?;
     }
     let readings = sample_live(ch, l, THRESH_SAMPLES, THRESH_ATTEMPTS, THRESH_GAP_MS, report)?;
     let decision = decide(&ee, &readings);
@@ -602,11 +615,7 @@ pub fn run<C: Channel>(
     let l = model.pic_l();
     let mut table = Vec::new();
     for a in TABLE {
-        write(ch, model, &ee_select(l, a), report)?;
-        let Reply::Data { data, .. } = step(ch, &ee_fetch(l), report)? else {
-            unreachable!("interpret rejects host replies to a READ")
-        };
-        table.push((a, data[0]));
+        table.push((a, read_ee_byte(ch, model, a, report)?));
     }
     let samples = sample_live(ch, l, SAMPLES as usize, SAMPLES as usize, SAMPLE_GAP_MS, report)?;
     Ok(Diag {

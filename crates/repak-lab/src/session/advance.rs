@@ -94,15 +94,11 @@ pub fn advance<C: Channel>(
     mut stop: impl FnMut() -> bool,
     mut report: impl FnMut(&Step),
 ) -> Result<Advanced, AdvanceError<C::Error>> {
-    let report = &mut report;
     let ms = ms.clamp(1, MAX_MS);
-    let model = find_picm(ch, report).map_err(AdvanceError::Probe)?;
+    let go = if reverse { motor_reverse_request } else { motor_run_request };
     let mut ran_ms = 0;
     let mut stopped = false;
-    let run = (|| {
-        write(ch, model, &motor_speed_request(model, SPEED), report)?;
-        let go = if reverse { motor_reverse_request(model) } else { motor_run_request(model) };
-        write(ch, model, &go, report)?;
+    let (model, ()) = with_motor(ch, &mut report, SPEED, go, |ch, _, _| {
         while ran_ms < ms {
             if stop() {
                 stopped = true;
@@ -113,21 +109,31 @@ pub fn advance<C: Channel>(
             ran_ms += d;
         }
         Ok(())
+    })?;
+    Ok(Advanced { model, ran_ms, stopped, out: None })
+}
+
+/// The skeleton of every transport run: find the PicM (nothing is sent to the motor if that
+/// fails), then the speed and `go` (run or reverse) and `body`, then the motor stop on every
+/// path, whatever happened before it.
+fn with_motor<C: Channel, R: FnMut(&Step), T>(
+    ch: &mut C,
+    report: &mut R,
+    speed: u16,
+    go: fn(Model) -> super::Request,
+    body: impl FnOnce(&mut C, Model, &mut R) -> Result<T, ProbeError<C::Error>>,
+) -> Result<(Model, T), AdvanceError<C::Error>> {
+    let model = find_picm(ch, report).map_err(AdvanceError::Probe)?;
+    let run = (|| {
+        write(ch, model, &motor_speed_request(model, speed), report)?;
+        write(ch, model, &go(model), report)?;
+        body(ch, model, report)
     })();
-    // Always: the motor stop, whatever happened above.
     let halt = write(ch, model, &init::motor_stop(model.pic_m()), report);
     match (run, halt) {
-        (Ok(()), Ok(())) => Ok(Advanced {
-            model,
-            ran_ms,
-            stopped,
-            out: None,
-        }),
+        (Ok(t), Ok(())) => Ok((model, t)),
         (Err(e), Ok(())) => Err(AdvanceError::Run(e)),
-        (run, Err(e)) => Err(AdvanceError::Stop(
-            e,
-            run.err().map(|r| format!(" (after: {r})")).unwrap_or_default(),
-        )),
+        (run, Err(e)) => Err(AdvanceError::Stop(e, super::capture::after(&run))),
     }
 }
 
@@ -143,15 +149,11 @@ pub fn eject<C: Channel>(
     mut stop: impl FnMut() -> bool,
     mut report: impl FnMut(&Step),
 ) -> Result<Advanced, AdvanceError<C::Error>> {
-    let report = &mut report;
     let max_ms = max_ms.clamp(1, EJECT_MAX_MS);
-    let model = find_picm(ch, report).map_err(AdvanceError::Probe)?;
     let mut ran_ms = 0;
     let mut stopped = false;
     let mut out_at: Option<u32> = None;
-    let run = (|| {
-        write(ch, model, &motor_speed_request(model, SPEED), report)?;
-        write(ch, model, &motor_run_request(model), report)?;
+    let (model, ()) = with_motor(ch, &mut report, SPEED, motor_run_request, |ch, model, report| {
         let t0 = std::time::Instant::now();
         let mut clear_since: Option<u32> = None;
         loop {
@@ -175,16 +177,8 @@ pub fn eject<C: Channel>(
             ch.delay(EJECT_GAP_MS);
         }
         Ok(())
-    })();
-    let halt = write(ch, model, &init::motor_stop(model.pic_m()), report);
-    match (run, halt) {
-        (Ok(()), Ok(())) => Ok(Advanced { model, ran_ms, stopped, out: Some(out_at.is_some()) }),
-        (Err(e), Ok(())) => Err(AdvanceError::Run(e)),
-        (run, Err(e)) => Err(AdvanceError::Stop(
-            e,
-            run.err().map(|r| format!(" (after: {r})")).unwrap_or_default(),
-        )),
-    }
+    })?;
+    Ok(Advanced { model, ran_ms, stopped, out: Some(out_at.is_some()) })
 }
 
 /// This unit's Base-16 scan speed (scan log "motor speed 5860"): the film moves past the DX
@@ -213,15 +207,11 @@ pub fn advance_watching<C: Channel>(
     mut stop: impl FnMut() -> bool,
     mut report: impl FnMut(&Step),
 ) -> Result<(Advanced, Vec<Sample>), AdvanceError<C::Error>> {
-    let report = &mut report;
     let ms = ms.clamp(1, MAX_MS);
-    let model = find_picm(ch, report).map_err(AdvanceError::Probe)?;
     let mut samples = Vec::new();
     let mut ran_ms = 0;
     let mut stopped = false;
-    let run = (|| {
-        write(ch, model, &motor_speed_request(model, speed), report)?;
-        write(ch, model, &motor_run_request(model), report)?;
+    let (model, ()) = with_motor(ch, &mut report, speed, motor_run_request, |ch, model, report| {
         let t0 = std::time::Instant::now();
         loop {
             ran_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
@@ -238,16 +228,8 @@ pub fn advance_watching<C: Channel>(
             ch.delay(WATCH_GAP_MS);
         }
         Ok(())
-    })();
-    let halt = write(ch, model, &init::motor_stop(model.pic_m()), report);
-    match (run, halt) {
-        (Ok(()), Ok(())) => Ok((Advanced { model, ran_ms, stopped, out: None }, samples)),
-        (Err(e), Ok(())) => Err(AdvanceError::Run(e)),
-        (run, Err(e)) => Err(AdvanceError::Stop(
-            e,
-            run.err().map(|r| format!(" (after: {r})")).unwrap_or_default(),
-        )),
-    }
+    })?;
+    Ok((Advanced { model, ran_ms, stopped, out: None }, samples))
 }
 
 #[cfg(test)]

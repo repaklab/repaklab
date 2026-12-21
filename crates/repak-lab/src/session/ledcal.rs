@@ -10,11 +10,12 @@
 //! (`0x80 = 1`, `0x80 = 0`); currents (PicL 0x81) and on-times (PicL 0x82) are built only by
 //! [`currents_request`] and [`timings_request`], which clamp to TLB's limits and check the
 //! result with [`is_lamp_packet`] (per-model maximum currents, IR and reserved bytes 0, on-times
-//! at most `period − 2`, period 2455). AFE gain writes come only from [`gain_request`] (regs 2-4,
-//! value ≤ 63). Every loop is bounded ([`READY_TICKS`], [`MAX_CURRENT_PASSES`],
-//! [`DUTY_PASSES`], [`MAX_ROUNDS`]). The poll ticks during the reads stop the run on any
-//! condition in TLB's fault mask or PicL flag 0x01. Once the stage-2 init has completed, the
-//! LEDs are switched off (0x80 = 0) first thing after the calibration, on every path, then
+//! at most `period − 2`, period one of [`lamp_periods`] or [`ir_periods`]). AFE gain writes come
+//! only from [`gain_request`] (regs 2-4, value ≤ 63). Every loop is bounded ([`READY_TICKS`],
+//! [`MAX_CURRENT_PASSES`], [`DUTY_PASSES`], [`MAX_ROUNDS`]). The poll ticks during the reads
+//! stop the run on any condition in TLB's fault mask or PicL flag 0x01. Once the stage-2 init
+//! has completed, the LEDs are switched off ([`lamp::switch_off`]: currents 0, on-times 0,
+//! 0x80 = 0, confirmed by 0x83 bit 4) first thing after the calibration, on every path, then
 //! stage 5's clean-up runs.
 //!
 //! Before anything is lit, right after the init, the run does the guide-threshold step
@@ -23,7 +24,7 @@
 //! not confirming it, never stops the calibration; a transport failure there does (LEDs off).
 
 use super::capture::{
-    ACQUIRE_OFF, BodyError, CAPTURE, CHANNELS, DataChannel, fault, idx, reset_fifos, word,
+    self, ACQUIRE_OFF, BodyError, CAPTURE, CHANNELS, DataChannel, fault, reset_fifos, word,
 };
 use super::darkcal::{
     self, BodyErr, CAL_INTEGRATION, FP_LINES, OFFSET_LINES, mean, sum_lines,
@@ -33,7 +34,7 @@ use super::dxdiag;
 use super::init::{self, safe, write};
 use super::lamp::{self, LAMP_OFF, LAMP_ON, LAMP_STATUS_STABLE, SETUP, Tick, switch_off, tick};
 use super::{
-    Channel, Decode, Model, PIC_READS, Packet, ProbeError, Request, Step, WRITE, run_with,
+    Channel, Decode, Model, PIC_READS, Packet, ProbeError, Request, Step, WRITE,
 };
 
 /// Film densities `sub_10020230` 10020230 applies for film type 1 (`CiScanner+0x374`, set to 1
@@ -43,7 +44,7 @@ pub const DENSITY: [f64; CHANNELS] = [0.144, 0.4, 0.715];
 /// `bDrvLampOn`'s unrounded period during the calibration: the calibration integration × 1e6 /
 /// (2 × the model's clock), Plus 0xAFD → 675.12.
 pub fn exact_period(model: Model) -> f64 {
-    lamp::exact_period(model, CAL_INTEGRATION[idx(model)])
+    lamp::exact_period(model, CAL_INTEGRATION[model.index()])
 }
 
 /// The 0x82 period word during the calibration (truncated): Plus **675 = 0x2A3** (captured).
@@ -161,21 +162,21 @@ pub const IR_FLAG_BELOW: u32 = 10000;
 /// run 6; F-135 0x60D, code only), and the 0x82 period it gives (Plus 300).
 pub const IR_INTEGRATION: [u16; 2] = [0x04E2, 0x060D];
 pub fn ir_period(model: Model) -> u16 {
-    lamp::exact_period(model, IR_INTEGRATION[idx(model)]) as u16
+    lamp::exact_period(model, IR_INTEGRATION[model.index()]) as u16
 }
 /// The IR configs' integrations at Base 4 / 8 / 16 per model index (Plus 0x4E2 / 0x850 /
 /// 0x9C2, F-135 0x60D / 0x913 / 0xC1A; capture-scan.md §11.1 [C]) and their 0x82 periods
 /// (Plus 300 / 510 / 599): the periods an IR on-time may come with.
 pub const IR_INTEGRATIONS: [[u16; 3]; 2] = [[0x04E2, 0x0850, 0x09C2], [0x060D, 0x0913, 0x0C1A]];
 pub fn ir_periods(model: Model) -> [u16; 3] {
-    IR_INTEGRATIONS[idx(model)].map(|i| lamp::exact_period(model, i) as u16)
+    IR_INTEGRATIONS[model.index()].map(|i| lamp::exact_period(model, i) as u16)
 }
 
 /// PicL 0x80 LED enable `visible | IR << 1` as `bDrvLampOn` writes it: 1 = the stage-3 packet,
 /// 2 (IR only, the IR-lag pass) and 3 (visible + IR) captured in run 6.
 pub fn enable_request(model: Model, v: u8) -> Request {
     if v == 1 {
-        return LAMP_ON[idx(model)][0];
+        return LAMP_ON[model.index()][0];
     }
     assert!(v == 2 || v == 3, "LED enable {v}");
     let packet = Packet::write(model.pic_l(), 0x80, &[v]);
@@ -215,20 +216,14 @@ pub fn on_time(model: Model, duty: f64) -> u16 {
 /// `bDrvLampOn`'s on-time for a duty at the exact period `p`: `min(ceil(p × duty),
 /// trunc(p) − 2)`, duty clamped to 0..=1.
 pub fn on_time_at(p: f64, duty: f64) -> u16 {
-    let d = if duty >= 1.0 {
-        1.0
-    } else if duty > 0.0 {
-        duty
-    } else {
-        0.0
-    };
+    let d = clamp01(duty);
     ((p * d).ceil() as u32).min(p as u32 - 2) as u16
 }
 
 /// The 0x82 periods a run-time lamp packet may carry: the Base-8 calibration period and the
 /// `bDrvInitCcd` / Base-16 period (integration 0xFFD).
 pub fn lamp_periods(model: Model) -> [u16; 2] {
-    [cal_period(model), lamp::INIT_PERIOD[idx(model)]]
+    [cal_period(model), lamp::INIT_PERIOD[model.index()]]
 }
 
 /// Duty after a current change (`sub_1001e020` 1001e020 and the end of
@@ -243,8 +238,9 @@ pub fn back_off(current: u32, cap: f64) -> f64 {
 
 /// The value-range check of the allow-list for run-time lamp packets: a WRITE to PicL of
 /// 0x81 `{B, IR, R, 0, G}` with every current within [`max_currents`] and IR / byte 3 zero, or
-/// of 0x82 `{B, IR, R, 0, G, period}` (LE words) with on-times ≤ [`MAX_ON_TIME`], IR / word 3
-/// zero and period [`LAMP_PERIOD`]; and the forbidden-byte / bootloader check.
+/// of 0x82 `{B, IR, R, 0, G, period}` (LE words) with period one of [`lamp_periods`] or
+/// [`ir_periods`], on-times ≤ period − 2, word 3 zero and an IR on-time only with an IR period;
+/// and the forbidden-byte / bootloader check.
 pub fn is_lamp_packet(model: Model, p: &Packet) -> bool {
     let b = p.bytes();
     if b.len() < 5 || b[0] != WRITE || b[2] != model.pic_l() || b[1] as usize != b.len() - 2 {
@@ -303,8 +299,9 @@ pub fn currents_request_ir(model: Model, currents: [u32; CHANNELS], ir: Option<u
     }
 }
 
-/// PicL 0x82 with on-times R, G, B (`{B, IR, R, 0, G, period}`), each clamped to
-/// [`MAX_ON_TIME`]. Panics (before anything is sent) if the packet were not allow-listed.
+/// PicL 0x82 with on-times R, G, B (`{B, IR, R, 0, G, period}`) at the calibration period, each
+/// clamped to [`max_on_time`]. Panics (before anything is sent) if the packet were not
+/// allow-listed.
 pub fn timings_request(model: Model, on: [u16; CHANNELS]) -> Request {
     timings_request_at(model, cal_period(model), on)
 }
@@ -745,12 +742,12 @@ pub enum LedError<E: std::error::Error + 'static, D: std::error::Error + 'static
     Init(ProbeError<E>),
     /// A command failed; the LEDs were switched off and the clean-up ran afterwards.
     #[error(
-        "{0} (afterwards: LEDs off, 0x80 = 0 acknowledged; EP6 transfers cancelled, acquire off, FIFOs reset)"
+        "{0} (afterwards: LEDs switched off; EP6 transfers cancelled, acquire off, FIFOs reset)"
     )]
     Command(ProbeError<E>),
     /// EP 0x86 failed; the LEDs were switched off and the clean-up ran afterwards.
     #[error(
-        "EP 0x86: {0} (afterwards: LEDs off, 0x80 = 0 acknowledged; EP6 transfers cancelled, acquire off, FIFOs reset)"
+        "EP 0x86: {0} (afterwards: LEDs switched off; EP6 transfers cancelled, acquire off, FIFOs reset)"
     )]
     Data(D),
     /// The LED-off packet failed.
@@ -1368,9 +1365,9 @@ where
 
 /// The LED calibration: stage-2 init (with its probe), TLB's lamp-ready wait, the stage-5 dark
 /// calibration (set-up, data flow, offset search, fixed-pattern dark), then the LED current
-/// search, the duty-cycle rounds and the bright pass. Then, always: LEDs off (0x80 = 0), EP6
-/// transfers cancelled, acquire off, FPGA reg 4 = 0x3E, ResetFifos; one poll tick and the
-/// stage-1 probe. `stop` is checked once per pass (and per ready tick).
+/// search, the duty-cycle rounds and the bright pass. Then, always: LEDs off
+/// ([`lamp::switch_off`]), EP6 transfers cancelled, acquire off, ResetFifos (the window stays);
+/// one poll tick and the stage-1 probe. `stop` is checked once per pass (and per ready tick).
 ///
 /// `entry` is the resolution entry with the unit's EEPROM Offset: `led-cal` runs at Base 8
 /// ([`darkcal::Entry::base8`]), the scan at Base 16 ([`darkcal::Entry::base16`]).
@@ -1397,10 +1394,7 @@ pub fn run_at<C: Channel, D: DataChannel>(
         &mut out,
     );
     let report = &mut report;
-    let main_text = match &main {
-        Ok(()) => String::new(),
-        Err(e) => format!(" (after: {e})"),
-    };
+    let main_text = capture::after(&main);
     // LEDs off first, on every path: currents 0, on-times 0, 0x80 = 0, confirmed by lamp
     // status bit 4 (sent even if a cache would say off).
     if let Err(e) = switch_off(ch, model, report) {
@@ -1410,20 +1404,8 @@ pub fn run_at<C: Channel, D: DataChannel>(
         });
     }
     out.lamp.off();
-    let mut clean = Vec::new();
-    if started {
-        if let Err(e) = data.stop() {
-            clean.push(format!("EP 0x86 cancel: {e}"));
-        }
-    }
     // TLB leaves the calibration window in place; so do we.
-    let tail = std::iter::once(&CAPTURE[idx(model)][ACQUIRE_OFF]).chain(reset_fifos(model));
-    for r in tail {
-        if let Err(e) = write(ch, model, r, report) {
-            clean.push(e.to_string());
-            break;
-        }
-    }
+    let clean = capture::end_data_flow(ch, data, model, started, report);
     if !clean.is_empty() {
         return Err(LedError::Cleanup {
             main: main_text,
@@ -1435,9 +1417,7 @@ pub fn run_at<C: Channel, D: DataChannel>(
         Err(BodyError::Data(e)) => return Err(LedError::Data(e)),
         Ok(()) => {}
     }
-    let t = tick(ch, model, 0, report).map_err(LedError::Probe)?;
-    on_tick(&t);
-    run_with(ch, report).map_err(LedError::Probe)?;
+    capture::final_probe(ch, model, report, &mut on_tick).map_err(LedError::Probe)?;
     Ok(out)
 }
 
@@ -1464,7 +1444,7 @@ pub(super) fn calibrate<C: Channel, D: DataChannel>(
     let g = dxdiag::set_thresholds(ch, model, report).map_err(BodyError::Cmd)?;
     progress(Progress::Guide(&g));
     out.guide = Some(g);
-    for r in &SETUP[idx(model)] {
+    for r in &SETUP[model.index()] {
         write(ch, model, r, report).map_err(BodyError::Cmd)?;
     }
     // Run 5: the DX session start comes right before the corrections' window writes. Only a
@@ -1512,16 +1492,16 @@ pub enum Planned {
 /// The sequence for one model, as the dry run prints it.
 pub fn plan(model: Model) -> Vec<Planned> {
     let mut v = vec![Planned::Init(model), Planned::Guide];
-    v.extend(SETUP[idx(model)].iter().map(Planned::Write));
+    v.extend(SETUP[model.index()].iter().map(Planned::Write));
     v.push(Planned::Ready);
     v.extend(darkcal::body_plan(model).into_iter().map(Planned::Dark));
     v.push(Planned::CurrentSearch);
     v.push(Planned::DutyRounds);
     v.push(Planned::Bright);
-    v.extend(LAMP_OFF[idx(model)].iter().map(Planned::Write));
-    v.push(Planned::OffCheck(&PIC_READS[idx(model)][4]));
+    v.extend(LAMP_OFF[model.index()].iter().map(Planned::Write));
+    v.push(Planned::OffCheck(&PIC_READS[model.index()][4]));
     v.push(Planned::StopData);
-    v.push(Planned::Write(&CAPTURE[idx(model)][ACQUIRE_OFF]));
+    v.push(Planned::Write(&CAPTURE[model.index()][ACQUIRE_OFF]));
     v.extend(reset_fifos(model).iter().map(Planned::Write));
     v.push(Planned::Tick);
     v.push(Planned::Probe(model));

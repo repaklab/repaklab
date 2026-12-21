@@ -8,14 +8,15 @@
 //! Safety by construction: a [`Packet`] can only be one of the fixed entries of this module's
 //! request tables (its fields are private and it has no public constructor), and the [`Channel`]
 //! trait can only send a `Packet`. The probe's table holds only READ (type 1), STATUS (type 3)
-//! and the presence ping (type 4, command 0x00 to PicM's application address). The stage-2
-//! writes live in [`init`], the stage-3 lamp set-up and poll loop in [`lamp`] and the stage-4
-//! dark read (FPGA acquire, AFE dark gains/offsets, EP6 data) in [`capture`], the stage-5 dark
-//! calibration (offset search, fixed-pattern dark table) in [`darkcal`], the stage-6 LED
-//! calibration (PicL 0x80/0x81/0x82 with range-checked currents and on-times, AFE gains) in
-//! [`ledcal`], child modules (the
-//! only other places that can build a `Packet`); no table has a packet to a PIC bootloader
-//! address.
+//! and the presence ping (type 4, command 0x00 to PicM's application address). The child
+//! modules are the only other places that can build a `Packet`: the stage-2 writes in [`init`],
+//! the stage-3 lamp set-up and poll loop in [`lamp`], the stage-4 dark read (FPGA acquire, AFE
+//! dark gains/offsets, EP6 data) in [`capture`], the stage-5 dark calibration (offset search,
+//! fixed-pattern dark table) in [`darkcal`], the stage-6 LED calibration (PicL 0x80/0x81/0x82
+//! with range-checked currents and on-times, AFE gains) in [`ledcal`], the stage-7 scan (motor,
+//! scan window, DX start) in [`scan`], the film-guide sensor reads and RAM thresholds in
+//! [`dxdiag`], and the film transport outside a scan in [`advance`]. No table has a packet to a
+//! PIC bootloader address.
 
 pub mod advance;
 pub mod capture;
@@ -187,11 +188,16 @@ pub enum Model {
 
 impl Model {
     pub const ALL: [Model; 2] = [Model::Plus, Model::F135];
-    fn index(self) -> usize {
+    /// The model's row in the per-model tables: 0 for the Plus, 1 for the F-135.
+    pub(crate) const fn index(self) -> usize {
         match self {
             Model::Plus => 0,
             Model::F135 => 1,
         }
+    }
+    /// The model whose PicL sits at address `l` (0x40: Plus, anything else: F-135).
+    pub(crate) const fn of_pic_l(l: u8) -> Model {
+        if l == 0x40 { Model::Plus } else { Model::F135 }
     }
     pub fn pic_l(self) -> u8 {
         [0x40, 0x20][self.index()]
@@ -218,13 +224,15 @@ pub static FX2_STATUS: Request = Request {
     decode: Decode::HostStatus,
 };
 
-/// FX2 firmware version, `bDrvGetRegisterWord(0x10, 3)` from `bInit2`.
-pub static FX2_VERSION: Request = Request {
+pub(crate) const FX2_VERSION_REQ: Request = Request {
     name: "FX2 firmware version",
     packet: Packet::read(FX2, 2, 0x03),
     source: "CiCmdComm::bDrvGetRegisterWord 1000a0c0, called by CiCmdComm::bInit2 1000b100",
     decode: Decode::Fx2Version,
 };
+
+/// FX2 firmware version, `bDrvGetRegisterWord(0x10, 3)` from `bInit2`.
+pub static FX2_VERSION: Request = FX2_VERSION_REQ;
 
 /// Our own FX2 firmware's diagnostic block (docs/design/firmware.md I1, §16.1): 7 bytes, I2C NAK /
 /// timeout / checksum counts, GPIF re-triggers, EP6-full events, EP1 framing errors, PA2's boot
@@ -329,6 +337,17 @@ pub enum Reply {
     Host(u8),
     /// Type 1 or 3 (echoing the request): node status byte and data.
     Data { status: u8, data: Vec<u8> },
+}
+
+impl Reply {
+    /// The status byte and data of a reply to a READ or STATUS request. [`interpret`] never
+    /// passes a host reply for those.
+    pub fn into_data(self) -> (u8, Vec<u8>) {
+        match self {
+            Reply::Data { status, data } => (status, data),
+            Reply::Host(_) => unreachable!("interpret rejects host replies to READ/STATUS"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

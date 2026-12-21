@@ -6,24 +6,24 @@
 //! docs/design/session.md §9.
 //!
 //! Safety: the fixed packets are the stage-4 ones plus FPGA reg 4 = 6 (TLB's calibration
-//! window, `bCalibrateLEDs` → `bDrvPutCcdFpgaSettings` 1002c340) and reg 4 = 0x3E (the stage-3
-//! window, restored at the end). The only packets built at run time are AFE offset writes
-//! (PicM 0x84, regs 5-7), made only by [`offset_request`], which clamps the value to TLB's
-//! range ±255 and checks the encoding with [`is_offset_packet`]. A compile-time check refuses
-//! forbidden command bytes and bootloader addresses in the fixed table. The LEDs are never
-//! switched on. Every loop is bounded: at most [`MAX_PASSES`] offset passes and three
+//! window, `bCalibrateLEDs` → `bDrvPutCcdFpgaSettings` 1002c340). The window is left as it is
+//! at the end (the next set-up writes its own). The only packets built at run time are AFE
+//! offset writes (PicM 0x84, regs 5-7), made only by [`offset_request`], which clamps the value
+//! to TLB's range ±255 and checks the encoding with [`is_offset_packet`]. A compile-time check
+//! refuses forbidden command bytes and bootloader addresses in the fixed table. The LEDs are
+//! never switched on. Every loop is bounded: at most [`MAX_PASSES`] offset passes and three
 //! fixed-length reads after them, each bounded as in stage 4. Once the stage-2 init has
-//! completed, the clean-up (cancel the EP6 transfers, acquire off, window back to 0x3E, FIFO
-//! reset) runs whatever happened before it.
+//! completed, the clean-up (cancel the EP6 transfers, acquire off, FIFO reset) runs whatever
+//! happened before it.
 
 use super::capture::{
     self, ACQUIRE_OFF, ACQUIRE_ON, BodyError, CAPTURE, CHANNELS, DarkError, DataChannel, GAINS,
-    QUEUE_DEPTH, TRANSFER_BYTES, ack, dark_setup, idx, read_flushed, reset_fifos, word,
+    QUEUE_DEPTH, TRANSFER_BYTES, ack, dark_setup, read_flushed, reset_fifos, word,
 };
 use super::init::{self, all_safe, safe, write};
-use super::lamp::{Tick, tick};
+use super::lamp::Tick;
 use super::mode::Resolution;
-use super::{Channel, Decode, Model, Packet, Request, Step, WRITE, run_with};
+use super::{Channel, Decode, Model, Packet, Request, Step, WRITE};
 
 /// FPGA reg 4 (first CCD pixel) during the calibration: `bCalibrateLEDs` passes offset 6 to
 /// `bDrvPutCcdFpgaSettings`, whose minimum is 6 ("uiCcdPixelOffset < uiCalibrationOffset",
@@ -236,8 +236,8 @@ impl Entry {
     /// 16 (the same rule without the binned bit).
     pub fn acquire(&self, model: Model, on: bool) -> Request {
         match (self.ir, self.binned, on) {
-            (false, _, true) => CAPTURE[idx(model)][ACQUIRE_ON],
-            (false, _, false) => CAPTURE[idx(model)][ACQUIRE_OFF],
+            (false, _, true) => CAPTURE[model.index()][ACQUIRE_ON],
+            (false, _, false) => CAPTURE[model.index()][ACQUIRE_OFF],
             (true, true, true) => control_request(model, CONTROL_IR_ACQUIRE),
             (true, true, false) => control_request(model, CONTROL_IR_BINNED),
             (true, false, true) => control_request(model, CONTROL_IR_ACQUIRE_UNBINNED),
@@ -319,7 +319,7 @@ impl Entry {
         self.pixels() * self.planes() * 2
     }
     pub fn integration(&self, model: Model) -> u16 {
-        self.integration[idx(model)]
+        self.integration[model.index()]
     }
     /// `bDrvLampOn`'s exact period at this integration.
     pub fn exact_period(&self, model: Model) -> f64 {
@@ -337,7 +337,7 @@ impl Entry {
         // Binned only with IR (run 6); the visible-only binned window was never captured.
         assert!(!self.binned || self.ir, "{}", super::mode::BASE4_REFUSED);
         if *self == Entry::BASE8 {
-            return WINDOW[idx(model)].to_vec();
+            return WINDOW[model.index()].to_vec();
         }
         let m = model.pic_m();
         let mut v = Vec::new();
@@ -577,16 +577,11 @@ impl Search {
 }
 
 /// Per-pixel sums of up to `lines` lines cut from `stream` as `bGetScanLines` 1001d170 does
-/// (skip to a sample with bit 0 set, take `pixels × 3` samples, continue after them; the
-/// marker sample is summed as it is). Returns the lines found and the sums, laid out
-/// `[channel × pixels + pixel]`.
-pub fn accumulate(stream: &[u8], pixels: usize, lines: usize) -> (usize, Vec<u32>) {
-    accumulate_planes(stream, pixels, CHANNELS, lines)
-}
-
-/// [`accumulate`] for lines of `planes` planes: 3, or 4 with IR, where each line holds the
+/// (skip to a sample with bit 0 set, take `pixels × planes` samples, continue after them; the
+/// marker sample is summed as it is). `planes` is 3, or 4 with IR, where each line holds the
 /// `pixels × 3` interleaved R, G, B samples and then a planar IR block of `pixels` samples
-/// (run 6). The sums stay `[plane × pixels + pixel]` (IR = plane 3).
+/// (run 6). Returns the lines found and the sums, laid out `[plane × pixels + pixel]` (IR =
+/// plane 3).
 pub fn accumulate_planes(stream: &[u8], pixels: usize, planes: usize, lines: usize) -> (usize, Vec<u32>) {
     let samples = crate::bytes::u16s_from_le(stream);
     let len = pixels * planes;
@@ -748,7 +743,7 @@ pub(super) fn body<C: Channel, D: DataChannel>(
     progress: &mut impl FnMut(Progress),
     out: &mut Outcome,
 ) -> Result<(), BodyErr<C, D>> {
-    let cap = &CAPTURE[idx(model)];
+    let cap = &CAPTURE[model.index()];
     // The caller has sent the stage-2 init and the stage-3 set-up (TLB's bInit2/bInit3). As
     // captured (run 4): the calibration window, then bCalibrateStartDataFlow (ResetFifos, the
     // ring ReadFile, acquire on), then bCalibrateFindDarkOffset's gains 13.
@@ -866,7 +861,7 @@ pub(super) fn body<C: Channel, D: DataChannel>(
 /// TLB's data flow start (ResetFifos, EP6 transfers queued, acquire on), the calibration window
 /// (FPGA reg 4 = 6), AFE gains 13, the offset search (at most [`MAX_PASSES`] passes of
 /// [`OFFSET_LINES`] lines), then two fixed-pattern passes of [`FP_LINES`] lines. Then, always:
-/// EP6 transfers cancelled, acquire off, FPGA reg 4 = 0x3E, ResetFifos; then one poll tick and
+/// EP6 transfers cancelled, acquire off, ResetFifos (the window stays); then one poll tick and
 /// the stage-1 probe.
 pub fn run<C: Channel, D: DataChannel>(
     ch: &mut C,
@@ -900,29 +895,11 @@ pub fn run<C: Channel, D: DataChannel>(
             &mut out,
         );
     }
-    // Always: bCalibrateEndDataFlow (cancel the read, acquire off), then ResetFifos so no
-    // partial packet stays in the EP6 FIFO. The window stays (TLB leaves it too).
-    let mut clean = Vec::new();
-    if started {
-        if let Err(e) = data.stop() {
-            clean.push(format!("EP 0x86 cancel: {e}"));
-        }
-    }
-    let tail = std::iter::once(&CAPTURE[idx(model)][ACQUIRE_OFF]).chain(reset_fifos(model));
-    for r in tail {
-        if let Err(e) = write(ch, model, r, report) {
-            clean.push(e.to_string());
-            break;
-        }
-    }
+    // Always: the data flow's clean-up. The window stays (TLB leaves it too).
+    let clean = capture::end_data_flow(ch, data, model, started, report);
     if !clean.is_empty() {
-        let main = match &main {
-            Ok(()) => String::new(),
-            Err(BodyError::Cmd(e)) => format!(" (after: {e})"),
-            Err(BodyError::Data(e)) => format!(" (after: EP 0x86: {e})"),
-        };
         return Err(DarkError::Cleanup {
-            main,
+            main: capture::after(&main),
             err: clean.join("; "),
         });
     }
@@ -931,9 +908,7 @@ pub fn run<C: Channel, D: DataChannel>(
         Err(BodyError::Data(e)) => return Err(DarkError::Data(e)),
         Ok(()) => {}
     }
-    let t = tick(ch, model, 0, report).map_err(DarkError::Probe)?;
-    on_tick(&t);
-    run_with(ch, report).map_err(DarkError::Probe)?;
+    capture::final_probe(ch, model, report, &mut on_tick).map_err(DarkError::Probe)?;
     Ok(out)
 }
 
@@ -960,7 +935,7 @@ pub enum Planned {
 
 /// The sequence for one model, as the dry run prints it.
 pub fn plan(model: Model) -> Vec<Planned> {
-    let cap = &CAPTURE[idx(model)];
+    let cap = &CAPTURE[model.index()];
     let mut v = vec![Planned::Init(model)];
     v.extend(dark_setup(model).map(Planned::Write));
     v.extend(body_plan(model));
@@ -974,8 +949,8 @@ pub fn plan(model: Model) -> Vec<Planned> {
 
 /// [`body`]'s part of the plan: window, data flow start, gains, offset search, fixed pattern.
 pub fn body_plan(model: Model) -> Vec<Planned> {
-    let cap = &CAPTURE[idx(model)];
-    let mut v: Vec<Planned> = WINDOW[idx(model)].iter().map(Planned::Write).collect();
+    let cap = &CAPTURE[model.index()];
+    let mut v: Vec<Planned> = WINDOW[model.index()].iter().map(Planned::Write).collect();
     v.extend(reset_fifos(model).iter().map(Planned::Write));
     v.push(Planned::StartData);
     v.push(Planned::Write(&cap[ACQUIRE_ON]));
@@ -1232,7 +1207,7 @@ mod tests {
         );
         assert_eq!((e.image_first(), e.pixels()), (39, 1539));
         for m in Model::ALL {
-            assert!(!SETUP[idx(m)].is_empty());
+            assert!(!SETUP[m.index()].is_empty());
             for c in 0..CHANNELS {
                 for v in [-1000, -255, -1, 0, 1, 10, 255, 1000] {
                     assert!(is_offset_packet(m, &offset_request(m, c, v).packet));

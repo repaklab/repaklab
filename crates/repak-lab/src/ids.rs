@@ -17,6 +17,9 @@ pub const PID_F335: u16 = 0xF335;
 pub const CYPRESS_VID: u16 = 0x04B4;
 pub const CYPRESS_FX2_PID: u16 = 0x8613;
 
+/// Cypress EZ-USB FX2 sample ID (VID, PID), also bound to the loader by the original INF.
+pub const CYPRESS_EZUSB: (u16, u16) = (0x0547, 0x1002);
+
 /// What a connected device is, from its USB IDs alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceState {

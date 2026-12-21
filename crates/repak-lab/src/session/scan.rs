@@ -1,6 +1,6 @@
-//! Stage 7 of the command session: a film scan of one strip, F-135 Plus only, at Base 16 or
-//! Base 8 and for colour negative, positive, B&W or B&W C41 film ([`Mode`]; Base 4 and the IR
-//! lane are refused until a capture shows their packets). The run-time corrections at the
+//! Stage 7 of the command session: a film scan of one strip, F-135 Plus only, at Base 16, 8 or 4
+//! and for colour negative, positive, B&W or B&W C41 film ([`Mode`]; the IR lane with colour
+//! negative only, and always at Base 4, [`Mode::supported_ir`]). The run-time corrections at the
 //! scan's resolution entry and with the film's light config (stages 5 and 6), then the scan
 //! exactly in the order the original software sent it in the run-5 capture
 //! (docs/re/capture-scan.md §3), with the values derived by TLB's rules (§9, §11). The design,
@@ -14,21 +14,21 @@
 //! Safety: only packets seen in the original's scans or already sent by the earlier stages. The
 //! motor speed (PicM 0xA5), run (0xA0), front-panel LED (FPGA reg 9), scan window (FPGA reg 4)
 //! and lamp packets are built only here and in `ledcal`, each checked before sending. PicL 0x91
-//! (DX session start) is sent twice with the captured word of the resolution (Base 16 only; no
-//! capture of the others' words, so no DX there) and 0x92 (DX stop, may write the PicL EEPROM)
-//! is never built: the session is left running and re-armed by the next 0x91. Every loop is
-//! bounded: lines ([`Limits::max_lines`]), wall-clock time ([`Limits::max_seconds`]), the
-//! no-film timeout, completed transfers and data timeouts. Once the stage-2 init has completed,
-//! the stop path runs on every path: EP6 transfers cancelled, acquire off, LEDs off (currents 0,
-//! on-times 0, 0x80 = 0, confirmed by lamp status bit 4), ResetFifos, motor stop, front LED;
-//! each step is attempted even if an earlier one failed.
+//! (DX session start) is sent twice with the word of the resolution and IR lane ([`dx_word_ir`]:
+//! captured or from TLB's formula, one for every resolution) and 0x92 (DX stop, may write the
+//! PicL EEPROM) is never built: the session is left running and re-armed by the next 0x91.
+//! Every loop is bounded: lines ([`Limits::max_lines`]), wall-clock time
+//! ([`Limits::max_seconds`]), the no-film timeout, completed transfers and data timeouts. Once
+//! the stage-2 init has completed, the stop path runs on every path: EP6 transfers cancelled,
+//! acquire off, LEDs off (currents 0, on-times 0, 0x80 = 0, confirmed by lamp status bit 4),
+//! ResetFifos, motor stop, front LED; each step is attempted even if an earlier one failed.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::capture::{
     ACQUIRE_OFF, BodyError, CAPTURE, CHANNELS, DATA_TIMEOUT, DataChannel,
-    MAX_TIMEOUTS, TRANSFER_BYTES, ack, fault, idx, reset_fifos, word,
+    MAX_TIMEOUTS, TRANSFER_BYTES, ack, fault, reset_fifos, word,
 };
 use super::darkcal::{BodyErr, Entry, OFFSET_RANGE, OFFSET_RANGE_BINNED};
 use super::dxraw::{self, Gate, Shared};
@@ -40,7 +40,9 @@ use super::{
     Channel, FX2_STATUS, Model, PIC_READS, Packet, ProbeError, Reply, Request, Step, run_with,
     step,
 };
-use crate::colour::{self, Display, NegMatrix, correct14};
+use crate::colour::NegMatrix;
+#[cfg(test)]
+use crate::colour::{self, Display, correct14};
 use crate::eeprom::{self, CopyResult};
 
 /// Scan pixels per line at Base 16 (FPGA reg 5 − reg 4 = H). Other resolutions: the entry's P
@@ -258,7 +260,6 @@ impl Unit {
     /// The entry of resolution `res` with this unit's Offset for it; Base 4 is the IR entry
     /// ([`Entry::base4`], Offset section A +0x14).
     pub fn entry_at(&self, res: Resolution) -> Result<Entry, String> {
-        res.supported()?;
         match res {
             Resolution::Base8 => self.base8_entry(),
             Resolution::Base4 => {
@@ -373,6 +374,42 @@ pub fn window_request(model: Model, entry: &Entry) -> Request {
         word(model.pic_m(), 0x82, 4, entry.offset),
         "CiScanner::bDrvPutCcdFpgaSettings 1002c340, end of the run-time corrections (run 5, 335.42 s)",
     )
+}
+
+/// Whether `p` is a DX session start (PicL 0x91) with one of the known words, with or without
+/// IR ([`dx_start_request`]).
+pub fn is_dx_start_packet(model: Model, p: &Packet) -> bool {
+    DX_WORDS.iter().chain(&DX_WORDS_IR).any(|&(_, w)| dx_start_request(model, w).packet == *p)
+}
+
+/// Whether `p` is an FPGA control, window or integration write that the run-time entry builders
+/// send for some entry a valid EEPROM Offset gives ([`Entry::base8`] / [`Entry::base16`] /
+/// [`Entry::base4`], each also [`Entry::with_ir`]): [`Entry::window`], [`Entry::acquire`],
+/// [`Entry::acquire_ir_off`] and [`window_request`]. Run-time acceptance for the simulator.
+pub fn is_entry_packet(model: Model, p: &Packet) -> bool {
+    static SETS: std::sync::OnceLock<[std::collections::HashSet<Vec<u8>>; 2]> = std::sync::OnceLock::new();
+    let sets = SETS.get_or_init(|| {
+        Model::ALL.map(|m| {
+            let mut s = std::collections::HashSet::new();
+            let mut add = |r: Request| {
+                s.insert(r.packet.bytes().to_vec());
+            };
+            for o in 0..=*OFFSET_RANGE_BINNED.end() {
+                let entries = [Entry::base8(o), Entry::base16(o), Entry::base4(o)];
+                for e in entries.into_iter().flatten().flat_map(|e| [e, e.with_ir()]) {
+                    e.window(m).into_iter().for_each(&mut add);
+                    add(e.acquire(m, true));
+                    add(e.acquire(m, false));
+                    add(e.acquire_ir_off(m));
+                    if OFFSET_RANGE.contains(&e.offset) {
+                        add(window_request(m, &e));
+                    }
+                }
+            }
+            s
+        })
+    });
+    sets[model.index()].contains(p.bytes())
 }
 
 /// Bounds of one scan.
@@ -813,9 +850,9 @@ where
     /// `bBeforeScan` → `bResetAllPicErrors`' forced poll pass, in the captured order: PicL reg
     /// 2, 0x90, 0x83, 0x84, 0x88, FX2 STATUS, PicM reg 2 (pending interrupts acknowledged).
     fn forced_pass<C: Channel>(&mut self, ch: &mut C) -> Result<(), ProbeError<C::Error>> {
-        let reads = &PIC_READS[idx(self.model)];
+        let reads = &PIC_READS[self.model.index()];
         self.service(ch, &reads[3])?;
-        step(ch, &DX_READ[idx(self.model)], self.report)?;
+        step(ch, &DX_READ[self.model.index()], self.report)?;
         for r in &reads[4..7] {
             step(ch, r, self.report)?;
         }
@@ -998,7 +1035,7 @@ where
             return;
         }
         for _ in 0..DX_DRAIN_MAX {
-            match step(ch, &DX_READ[idx(self.model)], self.report) {
+            match step(ch, &DX_READ[self.model.index()], self.report) {
                 Ok(r) => {
                     let (_, d) = data_of(r);
                     let more = dx_has_record(&d);
@@ -1302,7 +1339,7 @@ pub fn emergency_stop<C: Channel>(
 ) -> Result<(), String> {
     // Acquire off as the idle control 0x60 (the entry is not known here; at Base 4 this also
     // clears the binned and IR bits, a captured value either way).
-    let off = CAPTURE[idx(model)][ACQUIRE_OFF];
+    let off = CAPTURE[model.index()][ACQUIRE_OFF];
     let errs = stop_commands(ch, model, &off, scanning.then_some(false), &mut report);
     if errs.is_empty() {
         Ok(())
@@ -1592,10 +1629,7 @@ where
         });
         strips.push(s);
     }
-    let main_text = match &main {
-        Ok(()) => String::new(),
-        Err(e) => format!(" (after: {e})"),
-    };
+    let main_text = super::capture::after(&main);
     if !errs.is_empty() {
         return Err(ScanError::Stop {
             main: main_text,
@@ -1660,7 +1694,9 @@ where
 /// colour path ([`colour::Kodak`]: density LUT and the unit's NegMatrix, 12-bit) and our display step
 /// ([`Display`]: film base removed per channel, one common span); B&W the same then grey;
 /// positive linear transmission (TLB's positive path is not decoded). Gamma 1 / [`GAMMA`], 8
-/// bits. Film travel runs along the image width.
+/// bits. Film travel runs along the image width. Test-only: the replay tests develop the
+/// captured scans with it.
+#[cfg(test)]
 pub struct Developer {
     tables: Tables,
     matrix: NegMatrix,
@@ -1682,6 +1718,7 @@ pub struct Developer {
 pub const GAMMA: f64 = 1.6;
 
 /// An 8-bit RGB image, rows top to bottom.
+#[cfg(test)]
 pub struct Image {
     pub width: usize,
     pub height: usize,
@@ -1690,6 +1727,7 @@ pub struct Image {
     pub display: Option<Display>,
 }
 
+#[cfg(test)]
 impl Developer {
     /// For `film` with the corrections' `tables` (P = their length) and the stagger of the
     /// scan's resolution.
@@ -1825,7 +1863,7 @@ pub fn plan_ir(
     mode.supported_ir(ir)?;
     let entry = unit.entry_at_ir(mode.res, ir)?;
     let film = film_duties(open_gate, mode.film);
-    let cap = &CAPTURE[idx(model)];
+    let cap = &CAPTURE[model.index()];
     // With IR: the IR on-time of the example IR film duty (run 6's final open-gate IR on-time
     // 241 / 300; the real one comes from the corrections).
     let ir_on = entry
@@ -1849,7 +1887,7 @@ pub fn plan_ir(
     };
     let rf = || reset_fifos(model).iter().map(|r| Planned::Write(*r));
     let mut v = vec![Planned::Init(model), Planned::Guide];
-    v.extend(super::lamp::SETUP[idx(model)].iter().map(|r| Planned::Write(*r)));
+    v.extend(super::lamp::SETUP[model.index()].iter().map(|r| Planned::Write(*r)));
     let dx = dx_word_ir(mode.res, ir);
     match dx {
         Some(w) => v.push(Planned::Write(dx_start_request(model, w))),
@@ -1944,11 +1982,11 @@ pub fn plan_ir(
     v.push(Planned::StopData);
     v.push(Planned::Write(entry.acquire(model, false)));
     v.extend(
-        super::lamp::LAMP_OFF[idx(model)]
+        super::lamp::LAMP_OFF[model.index()]
             .iter()
             .map(|r| Planned::Write(*r)),
     );
-    v.push(Planned::OffCheck(&PIC_READS[idx(model)][4]));
+    v.push(Planned::OffCheck(&PIC_READS[model.index()][4]));
     v.extend(rf());
     v.push(Planned::Write(init::motor_stop(model.pic_m())));
     v.push(Planned::Write(led_request(model, LED_STOPPED)));

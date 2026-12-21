@@ -140,12 +140,7 @@ const fn stage2(l: u8, m: u8) -> [Request; STAGE2_LEN] {
     const LIMITS: &str =
         "CiScanner::bDrvInitLampTemperatures 1002d190 (bDrvPutRegister 10009ae0, 4 bytes)";
     [
-        Request {
-            name: "FX2 firmware version",
-            packet: Packet::read(FX2, 2, 0x03),
-            source: "CiCmdComm::bDrvGetRegisterWord 1000a0c0, called by CiCmdComm::bInit2 1000b100",
-            decode: Decode::Fx2Version,
-        },
+        super::FX2_VERSION_REQ,
         super::ping(m),
         Request {
             name: "PicM front-panel LED enable flag (WRITE 0x97 = 1)",
@@ -474,9 +469,7 @@ pub fn run<C: Channel>(
     let reads = &PIC_READS[model.index()];
     for (reg2, addr) in [(&reads[3], model.pic_l()), (&reads[2], model.pic_m())] {
         step(ch, &FX2_STATUS, report)?;
-        let Reply::Data { status, data } = step(ch, reg2, report)? else {
-            unreachable!("interpret rejects host replies to a READ")
-        };
+        let (status, data) = step(ch, reg2, report)?.into_data();
         let flags = data[0];
         // TLB acknowledges only when the header shows an interrupt pending (bit 7).
         if status & 0x80 == 0 {

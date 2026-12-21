@@ -20,6 +20,7 @@
 //! transaction. Replies that are not a usable reading (busy) are counted and skipped; nothing
 //! else is corrected or dropped.
 
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -72,10 +73,7 @@ impl Capture {
         t.push('\n');
         for s in &self.samples {
             let c = s.ch;
-            t.push_str(&format!(
-                "{:.1},{},{},{},{},{},{}\n",
-                s.ms, s.line, s.stored, c[0], c[1], c[2], c[3]
-            ));
+            let _ = writeln!(t, "{:.1},{},{},{},{},{},{}", s.ms, s.line, s.stored, c[0], c[1], c[2], c[3]);
         }
         t
     }

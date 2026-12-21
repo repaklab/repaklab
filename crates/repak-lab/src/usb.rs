@@ -8,7 +8,9 @@
 use std::time::Duration;
 
 use nusb::MaybeFuture;
-use nusb::transfer::{Buffer, Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient};
+use nusb::transfer::{
+    Buffer, Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient, TransferError,
+};
 
 use crate::eeprom;
 use crate::ids::DeviceState;
@@ -283,80 +285,40 @@ pub struct UsbControl<'a> {
     interface: &'a nusb::Interface,
 }
 
-impl eeprom::Bus for UsbControl<'_> {
-    type Error = nusb::transfer::TransferError;
-
-    fn select(&mut self, request: u8, value: u16, index: u16) -> Result<(), Self::Error> {
-        self.interface
-            .control_out(
-                ControlOut {
-                    control_type: ControlType::Vendor,
-                    recipient: Recipient::Device,
-                    request,
-                    value,
-                    index,
-                    data: &[],
-                },
-                TRANSFER_TIMEOUT,
-            )
-            .wait()
+impl UsbControl<'_> {
+    /// A vendor request to the device, host to device, with an optional data stage.
+    fn out(&self, request: u8, value: u16, index: u16, data: &[u8]) -> Result<(), TransferError> {
+        let c = ControlOut { control_type: ControlType::Vendor, recipient: Recipient::Device, request, value, index, data };
+        self.interface.control_out(c, TRANSFER_TIMEOUT).wait()
     }
 
-    fn read(
-        &mut self,
-        request: u8,
-        value: u16,
-        index: u16,
-        len: u16,
-    ) -> Result<Vec<u8>, Self::Error> {
-        self.interface
-            .control_in(
-                ControlIn {
-                    control_type: ControlType::Vendor,
-                    recipient: Recipient::Device,
-                    request,
-                    value,
-                    index,
-                    length: len,
-                },
-                TRANSFER_TIMEOUT,
-            )
-            .wait()
+    /// A vendor request to the device, device to host, `len` bytes at most.
+    fn inp(&self, request: u8, value: u16, index: u16, len: u16) -> Result<Vec<u8>, TransferError> {
+        let c = ControlIn { control_type: ControlType::Vendor, recipient: Recipient::Device, request, value, index, length: len };
+        self.interface.control_in(c, TRANSFER_TIMEOUT).wait()
+    }
+}
+
+impl eeprom::Bus for UsbControl<'_> {
+    type Error = TransferError;
+
+    fn select(&mut self, request: u8, value: u16, index: u16) -> Result<(), Self::Error> {
+        self.out(request, value, index, &[])
+    }
+
+    fn read(&mut self, request: u8, value: u16, index: u16, len: u16) -> Result<Vec<u8>, Self::Error> {
+        self.inp(request, value, index, len)
     }
 }
 
 impl Control for UsbControl<'_> {
-    type Error = nusb::transfer::TransferError;
+    type Error = TransferError;
 
     fn vendor_out(&mut self, request: u8, value: u16, data: &[u8]) -> Result<(), Self::Error> {
-        self.interface
-            .control_out(
-                ControlOut {
-                    control_type: ControlType::Vendor,
-                    recipient: Recipient::Device,
-                    request,
-                    value,
-                    index: 0,
-                    data,
-                },
-                TRANSFER_TIMEOUT,
-            )
-            .wait()
+        self.out(request, value, 0, data)
     }
 
     fn vendor_in(&mut self, request: u8, value: u16, len: u16) -> Result<Vec<u8>, Self::Error> {
-        self.interface
-            .control_in(
-                ControlIn {
-                    control_type: ControlType::Vendor,
-                    recipient: Recipient::Device,
-                    request,
-                    value,
-                    index: 0,
-                    length: len,
-                },
-                TRANSFER_TIMEOUT,
-            )
-            .wait()
+        self.inp(request, value, 0, len)
     }
 }

@@ -175,6 +175,13 @@ fn coalesce_class(e: &Event) -> Option<Class> {
     }
 }
 
+/// A job event for the GUI: everything except the per-packet steps.
+fn forward(q: &Queue, e: job::Event) {
+    if !matches!(e, job::Event::Step(_)) {
+        q.push(Event::Job(e));
+    }
+}
+
 struct QueueInner {
     q: VecDeque<Event>,
     /// Unread `Lines` blocks in `q`.
@@ -334,7 +341,7 @@ impl Worker {
             finished: false,
         };
         let join = std::thread::Builder::new()
-            .name("pakon-worker".into())
+            .name("repak-lab-worker".into())
             .spawn(move || {
                 runner.run(&rx);
                 drop(runner);
@@ -477,11 +484,7 @@ impl Runner {
         if let Some(c) = self.conn.as_mut()
             && c.is_warm()
         {
-            let mut fwd = |e: job::Event| {
-                if !matches!(e, job::Event::Step(_)) {
-                    q.push(Event::Job(e));
-                }
-            };
+            let mut fwd = |e: job::Event| forward(&q, e);
             let r = catch_unwind(AssertUnwindSafe(|| job::end_warm(c, why, &mut fwd)));
             match r {
                 Ok(Ok(())) => {}
@@ -504,9 +507,9 @@ impl Runner {
                         vid: d.vid,
                         pid: d.pid,
                         bcd_device: d.bcd_device,
-                        bus_id: d.bus_id.clone(),
-                        port_chain: d.port_chain.clone(),
-                        driver: d.driver.clone(),
+                        bus_id: d.bus_id,
+                        port_chain: d.port_chain,
+                        driver: d.driver,
                         state: d.state,
                     })
                     .collect();
@@ -696,9 +699,7 @@ impl Runner {
                         panic!("injected panic in a job");
                     }
                 }
-                if !matches!(e, job::Event::Step(_)) {
-                    q.push(Event::Job(e));
-                }
+                forward(&q, e);
             };
             catch_unwind(AssertUnwindSafe(|| f(&mut slot, &stop, &mut fwd)))
         };
@@ -770,13 +771,9 @@ impl Runner {
         self.tick_n += 1;
         let n = self.tick_n;
         let q = self.q.clone();
-        let mut fwd = |e: job::Event| {
-            if !matches!(e, job::Event::Step(_)) {
-                q.push(Event::Job(e));
-            }
-        };
-        // `poll_warm`: the same tick as `poll`, and the warm state's bounds (idle limit,
-        // faults, corrections' age) end it with the LEDs off confirmed.
+        let mut fwd = |e: job::Event| forward(&q, e);
+        // `poll_warm`: one poll tick, and the warm state's bounds (idle limit, faults,
+        // corrections' age) end it with the LEDs off confirmed.
         match catch_unwind(AssertUnwindSafe(|| job::poll_warm(c, n, &mut fwd))) {
             Ok(Ok(st)) => self.push(Event::Status(st)),
             Ok(Err(e)) => {

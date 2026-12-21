@@ -316,6 +316,42 @@ enum Backend {
     Sim(crate::session::sim::Sim),
 }
 
+/// `$body` with `$ch` bound to the command channel of `$c`'s backend.
+macro_rules! on_ch {
+    ($c:expr, |$ch:ident| $body:expr) => {
+        match &mut $c.backend {
+            Backend::Usb { ch: $ch, .. } => $body,
+            #[cfg(feature = "sim")]
+            Backend::Sim(s) => {
+                let $ch = &mut s.channel();
+                $body
+            }
+        }
+    };
+}
+
+/// `$body` with `$ch` and `$data` bound to the command channel and the EP6 data pipe of `$c`'s
+/// backend. Opening the USB data pipe can fail: that is the result instead of `$body`'s.
+macro_rules! on_ch_data {
+    ($c:expr, |$ch:ident, $data:ident| $body:expr) => {
+        match &mut $c.backend {
+            Backend::Usb { ch: $ch, link } => match link.data() {
+                Ok(mut d) => {
+                    let $data = &mut d;
+                    $body
+                }
+                Err(e) => Err(e.into()),
+            },
+            #[cfg(feature = "sim")]
+            Backend::Sim(s) => {
+                let $ch = &mut s.channel();
+                let $data = &mut s.data();
+                $body
+            }
+        }
+    };
+}
+
 /// Open the one loaded scanner and its command pipe (no USB traffic beyond opening and claiming
 /// interface 0).
 pub fn open_loaded() -> Result<Connected, JobError> {
@@ -424,7 +460,7 @@ pub fn load_firmware(
             matches!(
                 d.state,
                 Some(DeviceState::Unloaded { .. } | DeviceState::BlankFx2)
-            ) || (d.vid, d.pid) == (0x0547, 0x1002)
+            ) || (d.vid, d.pid) == crate::ids::CYPRESS_EZUSB
         })
         .collect();
     let info = match waiting.as_slice() {
@@ -494,11 +530,7 @@ pub struct LampOff {
 /// `lamp-off`: the PicM ping for the model, then the lamp-off writes confirmed by 0x83 bit 4
 /// (`session::lamp::off_only`, nothing else is sent).
 pub fn lamp_off(c: &mut Connected, ev: &mut dyn FnMut(Event)) -> Result<LampOff, JobError> {
-    let r = match &mut c.backend {
-        Backend::Usb { ch, .. } => lamp_off_core(ch, ev)?,
-        #[cfg(feature = "sim")]
-        Backend::Sim(s) => lamp_off_core(&mut s.channel(), ev)?,
-    };
+    let r = on_ch!(c, |ch| lamp_off_core(ch, ev))?;
     c.model = Some(r.model);
     if c.warm.take().is_some() {
         ev(Event::Warm(WarmChange::Ended {
@@ -531,11 +563,7 @@ pub fn advance_film(
 ) -> Result<advance::Advanced, JobError> {
     let mut report = |s: &Step| ev(Event::Step(s.clone()));
     let flag = || stop.is_requested();
-    let r = match &mut c.backend {
-        Backend::Usb { ch, .. } => advance_core(ch, ms, reverse, flag, &mut report),
-        #[cfg(feature = "sim")]
-        Backend::Sim(s) => advance_core(&mut s.channel(), ms, reverse, flag, &mut report),
-    }?;
+    let r = on_ch!(c, |ch| advance::advance(ch, ms, reverse, flag, &mut report).map_err(advance_err))?;
     c.model = Some(r.model);
     Ok(r)
 }
@@ -546,44 +574,16 @@ pub fn advance_film(
 pub fn eject_film(c: &mut Connected, stop: &StopToken, ev: &mut dyn FnMut(Event)) -> Result<advance::Advanced, JobError> {
     let mut report = |s: &Step| ev(Event::Step(s.clone()));
     let flag = || stop.is_requested();
-    let r = match &mut c.backend {
-        Backend::Usb { ch, .. } => eject_core(ch, flag, &mut report),
-        #[cfg(feature = "sim")]
-        Backend::Sim(s) => eject_core(&mut s.channel(), flag, &mut report),
-    }?;
+    let r = on_ch!(c, |ch| advance::eject(ch, advance::EJECT_MAX_MS, flag, &mut report).map_err(advance_err))?;
     c.model = Some(r.model);
     Ok(r)
 }
 
-fn eject_core<C: Channel>(
-    ch: &mut C,
-    stop: impl FnMut() -> bool,
-    report: &mut impl FnMut(&Step),
-) -> Result<advance::Advanced, JobError>
-where
-    C::Error: Send + Sync,
-{
-    match advance::eject(ch, advance::EJECT_MAX_MS, stop, report) {
-        Ok(a) => Ok(a),
-        Err(e @ advance::AdvanceError::Stop(..)) => Err(JobError::StopFailed(Box::new(e))),
-        Err(e) => Err(JobError::Failed(Box::new(e))),
-    }
-}
-
-fn advance_core<C: Channel>(
-    ch: &mut C,
-    ms: u32,
-    reverse: bool,
-    stop: impl FnMut() -> bool,
-    report: &mut impl FnMut(&Step),
-) -> Result<advance::Advanced, JobError>
-where
-    C::Error: Send + Sync,
-{
-    match advance::advance(ch, ms, reverse, stop, report) {
-        Ok(a) => Ok(a),
-        Err(e @ advance::AdvanceError::Stop(..)) => Err(JobError::StopFailed(Box::new(e))),
-        Err(e) => Err(JobError::Failed(Box::new(e))),
+/// A failed motor stop is a stop-path failure; anything else is a failed job.
+fn advance_err<E: std::error::Error + Send + Sync + 'static>(e: advance::AdvanceError<E>) -> JobError {
+    match e {
+        advance::AdvanceError::Stop(..) => JobError::StopFailed(Box::new(e)),
+        _ => JobError::Failed(Box::new(e)),
     }
 }
 
@@ -601,12 +601,7 @@ pub fn emergency_stop(
         return Err(JobError::Refused("the model is not known (nothing was initialised)".into()));
     };
     let mut report = |s: &Step| ev(Event::Step(s.clone()));
-    let r = match &mut c.backend {
-        Backend::Usb { ch, .. } => scan::emergency_stop(ch, model, scanning, &mut report),
-        #[cfg(feature = "sim")]
-        Backend::Sim(s) => scan::emergency_stop(&mut s.channel(), model, scanning, &mut report),
-    };
-    r.map_err(|e| JobError::StopFailed(e.into()))
+    on_ch!(c, |ch| scan::emergency_stop(ch, model, scanning, &mut report)).map_err(|e| JobError::StopFailed(e.into()))
 }
 
 /// The idle status of a connected scanner, from one poll tick.
@@ -627,24 +622,6 @@ pub struct DeviceStatus {
     pub film_in_guides: Option<bool>,
 }
 
-/// One poll tick (`session::lamp::poll_tick`: the same reads and acknowledges as every
-/// session's poll tick). Refused until a job has learned the model.
-pub fn poll(c: &mut Connected, n: u64) -> Result<DeviceStatus, JobError> {
-    let Some(model) = c.model else {
-        return Err(JobError::Refused(
-            "the model is not known yet (no init or lamp-off has run)".into(),
-        ));
-    };
-    let t = match &mut c.backend {
-        Backend::Usb { ch, .. } => lamp::poll_tick(ch, model, n, |_| {}).map_err(|e| JobError::Failed(Box::new(e)))?,
-        #[cfg(feature = "sim")]
-        Backend::Sim(s) => {
-            lamp::poll_tick(&mut s.channel(), model, n, |_| {}).map_err(|e| JobError::Failed(Box::new(e)))?
-        }
-    };
-    Ok(status_of(&t))
-}
-
 fn status_of(t: &Tick) -> DeviceStatus {
     DeviceStatus {
         fx2_status: t.fx2_status,
@@ -660,11 +637,7 @@ fn status_of(t: &Tick) -> DeviceStatus {
 /// One guide-sensor reading (PicL 0x93, read-only): `Some(true)` = film in the guides. A
 /// transport error or a busy reply is `None` (the next poll tick reports a dead link).
 fn guides(c: &mut Connected, model: Model) -> Option<bool> {
-    let v = match &mut c.backend {
-        Backend::Usb { ch, .. } => dxdiag::read_live(ch, model.pic_l(), &mut |_| {}).ok(),
-        #[cfg(feature = "sim")]
-        Backend::Sim(s) => dxdiag::read_live(&mut s.channel(), model.pic_l(), &mut |_| {}).ok(),
-    };
+    let v = on_ch!(c, |ch| dxdiag::read_live(ch, model.pic_l(), &mut |_| {}).ok());
     v.flatten().map(advance::film_in_guides)
 }
 
@@ -679,11 +652,7 @@ pub fn end_warm(c: &mut Connected, why: &str, ev: &mut dyn FnMut(Event)) -> Resu
         return Err(JobError::StopFailed("warm state without a known model".into()));
     };
     let mut report = |s: &Step| ev(Event::Step(s.clone()));
-    let r = match &mut c.backend {
-        Backend::Usb { ch, .. } => lamp::switch_off(ch, model, &mut report).map_err(|e| e.to_string()),
-        #[cfg(feature = "sim")]
-        Backend::Sim(s) => lamp::switch_off(&mut s.channel(), model, &mut report).map_err(|e| e.to_string()),
-    };
+    let r = on_ch!(c, |ch| lamp::switch_off(ch, model, &mut report).map_err(|e| e.to_string()));
     match r {
         Ok(_) => {
             ev(Event::Warm(WarmChange::Ended {
@@ -704,25 +673,19 @@ pub fn end_warm(c: &mut Connected, why: &str, ev: &mut dyn FnMut(Event)) -> Resu
     }
 }
 
-/// [`poll`] that also keeps the warm state bounded: with the LEDs held lit, a tick with a fault
-/// (TLB's fault mask, PicL's lamp temperature flag: [`scan::tick_fault`]), the idle limit
-/// ([`Connected::warm_idle`]) or the corrections' age ([`CORRECTION_INTERVAL`]) ends it
-/// ([`end_warm`]); a failed tick ends it too, before the error is returned. The status carries
-/// what is left of it.
+/// One poll tick (`session::lamp::poll_tick`: the same reads and acknowledges as every
+/// session's poll tick; refused until a job has learned the model) that also keeps the warm
+/// state bounded: with the LEDs held lit, a tick with a fault (TLB's fault mask, PicL's lamp
+/// temperature flag: [`scan::tick_fault`]), the idle limit ([`Connected::warm_idle`]) or the
+/// corrections' age ([`CORRECTION_INTERVAL`]) ends it ([`end_warm`]); a failed tick ends it too,
+/// before the error is returned. The status carries what is left of it.
 pub fn poll_warm(c: &mut Connected, n: u64, ev: &mut dyn FnMut(Event)) -> Result<DeviceStatus, JobError> {
-    let t = match &mut c.backend {
-        Backend::Usb { ch, .. } => c.model.map(|m| {
-            lamp::poll_tick(ch, m, n, |_| {})
-                .map(|t| (m, t))
-                .map_err(|e| e.to_string())
-        }),
-        #[cfg(feature = "sim")]
-        Backend::Sim(s) => c.model.map(|m| {
-            lamp::poll_tick(&mut s.channel(), m, n, |_| {})
-                .map(|t| (m, t))
-                .map_err(|e| e.to_string())
-        }),
-    };
+    let model = c.model;
+    let t = on_ch!(c, |ch| model.map(|m| {
+        lamp::poll_tick(ch, m, n, |_| {})
+            .map(|t| (m, t))
+            .map_err(|e| e.to_string())
+    }));
     let (model, t) = match t {
         None => {
             return Err(JobError::Refused(
@@ -770,14 +733,7 @@ pub fn calibrate(
     let entry = unit
         .entry_at(res)
         .map_err(|e| JobError::Refused(e.into()))?;
-    let o = match &mut c.backend {
-        Backend::Usb { ch, link } => {
-            let mut data = link.data()?;
-            calibrate_core(ch, &mut data, entry, stop, ev)?
-        }
-        #[cfg(feature = "sim")]
-        Backend::Sim(s) => calibrate_core(&mut s.channel(), &mut s.data(), entry, stop, ev)?,
-    };
+    let o = on_ch_data!(c, |ch, data| calibrate_core(ch, data, entry, stop, ev))?;
     c.model = Some(o.model());
     Ok(o)
 }
@@ -819,9 +775,9 @@ pub struct ScanOpts {
     pub limits: scan::Limits,
 }
 
-/// The IR plane of every stored line of an IR scan (Base 4), u16 LE, P samples per line, exactly
-/// as received (strip.raw holds the same lines' R, G, B part).
-pub const IR_FILE: &str = "strip-ir.raw";
+/// The IR plane of every stored line of an IR scan, u16 LE, P samples per line, exactly as
+/// received (strip.raw holds the same lines' R, G, B part).
+pub use crate::ir::IR_FILE;
 
 /// The output of a scan: the packed roll (`.fx35`, [`crate::pack`]) being written, created
 /// before any USB access (never overwritten) and shared so the job can finish it after the scan
@@ -1013,14 +969,7 @@ fn scan_to_dir_hot(
         )
     };
     let mut kept = None;
-    let r = match &mut c.backend {
-        Backend::Usb { ch, link } => match link.data() {
-            Ok(mut data) => scan_core_live(ch, &mut data, from, opts.limits, files, ctl, &mut kept, ev),
-            Err(e) => Err(e.into()),
-        },
-        #[cfg(feature = "sim")]
-        Backend::Sim(s) => scan_core_live(&mut s.channel(), &mut s.data(), from, opts.limits, files, ctl, &mut kept, ev),
-    };
+    let r = on_ch_data!(c, |ch, data| scan_core_live(ch, data, from, opts.limits, files, ctl, &mut kept, ev));
     if let Some(cal) = kept {
         // The roll left the LEDs lit: from here the warm state is bounded by `poll_warm`.
         c.model = Some(cal.model());
@@ -1539,10 +1488,10 @@ fn write_outputs(
         ));
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         if !o.cal.dark.dark_ir.is_empty() {
-            files.push(("dark_ir.u16".into(), crate::bytes::u16s_to_le(&o.cal.dark.dark_ir)));
+            files.push((crate::ir::DARK_IR_FILE.into(), crate::bytes::u16s_to_le(&o.cal.dark.dark_ir)));
         }
         if !ir.bright.is_empty() {
-            files.push(("bright_ir.u32".into(), crate::bytes::u32s_to_le(&ir.bright)));
+            files.push((crate::ir::BRIGHT_IR_FILE.into(), crate::bytes::u32s_to_le(&ir.bright)));
         }
         for (c, t) in ["r", "g", "b"].iter().zip(&ir.lag) {
             if !t.is_empty() {
@@ -1615,7 +1564,7 @@ fn write_outputs(
     } else {
         doc.dx = Some(m::DxT::default());
         line(format!(
-            "dx: not read (no captured PicL 0x91 word at {}, DX session not started)",
+            "dx: not read (DX session not started at {})",
             o.mode.res.name()
         ));
     }

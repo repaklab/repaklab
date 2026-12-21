@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use super::capture::{CHANNELS, DataChannel, TRANSFER_BYTES};
-use super::darkcal::{self, OFFSET_RANGE};
+use super::darkcal;
 use super::ledcal::{self, GAIN_START};
 use super::mode::Mode;
 use super::scan;
@@ -391,6 +391,10 @@ fn fixed() -> &'static HashSet<Vec<u8>> {
         let mut s: HashSet<Vec<u8>> = darkcal::allowed().map(|r| r.packet.bytes().to_vec()).collect();
         let m = Model::Plus;
         s.insert(scan::motor_run_request(m).packet.bytes().to_vec());
+        s.insert(scan::motor_reverse_request(m).packet.bytes().to_vec());
+        for v in [2, 3] {
+            s.insert(ledcal::enable_request(m, v).packet.bytes().to_vec());
+        }
         for v in [scan::LED_READY, scan::LED_SCAN, scan::LED_SCANNING, scan::LED_STOPPED, scan::LED_ERROR] {
             s.insert(scan::led_request(m, v).packet.bytes().to_vec());
         }
@@ -426,46 +430,26 @@ fn check_allowed(b: &[u8], irq: [u8; 2]) -> Result<(), String> {
                 Err("interrupt acknowledge of flags that were not read".into())
             };
         }
+        // the run-time builders' own checks: AFE offsets and gains, lamp currents and on-times,
+        // the entries' FPGA control/window/integration writes, the DX session start (the stop
+        // 0x92 is never allowed)
         if darkcal::is_offset_packet(m, &p)
             || ledcal::is_gain_packet(m, &p)
             || ledcal::is_lamp_packet(m, &p)
+            || scan::is_entry_packet(m, &p)
+            || scan::is_dx_start_packet(m, &p)
         {
             return Ok(());
         }
-        let v = |i: usize| b.get(i).map(|_| u16::from_le_bytes([b[i], b[i + 1]]));
-        // scan: motor speed, window first pixel, front-panel LED (the LED values are fixed above)
-        if b[2] == pm && b[4] == 0xA5 && b.len() == 7 && scan::SPEED_RANGE.contains(&(v(5).unwrap() as u32)) {
+        // scan: motor speed (the front-panel LED values are fixed above)
+        if b[2] == pm && b[4] == 0xA5 && b.len() == 7 && scan::SPEED_RANGE.contains(&(u16::from_le_bytes([b[5], b[6]]) as u32)) {
             return Ok(());
-        }
-        // the calibration/scan window of a run-time entry: first pixel 6 or O, last pixel H + O,
-        // integration of the entry
-        if b[2] == pm && b[4] == 0x82 && b.len() == 8 {
-            let x = v(6).unwrap();
-            let ok = match b[5] {
-                4 => x == darkcal::CAL_FIRST_PIXEL || OFFSET_RANGE.contains(&x),
-                5 => OFFSET_RANGE.contains(&x.wrapping_sub(2000)),
-                6 => x == lamp::INTEGRATION || darkcal::CAL_INTEGRATION.contains(&x),
-                _ => false,
-            };
-            if ok {
-                return Ok(());
-            }
         }
         // guide-threshold step: EEPROM select and the RAM-only threshold write
         if b[2] == l && b[4] == 0x0B && b.len() == 6 && dxdiag::TABLE.contains(&b[5]) {
             return Ok(());
         }
         if b[2] == l && b[4] == 0x95 && b.len() == 13 {
-            return Ok(());
-        }
-        // the scan's DX session start: only the captured words (the stop 0x92 is never allowed)
-        if b[2] == l
-            && b[4] == 0x91
-            && super::mode::Resolution::ALL
-                .iter()
-                .filter_map(|r| scan::dx_word(*r))
-                .any(|w| scan::dx_start_request(m, w).packet.bytes() == b)
-        {
             return Ok(());
         }
     }

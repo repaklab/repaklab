@@ -1654,6 +1654,12 @@ CLI `ir` `<stem>_ir/`.
 
 **Simulator** (`--simulate <roll.fx35>`, feature `sim`): `Sim::open` serves the first strip of a packed roll
 (`pack::open_plane`, positional reads); `Sim::write_flat_scan` writes its test fixture as a packed roll.
+Its allow-list is the fixed tables plus the acceptance checks that live next to each run-time builder
+(`darkcal::is_offset_packet`, `ledcal::is_gain_packet` / `is_lamp_packet`, `scan::is_entry_packet` for the
+entries' FPGA control/window/integration writes, `scan::is_dx_start_packet`). Rule: a new run-time builder
+gets its check beside it, and the simulator only calls it; a hand-made copy in the simulator drifts (the IR
+entry, the IR LED enable and the IR DX words were refused until 2026-12-21). A simulated IR scan runs
+(`sim::tests::ir_scan_is_allowed`).
 
 **Edits (GUI).** Edits are no longer written on every change: they are kept in memory, the Roll section's title
 says "unsaved" and its Save button stores them (append-update into the roll; §11.14). Opening

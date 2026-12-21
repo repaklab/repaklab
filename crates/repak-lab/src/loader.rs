@@ -9,7 +9,7 @@
 use std::fmt;
 
 use crate::firmware::{self, FirmwareCheck, KnownFirmware};
-use crate::ids::{self, DeviceState};
+use crate::ids::{self, CYPRESS_EZUSB, DeviceState};
 use crate::ihex::{Image, Record};
 use crate::stage1;
 
@@ -332,9 +332,6 @@ pub enum SelectError {
     #[error(transparent)]
     Firmware(#[from] FirmwareCheck),
 }
-
-/// Cypress EZ-USB FX2 sample ID, also bound to the loader by the original INF.
-const CYPRESS_EZUSB: (u16, u16) = (0x0547, 0x1002);
 
 /// Firmware selection from what the boot ROM reports (the EEPROM header's VID/PID/DID; see
 /// docs/design/loader.md §5): only a 0F05:F235 board whose `bcdDevice` maps to a known image,

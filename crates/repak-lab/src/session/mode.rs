@@ -3,12 +3,12 @@
 //! thresholds, the framing polarity and the colour path). Values and sources:
 //! docs/re/capture-scan.md §11. Pure data, no USB.
 //!
-//! Supported for scanning: Base 8 and Base 16, all four film colours, without IR (phase A);
-//! Base 4 colour negative WITH the IR lane (phase B/C, from the run-6 PSI capture,
-//! docs/design/session.md §11.10). Base 4 is built only as the run-6 mode, so in this crate
+//! Supported for scanning: Base 8 and Base 16 with all four film colours, with or without the IR
+//! lane (IR with colour negative only; the Base 8 / 16 IR values come from TLB's tables,
+//! docs/design/session.md §11.9b); Base 4 colour negative with the IR lane (the run-6 PSI
+//! capture, §11.9a). Base 4 is built only as the run-6 mode, so in this crate
 //! `Resolution::Base4` implies the IR lane ([`Resolution::ir`]). Refused because no capture
-//! shows their packets: Base 4 without IR, IR at Base 8 / 16, and Base 4 with any film other
-//! than colour negative.
+//! shows their packets: Base 4 without IR and Base 4 with any film other than colour negative.
 
 use crate::frames::{self, Format};
 
@@ -60,12 +60,6 @@ impl Resolution {
             "16" => Some(Resolution::Base16),
             _ => None,
         }
-    }
-
-    /// Every resolution can be scanned: Base 8 and Base 16 without IR, Base 4 with IR (and
-    /// colour negative only, [`Mode::supported`]).
-    pub fn supported(self) -> Result<(), &'static str> {
-        Ok(())
     }
 
     /// The IR lane is required: Base 4 (run 6 scans Base 4 only with IR; Base 4 without IR is
@@ -233,7 +227,6 @@ impl Mode {
     /// The combinations a capture shows: Base 8 / 16 with every film, Base 4 (+ IR) with
     /// colour negative only ([`BASE4_FILM_REFUSED`]).
     pub fn supported(self) -> Result<(), &'static str> {
-        self.res.supported()?;
         if self.res == Resolution::Base4 && !self.film.colour_negative() {
             return Err(BASE4_FILM_REFUSED);
         }

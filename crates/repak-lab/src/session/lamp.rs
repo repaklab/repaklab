@@ -14,6 +14,7 @@
 //! packet is sent after the loop whatever happened before it (error, thermal stop or the
 //! caller's stop request), as long as the stage-2 init had completed.
 
+use super::capture::word;
 use super::init::{self, ack_request, all_safe, write};
 use super::{
     Channel, Decode, FX2, FX2_STATUS, Model, PIC_READS, Packet, ProbeError, Reply, Request, Step,
@@ -74,11 +75,7 @@ pub const fn timings_82(period: u16) -> [u8; 12] {
 }
 
 const fn init_period_of(l: u8) -> u16 {
-    if l == 0x40 {
-        INIT_PERIOD[0]
-    } else {
-        INIT_PERIOD[1]
-    }
+    INIT_PERIOD[Model::of_pic_l(l).index()]
 }
 
 // Lamp status bits TLB turns into hardware faults (`bDrvGetHardwareStatusLamp` 1000b890, mask
@@ -99,10 +96,6 @@ pub const DX_DRAIN_MAX: usize = 4;
 /// (`d2` is 1 for both an empty queue and one record, so it is not tested).
 pub fn dx_has_record(d: &[u8]) -> bool {
     (0..5).any(|k| d.get(3 + 5 * k).is_some_and(|t| t & 0x0F != 0))
-}
-
-const fn word(m: u8, cmd: u8, reg: u8, v: u16) -> Packet {
-    Packet::write(m, cmd, &[reg, v as u8, (v >> 8) as u8])
 }
 
 const SRC_CCD: &str = "CiScanner::bDrvInitCcd 1002d5c0";
@@ -148,7 +141,7 @@ const fn enable_off(l: u8) -> Request {
 /// `bDrvInitCcd`). `0x80 = 0` alone does not switch lit LEDs off.
 const fn lamp_off(l: u8) -> [Request; 3] {
     [
-        init::ZERO_CURRENTS_TABLE[if l == 0x40 { 0 } else { 1 }],
+        init::ZERO_CURRENTS_TABLE[Model::of_pic_l(l).index()],
         Request {
             name: "PicL LED on-times = 0 (0x82, bDrvInitCcd period)",
             packet: Packet::write(l, 0x82, &timings_82(init_period_of(l))),
@@ -259,7 +252,7 @@ const fn dx(l: u8) -> Request {
 pub static SETUP: [[Request; SETUP_LEN]; 2] = SETUP_TABLE;
 /// Lamp on per model: 0x80 = 1, then the 0x82 timings.
 pub static LAMP_ON: [[Request; 2]; 2] = LAMP_ON_TABLE;
-/// Lamp off per model: 0x81 currents 0, 0x82 on-times 0 (period 2455), 0x80 = 0. Use
+/// Lamp off per model: 0x81 currents 0, 0x82 on-times 0 ([`INIT_PERIOD`]), 0x80 = 0. Use
 /// [`switch_off`], which also confirms with the 0x83 read.
 pub static LAMP_OFF: [[Request; 3]; 2] = LAMP_OFF_TABLE;
 /// PicL 0x90 read per model.
@@ -277,13 +270,6 @@ const _: () = assert!(
         && all_safe(&RESET_FIFOS_TABLE[0])
         && all_safe(&RESET_FIFOS_TABLE[1])
 );
-
-fn idx(model: Model) -> usize {
-    match model {
-        Model::Plus => 0,
-        Model::F135 => 1,
-    }
-}
 
 /// Every fixed packet the lamp test can send (stage 1, 2 and 3). The only other packet is the
 /// reg-6 acknowledge from [`init::ack_request`].
@@ -316,9 +302,9 @@ pub enum OffError<E: std::error::Error + 'static> {
     NotZero { reads: u32, last: u8 },
 }
 
-/// The one lamp-off routine: PicL 0x81 currents 0, 0x82 on-times 0 with period 2455, 0x80 = 0
-/// (each followed by its STATUS polls), then 0x83 reads, [`OFF_READ_GAP_MS`] apart and at most
-/// [`OFF_READS`], until bit 4 (all currents zero) is set. All three writes are attempted even
+/// The one lamp-off routine: PicL 0x81 currents 0, 0x82 on-times 0 with the [`INIT_PERIOD`],
+/// 0x80 = 0 (each followed by its STATUS polls), then 0x83 reads, [`OFF_READ_GAP_MS`] apart and
+/// at most [`OFF_READS`], until bit 4 (all currents zero) is set. All three writes are attempted even
 /// if one fails. Returns the number of 0x83 reads made.
 pub fn switch_off<C: Channel>(
     ch: &mut C,
@@ -326,7 +312,7 @@ pub fn switch_off<C: Channel>(
     report: &mut impl FnMut(&Step),
 ) -> Result<u32, OffError<C::Error>> {
     let mut first = None;
-    for r in &LAMP_OFF[idx(model)] {
+    for r in &LAMP_OFF[model.index()] {
         if let Err(e) = write(ch, model, r, report) {
             first.get_or_insert(e);
         }
@@ -334,10 +320,10 @@ pub fn switch_off<C: Channel>(
     if let Some(e) = first {
         return Err(OffError::Write(e));
     }
-    let status = &PIC_READS[idx(model)][4];
+    let status = &PIC_READS[model.index()][4];
     let mut last = 0;
     for n in 1..=OFF_READS {
-        let (_, d) = data(step(ch, status, report).map_err(OffError::Write)?);
+        let (_, d) = Reply::into_data(step(ch, status, report).map_err(OffError::Write)?);
         last = d[0];
         THERMAL.with(|t| t.borrow_mut().off_status = Some(last));
         if last & LAMP_STATUS_CURRENTS_ZERO != 0 {
@@ -427,7 +413,7 @@ pub fn check_on<C: Channel>(
             });
         }
     }
-    let (_, d) = data(step(ch, &PIC_READS[idx(model)][4], report).map_err(CmdError::Probe)?);
+    let (_, d) = Reply::into_data(step(ch, &PIC_READS[model.index()][4], report).map_err(CmdError::Probe)?);
     Ok((model, d[0]))
 }
 
@@ -700,13 +686,6 @@ pub enum LampError<E: std::error::Error + 'static> {
     Probe(ProbeError<E>),
 }
 
-fn data(reply: Reply) -> (u8, Vec<u8>) {
-    match reply {
-        Reply::Data { status, data } => (status, data),
-        Reply::Host(_) => unreachable!("interpret rejects host replies to READ/STATUS"),
-    }
-}
-
 /// `bDrvGetPpbInterruptStatus` for one PIC: reg 2, the acknowledge when its header shows an
 /// interrupt pending, and for PicL the 0x90 queue when a DX flag is set. Returns the flags if
 /// an interrupt was pending.
@@ -717,13 +696,13 @@ fn service<C: Channel>(
     dx: &mut Vec<Vec<u8>>,
     report: &mut impl FnMut(&Step),
 ) -> Result<Option<u8>, ProbeError<C::Error>> {
-    let reads = &PIC_READS[idx(model)];
+    let reads = &PIC_READS[model.index()];
     let reg2 = if addr == model.pic_l() {
         &reads[3]
     } else {
         &reads[2]
     };
-    let (header, d) = data(step(ch, reg2, report)?);
+    let (header, d) = Reply::into_data(step(ch, reg2, report)?);
     if header & 0x80 == 0 {
         return Ok(None);
     }
@@ -742,7 +721,7 @@ fn service<C: Channel>(
         // Drain the DX queue: at most DX_DRAIN_MAX reads (5 records each, 15 at most), until a
         // reply holds no record (type nibble 0). The first read is the original's.
         for _ in 0..DX_DRAIN_MAX {
-            let (_, d) = data(step(ch, &DX_READ[idx(model)], report)?);
+            let (_, d) = Reply::into_data(step(ch, &DX_READ[model.index()], report)?);
             let more = dx_has_record(&d);
             dx.push(d);
             if !more {
@@ -796,14 +775,14 @@ pub(super) fn tick_with<C: Channel>(
     forced: bool,
     report: &mut impl FnMut(&Step),
 ) -> Result<Tick, ProbeError<C::Error>> {
-    let (fx2_status, _) = data(step(ch, &FX2_STATUS, report)?);
+    let (fx2_status, _) = Reply::into_data(step(ch, &FX2_STATUS, report)?);
     let mut interrupts = Vec::new();
     let mut dx = Vec::new();
     if fx2_status & 0x80 != 0 {
         let mut check_m = true;
         if let Some(f) = service(ch, model, model.pic_l(), &mut dx, report)? {
             interrupts.push((model.pic_l(), f));
-            let (again, _) = data(step(ch, &FX2_STATUS, report)?);
+            let (again, _) = Reply::into_data(step(ch, &FX2_STATUS, report)?);
             check_m = again & 0x80 != 0;
         }
         if check_m {
@@ -812,10 +791,10 @@ pub(super) fn tick_with<C: Channel>(
             }
         }
     }
-    let reads = &PIC_READS[idx(model)];
-    let (_, s) = data(step(ch, &reads[4], report)?);
-    let (_, sp) = data(step(ch, &reads[5], report)?);
-    let (_, t) = data(step(ch, &reads[6], report)?);
+    let reads = &PIC_READS[model.index()];
+    let (_, s) = Reply::into_data(step(ch, &reads[4], report)?);
+    let (_, sp) = Reply::into_data(step(ch, &reads[5], report)?);
+    let (_, t) = Reply::into_data(step(ch, &reads[6], report)?);
     let reading = LampReading {
         status: s[0],
         setpoint: u16::from_le_bytes([sp[0], sp[1]]),
@@ -864,10 +843,10 @@ fn body<C: Channel>(
     on_tick: &mut impl FnMut(&Tick),
     out: &mut Outcome,
 ) -> Result<(), ProbeError<C::Error>> {
-    for r in &SETUP[idx(model)] {
+    for r in &SETUP[model.index()] {
         write(ch, model, r, report)?;
     }
-    for r in &LAMP_ON[idx(model)] {
+    for r in &LAMP_ON[model.index()] {
         write(ch, model, r, report)?;
     }
     for n in 1..=ticks {
@@ -944,11 +923,7 @@ pub fn run<C: Channel>(
     );
     // Always: the lamp off (currents, on-times, enables, confirmed), whatever happened above.
     if let Err(off) = switch_off(ch, model, report) {
-        let main = match &main {
-            Ok(()) => String::new(),
-            Err(e) => format!(" (after: {e})"),
-        };
-        return Err(LampError::LampOff { main, off });
+        return Err(LampError::LampOff { main: super::capture::after(&main), off });
     }
     main.map_err(LampError::Stage3)?;
     run_with(ch, report).map_err(LampError::Probe)?;
@@ -974,18 +949,18 @@ pub enum Planned {
 /// The sequence for one model, as the dry run prints it.
 pub fn plan(model: Model, seconds: u64) -> Vec<Planned> {
     let mut v = vec![Planned::Init(model)];
-    v.extend(SETUP[idx(model)].iter().map(Planned::Write));
-    v.extend(LAMP_ON[idx(model)].iter().map(Planned::Write));
+    v.extend(SETUP[model.index()].iter().map(Planned::Write));
+    v.extend(LAMP_ON[model.index()].iter().map(Planned::Write));
     v.push(Planned::Loop(ticks_for(seconds)));
-    v.extend(LAMP_OFF[idx(model)].iter().map(Planned::Write));
-    v.push(Planned::OffCheck(&PIC_READS[idx(model)][4]));
+    v.extend(LAMP_OFF[model.index()].iter().map(Planned::Write));
+    v.push(Planned::OffCheck(&PIC_READS[model.index()][4]));
     v.push(Planned::Probe(model));
     v
 }
 
 /// The requests of one poll tick, with when each is sent (for the dry run).
 pub fn tick_plan(model: Model) -> Vec<(&'static str, Option<&'static Request>, String)> {
-    let reads = &PIC_READS[idx(model)];
+    let reads = &PIC_READS[model.index()];
     let (l, m) = (model.pic_l(), model.pic_m());
     vec![
         ("always", Some(&FX2_STATUS), String::new()),
@@ -997,7 +972,7 @@ pub fn tick_plan(model: Model) -> Vec<(&'static str, Option<&'static Request>, S
                 "02 05 {l:02X} 02 06 00 mm  PicL acknowledge, mm = the flags read (then STATUS polls)"
             ),
         ),
-        ("if flags & 0xA4", Some(&DX_READ[idx(model)]), String::new()),
+        ("if flags & 0xA4", Some(&DX_READ[model.index()]), String::new()),
         (
             "if PicL was pending",
             Some(&FX2_STATUS),

@@ -151,13 +151,6 @@ pub static CAPTURE: [[Request; CAPTURE_LEN]; 2] = CAPTURE_TABLE;
 // Compile-time guard: no stage-4 packet uses a forbidden command byte or a bootloader address.
 const _: () = assert!(all_safe(&CAPTURE_TABLE[0]) && all_safe(&CAPTURE_TABLE[1]));
 
-pub(super) fn idx(model: Model) -> usize {
-    match model {
-        Model::Plus => 0,
-        Model::F135 => 1,
-    }
-}
-
 /// Every fixed packet the dark read can send (stages 1-3 and [`CAPTURE`]). The only other
 /// packet is the reg-6 acknowledge from [`init::ack_request`].
 pub fn allowed() -> impl Iterator<Item = &'static Request> {
@@ -167,8 +160,8 @@ pub fn allowed() -> impl Iterator<Item = &'static Request> {
 /// The stage-3 set-up without the LED enable and the 0x82 timings: PicL 0x80 = 0 (LED enable
 /// off), 0x89, the FPGA window, AFE regs 0/1, motor stop. The lamp is never switched on.
 pub fn dark_setup(model: Model) -> impl Iterator<Item = &'static Request> {
-    let on = &LAMP_ON[idx(model)];
-    SETUP[idx(model)]
+    let on = &LAMP_ON[model.index()];
+    SETUP[model.index()]
         .iter()
         .filter(move |r| r.packet != on[0].packet && r.packet != on[1].packet)
 }
@@ -176,7 +169,7 @@ pub fn dark_setup(model: Model) -> impl Iterator<Item = &'static Request> {
 /// `CiCmdComm::bDrvResetFifos` 1000a730: FX2 0x84 = 2 (GPIF abort, FIFO reset, EP6 re-armed)
 /// and PicL 0x8A (re-send the pots and the control word, which is 0: LEDs stay off).
 pub fn reset_fifos(model: Model) -> &'static [Request] {
-    &lamp::RESET_FIFOS[idx(model)]
+    &lamp::RESET_FIFOS[model.index()]
 }
 
 /// The EP 0x86 side. Only bulk IN on [`EP_DATA`]; nothing is ever sent on it.
@@ -347,7 +340,7 @@ fn body<C: Channel, D: DataChannel>(
     on_tick: &mut impl FnMut(&Tick),
     out: &mut Outcome,
 ) -> Result<(), BodyError<C::Error, D::Error>> {
-    let cap = &CAPTURE[idx(model)];
+    let cap = &CAPTURE[model.index()];
     let before: Vec<&Request> = dark_setup(model).chain(reset_fifos(model)).collect();
     // The stage-3 set-up without the lamp, then bCalibrateStartDataFlow: ResetFifos, the ring
     // ReadFile, acquire on.
@@ -489,28 +482,10 @@ pub fn run<C: Channel, D: DataChannel>(
         &mut on_tick,
         &mut out,
     );
-    // Always: bCalibrateEndDataFlow (cancel the read, acquire off), then ResetFifos so no
-    // partial packet stays in the EP6 FIFO (no INPKTEND in Pakon7, fx2-firmware.md §6).
-    let mut clean = Vec::new();
-    if started {
-        if let Err(e) = data.stop() {
-            clean.push(format!("EP 0x86 cancel: {e}"));
-        }
-    }
-    let tail = std::iter::once(&CAPTURE[idx(model)][ACQUIRE_OFF]).chain(reset_fifos(model));
-    for r in tail {
-        if let Err(e) = write(ch, model, r, report) {
-            clean.push(e.to_string());
-            break;
-        }
-    }
+    let clean = end_data_flow(ch, data, model, started, report);
     if !clean.is_empty() {
-        let main = match &main {
-            Ok(()) => String::new(),
-            Err(e) => format!(" (after: {e})"),
-        };
         return Err(DarkError::Cleanup {
-            main,
+            main: after(&main),
             err: clean.join("; "),
         });
     }
@@ -519,11 +494,59 @@ pub fn run<C: Channel, D: DataChannel>(
         Err(BodyError::Data(e)) => return Err(DarkError::Data(e)),
         Ok(()) => {}
     }
-    let t = tick(ch, model, 0, report).map_err(DarkError::Probe)?;
-    on_tick(&t);
-    run_with(ch, report).map_err(DarkError::Probe)?;
+    final_probe(ch, model, report, &mut on_tick).map_err(DarkError::Probe)?;
     out.lines = parse_lines(&out.raw, PIXELS, lines);
     Ok(out)
+}
+
+/// The data flow's clean-up, run on every path once the stage-2 init has completed:
+/// `bCalibrateEndDataFlow` (cancel the EP6 transfers if they were `started`, acquire off), then
+/// ResetFifos so no partial packet stays in the EP6 FIFO (no INPKTEND in Pakon7,
+/// fx2-firmware.md §6). The writes stop at the first failure. Returns the failures (empty: all
+/// went through).
+pub(super) fn end_data_flow<C: Channel, D: DataChannel>(
+    ch: &mut C,
+    data: &mut D,
+    model: Model,
+    started: bool,
+    report: &mut impl FnMut(&Step),
+) -> Vec<String> {
+    let mut clean = Vec::new();
+    if started {
+        if let Err(e) = data.stop() {
+            clean.push(format!("EP 0x86 cancel: {e}"));
+        }
+    }
+    let tail = std::iter::once(&CAPTURE[model.index()][ACQUIRE_OFF]).chain(reset_fifos(model));
+    for r in tail {
+        if let Err(e) = write(ch, model, r, report) {
+            clean.push(e.to_string());
+            break;
+        }
+    }
+    clean
+}
+
+/// What a stop-path error adds about the failure before it: `" (after: {e})"`, or nothing when
+/// the main part succeeded.
+pub(super) fn after<T, E: std::fmt::Display>(main: &Result<T, E>) -> String {
+    match main {
+        Ok(_) => String::new(),
+        Err(e) => format!(" (after: {e})"),
+    }
+}
+
+/// The end of a clean run: one poll tick (passed to `on_tick`) and the stage-1 probe.
+pub(super) fn final_probe<C: Channel>(
+    ch: &mut C,
+    model: Model,
+    report: &mut impl FnMut(&Step),
+    on_tick: &mut impl FnMut(&Tick),
+) -> Result<(), ProbeError<C::Error>> {
+    let t = tick(ch, model, 0, report)?;
+    on_tick(&t);
+    run_with(ch, report)?;
+    Ok(())
 }
 
 /// One line of the planned sequence (for the dry run).
@@ -547,7 +570,7 @@ pub enum Planned {
 
 /// The sequence for one model, as the dry run prints it.
 pub fn plan(model: Model, lines: usize) -> Vec<Planned> {
-    let cap = &CAPTURE[idx(model)];
+    let cap = &CAPTURE[model.index()];
     let mut v = vec![Planned::Init(model)];
     v.extend(dark_setup(model).map(Planned::Write));
     v.extend(reset_fifos(model).iter().map(Planned::Write));

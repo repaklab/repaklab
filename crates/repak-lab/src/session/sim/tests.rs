@@ -115,6 +115,38 @@ fn scan_of_a_stored_fixture_equals_the_served_range() {
     cleanup(&out);
 }
 
+/// An IR scan (Base 16 + IR) gets past the simulator's allow-list: the IR entry's FPGA control
+/// and integration writes, the IR LED enable and the IR DX start word are accepted, and the
+/// LEDs end off.
+#[test]
+fn ir_scan_is_allowed() {
+    let Some(ee) = eeprom_dir() else {
+        eprintln!("skipped: EEPROM backup not in work/eeprom-backup");
+        return;
+    };
+    let (dir, out) = (roll_in("ir"), roll_in("ir-out"));
+    fixture(&dir, 300);
+    let src = SimSource {
+        scan_dir: dir.clone(),
+        eeprom_dir: ee,
+        first_line: 40,
+        lines: Some(200),
+    };
+    let sim = Sim::open(&src).unwrap();
+    let mut c = job::open_sim(sim.clone());
+    let opts = ScanOpts {
+        mode: sim.mode(),
+        limits: Limits { ir: true, ..Limits::default() },
+    };
+    let r = job::scan_to_dir(&mut c, ScanFiles::create(&out).unwrap(), &opts, &StopToken::new(), &mut |_| {});
+    let dx_ir = scan::dx_start_request(Model::Plus, scan::dx_word_ir(Resolution::Base16, true).unwrap());
+    assert!(r.is_ok(), "{:?}", r.err().map(|e| e.to_string()));
+    assert!(count(&sim.sent(), &dx_ir) > 0, "IR DX start word sent");
+    assert_eq!(sim.currents(), [0; 3]);
+    cleanup(&dir);
+    cleanup(&out);
+}
+
 /// Cut strips through the job: the stored strip is fed `fed` times (one per motor start), then
 /// the gate stays empty. `done_after` requests Done when that strip has been scanned. Returns
 /// the job's result, the strips reported and the packets sent.

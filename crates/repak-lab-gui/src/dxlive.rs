@@ -428,6 +428,7 @@ mod tests {
             found,
             syncs: [[3, 0], [0, 0]],
             grid: Some((20, 64)),
+            slicers: None,
         };
         let mut none = DxLive::start(base16());
         none.finish();

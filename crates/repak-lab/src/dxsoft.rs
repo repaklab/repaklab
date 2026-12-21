@@ -15,7 +15,10 @@
 //!   levels taken from the trace's own range, and the grid point with the most agreeing valid
 //!   codes wins. The scanner's levels come from an empty-gate reading before the film arrives,
 //!   and a level above the film base reads nothing at all (dx-reader-sim.txt, table A); the
-//!   host can afford to try them all.
+//!   host can afford to try them all. At each grid point that finds codes the reader runs a
+//!   second time with its in-code data slicers taken from the first pass's own bit readings
+//!   (Otsu per clock state), kept when it scores higher: the chip's slicers misread the
+//!   low-contrast B&W films (docs/re/pic-firmware.md §10.4).
 //!
 //! Positions: every code carries the scan line (column `line` of the trace: lines read so far)
 //! at its long start bar, in `Code::pos` (the chip's codes carry TMR1 counts there instead).
@@ -136,6 +139,9 @@ pub struct Decoding {
     pub syncs: [[usize; 2]; 2],
     /// Search only: level pairs that gave the best result / pairs tried on that side.
     pub grid: Option<(usize, usize)>,
+    /// Search only: the in-code data slicers (clock dark, clock bright) taken from the trace's
+    /// own bit readings, when they read more than the chip's slicers did ([`search`]).
+    pub slicers: Option<[u8; 2]>,
 }
 
 impl Decoding {
@@ -171,12 +177,15 @@ impl Decoding {
         let how = match self.mode {
             Mode::Faithful => format!("chip's reader, levels {},{},{},{}", lv[0], lv[1], lv[2], lv[3]),
             Mode::Search => format!(
-                "levels searched: {},{},{},{}{}",
+                "levels searched: {},{},{},{}{}{}",
                 lv[0],
                 lv[1],
                 lv[2],
                 lv[3],
-                self.grid.map(|(w, n)| format!(", best at {w} of {n} level pairs")).unwrap_or_default()
+                self.grid.map(|(w, n)| format!(", best at {w} of {n} level pairs")).unwrap_or_default(),
+                self.slicers
+                    .map(|[d, b]| format!(", bit slicers {d}/{b} from the bit readings"))
+                    .unwrap_or_default()
             ),
         };
         match self.vote {
@@ -274,6 +283,11 @@ struct Reader {
     sync_t: f64,
     found: Vec<(f64, Code)>,
     syncs: [[usize; 2]; 2],
+    /// Search only [ours]: in-code data slicers (clock dark, clock bright) that replace
+    /// 0x213 / 0x212 at every sync; `None` = the chip's (the faithful reader).
+    fixed: Option<(i32, i32)>,
+    /// [ours] every bit's data reading as the bit was taken: (clock dark, data ADC).
+    bits_seen: Vec<(bool, u8)>,
 }
 
 impl Reader {
@@ -316,6 +330,8 @@ impl Reader {
             sync_t: 0.0,
             found: Vec::new(),
             syncs: [[0; 2]; 2],
+            fixed: None,
+            bits_seen: Vec::new(),
         }
     }
 
@@ -542,6 +558,11 @@ impl Reader {
         self.k = if self.ncodes == 0 { h } else { ((h + self.k) & 0xFF) >> 1 }; // [C 0x4BEA-0x4BFE]
         self.s212 = (self.cmax[dc] - self.k) & 0xFF; // [C 0x4C00-0x4C08]
         self.s213 = (self.k + self.cmin[dc]) & 0xFF; // [C 0x4C0A-0x4C12]
+        if let Some((dark, bright)) = self.fixed {
+            // [ours] the search's second pass: slicers from the trace's own bit readings
+            self.s213 = dark;
+            self.s212 = bright;
+        }
         self.nbits = 0;
         self.edge = 0;
         self.buf = 0;
@@ -565,6 +586,7 @@ impl Reader {
         }
         let on_side = side == 1 || side == 2;
         if on_side && self.edge & (1 << ck) != 0 && abs8(self.r[0][ck]) > 5 {
+            self.bits_seen.push((self.bit[ck] != 0, s[dc].clamp(0, 255) as u8)); // [ours]
             self.take_bit(ck, dc); // [C 0x5738-0x576C]
         } else if on_side && abs8(self.r[1][ck]) <= 5 {
             // abort [C 0x5776-0x57B8]
@@ -686,11 +708,19 @@ pub fn decode(rows: &[Sample], p: &Params) -> Decoding {
 }
 
 fn run(rows: &[Sample], p: &Params, mode: Mode) -> Decoding {
+    run_with(rows, p, mode, None).0
+}
+
+/// The reader over the trace; `slicers` (search only) replaces the in-code data slicers. Also
+/// returns every bit's (clock dark, data reading).
+fn run_with(rows: &[Sample], p: &Params, mode: Mode, slicers: Option<[u8; 2]>) -> (Decoding, Vec<(bool, u8)>) {
     let mut found = Vec::new();
     let mut syncs = [[0; 2]; 2];
+    let mut seen = Vec::new();
     if !rows.is_empty() {
         let mut tr = Trace { rows, i: 0 };
         let mut rd = Reader::new(p.word, p.levels);
+        rd.fixed = slicers.map(|[d, b]| (d as i32, b as i32));
         let (mut t, end) = (rows[0].ms, rows[rows.len() - 1].ms);
         let mut n = 0;
         while t <= end && n < MAX_ROUNDS {
@@ -707,9 +737,10 @@ fn run(rows: &[Sample], p: &Params, mode: Mode) -> Decoding {
             })
             .collect();
         syncs = rd.syncs;
+        seen = rd.bits_seen;
     }
     let vote = dx::vote(&found.iter().map(|f| f.code).collect::<Vec<_>>());
-    Decoding { mode, levels: p.levels, found, vote, syncs, grid: None }
+    (Decoding { mode, levels: p.levels, found, vote, syncs, grid: None, slicers }, seen)
 }
 
 // ---- our level search ----------------------------------------------------------------------
@@ -735,8 +766,9 @@ fn score(d: &Decoding) -> (usize, usize, isize) {
 
 /// Our decode [ours]: per sensor pair (the other pair's levels at 0, so it never sees a dark
 /// run and cannot lock the reader), the chip's reader over an 8 x 8 grid of clock/data levels
-/// from the trace's own range; the best-scoring run of either pair wins, and among equal scores
-/// the grid point nearest the middle of the winning ones (the most margin to both edges).
+/// from the trace's own range, each grid point in two passes ([`two_pass`]); the best-scoring
+/// run of either pair wins, and among equal scores the grid point nearest the middle of the
+/// winning ones (the most margin to both edges).
 pub fn search(rows: &[Sample], base: &Params) -> Decoding {
     let mut best: Option<Decoding> = None;
     if rows.is_empty() {
@@ -758,7 +790,7 @@ pub fn search(rows: &[Sample], base: &Params) -> Decoding {
                                 let mut levels = [0u8; 4];
                                 levels[ck] = (rc.0 + (rc.1 - rc.0) * fc).round() as u8;
                                 levels[dc] = (rd.0 + (rd.1 - rd.0) * fd).round() as u8;
-                                ((i, j), run(rows, &Params { levels, ..*base }, Mode::Search))
+                                ((i, j), two_pass(rows, &Params { levels, ..*base }))
                             })
                             .collect::<Vec<_>>()
                     })
@@ -793,7 +825,76 @@ pub fn search(rows: &[Sample], base: &Params) -> Decoding {
         vote: None,
         syncs: [[0; 2]; 2],
         grid: Some((0, 2 * FRACTIONS.len() * FRACTIONS.len())),
+        slicers: None,
     })
+}
+
+/// Fewest bit readings per clock state, and per class within it, for [`bit_slicers`] [ours].
+const MIN_BIT_READINGS: usize = 8;
+
+/// One grid point of [`search`] [ours]: the chip's reader with `p`; then, if it found codes, once
+/// more with the in-code data slicers taken from the bit readings of that first pass
+/// ([`bit_slicers`]); the second pass is kept only when it scores higher.
+fn two_pass(rows: &[Sample], p: &Params) -> Decoding {
+    let (first, seen) = run_with(rows, p, Mode::Search, None);
+    if first.found.is_empty() {
+        return first;
+    }
+    match bit_slicers(&seen) {
+        Some(sl) => {
+            let (second, _) = run_with(rows, p, Mode::Search, Some(sl));
+            if score(&second) > score(&first) { second } else { first }
+        }
+        None => first,
+    }
+}
+
+/// In-code data slicers (clock dark, clock bright) from the data readings at which the reader
+/// took its bits [ours]: per clock state, the split of the readings into a dark and a bright
+/// class with the largest between-class variance (Otsu), placed mid-gap. The chip derives its
+/// slicers 0x213 / 0x212 from the data minimum, the maximum and the maximum while the clock is
+/// dark (function_044); on a low-contrast film whose bars the sensor blurs (Ilford HP5 Plus,
+/// 2026-12-21) a lone bright data cell under a bright clock cell peaks well below that maximum
+/// (49-71 against a film base of 75, slicer 60) and reads dark (docs/re/pic-firmware.md §10.4).
+/// `None` without enough readings in each class.
+fn bit_slicers(seen: &[(bool, u8)]) -> Option<[u8; 2]> {
+    let mut out = [0u8; 2];
+    for (slot, dark_clock) in out.iter_mut().zip([true, false]) {
+        let mut hist = [0usize; 256];
+        for &(d, v) in seen {
+            if d == dark_clock {
+                hist[v as usize] += 1;
+            }
+        }
+        *slot = otsu(&hist)?;
+    }
+    Some(out)
+}
+
+/// Otsu's threshold of a histogram: `t` with `v < t` = dark; the middle of the best plateau
+/// (a gap between the classes keeps the same split). `None` with fewer than
+/// [`MIN_BIT_READINGS`] in either class.
+fn otsu(hist: &[usize; 256]) -> Option<u8> {
+    let n: usize = hist.iter().sum();
+    let total: f64 = hist.iter().enumerate().map(|(v, &c)| v as f64 * c as f64).sum();
+    let (mut n0, mut s0) = (0usize, 0.0f64);
+    let mut best: Option<(f64, usize, usize)> = None; // variance, first t, last t
+    for t in 1..256 {
+        n0 += hist[t - 1];
+        s0 += (t - 1) as f64 * hist[t - 1] as f64;
+        let n1 = n - n0;
+        if n0 < MIN_BIT_READINGS || n1 < MIN_BIT_READINGS {
+            continue;
+        }
+        let (m0, m1) = (s0 / n0 as f64, (total - s0) / n1 as f64);
+        let var = n0 as f64 * n1 as f64 * (m1 - m0).powi(2);
+        match best {
+            Some((b, first, last)) if var == b && last + 1 == t => best = Some((b, first, t)),
+            Some((b, ..)) if var <= b => {}
+            _ => best = Some((var, t, t)),
+        }
+    }
+    best.map(|(_, first, last)| ((first + last + 1) / 2) as u8)
 }
 
 // ---- stored strips -------------------------------------------------------------------------
@@ -989,6 +1090,24 @@ mod tests {
             .collect();
         assert!(decode(&rows, &Params::default()).found.is_empty());
         assert!(search(&rows, &Params::default()).found.is_empty());
+    }
+
+    /// Two codes of an Ilford HP5 Plus roll (scan 2026-12-21_2104, Base 16, top pair; frames 6
+    /// and 7 of DX 109-9). The sensor blurs the bars of this low-contrast film: a lone bright
+    /// data cell under a bright clock cell peaks at 49-71 while the chip's slicer 0x212 sits at
+    /// the film base minus half the dark-clock swing. With the chip's in-code slicers frame 7
+    /// misreads (product 111, bad parity); with the slicers from the bit readings both read.
+    #[test]
+    fn hp5_bits_read_with_slicers_from_the_bit_readings() {
+        let rows = parse_csv(include_str!("testdata/dx-hp5-excerpt.csv")).unwrap();
+        let chip = run(&rows, &Params { levels: [13, 34, 0, 0], ..Params::default() }, Mode::Search);
+        let got: Vec<(u8, bool)> = chip.found.iter().map(|f| (f.code.product, f.code.valid)).collect();
+        assert_eq!(got, [(109, true), (111, false)]);
+        let d = search(&rows, &Params::default());
+        assert!(d.slicers.is_some());
+        let got: Vec<(u8, u8, Option<i16>, bool)> =
+            d.found.iter().map(|f| (f.code.product, f.code.generation, f.code.field, f.code.valid)).collect();
+        assert_eq!(got, [(109, 9, Some(6), true), (109, 9, Some(7), true)]);
     }
 
     /// The two hardware captures of 2026-12-08 (Kodak Portra 160, DX 95-14; gitignored, skipped

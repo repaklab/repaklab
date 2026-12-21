@@ -438,3 +438,28 @@ is work/dxsim/dxsim.py.
   pairs. Clear-base films read higher, so they stay above the level.
 - RAM only through 0x95, sent before the 0x91. The ch3 empty reading has varied between sessions (67, 116, 141-152), so
   take it fresh at each scan.
+
+### 10.4 Low-contrast B&W film: why the chip reads nothing, and the in-code slicer (added 2026-12-21) [V model on traces]
+Evidence: scan 2026-12-21_2104 (Ilford HP5 Plus, Base 16, B&W; levels sent 47,96,51,56) and eight other rolls; work/reports/dx-bw.txt.
+- Film readings (HP5 / Portra 160 of 2026-12-08_2225): top clock base 37 / 71, clock bars 0-3 / about 27-34; top data
+  base 75 / 140, data bars under a dark clock 1-2 / about 52-67. Empty gate 151-162 (clock) and 243 (data) on both.
+- **The clock levels must also be below the film-base reading of the clock channel** (extends §10.3): 0.3125 x the empty
+  gate gives 47 / 51 here, above the clock base (37 top, 42 bottom), so the clock reads dark throughout the film: no
+  clock runs, no sync, nothing at all. On HP5 the clock's bright cells between bars peak at only 25-30 (the sensor blurs
+  the bars), so the clock level must be below that. Portra needs a clock level above its bar reading (about 27-34). As
+  fractions of the empty gate the two windows do not overlap (HP5 <= 0.15, Portra >= 0.20-0.25): no fixed fraction of the
+  empty reading fits both. As fractions of the *film-base* reading (90th percentile with film in the gate) they do:
+  clock 0.6-0.7 and data 0.7 of the base read the film code on all nine rolls with the chip's reader (Portra 74-77
+  codes, within one of today's levels, Superia 6, HP5 16-19 valid, two other B&W rolls 25-28 and 63 valid) [V model].
+- **In-code data slicer** (function_044): 0x212 (clock bright) = data maximum - k, with k = half the data swing while the
+  clock is dark. This assumes that a bright data cell under a bright clock cell reads as high as the film base. On HP5 a
+  lone bright data cell there peaks at 49-71 (base 75, slicer 60) and reads dark: bits flip 0 -> 1 in clock-bright
+  cells (product 109 read as 111, generation 9 as 13), and parity rejects the code. (The rarer 125 for 109 is a
+  clock-dark bit, so not this slicer.) With the right clock levels
+  the chip still reads only about a third of the codes validly, which is enough for the film code. `dxsoft.rs` (our
+  search) replaces 0x212/0x213 by Otsu thresholds of its own bit readings per clock state: 39 of 42 codes valid.
+- This HP5 Plus roll reads as **109-9**: 39 codes with even parity, all agreeing, 38 of them with the frame field their
+  position predicts (one reads 32 for 36: a double bit error passes parity); a code read by hand cell by cell gives the
+  same. Of the 62 positions between the first and last code, 20 gave no code: in the ones looked at, the bright data runs
+  inside the long bar peak at only 12-13, below the state-0 slicer (tracker minimum + 16), so the sync fails. Not checked against an outside DX list. Kodak's product table (2003)
+  lists Ilford only at 110 and nothing at 109 or 108. Two other B&W rolls read 109-15 and 108-10.

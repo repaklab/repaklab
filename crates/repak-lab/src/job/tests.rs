@@ -208,8 +208,11 @@ fn stop_mid_scan_with_the_dx_sampler_takes_the_stop_path() {
         };
         let done = scan_core(&mut s, &mut d, from, limits, files, &stop, &mut |e| {
             if matches!(e, Event::ScanProgress(_)) {
-                // Give the sampler time to run beside the read loop before the stop.
-                std::thread::sleep(Duration::from_millis(30));
+                // Give the sampler's thread time to run beside the read loop before the stop
+                // (enough on a busy machine too; 30 ms was not).
+                if dx_raw && !stop.is_requested() {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
                 stop.request();
             }
         })

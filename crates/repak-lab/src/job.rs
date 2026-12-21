@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use crate::colour::NegMatrix;
 use crate::eeprom;
 use crate::ids::DeviceState;
-use crate::ihex::{Image, Record, parse_records};
+use crate::ihex::{Image, Record, parse_with_records};
 use crate::loader::{self, Started};
 use crate::pack::{self, scan::ScanPack};
 use crate::roll;
@@ -422,25 +422,21 @@ pub fn load_firmware_file(
     ev: &mut dyn FnMut(Event),
 ) -> Result<FirmwareLoaded, JobError> {
     let text = std::fs::read_to_string(path).map_err(file_err(format!("reading {}", path.display())))?;
-    let parsing = |e| JobError::File {
-        what: format!("parsing {}", path.display()),
-        source: Box::new(e),
-    };
-    let image = Image::parse(&text).map_err(parsing)?;
-    let records = parse_records(&text).map_err(parsing)?;
-    load_firmware(&image, &records, verify, ev)
+    load_firmware_hex(&text, &path.display().to_string(), verify, ev)
 }
 
 /// [`load_firmware`] of our own firmware, embedded in the library (`firmware::OWN`, the release
 /// image; docs/design/firmware.md, bring-up HW-1..6 passed 2026-12-09). The default load.
 pub fn load_firmware_own(verify: bool, ev: &mut dyn FnMut(Event)) -> Result<FirmwareLoaded, JobError> {
-    let text = crate::firmware::OWN;
-    let parsing = |e| JobError::File {
-        what: "parsing the embedded firmware".into(),
+    load_firmware_hex(crate::firmware::OWN, "the embedded firmware", verify, ev)
+}
+
+/// [`load_firmware`] of the Intel HEX `text`; `what` names it in a parse error.
+fn load_firmware_hex(text: &str, what: &str, verify: bool, ev: &mut dyn FnMut(Event)) -> Result<FirmwareLoaded, JobError> {
+    let (image, records) = parse_with_records(text).map_err(|e| JobError::File {
+        what: format!("parsing {what}"),
         source: Box::new(e),
-    };
-    let image = Image::parse(text).map_err(parsing)?;
-    let records = parse_records(text).map_err(parsing)?;
+    })?;
     load_firmware(&image, &records, verify, ev)
 }
 
@@ -832,7 +828,7 @@ pub fn discard_if_no_film(path: &Path) -> std::io::Result<bool> {
         return Ok(false);
     }
     // Not a valid archive (yet): created by the scan, nothing committed.
-    let planes = pack::zip::Archive::open(path).is_ok_and(|a| a.entries().iter().any(|e| e.name.ends_with("strip.raw.zst") || e.name.ends_with("strip.raw")));
+    let planes = pack::zip::Archive::open(path).is_ok_and(|a| a.entries().iter().any(|e| e.name.strip_suffix(pack::ZST).unwrap_or(&e.name).ends_with(roll::STRIP_FILE)));
     if planes {
         return Ok(false);
     }
@@ -1270,7 +1266,7 @@ where
     let o = result.map_err(scan_err)?;
     let emit_ref: &dyn Fn(Event) = &emit;
     let (frameable, dx_soft) = match limits.strips {
-        None => write_outputs(&pack, "", &o, t0, emit_ref)?,
+        None => write_outputs(&pack, "", &o, o.whole(), t0, emit_ref)?,
         Some(_) => write_strip_outputs(&pack, &o, t0, emit_ref)?,
     };
     Ok(ScanDone {
@@ -1295,9 +1291,8 @@ fn write_strip_outputs(
 ) -> Result<(bool, Option<crate::dxsoft::Decoding>), JobError> {
     let (mut frameable, mut dx_soft) = (false, None);
     let names: Vec<String> = (1..=o.strips.len()).map(|k| lock(pack).strip_name(k)).collect();
-    for (k, name) in names.iter().enumerate() {
-        let Some(so) = o.strip(k) else { break };
-        let (f, d) = write_outputs(pack, name, &so, t0, emit)?;
+    for (name, s) in names.iter().zip(&o.strips) {
+        let (f, d) = write_outputs(pack, name, o, s.view(), t0, emit)?;
         frameable |= f;
         if dx_soft.is_none() {
             dx_soft = d;
@@ -1310,12 +1305,13 @@ fn write_strip_outputs(
 
 /// The files of one scanned strip in its folder `prefix` inside the packed roll (`""`: an uncut
 /// roll's root) beside its planes: scan.toml (each log line also as [`Event::Note`]), the
-/// correction tables, the IR tables, negmatrix.txt, dx-raw.csv. Returns (frameable, our DX
-/// decode).
+/// correction tables, the IR tables, negmatrix.txt, dx-raw.csv. `o` is the scan, `st` the
+/// strip's own part of it. Returns (frameable, our DX decode).
 fn write_outputs(
     pack: &Mutex<ScanPack>,
     prefix: &str,
     o: &scan::Outcome,
+    st: scan::StripView,
     t0: Instant,
     emit: &dyn Fn(Event),
 ) -> Result<(bool, Option<crate::dxsoft::Decoding>), JobError> {
@@ -1323,12 +1319,11 @@ fn write_outputs(
     let put = |name: &str, b: &[u8]| -> Result<(), JobError> {
         lock(pack).add(prefix, name, b).map_err(file_err(format!("writing {prefix}/{name} into the packed roll")))
     };
-    let s = &o.status;
-    let mut meta = String::new();
+    let s = st.status;
+    let mut log = Vec::new();
     let mut line = |t: String| {
         emit(Event::Note(t.clone()));
-        meta.push_str(&t);
-        meta.push('\n');
+        push_log_lines(&mut log, &t);
     };
     let e = o.cal.dark.entry;
     let k = o.mode.res.code();
@@ -1376,14 +1371,14 @@ fn write_outputs(
             motor_speed: o.speed as u32,
             stagger_g_lines: e.stagger() as u32,
             stagger_b_lines: 2 * e.stagger() as u32,
-            end: format!("{:?}", o.end),
+            end: format!("{:?}", st.end),
             lines_read: s.lines as u64,
             lines_stored: s.stored as u64,
             strip_raw_bytes: (s.stored * e.p as usize * 6) as u64,
             film_start_line: film_start,
             film_end_line: film_end,
-            threshold_white: m::round(o.thresholds.0, 1),
-            threshold_film: m::round(o.thresholds.1, 1),
+            threshold_white: m::round(st.thresholds.0, 1),
+            threshold_film: m::round(st.thresholds.1, 1),
             data_seconds: m::round(s.elapsed.as_secs_f64(), 2),
             transfers: s.transfers as u64,
             timeouts: s.timeouts,
@@ -1444,13 +1439,13 @@ fn write_outputs(
     ));
     line(format!(
         "end: {:?}; lines read {}, stored {} (strip.raw: {} bytes), film {:?}, thresholds white {:.0} / film {:.0}",
-        o.end,
+        st.end,
         s.lines,
         s.stored,
         s.stored * line_bytes,
         s.film,
-        o.thresholds.0,
-        o.thresholds.1
+        st.thresholds.0,
+        st.thresholds.1
     ));
     line(format!(
         "data: {:.2} s, {} transfers, {} timeouts, markers {}; total run {:.1} s",
@@ -1538,12 +1533,12 @@ fn write_outputs(
         None => line("guide thresholds: step not run".into()),
     }
     // DX edge codes: the raw 0x90 replies for `frames` and the CLI's report.
-    if o.dx_started {
+    if st.dx_started {
         // The raw replies go into scan.toml's [dx].
-        let r = crate::session::dx::read(&o.dx_replies);
+        let r = crate::session::dx::read(st.dx_replies);
         doc.dx = Some(m::DxT {
             started: true,
-            replies: o.dx_replies.iter().map(|d| crate::session::hex(d)).collect(),
+            replies: st.dx_replies.iter().map(|d| crate::session::hex(d)).collect(),
             codes: r.codes.len() as u32,
             valid: r.codes.iter().filter(|c| c.valid).count() as u32,
             product: r.vote.map(|v| v.product),
@@ -1554,11 +1549,11 @@ fn write_outputs(
         line(match r.vote {
             Some(v) => format!(
                 "dx: {} 0x90 replies, {} codes ({} valid); film code product {} generation {} ({} agreeing); raw replies in {at}",
-                o.dx_replies.len(), v.total, v.valid, v.product, v.generation, v.votes
+                st.dx_replies.len(), v.total, v.valid, v.product, v.generation, v.votes
             ),
             None => format!(
                 "dx: {} 0x90 replies, {} codes, none valid: DX not read; raw replies in {at}",
-                o.dx_replies.len(), r.codes.len()
+                st.dx_replies.len(), r.codes.len()
             ),
         });
     } else {
@@ -1570,7 +1565,7 @@ fn write_outputs(
     }
     // The optional raw DX sensor capture (`Limits::dx_raw`): as read, busy replies counted.
     let mut dx_soft = None;
-    if let Some(cap) = &o.dx_raw {
+    if let Some(cap) = st.dx_raw {
         put(crate::session::dxraw::FILE, cap.to_csv().as_bytes())?;
         line(cap.summary());
         // Our own decode of the trace (crate::dxsoft): one line, no file. The chip's reader
@@ -1590,7 +1585,7 @@ fn write_outputs(
         });
         dx_soft = Some(both.ours);
     }
-    doc.log.lines = meta.lines().map(str::to_string).collect();
+    doc.log.lines = log;
     put(m::SCAN_FILE, doc.to_toml().as_bytes())?;
     Ok((lines_stored > 2 * stagger + 8 && o.tables.usable(), dx_soft))
 }
@@ -1616,11 +1611,10 @@ fn write_roll_files(o: &scan::Outcome, names: &[String], emit: &dyn Fn(Event)) -
             .collect(),
         ..m::ScanDoc::new()
     };
-    let mut meta = String::new();
+    let mut log = Vec::new();
     let mut line = |t: String| {
         emit(Event::Note(t.clone()));
-        meta.push_str(&t);
-        meta.push('\n');
+        push_log_lines(&mut log, &t);
     };
     line(format!("model {}", o.model));
     for l in o.mode.to_text().lines() {
@@ -1640,8 +1634,14 @@ fn write_roll_files(o: &scan::Outcome, names: &[String], emit: &dyn Fn(Event)) -
             s.status.elapsed.as_secs_f64()
         ));
     }
-    doc.log.lines = meta.lines().map(str::to_string).collect();
+    doc.log.lines = log;
     doc
+}
+
+/// Appends the log line `t` to scan.toml's `[log] lines`, split at any line break in it (as
+/// [`str::lines`] splits it).
+fn push_log_lines(log: &mut Vec<String>, t: &str) {
+    log.extend(t.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()));
 }
 
 #[cfg(test)]

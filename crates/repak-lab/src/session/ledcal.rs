@@ -27,7 +27,7 @@ use super::capture::{
     self, ACQUIRE_OFF, BodyError, CAPTURE, CHANNELS, DataChannel, fault, reset_fifos, word,
 };
 use super::darkcal::{
-    self, BodyErr, CAL_INTEGRATION, FP_LINES, OFFSET_LINES, mean, sum_lines,
+    self, BodyErr, CAL_INTEGRATION, FP_LINES, IR_INTEGRATIONS, OFFSET_LINES, mean, sum_lines,
 };
 use super::mode::FilmType;
 use super::dxdiag;
@@ -38,8 +38,9 @@ use super::{
 };
 
 /// Film densities `sub_10020230` 10020230 applies for film type 1 (`CiScanner+0x374`, set to 1
-/// by `bInit3`), R, G, B: open-gate duty caps are 10^−D, film duties are open-gate × 10^D.
-pub const DENSITY: [f64; CHANNELS] = [0.144, 0.4, 0.715];
+/// by `bInit3`, colour negative), R, G, B: open-gate duty caps are 10^−D, film duties are
+/// open-gate × 10^D.
+pub const DENSITY: [f64; CHANNELS] = FilmType::Negative.density();
 
 /// `bDrvLampOn`'s unrounded period during the calibration: the calibration integration × 1e6 /
 /// (2 × the model's clock), Plus 0xAFD → 675.12.
@@ -158,16 +159,8 @@ pub const IR_ACCEPT: std::ops::RangeInclusive<u32> = 0x9C00..=0x9C40;
 /// The IR lane is flagged (short of light, current + 1) only when its maximum is below this
 /// (1001f0c5).
 pub const IR_FLAG_BELOW: u32 = 10000;
-/// The IR config's integration (FPGA reg 6) at Base 4, per model index (Plus 0x4E2 captured in
-/// run 6; F-135 0x60D, code only), and the 0x82 period it gives (Plus 300).
-pub const IR_INTEGRATION: [u16; 2] = [0x04E2, 0x060D];
-pub fn ir_period(model: Model) -> u16 {
-    lamp::exact_period(model, IR_INTEGRATION[model.index()]) as u16
-}
-/// The IR configs' integrations at Base 4 / 8 / 16 per model index (Plus 0x4E2 / 0x850 /
-/// 0x9C2, F-135 0x60D / 0x913 / 0xC1A; capture-scan.md §11.1 [C]) and their 0x82 periods
-/// (Plus 300 / 510 / 599): the periods an IR on-time may come with.
-pub const IR_INTEGRATIONS: [[u16; 3]; 2] = [[0x04E2, 0x0850, 0x09C2], [0x060D, 0x0913, 0x0C1A]];
+/// The 0x82 periods of the IR configs' integrations at Base 4 / 8 / 16
+/// ([`darkcal::IR_INTEGRATIONS`]; Plus 300 / 510 / 599): the periods an IR on-time may come with.
 pub fn ir_periods(model: Model) -> [u16; 3] {
     IR_INTEGRATIONS[model.index()].map(|i| lamp::exact_period(model, i) as u16)
 }

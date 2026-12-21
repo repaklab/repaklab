@@ -9,7 +9,7 @@ use super::{Event, Phase, WarmChange};
 use crate::session::scan::{End, Film};
 
 /// The roll's activity log file.
-pub const FILE: &str = "activity.txt";
+pub const FILE: &str = crate::pack::scan::ACTIVITY;
 
 fn secs(d: std::time::Duration) -> String {
     let s = d.as_secs();

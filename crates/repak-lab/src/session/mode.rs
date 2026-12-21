@@ -31,7 +31,7 @@ impl Resolution {
     pub const ALL: [Resolution; 3] = [Resolution::Base4, Resolution::Base8, Resolution::Base16];
 
     /// TLB's resolution code (0, 1, 2), also the index into the EEPROM's per-resolution fields.
-    pub fn code(self) -> usize {
+    pub const fn code(self) -> usize {
         match self {
             Resolution::Base4 => 0,
             Resolution::Base8 => 1,
@@ -85,7 +85,7 @@ impl Resolution {
     }
 
     /// The framing constants (`CiConfigScan` +0x68 P, +0x6C L, +0x70 pitch, +0x88 stagger).
-    pub fn format(self) -> Format {
+    pub const fn format(self) -> Format {
         match self {
             Resolution::Base4 => frames::BASE4,
             Resolution::Base8 => frames::BASE8,
@@ -95,18 +95,18 @@ impl Resolution {
 
     /// Channel stagger (`CiConfigScan` +0x88, `CiBufferStrip::bInit`): G from line j + s, B
     /// from j + 2s. 4 / 6 / 8.
-    pub fn stagger(self) -> usize {
+    pub const fn stagger(self) -> usize {
         self.format().decimation
     }
 
     /// Scan pixels per line P (+0x68): 1000 / 1500 / 2000.
-    pub fn pixels(self) -> usize {
+    pub const fn pixels(self) -> usize {
         self.format().pixels
     }
 
     /// Our strip bound: 150 000 lines at Base 16 (≈ 1.76 m), the same film length at the other
     /// resolutions (scaled by the frame pitch in lines).
-    pub fn max_lines(self) -> usize {
+    pub const fn max_lines(self) -> usize {
         150_000 * self.format().pitch / frames::BASE16.pitch
     }
 }
@@ -174,7 +174,7 @@ impl FilmType {
 
     /// Film densities R, G, B of the light config (`sub_10020230`): open-gate duty caps are
     /// 10^−D, film duties open-gate × 10^D. (D_Ir, 0 / .08 / .08, belongs to the IR lane.)
-    pub fn density(self) -> [f64; 3] {
+    pub const fn density(self) -> [f64; 3] {
         match self {
             FilmType::Negative | FilmType::Positive => [0.144, 0.4, 0.715],
             FilmType::Bw => [0.0, 0.03, 0.0],
@@ -183,7 +183,7 @@ impl FilmType {
     }
 
     /// `DetectWhite_G` / `DetectFilm_G` of the light config (`CiConfigDpi` ctor 10010280).
-    pub fn thresholds(self) -> (f64, f64) {
+    pub const fn thresholds(self) -> (f64, f64) {
         match self {
             FilmType::Bw => (63500.0, 61500.0),
             _ => (61000.0, 54000.0),

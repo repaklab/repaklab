@@ -47,18 +47,18 @@ use crate::eeprom::{self, CopyResult};
 
 /// Scan pixels per line at Base 16 (FPGA reg 5 − reg 4 = H). Other resolutions: the entry's P
 /// ([`Entry::p`], Base 8 1500).
-pub const PIXELS: usize = 2000;
+pub const PIXELS: usize = Resolution::Base16.pixels();
 /// Samples per scan line at Base 16 (R, G, B per pixel).
 pub const LINE_SAMPLES: usize = PIXELS * CHANNELS;
 /// Bytes per scan line at Base 16.
 pub const LINE_BYTES: usize = LINE_SAMPLES * 2;
 /// Channel stagger at Base 16 (DPI entry +0x88, `CiBufferStrip::bInit`): output line j takes R
 /// from strip line j, G from j + 8, B from j + 16. Base 8: 6 ([`Entry::stagger`]).
-pub const STAGGER: usize = 8;
+pub const STAGGER: usize = Resolution::Base16.stagger();
 /// Colour-negative light config `DetectWhite_G` / `DetectFilm_G` defaults (`CiConfigDpi` ctor);
 /// per film: [`FilmType::thresholds`].
-pub const DETECT_WHITE: f64 = 61000.0;
-pub const DETECT_FILM: f64 = 54000.0;
+pub const DETECT_WHITE: f64 = FilmType::Negative.thresholds().0;
+pub const DETECT_FILM: f64 = FilmType::Negative.thresholds().1;
 /// Margin below the mean of the first three lines when the thresholds are re-based.
 pub const REBASE_MARGIN: f64 = 100.0;
 /// EP6 transfers kept queued during the scan (TLB: 1; the run-5 sync losses came from gaps
@@ -72,7 +72,7 @@ pub const POLL_EVERY: usize = 64;
 /// (≈ 1.6 m). Other resolutions: the same length ([`Resolution::max_lines`], Base 8 112 523).
 /// Counted on stored film lines, not on lines read: the empty gate while waiting for the film
 /// does not use it up.
-pub const MAX_LINES: usize = 150_000;
+pub const MAX_LINES: usize = Resolution::Base16.max_lines();
 /// Default and upper bound of the scan's wall-clock limit (data flow only, including the wait
 /// for the film). 360 s was too short: a hand-fed partial roll took 314 s (2026-12-07).
 pub const DEFAULT_SECONDS: u64 = 900;
@@ -752,21 +752,42 @@ pub struct Outcome {
     pub warm: bool,
 }
 
+/// The per-strip part of a scan's result, borrowed: an uncut scan's own fields
+/// ([`Outcome::whole`]) or one cut strip's ([`StripOutcome::view`]).
+#[derive(Debug, Clone, Copy)]
+pub struct StripView<'a> {
+    pub end: &'a End,
+    pub status: &'a Status,
+    pub dx_started: bool,
+    pub dx_replies: &'a [Vec<u8>],
+    pub dx_raw: Option<&'a dxraw::Capture>,
+    pub thresholds: (f64, f64),
+}
+
 impl Outcome {
-    /// Strip `k` of a cut-strips roll seen as a scan of its own (what an uncut scan's
-    /// `Outcome` holds for its one strip).
-    pub fn strip(&self, k: usize) -> Option<Outcome> {
-        let s = self.strips.get(k)?;
-        Some(Outcome {
-            end: s.end.clone(),
-            status: s.status.clone(),
-            dx_started: s.dx_started,
-            dx_replies: s.dx_replies.clone(),
-            dx_raw: s.dx_raw.clone(),
-            thresholds: s.thresholds,
-            strips: Vec::new(),
-            ..self.clone()
-        })
+    /// The scan's one strip (an uncut roll).
+    pub fn whole(&self) -> StripView<'_> {
+        StripView {
+            end: &self.end,
+            status: &self.status,
+            dx_started: self.dx_started,
+            dx_replies: &self.dx_replies,
+            dx_raw: self.dx_raw.as_ref(),
+            thresholds: self.thresholds,
+        }
+    }
+}
+
+impl StripOutcome {
+    pub fn view(&self) -> StripView<'_> {
+        StripView {
+            end: &self.end,
+            status: &self.status,
+            dx_started: self.dx_started,
+            dx_replies: &self.dx_replies,
+            dx_raw: self.dx_raw.as_ref(),
+            thresholds: self.thresholds,
+        }
     }
 }
 
@@ -995,7 +1016,7 @@ where
                 return (e, true);
             }
             self.drain_dx(ch);
-            let stop_errs = self.stop_path(ch, data, false);
+            let stop_errs = self.stop_path(ch, data, false, true);
             // The stop path zeroed the currents: the next strip's LampOn must send them again.
             cal.lamp.zeroed();
             out.push(self.strip_outcome(e.clone(), st, det));
@@ -1236,18 +1257,9 @@ where
 
     /// The stop path, every step attempted: EP6 cancel, acquire off, LEDs off (confirmed),
     /// ResetFifos, motor stop, front LED (stopped, then error after a marker loss, else ready).
+    /// With `lamp_off` false (hot start, [`Limits::keep_warm`]) the LED-off step is left out
+    /// and every other step is sent as always.
     fn stop_path<C: Channel, D: DataChannel>(
-        &mut self,
-        ch: &mut C,
-        data: &mut D,
-        marker_lost: bool,
-    ) -> Vec<String> {
-        self.stop_path_lamp(ch, data, marker_lost, true)
-    }
-
-    /// [`Run::stop_path`]; with `lamp_off` false (hot start, [`Limits::keep_warm`]) the LED-off
-    /// step is left out and every other step is sent as always.
-    fn stop_path_lamp<C: Channel, D: DataChannel>(
         &mut self,
         ch: &mut C,
         data: &mut D,
@@ -1264,7 +1276,7 @@ where
         let front = self.scanning.then_some(marker_lost);
         // The entry's acquire off: 0x60, or 0x162 with IR (run 6, 91.090 s).
         let off = self.entry.acquire(self.model, false);
-        errs.extend(stop_commands_lamp(ch, self.model, &off, front, lamp_off, self.report));
+        errs.extend(stop_commands(ch, self.model, &off, front, lamp_off, self.report));
         errs
     }
 }
@@ -1272,19 +1284,8 @@ where
 /// The command side of the stop path, every step attempted: acquire off (`acquire_off`, the
 /// entry's), LEDs off (confirmed by lamp status bit 4), ResetFifos, motor stop, and with
 /// `front = Some(marker_lost)` the front LED (stopped, then error after a marker loss, else
-/// ready). Returns the failures.
+/// ready). `lamp_off` false leaves out only the LED-off step (hot start). Returns the failures.
 fn stop_commands<C: Channel>(
-    ch: &mut C,
-    model: Model,
-    acquire_off: &Request,
-    front: Option<bool>,
-    report: &mut impl FnMut(&Step),
-) -> Vec<String> {
-    stop_commands_lamp(ch, model, acquire_off, front, true, report)
-}
-
-/// [`stop_commands`]; `lamp_off` false leaves out only the LED-off step (hot start).
-fn stop_commands_lamp<C: Channel>(
     ch: &mut C,
     model: Model,
     acquire_off: &Request,
@@ -1340,7 +1341,7 @@ pub fn emergency_stop<C: Channel>(
     // Acquire off as the idle control 0x60 (the entry is not known here; at Base 4 this also
     // clears the binned and IR bits, a captured value either way).
     let off = CAPTURE[model.index()][ACQUIRE_OFF];
-    let errs = stop_commands(ch, model, &off, scanning.then_some(false), &mut report);
+    let errs = stop_commands(ch, model, &off, scanning.then_some(false), true, &mut report);
     if errs.is_empty() {
         Ok(())
     } else {
@@ -1592,7 +1593,7 @@ where
     if !strip_errs.is_empty() {
         // A strip's stop path failed: the final stop path below is attempted again and both
         // are reported.
-        let errs = run.stop_path(ch, data, false);
+        let errs = run.stop_path(ch, data, false, true);
         cal.lamp.off();
         strip_errs.extend(errs);
         return Err(ScanError::Stop {
@@ -1609,7 +1610,7 @@ where
     // Hot start: after a clean end the LEDs stay lit (TLB's state between its corrections and
     // the motor start); everything else of the stop path runs as always.
     let keep = limits.keep_warm && main.is_ok() && on_times.is_some() && end.keeps_warm();
-    let mut errs = run.stop_path_lamp(ch, data, marker_lost, !keep);
+    let mut errs = run.stop_path(ch, data, marker_lost, !keep);
     let mut warm = keep && errs.is_empty();
     if keep && !errs.is_empty() {
         // A step failed: no warm hold, the LEDs go off as on every other path.

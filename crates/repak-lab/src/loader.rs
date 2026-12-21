@@ -109,58 +109,39 @@ fn verify(phase: Phase, request: u8, rec: &Record) -> Step {
     }
 }
 
+/// One write pass: every record written with `request` in `phase`, then, with `verify_writes`,
+/// read back in the same order.
+fn pass(steps: &mut Vec<Step>, phase: Phase, request: u8, recs: &[&Record], verify_writes: bool) {
+    steps.extend(recs.iter().map(|r| Step {
+        phase,
+        transfer: Transfer::Out {
+            request,
+            value: r.addr,
+            data: r.data.clone(),
+        },
+    }));
+    if verify_writes {
+        steps.extend(recs.iter().map(|r| verify(phase, request, r)));
+    }
+}
+
 /// The full transfer list for loading `firmware` (hex records in file order, as from
 /// [`crate::ihex::parse_records`]). With `verify`, every write pass is followed by reads of
 /// what it wrote, before the 8051 is released.
 pub fn plan(firmware: &[Record], verify_writes: bool) -> Plan {
     let mut steps = Vec::new();
     let s1 = stage1::records();
+    let s1: Vec<&Record> = s1.iter().collect();
     let (ext, int): (Vec<&Record>, Vec<&Record>) =
         firmware.iter().partition(|r| r.addr > MAX_INTERNAL);
 
     steps.extend(reset(Phase::HoldForStage1, true));
     steps.extend(reset(Phase::HoldForStage1, true));
-    for r in &s1 {
-        steps.push(Step {
-            phase: Phase::Stage1,
-            transfer: Transfer::Out {
-                request: REQ_A0,
-                value: r.addr,
-                data: r.data.clone(),
-            },
-        });
-    }
-    if verify_writes {
-        steps.extend(s1.iter().map(|r| verify(Phase::Stage1, REQ_A0, r)));
-    }
+    pass(&mut steps, Phase::Stage1, REQ_A0, &s1, verify_writes);
     steps.extend(reset(Phase::StartStage1, false));
-    for r in &ext {
-        steps.push(Step {
-            phase: Phase::External,
-            transfer: Transfer::Out {
-                request: REQ_A3,
-                value: r.addr,
-                data: r.data.clone(),
-            },
-        });
-    }
-    if verify_writes {
-        steps.extend(ext.iter().map(|r| verify(Phase::External, REQ_A3, r)));
-    }
+    pass(&mut steps, Phase::External, REQ_A3, &ext, verify_writes);
     steps.extend(reset(Phase::HoldForFirmware, true));
-    for r in &int {
-        steps.push(Step {
-            phase: Phase::Internal,
-            transfer: Transfer::Out {
-                request: REQ_A0,
-                value: r.addr,
-                data: r.data.clone(),
-            },
-        });
-    }
-    if verify_writes {
-        steps.extend(int.iter().map(|r| verify(Phase::Internal, REQ_A0, r)));
-    }
+    pass(&mut steps, Phase::Internal, REQ_A0, &int, verify_writes);
     steps.extend(reset(Phase::Start, true));
     steps.extend(reset(Phase::Start, false));
     Plan { steps }
@@ -168,12 +149,7 @@ pub fn plan(firmware: &[Record], verify_writes: bool) -> Plan {
 
 impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let hex = |d: &[u8]| {
-            d.iter()
-                .map(|b| format!("{b:02X}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
+        use crate::session::hex;
         match &self.transfer {
             Transfer::Out {
                 request,

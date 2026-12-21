@@ -68,11 +68,9 @@ pub fn crc32(data: &[u8]) -> u32 {
     crc32fast::hash(data)
 }
 
+/// SHA-256 of `data` in lowercase hex.
 pub fn sha256_hex(data: &[u8]) -> String {
-    Sha256::digest(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    crate::bytes::lower_hex(&Sha256::digest(data))
 }
 
 /// The 8-byte header, little endian.

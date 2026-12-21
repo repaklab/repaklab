@@ -1223,7 +1223,7 @@ rendering; the images are otherwise alike.
 ### 11.9 Scan modes: `--res` and `--film` (phase A)
 
 Values and sources: docs/re/capture-scan.md §11. Code: `session/mode.rs` (`Resolution`, `FilmType`, `Mode`),
-`darkcal::Entry::for_res`, `Unit::entry_at` / `speed_at`, `ledcal::Outcome::with_film`, `colour::Path` / `Render`.
+`darkcal::Entry` (`base4` / `base8` / `base16`, `with_ir`), `Unit::entry_at` / `speed_at`, `ledcal::Outcome::with_film`, `colour::Path` / `Render`.
 
 | | Base 16 (default) | Base 8 | Base 4 |
 |---|---|---|---|

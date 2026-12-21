@@ -51,9 +51,15 @@ pub const MAX_RECORD: usize = 16;
 /// [`MAX_RECORD`] bytes, empty records dropped. Checks the same things as [`Image::parse`]
 /// (syntax, checksums, end record, no overlaps).
 pub fn parse_records(text: &str) -> Result<Vec<Record>, HexError> {
-    Image::parse(text)?;
+    parse_with_records(text).map(|(_, records)| records)
+}
+
+/// [`Image::parse`] and [`parse_records`] of the same text, read once.
+pub fn parse_with_records(text: &str) -> Result<(Image, Vec<Record>), HexError> {
+    let lines = read_lines(text)?;
+    let image = Image::from_lines(lines.clone())?;
     let mut out = Vec::new();
-    for (_, addr, data) in read_lines(text)? {
+    for (_, addr, data) in lines {
         for (i, piece) in data.chunks(MAX_RECORD).enumerate() {
             out.push(Record {
                 addr: addr + (i * MAX_RECORD) as u16,
@@ -61,7 +67,7 @@ pub fn parse_records(text: &str) -> Result<Vec<Record>, HexError> {
             });
         }
     }
-    Ok(out)
+    Ok((image, out))
 }
 
 /// Every data record as (line, address, bytes), in file order.
@@ -124,7 +130,12 @@ fn read_lines(text: &str) -> Result<Vec<(usize, u16, Vec<u8>)>, HexError> {
 
 impl Image {
     pub fn parse(text: &str) -> Result<Self, HexError> {
-        let mut records = read_lines(text)?;
+        Image::from_lines(read_lines(text)?)
+    }
+
+    /// The image of the data records `records` (from [`read_lines`]): sorted by address,
+    /// adjacent records joined, overlaps refused.
+    fn from_lines(mut records: Vec<(usize, u16, Vec<u8>)>) -> Result<Self, HexError> {
         records.sort_by_key(|r| r.1);
         let mut segments: Vec<Segment> = Vec::new();
         for (line, addr, data) in records {
@@ -171,7 +182,7 @@ impl Image {
             h.update((s.data.len() as u32).to_be_bytes());
             h.update(&s.data);
         }
-        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        crate::bytes::lower_hex(&h.finalize())
     }
 }
 

@@ -55,6 +55,16 @@ pub const CAL_LAST_PIXEL: u16 = CAL_FIRST_PIXEL + CAL_HEIGHT;
 /// Integration (FPGA reg 6 and the `bDrvLampOn` period) of the calibration entry, per model
 /// index: Plus 0xAFD (captured), F-135 0xD9D (`CiConfigDpi::bSetF135` 10010760, not captured).
 pub const CAL_INTEGRATION: [u16; 2] = [0x0AFD, 0x0D9D];
+/// The IR configs' integrations (FPGA reg 6, `CiConfigScan` IR configs +0x28) per model index
+/// and [`Resolution::code`]: Plus 0x4E2 / 0x850 / 0x9C2 (Base 4 captured in run 6), F-135
+/// 0x60D / 0x913 / 0xC1A (`bSetF135` 10010760; capture-scan.md §11.1 [C]).
+pub const IR_INTEGRATIONS: [[u16; 3]; 2] = [[0x04E2, 0x0850, 0x09C2], [0x060D, 0x0913, 0x0C1A]];
+
+/// The IR config's integration at `res`, per model index.
+pub const fn ir_integration(res: Resolution) -> [u16; 2] {
+    let r = res.code();
+    [IR_INTEGRATIONS[0][r], IR_INTEGRATIONS[1][r]]
+}
 /// Pixels skipped before the scan pixels inside the calibration line: (O − 6) × 1500 / 2000
 /// (`bCalibrateLEDs` local_6c, four-line scaling) = 57.
 pub const IMAGE_FIRST: usize = ((CAL_OFFSET - CAL_FIRST_PIXEL) as usize * 1500) / 2000;
@@ -218,7 +228,7 @@ impl Entry {
             h: 1000,
             p: 1000,
             offset,
-            integration: [0x04E2, 0x060D],
+            integration: ir_integration(Resolution::Base4),
             four_line: false,
             binned: true,
             ir: true,
@@ -256,27 +266,28 @@ impl Entry {
     }
 
     /// This entry with the IR light config (Scratch Removal): the IR config's integration
-    /// (`CiConfigScan` IR configs +0x28; Plus Base 8 0x850, Base 16 0x9C2, Base 4 0x4E2;
-    /// F-135 0x913 / 0xC1A / 0x60D, `bSetF135` 10010760) and lines of P × 4 [C,
-    /// capture-scan.md §11.1]. Base 4 is always the IR entry already.
+    /// ([`IR_INTEGRATIONS`]) and lines of P × 4 [C, capture-scan.md §11.1]. Base 4 is always
+    /// the IR entry already.
     pub fn with_ir(self) -> Entry {
         if self.ir {
             return self;
         }
-        let (name, integration) = match self.res {
-            Resolution::Base4 => ("Base 4 + IR", [0x04E2, 0x060D]),
-            Resolution::Base8 => ("Base 8 + IR", [0x0850, 0x0913]),
-            Resolution::Base16 => ("Base 16 + IR", [0x09C2, 0x0C1A]),
+        let name = match self.res {
+            Resolution::Base4 => "Base 4 + IR",
+            Resolution::Base8 => "Base 8 + IR",
+            Resolution::Base16 => "Base 16 + IR",
         };
         Entry {
             name,
-            integration,
+            integration: ir_integration(self.res),
             ir: true,
             ..self
         }
     }
 
-    /// The entry of resolution `res` with the unit's Offset for it.
+    /// The entry of resolution `res` with the unit's Offset for it (tests; the scan takes its
+    /// entry from [`super::scan::Unit::entry_at`]).
+    #[cfg(test)]
     pub fn for_res(res: Resolution, offset: u16) -> Option<Entry> {
         match res {
             Resolution::Base4 => Entry::base4(offset),

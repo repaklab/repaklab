@@ -31,6 +31,16 @@ pub fn u32s_from_le(b: &[u8]) -> Vec<u32> {
     b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
+/// The bytes as lowercase hex without separators (how digests are printed).
+pub fn lower_hex(b: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        let _ = write!(s, "{x:02x}");
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

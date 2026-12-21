@@ -211,7 +211,7 @@ impl Sim {
             k[c] = max / at_ref;
         }
         let line_bytes = p * CHANNELS * 2;
-        let strip_path = dir.join("strip.raw");
+        let strip_path = dir.join(crate::roll::STRIP_FILE);
         let plane = crate::pack::open_plane(&strip_path).map_err(|e| SimError(format!("{}: {e}", strip_path.display())))?;
         let total = plane.len() as usize / line_bytes;
         if src.first_line >= total {
@@ -333,8 +333,8 @@ impl Sim {
     /// A hand-made stored Base-16 colour-negative scan, the packed roll `path` (a new `.fx35`
     /// file; its folder created if missing), for tests and development: flat tables (dark 288,
     /// light 60000), `n` film lines whose samples count the line number, and a scan.toml with the
-    /// [mode] and [corrections] [`Sim::open`] reads.
-    #[cfg(test)]
+    /// [mode] and [corrections] [`Sim::open`] reads. Public with the `sim` feature so the
+    /// tests of dependent crates can build one too.
     pub fn write_flat_scan(path: &std::path::Path, n: usize) -> std::io::Result<()> {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;

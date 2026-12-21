@@ -39,7 +39,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - id: v
         name: Read the version and check it against the tag
         run: |
@@ -56,7 +56,7 @@ jobs:
     name: Licences and notices
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-about
@@ -75,7 +75,7 @@ jobs:
             | jq -r '.packages[] | select(.name == "slint") | .manifest_path' | xargs dirname)
           cp "$slint_dir/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md" docs-out/SLINT-LICENSE.md
           ls -l docs-out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: docs
           path: docs-out/
@@ -94,7 +94,7 @@ jobs:
             runner: ubuntu-22.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Rust
         run: |
           if ! command -v rustup >/dev/null; then
@@ -114,7 +114,7 @@ jobs:
           key: linux-${{ matrix.arch }}
       - name: Build
         run: cargo build --release --locked -p repak-lab-gui
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           name: docs
           path: docs-in
@@ -134,7 +134,7 @@ jobs:
           mkdir -p out
           tar -czf "out/RepakLab-linux-${{ matrix.arch }}.tar.gz" "$dir"
           ls -l out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: linux-${{ matrix.arch }}
           path: out/
@@ -147,7 +147,7 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Rust
         run: |
           rustup toolchain install stable --profile minimal
@@ -160,7 +160,7 @@ jobs:
         run: cargo build --release --locked -p repak-lab-gui --target aarch64-apple-darwin
       - name: Build (Intel)
         run: cargo build --release --locked -p repak-lab-gui --target x86_64-apple-darwin
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           name: docs
           path: docs-in
@@ -172,7 +172,7 @@ jobs:
             target/aarch64-apple-darwin/release/repak-lab \
             target/x86_64-apple-darwin/release/repak-lab \
             "${{ needs.version.outputs.version }}" docs-in out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: macos
           path: out/RepakLab-macOS.dmg
@@ -196,7 +196,7 @@ jobs:
       # No VC++ runtime to install: the CRT is linked in.
       RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Rust
         shell: pwsh
         run: |
@@ -220,7 +220,7 @@ jobs:
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item target\release\repak-lab.exe out\
           Get-ChildItem out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: windows-${{ matrix.arch }}
           path: out/
@@ -236,7 +236,7 @@ jobs:
     env:
       LIBWDI_COMMIT: "9b23b82a2dd1cbffc16d46c212f92c6bf8c0c602"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Fetch libwdi ${{ env.LIBWDI_TAG }} and apply our changes
         shell: pwsh
         run: |
@@ -257,7 +257,7 @@ jobs:
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $found = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
           if (-not $found) { throw "This runner has no MSVC ARM64 build tools (needed for libwdi's ARM64 helper)" }
-      - uses: microsoft/setup-msbuild@v2
+      - uses: microsoft/setup-msbuild@v3
       - name: Build
         shell: cmd
         working-directory: libwdi
@@ -283,7 +283,7 @@ jobs:
           Copy-Item libwdi\COPYING out\docs\LIBWDI-COPYING.txt
           Copy-Item packaging\windows\libwdi\NOTICE.md out\docs\LIBWDI-NOTICE.md
           Get-FileHash out\driver\wdi-simple.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: libwdi
           path: out/
@@ -294,20 +294,20 @@ jobs:
     needs: [version, docs, windows, libwdi]
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
         with:
           name: windows-x64
           path: stage/x64
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           name: windows-arm64
           path: stage/arm64
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           name: docs
           path: stage/docs
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           name: libwdi
           path: stage
@@ -327,7 +327,7 @@ jobs:
           & "$env:RUNNER_TEMP\inno\ISCC.exe" /Q "/DAppVersion=${{ needs.version.outputs.version }}" "/DStageDir=$env:GITHUB_WORKSPACE\stage" "/O$env:GITHUB_WORKSPACE\out" packaging\windows\repak-lab.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
           Get-ChildItem out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: windows-installer
           path: out/RepakLab-Setup.exe
@@ -341,7 +341,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           path: dl
       - name: Collect and checksum

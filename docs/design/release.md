@@ -29,7 +29,7 @@ The Windows installer adds libwdi's notice and licences (§3).
   fails otherwise), or a manual run (workflow_dispatch: builds only, kept as workflow artefacts).
 - A tag makes a **draft** pre-release with the files; publishing it is done by hand on GitHub.
 - All builds run natively on GitHub's runners: `ubuntu-22.04` and `ubuntu-22.04-arm` (glibc 2.35
-  baseline), `macos-15` (both Mac targets; GitHub retired `macos-14`, joined with `lipo`), `windows-2022` and `windows-11-arm`.
+  baseline), `macos-15` (both Mac targets, joined with `lipo`), `windows-2022` and `windows-11-arm`.
   The ARM runners are free only for public repositories: the repo goes public before the first build.
 - Windows builds link the C runtime statically (`+crt-static`): no VC++ redistributable.
 - Pinned tools: Inno Setup 7.1.1 (checksum in the workflow), libwdi v1.5.1 (commit checked).

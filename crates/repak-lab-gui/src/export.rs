@@ -1236,6 +1236,25 @@ mod tests {
         assert_ne!(chosen, unknown);
     }
 
+    /// The roll balance is measured on the frames in scan order, before any turn or mirror the
+    /// user chose: turning every frame leaves the shifts as they were (Kodak's picture is the
+    /// strip-order one, docs/re/ansel.md §2).
+    #[test]
+    fn balance_does_not_change_when_frames_are_turned() {
+        let Some((roll, render, boxes)) = small_roll() else { return };
+        let shifts = |boxes: &[FrameBox]| {
+            let kd = Kd::new(&roll, &render).expect("colour negative").unwrap();
+            let bal = kd.balance(&roll, &render, boxes, Some((96, 1))).unwrap();
+            bal.rb.frames.iter().map(|f| f.fin).collect::<Vec<_>>()
+        };
+        let turned: Vec<FrameBox> = boxes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| FrameBox { orient: Some(Orient { quarter_turns: (i % 4) as u8, mirror: i % 2 == 1 }), ..*b })
+            .collect();
+        assert_eq!(shifts(&boxes), shifts(&turned));
+    }
+
     /// A JPEG's size from its SOF0 marker and its JFIF density (dpi).
     fn jpeg_info(p: &Path) -> (u16, u16, u16) {
         let b = std::fs::read(p).unwrap();

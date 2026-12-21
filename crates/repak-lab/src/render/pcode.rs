@@ -275,7 +275,8 @@ pub fn run_program(code: &[i64], var: &mut [i64], inp: &[i64]) -> Result<usize> 
             }
             0x2a => {
                 let (b, g, r) = (pop!(), pop!(), pop!());
-                let (n, gm, il) = super::rot(b, g, r);
+                // ILL = B - R: the first popped value is B, the third R (assembly 102ab19b..102ab26b).
+                let (n, gm, il) = super::rot(r, g, b);
                 st.push(il);
                 st.push(gm);
                 st.push(n);

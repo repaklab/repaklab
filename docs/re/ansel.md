@@ -60,7 +60,22 @@ base (TLB's 12-bit output of clear film) as Dmin, DX product/gen code (selects t
 `sba.map`; plain 35 mm uses `sba-CN-default.dpi`). TLB never sets the orientation, lighting or user
 balance keys: orientation unknown, neutral/colour mode 0.
 
-- **Blocks.** 24 × 36 blocks centred in the frame (H/24 × W/36 pixels each), integer means per
+- **Input picture and blocks** [C] (sba-offset, 2026-12-21). The balance does not read our frame
+  but the scene's 376-px analysis image [I for the image argument: the fetch of the 376-px
+  StandardAnalysisImage in the order analysis is code, its use by the block step was not followed
+  into the callee], and that picture is in **strip order**: TLB's registry value `AnselOrientation`
+  (default 0x10E, any positive value becomes 0x10E) makes it pass the across-film extent as width,
+  so Ansel's picture is portrait: scan lines down, sensor pixels across, both reversed against our
+  frame (our frame turned 270° clockwise, no mirror; `render::strip_order`). The 24 rows × 36
+  columns are laid over this portrait picture, and the block loop has its two block sizes swapped
+  (outer count = block width, inner = block height, divisor unchanged), so each block averages
+  `bw` rows of `bh` pixels from its origin: 6 rows × 15 columns on 251 × 376, overlapping (on a
+  landscape 3:2 picture the swap is invisible). Both facts are needed together. Same picture for the
+  skin step (§9). Consequence: the balance depends on which end of the film goes in first. [V on
+  the 12 reference frames: neutral error rms 36.8 → 23.6 codes; the XP machine's registry was not
+  seen, so "default in use there" is I.] Our blocks: `sba::blocks`, clamped to the picture so any
+  aspect (half frame, XPan, which Kodak never had) stays inside it; the grid stays 24 × 36.
+- **Blocks** (the former reading, kept for the sums). 24 × 36 blocks (H/24 × W/36 pixels each), integer means per
   channel, plus the rotation N = (R+G+B)/√3, GM = (2G−R−B)/√6, ILL = (B−R)/√2, each computed as
   `(x · 100000 ± d/2) / d` with d = 0x2A495, 0x3BCD5, 0x2286D (truncating division).
 - **Scene Dmin.** Start from the film base (a channel at or below `minDmin` is reset to 4095), then
@@ -163,7 +178,9 @@ pivot: LUT_k[v] = clamp(trunc(c_k·v + 0.5), 0, 4095). Zero slopes give the iden
 ## 9. Flesh [C]
 
 CN default dpi (one-dimensional tables, no advanced region analysis). The 376-px analysis image
-(raw, not through the SCPLut) plus the setShifts shifts, clipped. Per pixel l = R+G+B, s = R−B,
+(raw, not through the SCPLut; in strip order, portrait, as in §2 [C]) plus the setShifts shifts, clipped.
+Splice crop [C][V]: a column counts when at least 90 % of its red pixels are above fpo red + fog + 100;
+the crop needs 1..55 % such columns, and none fired on the 12 reference frames. Per pixel l = R+G+B, s = R−B,
 t = 2G−R−B are binned (offsets 1626/−85/−600, widths 189/17/30, 32 bins) into the three
 `condProbTbl-*.tbl` tables; belief = 255·T·S·L (0 below 0.001). Edge mask: Sobel |gx|+|gy| ≥ 400,
 4-neighbour clean-up. Threshold: first valley after a peak of the 15-bin-smoothed histogram of
@@ -384,6 +401,16 @@ evaluation (per-pixel Newton), compared with our 12-bit image before the tone st
   - [V] Orientation per frame: Kodak's saved frames are our frames with the rows reversed (dx 2..12,
     dy 0), except frame 21, which is our frame mirrored left-right (dx = dy = 0), i.e. turned by 180°
     relative to the others (presumably the CN-Enhanced OrderOrientation capability [I]; not modelled).
+    Correction (2026-12-21): the per-frame mirror is only how the two files lie; Ansel's own analysis
+    picture is the strip-order one of §2, and the earlier "rows reversed" reading of Kodak's
+    orientation applies to the saved export, not to what the balance sees. Open: after the §2 fix our
+    neutral balance is still about 20 codes (G+B) below Kodak's on average, cause not found.
+    Side find [C, assembly 102ab19b..102ab26b]: pcode op 0x2a computes ILL = B - R (first popped
+    minus third), like every other rotation; `pcode.rs` had R - B and is fixed. No shipped pcode
+    program uses the op (0 of 264), so no output changed.
+    f21 [V]: without our skin step its neutral shift is 1 code from Kodak's; the whole error is our
+    skin delta of -45 (share 0.0156 against the 0.00625 limit, firm at every base shift -40..+40).
+    Either Kodak found no skin there or its base differs by about 57 and its skin step cancels it.
 - **Remaining lightness gap** (kodak-lightness, 2026-12-06; default render: SCPLut identity, no tone,
   exposure-gated falloff). "Kodak's tone" below (the bullet with the two-slope curves and the
   decode variants) **is FUGC** (§9a, 2026-12-21), not an auto tone: the decode variants were tried

@@ -250,7 +250,12 @@ impl Sba {
 
 /// 24 × 36 block planes of a 12-bit frame (R, G, B, N, GM, ILL, absolute): centred blocks of
 /// H/24 × W/36 pixels, integer means. `img` is interleaved RGB, `w` × `h`.
-pub fn blocks(img: &[u16], w: usize, h: usize) -> Result<Box<[[i64; NB]; 6]>> {
+///
+/// Ansel's block loop has the two block sizes swapped (docs/re/ansel.md §2): from each block's
+/// origin it averages `bw` rows of `bh` pixels, divided by `bh * bw`. On a landscape 3:2 picture
+/// the two are equal; on the portrait strip-order picture the blocks are 6 rows × 15 columns and
+/// overlap. Reads are clamped to the picture, so any aspect stays inside it.
+pub fn blocks<T: Copy + Into<i64>>(img: &[T], w: usize, h: usize) -> Result<Box<[[i64; NB]; 6]>> {
     let (bh, bw) = (h / features::ROWS, w / features::COLS);
     if bh == 0 || bw == 0 {
         return Err("frame too small for the SBA".into());
@@ -260,11 +265,11 @@ pub fn blocks(img: &[u16], w: usize, h: usize) -> Result<Box<[[i64; NB]; 6]>> {
     for r in 0..features::ROWS {
         for c in 0..features::COLS {
             let mut s = [0i64; 3];
-            for y in top + r * bh..top + (r + 1) * bh {
-                for x in left + c * bw..left + (c + 1) * bw {
-                    let i = (y * w + x) * 3;
+            for y in top + r * bh..top + r * bh + bw {
+                for x in left + c * bw..left + c * bw + bh {
+                    let i = (y.min(h - 1) * w + x.min(w - 1)) * 3;
                     for k in 0..3 {
-                        s[k] += img[i + k] as i64;
+                        s[k] += img[i + k].into();
                     }
                 }
             }

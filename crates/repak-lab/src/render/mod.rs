@@ -124,6 +124,19 @@ fn resample_376(w: usize, h: usize, get: impl Fn(usize) -> f64) -> (Vec<i32>, us
     (out, w2, h2)
 }
 
+/// Our frame (film travel along the width, pixel 0 at the top) as TLB hands it to Ansel
+/// (`AnselOrientation` 0x10E, the default): scan lines down, sensor pixels across, both reversed.
+/// Returns the samples, width `h` and height `w`: `out[row][col] = a[h-1-col][w-1-row]`.
+pub fn strip_order(a: &[i32], w: usize, h: usize) -> (Vec<i32>, usize, usize) {
+    let mut out = Vec::with_capacity(a.len());
+    for x in (0..w).rev() {
+        for y in (0..h).rev() {
+            out.extend_from_slice(&a[(y * w + x) * 3..][..3]);
+        }
+    }
+    (out, h, w)
+}
+
 /// Everything read from Kodak's data (the bundle, or an install).
 pub struct Kodak {
     /// Where the data came from (for messages).
@@ -236,9 +249,13 @@ impl Kodak {
 
     /// Per-frame statistics for the roll analysis (block planes, feature runs, analysis image).
     pub fn frame_stats(&self, img: &Image12) -> Result<FrameStats> {
-        let planes = sba::blocks(&img.data, img.w, img.h)?;
+        // Ansel gets the 376-px picture in strip order (portrait); the balance's blocks and the
+        // skin step both read it (docs/re/ansel.md §2). `img` must be in scan order (what
+        // `Roll::frame12` returns), before any turn or mirror the user chose.
+        let (land, lw, lh) = analysis_image(img);
+        let (small, sw, sh) = strip_order(&land, lw, lh);
+        let planes = sba::blocks(&small, sw, sh)?;
         let a = self.sba.analyse_frame(planes)?;
-        let (small, sw, sh) = analysis_image(img);
         Ok(FrameStats { sba: a, small, sw, sh })
     }
 
@@ -501,6 +518,34 @@ mod tests {
             imgs.iter_mut().enumerate().map(|(i, im)| k.render(im, &roll, i, true).unwrap().0).collect::<Vec<_>>()
         };
         assert!(mk(&ki) == mk(&kb), "bundle and install render differently");
+    }
+
+    /// Ansel's picture is the frame in strip order (portrait, both axes reversed), and its block
+    /// loop has the block sizes swapped (docs/re/ansel.md §2).
+    #[test]
+    fn strip_order_and_swapped_blocks() {
+        // 3 x 2 landscape, sample = pixel number: out[row][col] = a[h-1-col][w-1-row].
+        let a: Vec<i32> = (0..6).flat_map(|p| [p; 3]).collect();
+        let (o, w, h) = strip_order(&a, 3, 2);
+        assert_eq!((w, h), (2, 3));
+        assert_eq!(o.iter().step_by(3).copied().collect::<Vec<_>>(), [5, 2, 4, 1, 3, 0]);
+
+        // 40 x 48 picture: bh = 2, bw = 1, so each block is 1 row of 2 columns from its origin
+        // (left = 2, top = 0). R = 10 x + y gives a block mean of 10 x0 + 5 + y0 (hand-computed).
+        let (w, h) = (40usize, 48usize);
+        let img: Vec<i32> = (0..w * h * 3).map(|i| if i % 3 == 0 { (10 * ((i / 3) % w) + (i / 3) / w) as i32 } else { 0 }).collect();
+        let p = sba::blocks(&img, w, h).unwrap();
+        assert_eq!(p[0][0], 25);
+        assert_eq!(p[0][35], 10 * 37 + 5);
+        assert_eq!(p[0][23 * 36 + 35], 10 * 37 + 5 + 46);
+
+        // A frame's stats see the strip-order picture: its first sample is our bottom-right corner.
+        let k = Kodak::bundled().unwrap();
+        let (w, h) = (360usize, 240usize);
+        let data = (0..w * h * 3).map(|i| if i % 3 == 0 { (3 * ((i / 3) % w) + (i / 3) / w) as u16 } else { 1000 }).collect();
+        let s = k.frame_stats(&Image12 { w, h, data }).unwrap();
+        assert!(s.sw < s.sh && s.sh == ANALYSIS_SIZE, "{} x {}", s.sw, s.sh);
+        assert!(s.small[0] > 1200 && s.small[s.small.len() - 3] < 100);
     }
 
     /// The table file round-trips through its text form.

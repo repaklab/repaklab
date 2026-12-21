@@ -74,7 +74,9 @@ pub fn run(dir: &Path, pattern: &str, defaults: &FilmDefaults, cancel: &AtomicBo
         jpeg: true,
         png: false,
         quality: QUALITY,
-        kodak8: kd.is_some(),
+        // Slides: as the roll is shown (a new one starts with Kodak's colour).
+        kodak8: kd.as_ref().is_some_and(|k| !k.is_slide() || edits.slide_kodak),
+        slide_auto: edits.slide_auto_brightness,
         film: edits.film,
         frames,
         included,

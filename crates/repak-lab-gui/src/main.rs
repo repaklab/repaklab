@@ -22,6 +22,8 @@ mod recent;
 mod roll_view;
 mod settings;
 mod state;
+#[cfg(windows)]
+mod win_exit;
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -1201,10 +1203,14 @@ fn main() {
     let _ = win.run();
     drop(timer);
     // Bounded: stops a running job (clean stop path), disconnects, ends the thread.
-    if let Some(w) = worker.borrow_mut().take()
-        && !w.shutdown(Duration::from_secs(CLOSE_WAIT_SECS))
-    {
+    let ended = worker.borrow_mut().take().is_none_or(|w| w.shutdown(Duration::from_secs(CLOSE_WAIT_SECS)));
+    if !ended {
         eprintln!("The worker did not finish within {CLOSE_WAIT_SECS} s: the stop path is not confirmed. Check the LEDs and power-cycle the scanner.");
+    }
+    // Only now, with nothing left that owns the scanner; else the ordinary end of `main`.
+    #[cfg(windows)]
+    if ended {
+        win_exit::end_process();
     }
 }
 

@@ -670,7 +670,7 @@ export component AppWindow inherits Window {
                     title: "Scan settings";
                     FormField {
                         label: "Film";
-                        help: root.film-index == 1 ? "Slides are shown with plain colour; Kodak's slide colour is not available yet."
+                        help: root.film-index == 1 ? "Slides start with Kodak's slide colour, which has not been checked on real slides yet."
                             : root.film-index == 2 ? "Tick C-41 for chromogenic black-and-white film (developed like colour film)."
                             : "";
                         // film-index: 0 C-41, 1 slide, 2 B&W.

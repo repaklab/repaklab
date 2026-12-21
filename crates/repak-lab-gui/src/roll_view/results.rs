@@ -154,6 +154,9 @@ impl RollUi {
         eprintln!("[roll] opened {} in {took:.1} s: {} lines, {} boxes", dir.display(), o.ctx.roll.reg_lines, entries.len());
         let pool = Pool::start(&self.tx);
         let epoch = self.epoch;
+        // Slides need no roll balance: Kodak's colour is ready at once.
+        let slide = o.ctx.kd.as_ref().is_some_and(|k| k.is_slide());
+        let slide_auto = o.edits.slide_auto_brightness;
         let mut l = Loaded {
             dir,
             ctx: o.ctx,
@@ -170,9 +173,10 @@ impl RollUi {
             zoom_full: std::mem::take(&mut self.pending_full),
             drag: None,
             seq: 0,
-            kodak_on: true,
+            kodak_on: !slide || o.edits.slide_kodak,
+            slide_auto,
             bal_gen: 1,
-            bal: None,
+            bal: slide.then(|| (1, Arc::new(Bal::Slide { auto: slide_auto }))),
             bal_due: Some(Instant::now()),
             bal_busy: false,
             bal_tried: 0,
@@ -215,6 +219,7 @@ impl RollUi {
         }
         self.loaded = Some(l);
         self.remember_recent();
+        self.export_colour_for_roll();
         if let Some(win) = self.win.upgrade() {
             let g = win.global::<RollState>();
             g.set_export_dest(self.loaded.as_ref().map_or_else(String::new, |l| repak_lab::pack::beside(&l.dir, "export").to_string_lossy().into_owned()).into());

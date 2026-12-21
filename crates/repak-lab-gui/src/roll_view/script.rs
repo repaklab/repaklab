@@ -147,6 +147,8 @@ impl RollUi {
                 }
                 "before" => self.set_before(num(1) != 0.0),
                 "kodak" => self.set_kodak(num(1) != 0.0),
+                // slideauto:0|1: slides, Kodak's automatic brightness.
+                "slideauto" => self.set_slide_auto(num(1) != 0.0),
                 "pick" => self.pick_neutral(num(1), num(2)),
                 "copy" => self.adjust_copy(),
                 "paste" => self.adjust_paste(),

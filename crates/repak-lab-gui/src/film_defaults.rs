@@ -11,6 +11,7 @@ use std::fs;
 use std::path::Path;
 
 use repak_lab::adjust::Adjust;
+use repak_lab::colour;
 use repak_lab::roll::edits::{adjust_from_table, adjust_to_table};
 use repak_lab::roll::{Edits, FilmChoice, FrameBox, Orient, Roll};
 use toml::{Table, Value};
@@ -47,12 +48,13 @@ impl Key {
 }
 
 /// The edits of a roll that has none saved: `boxes` (as found automatically), the standard
-/// orientation, and the default adjustments of the film read from it.
+/// orientation, the default adjustments of the film read from it, and for slides Kodak's colour.
 pub fn new_edits(roll: &Roll, boxes: Vec<FrameBox>, defaults: &FilmDefaults) -> Edits {
     Edits {
         roll_orient: Orient::standard(roll.dirs.backward),
         boxes,
         roll_adjust: defaults.start(Key::of(roll, &FilmChoice::FromScan).as_ref()),
+        slide_kodak: colour::Path::of(roll.mode.film) == colour::Path::Slide,
         ..Edits::default()
     }
 }

@@ -64,10 +64,80 @@ impl Effect {
     }
 }
 
+/// Kodak's warm and sepia tones on our own B&W rendering (the app's Toning): the colour the
+/// profiles give a grey, put on the plain rendering's display values at its own lightness, so
+/// the toning changes the colour and not the brightness or contrast. Neutral is left out: our
+/// rendering is an exact grey already.
+pub struct Tint {
+    /// What each channel gets added at grey `i / (len - 1)`.
+    delta: Vec<[f32; 3]>,
+}
+
+impl Tint {
+    /// `warm`, `sepia`: percent of Kodak's own strength.
+    pub fn new(warm: i16, sepia: i16) -> Result<Tint> {
+        const N: usize = 1024;
+        let k = super::Kodak::shared()?;
+        let e = [(&k.effects.warm, warm as f64 / 100.0), (&k.effects.sepia, sepia as f64 / 100.0)];
+        let e: Vec<_> = e.into_iter().filter(|e| e.1 != 0.0).collect();
+        // Display values are shown through the display gamma (`roll::to8`).
+        let gamma = crate::session::scan::GAMMA;
+        let delta = (0..=N)
+            .map(|i| {
+                let x = i as f64 / N as f64;
+                k.icc.grey_tinted(x.powf(1.0 / gamma), &e).map(|v| (v.powf(gamma) - x) as f32)
+            })
+            .collect();
+        Ok(Tint { delta })
+    }
+
+    /// Tones display values 0..=1 (interleaved RGB) in place, by each pixel's mean.
+    pub fn apply(&self, x: &mut [f32]) {
+        let last = self.delta.len() - 1;
+        for p in x.chunks_exact_mut(3) {
+            let t = ((p[0] + p[1] + p[2]) / 3.0).clamp(0.0, 1.0) * last as f32;
+            let i = (t as usize).min(last - 1);
+            let f = t - i as f32;
+            for (c, v) in p.iter_mut().enumerate() {
+                *v = (*v + self.delta[i][c] * (1.0 - f) + self.delta[i + 1][c] * f).clamp(0.0, 1.0);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::render::{Image12, Kodak};
+
+    /// The app's toning on a B&W picture: none changes nothing; warm and sepia colour the
+    /// mid tones, sepia much more, keep every tone's lightness and leave black and white alone.
+    #[test]
+    fn toning_colours_and_keeps_the_lightness() {
+        use crate::adjust::Adjust;
+        use crate::colour::{NegMatrix, Path, Render};
+        let r = Render::fit(Path::Grey, NegMatrix::ZERO, &[[8000; 3], [9000; 3]]);
+        let grey: Vec<f32> = (0..=128).flat_map(|i| [i as f32 / 128.0; 3]).collect();
+        let shown = |a: Adjust| {
+            let mut x = grey.clone();
+            a.apply_display(&mut x, 129, 1, &r, 1);
+            x
+        };
+        assert_eq!(shown(Adjust::NONE), grey);
+        let k = Kodak::shared().unwrap();
+        let light = |x: &[f32]| k.icc.srgb_to_lab(std::array::from_fn(|c| (x[c] as f64).powf(1.0 / 1.6)))[0] / 652.8;
+        let (warm, sepia) = (shown(Adjust { tone_warm: 100, ..Adjust::NONE }), shown(Adjust { tone_sepia: 100, ..Adjust::NONE }));
+        for t in [&warm, &sepia] {
+            for (i, (a, b)) in t.chunks_exact(3).zip(grey.chunks_exact(3)).enumerate() {
+                assert!((light(a) - light(b)).abs() < 1.0, "tone {i}: L {} instead of {}", light(a), light(b));
+            }
+            for i in [0, 128] {
+                assert!((0..3).all(|c| (t[i * 3 + c] - grey[i * 3 + c]).abs() < 0.03), "end {i}: {:?}", &t[i * 3..i * 3 + 3]);
+            }
+        }
+        let cast = |t: &[f32]| t[40 * 3] - t[40 * 3 + 2];
+        assert!(cast(&warm) > 0.01 && cast(&sepia) > 3.0 * cast(&warm), "{} {}", cast(&warm), cast(&sepia));
+    }
 
     /// A grey ramp through the Kodak output step: no effect is byte-identical to the plain
     /// call, neutral stays grey, warm and sepia tone the middle and leave black and white

@@ -258,14 +258,34 @@ impl Chain {
     /// `rpd.pf` step. The same profile as [`Self::pixel_effect`] uses, so the colours agree up
     /// to the gamut clip.
     pub fn srgb_effect(&self, rgb: [f64; 3], effect: &Lut16) -> [f64; 3] {
+        self.lab_to_srgb(effect_lab(effect, self.srgb_to_lab(rgb)))
+    }
+
+    /// The display grey `g` (0..=1) with the colour the effect profiles give a grey of its
+    /// lightness, each at its strength (1 = the profile's own), keeping `g`'s lightness.
+    pub fn grey_tinted(&self, g: f64, effects: &[(&Lut16, f64)]) -> [f64; 3] {
+        let mut lab = self.srgb_to_lab([g; 3]);
+        // Neutral in Lab16 (a and b 0); the display's own white is off it by a rounding.
+        const ZERO: f64 = 128.0 * 256.0;
+        let grey = [lab[0], ZERO, ZERO];
+        for (e, k) in effects {
+            let t = effect_lab(e, grey);
+            for c in 1..3 {
+                lab[c] += k * (t[c] - ZERO);
+            }
+        }
+        self.lab_to_srgb(lab)
+    }
+
+    /// Display values 0..=1 to Lab16 (v2 encoding).
+    pub(super) fn srgb_to_lab(&self, rgb: [f64; 3]) -> [f64; 3] {
         let t = &self.trc;
         let lin: [f64; 3] = std::array::from_fn(|c| interp_index(t, rgb[c].clamp(0.0, 1.0) * (t.len() - 1) as f64));
         let xyz: [f64; 3] = std::array::from_fn(|r| self.m[r][0] * lin[0] + self.m[r][1] * lin[1] + self.m[r][2] * lin[2]);
         let f = |t: f64| if t > 216.0 / 24389.0 { t.cbrt() } else { (24389.0 / 27.0 * t + 16.0) / 116.0 };
         let (fx, fy, fz) = (f(xyz[0] / 0.9642), f(xyz[1]), f(xyz[2] / 0.8249));
         let lab = [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)];
-        let enc = [lab[0] / 100.0 * 65280.0, (lab[1] + 128.0) * 256.0, (lab[2] + 128.0) * 256.0];
-        self.lab_to_srgb(effect_lab(effect, enc))
+        [lab[0] / 100.0 * 65280.0, (lab[1] + 128.0) * 256.0, (lab[2] + 128.0) * 256.0]
     }
 
     fn round8(v: [f64; 3]) -> [u8; 3] {

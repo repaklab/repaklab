@@ -306,7 +306,7 @@ fn adjust_for_film(now: Adjust, auto: Option<Adjust>, own: bool, start: Adjust) 
 impl RollUi {
     pub(super) fn film_panel(l: &Loaded) -> FilmPanel {
         let roll = &l.ctx.roll;
-        FilmPanel::new(&l.film, export::film_meta(roll, &l.film), export::detected_code(roll), l.ctx.kd.is_some())
+        FilmPanel::new(&l.film, export::film_meta(roll, &l.film), export::detected_code(roll), l.ctx.kd.is_some() && !Self::is_slide(l))
     }
 
     /// The film choice changes: saved with the roll's edits; the roll balance is made again. On

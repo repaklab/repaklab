@@ -21,7 +21,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use repak_lab::adjust::{Adjust, CONTROLS, Curve, Domain, HIST_BINS, Histogram, TONES};
+use repak_lab::adjust::{Adjust, CONTROLS, Curve, Domain, HIST_BINS, Histogram};
 use repak_lab::colour::{Path as ColourPath, Render};
 use repak_lab::frames::{Choice, Kind};
 use repak_lab::ir::Cleaner;
@@ -89,7 +89,7 @@ impl Level {
 struct Ctx {
     roll: Roll,
     render: Render,
-    /// Kodak's rendering (colour negative only); `None` when not available.
+    /// Kodak's rendering (colour negative, slides); `None` when not available.
     kd: Option<Arc<Kd>>,
     /// Why Kodak's data could not be loaded, if that was the reason.
     kd_err: Option<String>,
@@ -260,8 +260,10 @@ struct Loaded {
     zoom_full: bool,
     drag: Option<Drag>,
     seq: u64,
-    /// The user's choice of rendering (Kodak when available).
+    /// The user's choice of rendering (Kodak when available); on slides saved in edits.toml.
     kodak_on: bool,
+    /// Slides in Kodak's colour: with Kodak's automatic brightness (saved in edits.toml).
+    slide_auto: bool,
     /// Generation the roll balance should have (bumped by every edit of the set or geometry of
     /// the frames marked Use), the balance in hand, and the bookkeeping to make a new one.
     bal_gen: u64,
@@ -377,6 +379,8 @@ pub struct RollUi {
     /// adjustments per film, read again when a roll opens.
     films_dir: Option<PathBuf>,
     defaults: FilmDefaults,
+    /// The export dialog's Plain choice of before a slide roll set its own.
+    plain8_kept: Option<bool>,
     /// When the print page preview is drawn again (debounced export-dialog changes).
     preview_due: Option<Instant>,
     /// The "Choose film" dialog while it is open.
@@ -482,6 +486,7 @@ impl RollUi {
             recent,
             films_dir,
             defaults: FilmDefaults::default(),
+            plain8_kept: None,
             preview_due: None,
             film_dialog: None,
             film_rows: Rc::new(VecModel::default()),
@@ -583,6 +588,8 @@ impl RollUi {
             order: l.order,
             format: l.format,
             even_light: l.even_light,
+            slide_kodak: Self::is_slide(l) && l.kodak_on,
+            slide_auto_brightness: l.slide_auto,
         })
     }
 
@@ -824,6 +831,7 @@ pub fn install(win: &AppWindow, cfg_dir: Option<PathBuf>, films_dir: Option<Path
     hook!(on_release, |r| r.release());
     hook!(on_hover, |r, x, y| r.hover(x, y));
     hook!(on_set_kodak, |r, on| r.set_kodak(on));
+    hook!(on_set_slide_auto, |r, on| r.set_slide_auto(on));
     hook!(on_set_ir, |r, on| r.set_ir(on));
     hook!(on_adjust, |r, k, v| r.set_adjust(k.max(0) as usize, v, false));
     hook!(on_adjust_done, |r, k, v| r.set_adjust(k.max(0) as usize, v, true));

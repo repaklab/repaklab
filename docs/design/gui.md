@@ -499,6 +499,9 @@ ir_clean = true                       (§7.7)
 film = "scan"                         scan | unknown | other (+ film_name, film_iso) | code (+ film_code = [P, G], film_name, film_iso; §7.6)
 roll_adjust = { brightness = 2, red = -1 }                (§7.8; {} = none)
 roll_noise = 40                       noise reduction, only when on (§7.8); in a box: `noise`, beside its `adjust`
+roll_tone_sepia = 100                 B&W: Kodak's sepia or warm tone (`roll_tone_warm`), only when on (§7.8); in a box: `tone_sepia`, `tone_warm`
+slide_kodak = true                    slides: Kodak's slide colour, only when chosen; absent: plain (§7.10)
+slide_auto_brightness = true          slides: Kodak's balance per frame, only when on (§7.10)
 
 [[box]]
 lines = [3315, 6314]
@@ -662,6 +665,13 @@ one, other formats mixed in with their counts (Auto: full frames with XPan), and
 - Hint shown when a load fails or F135 does not arrive: connect the scanner directly to a computer port, not
   through a hub (loader.md §11: an ASMedia hub fails the descriptor phase).
 - Package: zip with the exe (no installer in v1); MSVC static CRT.
+- End of the program (2026-12-21, `win_exit.rs`): once the worker thread has ended (`Worker::shutdown` returned
+  true: every job's stop path has run), `main` ends the process with `TerminateProcess`, after raising its
+  low-priority threads to normal. An ordinary exit waits for the graphics driver: AMD's `atio6axx.dll` waits for its
+  own threads in `wglDeleteContext`, and it loads Direct3D 12, whose worker threads have base priority 1; while
+  other programs use every processor they get no time to end. Measured with 26 copies at once and all processors
+  busy (78 runs each, end of `main` to end of process): 0.6 to 27 s before, 0.3 to 1.2 s now. If the worker has not
+  ended within its 30 s, the ordinary exit is taken.
 
 ### 5.2 Linux
 
@@ -1071,8 +1081,7 @@ export.txt has a line per frame `NAME: adjustments none | brightness +6, red +2`
 
 **B&W rolls (2026-12-20, user decision).** A roll scanned as B&W or B&W C41 (`colour::Path::Grey`)
 gets its own panel: Light, the master curve only, **Toning** (presets None / Warm / Sepia /
-Selenium / Cool from `adjust::TONES` = the global grading zone's hue and saturation, plus a
-Strength slider), **Split toning** (shown on demand: hue and strength of the shadows / highlights
+Selenium / Cool from `adjust::TONES`, plus a Strength slider; below), **Split toning** (shown on demand: hue and strength of the shadows / highlights
 zones, balance), **Grey from** (R+G+B, Red, Green, Blue; control 19 `grey_from`; the dye image of
 B&W C41 differs per channel, on silver film one channel can be cleaner), Detail. The colour
 controls (C-M-Y, saturation, R/G/B curves, neutral picker) are hidden and ignored on B&W
@@ -1081,6 +1090,15 @@ the adjustment step (`Adjust::grey_step`; `Roll::frame_x_raw` / `Render::x_rgb` 
 channels until then, so Grey from works on the cached view). Export: a B&W frame whose pixels are
 all neutral (no toning) is written greyscale (JPEG Luma, PNG colour type 0, TIFF BlackIsZero,
 `roll::export::neutral`); toned frames stay RGB. Script action `tone:N`.
+
+*Warm and Sepia are Kodak's* (2026-12-21; ansel.md §17, `render::bw::Tint`): the last step on our own grey
+picture. Each grey gets the colour (Lab a and b) Kodak's profile gives a grey of its lightness and keeps its own
+lightness, so brightness and contrast do not change; black and white stay clean, unlike with a tint. 100 =
+Kodak's strength, where the preset starts. Controls 21 `tone_warm` and 22 `tone_sepia`, kept beside the adjust
+tables like the noise reduction (§4.6), ignored on colour film. Kodak's Neutral is left out: its profile gives a
+neutral grey of the same lightness, which our picture already is. Selenium and Cool are our tints (global
+grading zone). Rolls saved with the older Warm and Sepia tints (hue 35 and 28 in the adjust table) keep their
+look and show as Warm / Sepia; picking the preset again gives Kodak's.
 
 **Not done (follow-up):** noise and grain reduction (Kodak's PNR is not
 decoded), red-eye, crop/straighten beyond the frame box, an undo stack, vibrance. (The tone curve
@@ -1167,6 +1185,22 @@ keys `shadow_hue shadow_sat mid_hue mid_sat high_hue high_sat global_hue global_
 grade_balance grade_blend` only when not 0. A curve whose points all lie
 on the diagonal (anchors not moved) is stored (the anchors are the user's) but has no effect.
 export.txt's adjustments line lists them the same way.
+
+### 7.10 Slide colour (2026-12-21)
+
+Slide rolls have the Colour section's Kodak / Plain choice too. Kodak = `render::slide` (ansel.md §16), through the
+same `export::Kd` as colour negative (`Engine::Slide`); Plain = the linear view as before.
+- Saved with the roll (`slide_kodak`, §4.6), unlike on colour negative, because rolls saved before this keep
+  Plain. A slide roll without saved edits starts with Kodak (`film_defaults::new_edits`, also "Export each roll").
+- **Automatic brightness** (`slide_auto_brightness`, off by default): Kodak's balance of each frame, made from the
+  frame at full size and kept per frame box. No roll balance: frames not marked Use get Kodak's colour as well.
+- Adjustments and the neutral picker work on the 12-bit values after the brightness table and balance
+  (`Slide::adjust_domain`). Noise reduction stays off on slides.
+- The export dialog opens with the roll's own choice; the user's choice for other rolls comes back after it. The
+  16-bit TIFF is plain, as for colour negative. export.txt says which colour and whether automatic brightness was on.
+- The section says that the colour has not been checked on real slides. None was available: tests and screenshots
+  used a colour negative roll marked as slide film.
+- Script actions `kodak:0|1`, `slideauto:0|1`.
 
 ### 7.4 Rules
 

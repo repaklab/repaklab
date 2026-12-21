@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use super::RollError;
-use crate::adjust::Adjust;
+use crate::adjust::{Adjust, CONTROLS, LATER_CONTROLS};
 use crate::frames::{Choice, Framing};
 
 /// File name of the user's boxes and orientation in the packed roll (at its root).
@@ -23,7 +23,7 @@ fn orient_toml(o: Orient) -> String {
 /// An adjustment set as an inline table: the non-zero controls, then the non-default curves as
 /// `[[x, y], ...]` points (0..255); `{}` = all neutral.
 fn adjust_toml(a: &Adjust) -> String {
-    use crate::adjust::{CONTROLS, CURVE_KEYS};
+    use crate::adjust::CURVE_KEYS;
     let mut v: Vec<String> = (0..CONTROLS.len()).filter(|&k| a.get(k) != 0).map(|k| format!("{} = {}", CONTROLS[k].key, a.get(k))).collect();
     for (c, key) in a.curves.iter().zip(CURVE_KEYS) {
         if !c.is_identity() {
@@ -44,7 +44,7 @@ fn adjust_from(t: &toml::Table) -> Result<Adjust, String> {
 
 /// Sets the control or curve `k` of `a` from its value in an adjust table.
 fn adjust_key(a: &mut Adjust, k: &str, v: &toml::Value) -> Result<(), String> {
-    use crate::adjust::{CONTROLS, CURVE_KEYS, Curve};
+    use crate::adjust::{CURVE_KEYS, Curve};
     if let Some(c) = CURVE_KEYS.iter().position(|x| *x == k) {
         let pts: Option<Vec<(u8, u8)>> = v
             .as_array()
@@ -81,23 +81,29 @@ pub fn adjust_from_table(t: &toml::Table) -> Adjust {
     a
 }
 
-/// The two edits.toml keys of `a`: `key` (the adjust table) and, when it is on, the noise
-/// reduction as `noise_key` beside it. Older versions of the app refuse a roll whose adjust
-/// table has a control they do not know, but pass over other keys.
-fn adjust_lines(key: &str, noise_key: &str, a: &Adjust) -> String {
-    let mut t = format!("{key} = {}\n", adjust_toml(&Adjust { noise: 0, ..*a }));
-    if a.noise != 0 {
-        t.push_str(&format!("{noise_key} = {}\n", a.noise));
+/// The edits.toml keys of `a`: `{prefix}adjust` (the adjust table) and beside it, when they are
+/// not 0, the controls that came later ([`LATER_CONTROLS`]) as `{prefix}noise`, ... Older
+/// versions of the app refuse a roll whose adjust table has a control they do not know, but
+/// pass over other keys.
+fn adjust_lines(prefix: &str, a: &Adjust) -> String {
+    let mut table = *a;
+    LATER_CONTROLS.for_each(|k| table.set(k, 0));
+    let mut t = format!("{prefix}adjust = {}\n", adjust_toml(&table));
+    for k in LATER_CONTROLS.filter(|&k| a.get(k) != 0) {
+        t.push_str(&format!("{prefix}{} = {}\n", CONTROLS[k].key, a.get(k)));
     }
     t
 }
 
-/// Reads [`adjust_lines`]; `None` without `key`.
-fn adjust_read(t: &toml::Table, key: &str, noise_key: &str) -> Result<Option<Adjust>, String> {
-    let Some(v) = t.get(key) else { return Ok(None) };
+/// Reads [`adjust_lines`]; `None` without the adjust table.
+fn adjust_read(t: &toml::Table, prefix: &str) -> Result<Option<Adjust>, String> {
+    let key = format!("{prefix}adjust");
+    let Some(v) = t.get(&key) else { return Ok(None) };
     let mut a = adjust_from(v.as_table().ok_or_else(|| format!("{key}: not a table"))?).map_err(|x| format!("{key}: {x}"))?;
-    if let Some(n) = t.get(noise_key) {
-        adjust_key(&mut a, "noise", n)?;
+    for c in &CONTROLS[LATER_CONTROLS] {
+        if let Some(n) = t.get(&format!("{prefix}{}", c.key)) {
+            adjust_key(&mut a, c.key, n)?;
+        }
     }
     Ok(Some(a))
 }
@@ -435,6 +441,12 @@ pub struct Edits {
     /// The even-light step of the plain rendering (`crate::flat`, frame-geometry.md §3; on by
     /// default).
     pub even_light: bool,
+    /// Slides: shown and exported in Kodak's slide colour ([`crate::render::slide`]), else
+    /// plain. Off without the key: rolls saved before it existed keep their plain look; the app
+    /// turns it on for a new slide roll.
+    pub slide_kodak: bool,
+    /// Slides in Kodak's colour: Kodak's balance per frame, made from its picture.
+    pub slide_auto_brightness: bool,
 }
 
 impl Default for Edits {
@@ -448,6 +460,8 @@ impl Default for Edits {
             order: Order::Film,
             format: Choice::Auto,
             even_light: true,
+            slide_kodak: false,
+            slide_auto_brightness: false,
         }
     }
 }
@@ -510,7 +524,13 @@ impl Edits {
                 t.push_str(&format!("film_iso = {iso}\n"));
             }
         }
-        t.push_str(&adjust_lines("roll_adjust", "roll_noise", &self.roll_adjust));
+        t.push_str(&adjust_lines("roll_", &self.roll_adjust));
+        if self.slide_kodak {
+            t.push_str("slide_kodak = true\n");
+        }
+        if self.slide_auto_brightness {
+            t.push_str("slide_auto_brightness = true\n");
+        }
         for b in &self.boxes {
             t.push_str(&format!(
                 "\n[[box]]\nlines = [{}, {}]\npixels = [{}, {}]\norigin = \"{}\"\ninclude = {}\n",
@@ -525,7 +545,7 @@ impl Edits {
                 t.push_str(&format!("orient = {}\n", orient_toml(o)));
             }
             if let Some(a) = &b.adjust {
-                t.push_str(&adjust_lines("adjust", "noise", a));
+                t.push_str(&adjust_lines("", a));
             }
         }
         t
@@ -566,7 +586,9 @@ impl Edits {
             }
             Some(x) => return Err(format!("film {x:?}")),
         };
-        e.roll_adjust = adjust_read(&t, "roll_adjust", "roll_noise")?.unwrap_or(Adjust::NONE);
+        e.roll_adjust = adjust_read(&t, "roll_")?.unwrap_or(Adjust::NONE);
+        e.slide_kodak = b("slide_kodak", false);
+        e.slide_auto_brightness = b("slide_auto_brightness", false);
         for (n, bx) in t.get("box").and_then(toml::Value::as_array).map(Vec::as_slice).unwrap_or_default().iter().enumerate() {
             let bad = |w: &str| format!("box {}: {w}", n + 1);
             let bt = bx.as_table().ok_or_else(|| bad("not a table"))?;
@@ -588,7 +610,7 @@ impl Edits {
                 },
                 orient: bt.get("orient").map(orient_from).transpose().map_err(|x| bad(&x))?,
                 include: bt.get("include").and_then(toml::Value::as_bool).unwrap_or(true),
-                adjust: adjust_read(bt, "adjust", "noise").map_err(|x| bad(&x))?,
+                adjust: adjust_read(bt, "").map_err(|x| bad(&x))?,
             };
             if fb.last_line < fb.first_line || fb.last_px < fb.first_px {
                 return Err(bad("empty box"));
@@ -864,6 +886,33 @@ mod tests {
         assert_eq!(adjust_from_table(&t), a);
         t.insert("later".into(), toml::Value::Boolean(true));
         assert_eq!(adjust_from_table(&t), a);
+    }
+
+    /// Kodak's B&W tones go beside the adjust tables like the noise reduction, the slide colour
+    /// keys at the top; none of them is written when off. The old Warm preset (a tint in the
+    /// table) stays as it was saved.
+    #[test]
+    fn toning_and_slide_colour_round_trip() {
+        let mut e = Edits { boxes: vec![auto_box(0, 99, 0, 99); 2], ..Edits::default() };
+        let off = e.to_toml();
+        assert!(!off.contains("tone") && !off.contains("slide"), "{off}");
+        assert_eq!(Edits::from_toml(&off).unwrap(), e);
+        e.roll_adjust.set_tone_preset(2);
+        let mut own = Adjust { contrast: 3, ..Adjust::NONE };
+        own.grade.hue[3] = 35;
+        own.grade.sat[3] = 15;
+        assert_eq!(own.tone_preset(), (Some(1), 16));
+        e.boxes[1].adjust = Some(own);
+        (e.slide_kodak, e.slide_auto_brightness) = (true, true);
+        let t = e.to_toml();
+        assert!(t.contains("roll_adjust = {}\nroll_tone_sepia = 100\nslide_kodak = true\nslide_auto_brightness = true\n"), "{t}");
+        assert!(t.contains("adjust = { contrast = 3, global_hue = 35, global_sat = 15 }\n"), "{t}");
+        assert_eq!(Edits::from_toml(&t).unwrap(), e);
+        // Another preset takes the place of the one there; none leaves nothing behind.
+        own.set_tone_preset(1);
+        assert_eq!((own.tone_warm, own.grade.sat[3], own.tone_preset()), (100, 0, (Some(1), 21)));
+        own.set_tone_preset(0);
+        assert_eq!(own, Adjust { contrast: 3, ..Adjust::NONE });
     }
 
     /// Order, format and even light round-trip; a file without those keys reads as film order,

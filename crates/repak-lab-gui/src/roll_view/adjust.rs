@@ -63,9 +63,11 @@ impl RollUi {
             .map(|(n, s)| if s != 0 { format!("{n} \u{2022}").into() } else { (*n).into() })
             .collect();
         set_if_changed(&self.grade_zones, zones);
-        // B&W: toning (the global zone) as a preset and its strength, the grey's source.
-        g.set_tone_preset(Self::tone_preset_of(&a));
-        g.set_tone_strength(a.grade.sat[3] as f32);
+        // B&W: toning as a preset, its strength and the control that holds it; the grey's source.
+        let (preset, control) = a.tone_preset();
+        g.set_tone_preset(preset.map_or(-1, |i| i as i32));
+        g.set_tone_control(control as i32);
+        g.set_tone_strength(a.get(control) as f32);
         g.set_adj_grey_from(a.grey_from as i32);
         g.set_adj_can_paste(l.is_some_and(|l| l.clip.is_some()));
         g.set_adj_before(l.is_some_and(|l| l.before));
@@ -229,27 +231,9 @@ impl RollUi {
         self.publish_curve();
     }
 
-    /// The toning preset (`adjust::TONES`) the global zone's tint is, by hue (Neutral without
-    /// tint); -1 for a hue of no preset.
-    pub(super) fn tone_preset_of(a: &Adjust) -> i32 {
-        if a.grade.sat[3] == 0 {
-            return 0;
-        }
-        TONES.iter().skip(1).position(|t| t.1 == a.grade.hue[3]).map_or(-1, |i| i as i32 + 1)
-    }
-
-    /// A toning preset picked: its hue, with the preset's strength unless a tint is already set
-    /// (then the strength stays). Neutral takes the tint away.
+    /// A toning preset picked (`adjust::TONES`); it takes the place of the one there.
     pub(super) fn tone_pick(&mut self, i: usize) {
-        let Some(&(_, hue, sat)) = TONES.get(i) else { return };
-        let keep = self.panel_adjust().grade.sat[3];
-        self.adjust_change(
-            |a| {
-                a.grade.hue[3] = hue;
-                a.grade.sat[3] = if sat == 0 { 0 } else if keep > 0 { keep } else { sat };
-            },
-            true,
-        );
+        self.adjust_change(|a| a.set_tone_preset(i), true);
     }
 
     pub(super) fn grade_select(&mut self, z: usize) {
@@ -310,7 +294,19 @@ impl RollUi {
         if !done && self.panel_adjust().get(k) == v {
             return;
         }
-        self.adjust_change(|a| a.set(k, v), done);
+        self.adjust_change(
+            |a| {
+                a.set(k, v);
+                // One toning at a time, also on a frame of its own when the whole roll's moves.
+                match k {
+                    16 if v > 0 => (a.tone_warm, a.tone_sepia) = (0, 0),
+                    21 if v > 0 => (a.tone_sepia, a.grade.sat[3]) = (0, 0),
+                    22 if v > 0 => (a.tone_warm, a.grade.sat[3]) = (0, 0),
+                    _ => {}
+                }
+            },
+            done,
+        );
         // A grading hue moved: the saturation slider's track follows at once.
         if !done
             && (9..=16).contains(&k)

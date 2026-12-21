@@ -105,10 +105,13 @@ export global RollState {
     // UI only: the strip band with the frame boxes above the main frame. Off by default: it is
     // only needed to reframe, and the automatic frames rarely need it (user decision 2026-12-20).
     in-out property <bool> show-strip: false;
-    // Rendering: Kodak colour (colour negative) or plain.
+    // Rendering: Kodak colour (colour negative, slides) or plain. Slides: Kodak's automatic
+    // brightness per frame.
     in property <bool> kodak-available;
     in property <bool> kodak-on;
     in property <string> kodak-note;
+    in property <bool> is-slide;
+    in-out property <bool> slide-auto;
     // Dust and scratch removal with the roll's infrared scan (rolls scanned with IR only).
     in property <bool> ir-available;
     in-out property <bool> ir-on;
@@ -259,16 +262,18 @@ export global RollState {
     in-out property <float> grade-balance;
     in-out property <float> grade-blend;
     callback grade-select(int);
-    // B&W rolls (B&W or B&W C41): the B&W adjustment panel. Toning = the global grading zone
-    // (preset index into repak_lab::adjust::TONES, -1 a hue of no preset; strength = its
-    // saturation); split toning = the shadows / highlights zones; the grey from R+G+B, R, G or B.
+    // B&W rolls (B&W or B&W C41): the B&W adjustment panel. Toning: the preset (index into
+    // repak_lab::adjust::TONES, -1 a tint of no preset) and its strength, which is the control
+    // tone-control; split toning = the shadows / highlights zones; the grey from R+G+B, R, G or B.
     in property <bool> is-bw;
     in property <int> tone-preset;
+    in property <int> tone-control: 16;
     in-out property <float> tone-strength;
     in property <int> adj-grey-from;
     callback tone-pick(int);
 
     callback set-kodak(bool);
+    callback set-slide-auto(bool);
     callback set-ir(bool);
     callback film-open();
     callback film-close();
@@ -1187,8 +1192,8 @@ export component AdjustSection inherits Section {
             signed: false;
             enabled: root.on && RollState.tone-preset != 0;
             value <=> RollState.tone-strength;
-            changed(v) => { RollState.adjust(16, v); }
-            released(v) => { RollState.adjust-done(16, v); }
+            changed(v) => { RollState.adjust(RollState.tone-control, v); }
+            released(v) => { RollState.adjust-done(RollState.tone-control, v); }
         }
         HorizontalLayout {
             spacing: Theme.space-2;
@@ -1640,7 +1645,19 @@ export component RenderingSection inherits Section {
         selected(i) => { RollState.set-kodak(i == 0); }
     }
     Label {
-        text: RollState.kodak-on ? RollState.kodak-note : RollState.kodak-available ? "Plain shows the scan with our own film-base and tone step, without Kodak's colour balance." : RollState.kodak-note;
+        text: RollState.kodak-on || RollState.is-slide ? RollState.kodak-note : RollState.kodak-available ? "Plain shows the scan with our own film-base and tone step, without Kodak's colour balance." : RollState.kodak-note;
+        secondary: true;
+        small: true;
+    }
+    if RollState.is-slide: Toggle {
+        text: "Automatic brightness";
+        checked <=> RollState.slide-auto;
+        enabled: RollState.kodak-on;
+        toggled(on) => { RollState.set-slide-auto(on); }
+    }
+    if RollState.is-slide && RollState.kodak-on: Label {
+        text: RollState.slide-auto ? "Kodak sets each slide's brightness and colour balance from its picture. Light slides can come out darker."
+            : "Off: each slide keeps its own brightness and colour.";
         secondary: true;
         small: true;
     }

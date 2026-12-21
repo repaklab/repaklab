@@ -38,6 +38,8 @@ impl RollUi {
         g.set_is_bw(l.is_some_and(Self::is_bw));
         g.set_kodak_on(l.is_some_and(Self::want_kodak));
         g.set_kodak_note(l.map_or_else(String::new, Self::kodak_note).into());
+        g.set_is_slide(l.is_some_and(Self::is_slide));
+        g.set_slide_auto(l.is_some_and(|l| l.slide_auto));
         g.set_ir_available(l.is_some_and(|l| l.ctx.ir.is_some()));
         g.set_ir_on(l.is_some_and(|l| l.ir_on));
         g.set_ir_note(
@@ -231,15 +233,27 @@ impl RollUi {
     /// The roll balance, if frame `i` is part of it (frames not marked Use are not).
     pub(super) fn balance_for(l: &Loaded, i: usize) -> Option<(u64, Arc<Bal>)> {
         let (g, b) = l.bal.as_ref()?;
-        b.index_of(&l.entries[i].bx).map(|_| (*g, b.clone()))
+        b.covers(&l.entries[i].bx).then(|| (*g, b.clone()))
+    }
+
+    /// A slide roll that can be shown in Kodak's slide colour.
+    pub(super) fn is_slide(l: &Loaded) -> bool {
+        l.ctx.kd.as_ref().is_some_and(|k| k.is_slide())
     }
 
     /// One line for the Rendering section.
     pub(super) fn kodak_note(l: &Loaded) -> String {
+        if Self::is_slide(l) {
+            return if l.kodak_on {
+                "Kodak's slide colour. It has not been checked on real slides yet, so judge it by eye.".into()
+            } else {
+                "Plain shows the light that came through the slide, without Kodak's slide colour.".into()
+            };
+        }
         if l.ctx.kd.is_none() {
             return match &l.ctx.kd_err {
                 Some(e) => format!("Kodak colour is not available: {e}"),
-                None => "Kodak colour is made for colour negative film only; this roll is shown plain.".into(),
+                None => "Kodak colour is for colour film; this roll is shown plain.".into(),
             };
         }
         if let Some(e) = &l.bal_err {
@@ -407,7 +421,8 @@ impl RollUi {
     /// quiet moment (only the changed frames' statistics are recomputed).
     pub(super) fn geometry_changed(&mut self) {
         let Some(l) = self.loaded.as_mut() else { return };
-        if l.ctx.kd.is_none() {
+        // Slides have no roll balance: every frame stands alone.
+        if l.ctx.kd.is_none() || Self::is_slide(l) {
             return;
         }
         l.bal_gen += 1;
@@ -419,7 +434,7 @@ impl RollUi {
     pub(super) fn poll_balance(&mut self) {
         let Some(l) = self.loaded.as_mut() else { return };
         let Some(kd) = l.ctx.kd.clone() else { return };
-        if l.bal_busy || l.bal_due.is_none_or(|t| Instant::now() < t) {
+        if kd.is_slide() || l.bal_busy || l.bal_due.is_none_or(|t| Instant::now() < t) {
             return;
         }
         l.bal_due = None;
@@ -465,11 +480,49 @@ impl RollUi {
         self.refresh_all();
     }
 
+    /// Kodak or plain colour on screen. On slides the choice is the roll's: saved with its edits,
+    /// and what the export dialog starts from.
     pub fn set_kodak(&mut self, on: bool) {
+        let mut saved = false;
         if let Some(l) = self.loaded.as_mut() {
+            saved = Self::is_slide(l) && l.kodak_on != on;
             l.kodak_on = on;
             l.view = None;
         }
+        if saved {
+            self.mark_dirty();
+            if let Some(w) = self.win.upgrade() {
+                w.global::<RollState>().set_export_plain8(!on);
+            }
+            self.export_refresh();
+        }
         self.requeue_all();
+    }
+
+    /// Slides in Kodak's colour: Kodak's automatic brightness on or off, for every frame.
+    pub fn set_slide_auto(&mut self, on: bool) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        if !Self::is_slide(l) || l.slide_auto == on {
+            return;
+        }
+        l.slide_auto = on;
+        l.bal_gen += 1;
+        l.bal = Some((l.bal_gen, Arc::new(Bal::Slide { auto: on })));
+        l.view = None;
+        self.mark_dirty();
+        self.requeue_all();
+    }
+
+    /// The export dialog's Kodak / Plain for the roll just opened: a slide roll's own choice;
+    /// the user's for other rolls comes back after it.
+    pub(super) fn export_colour_for_roll(&mut self) {
+        let (Some(l), Some(w)) = (&self.loaded, self.win.upgrade()) else { return };
+        let g = w.global::<RollState>();
+        if Self::is_slide(l) {
+            self.plain8_kept.get_or_insert(g.get_export_plain8());
+            g.set_export_plain8(!l.kodak_on);
+        } else if let Some(v) = self.plain8_kept.take() {
+            g.set_export_plain8(v);
+        }
     }
 }

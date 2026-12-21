@@ -28,6 +28,7 @@ pub mod curve;
 pub use curve::Curve;
 
 use crate::colour::{Path, Render};
+use crate::render::bw::Tint;
 use crate::render::pnr::{Mode, Noise, nearest_speed};
 
 /// Code values per slider step (Kodak: 25 units x 4096 / 4000).
@@ -46,8 +47,8 @@ pub struct Control {
 
 /// The controls in panel order ([`Adjust::get`] / [`Adjust::set`] index). 9..=16 are the colour
 /// grading zones' hue and saturation (shadows, midtones, highlights, global), 17 and 18 its
-/// balance and blending ([`Grade`]).
-pub const CONTROLS: [Control; 21] = [
+/// balance and blending ([`Grade`]); 21 and 22 Kodak's B&W tones.
+pub const CONTROLS: [Control; 23] = [
     Control { key: "brightness", label: "Brightness", min: -40, max: 40 },
     Control { key: "contrast", label: "Contrast", min: -40, max: 40 },
     Control { key: "highlights", label: "Highlights", min: -100, max: 100 },
@@ -69,11 +70,37 @@ pub const CONTROLS: [Control; 21] = [
     Control { key: "grade_blend", label: "Blending", min: -50, max: 50 },
     Control { key: "grey_from", label: "Grey from", min: 0, max: 3 },
     Control { key: "noise", label: "Noise reduction", min: 0, max: 100 },
+    Control { key: "tone_warm", label: "Warm tone", min: 0, max: 100 },
+    Control { key: "tone_sepia", label: "Sepia tone", min: 0, max: 100 },
 ];
 
-/// B&W toning presets (the global grading zone's hue and saturation): name, hue, saturation.
-/// Neutral first (no tint).
-pub const TONES: [(&str, i16, i16); 5] = [("Neutral", 0, 0), ("Warm", 35, 15), ("Sepia", 28, 35), ("Selenium", 330, 15), ("Cool", 215, 15)];
+/// The controls edits.toml keeps beside the adjust tables, and only when they are not 0: older
+/// versions refuse a table with a control they do not know, but pass over other keys.
+pub const LATER_CONTROLS: std::ops::Range<usize> = 20..23;
+
+/// One B&W toning preset ([`TONES`]).
+#[derive(Debug, Clone, Copy)]
+pub struct TonePreset {
+    /// The control that is its strength (an index into [`CONTROLS`]); 0 on it = no toning.
+    pub strength: usize,
+    /// The global grading zone's hue, for the presets made with it (`strength` 16).
+    pub hue: i16,
+    /// The strength it starts with.
+    pub start: i16,
+}
+
+/// B&W toning presets in panel order: none, warm, sepia, selenium, cool. Warm and sepia are
+/// Kodak's own effects ([`crate::render::bw`]; 100 = Kodak's), the others tints of ours.
+pub const TONES: [TonePreset; 5] = [
+    TonePreset { strength: 16, hue: 0, start: 0 },
+    TonePreset { strength: 21, hue: 0, start: 100 },
+    TonePreset { strength: 22, hue: 0, start: 100 },
+    TonePreset { strength: 16, hue: 330, start: 15 },
+    TonePreset { strength: 16, hue: 215, start: 15 },
+];
+/// The global hues Warm and Sepia had before they were Kodak's: rolls saved with them keep
+/// their look, and their strength slider.
+const OLD_TONES: [(i16, usize); 2] = [(35, 1), (28, 2)];
 
 /// Curve channels: master (all three), red, green, blue; their keys in `edits.toml`.
 pub const CURVE_KEYS: [&str; 4] = ["curve_rgb", "curve_red", "curve_green", "curve_blue"];
@@ -122,6 +149,10 @@ pub struct Adjust {
     /// 0..100: noise reduction, percent of Kodak's thresholds (0 = off, the default; 100 =
     /// Kodak's full strength). Negative film only ([`Self::noise_step`]).
     pub noise: i16,
+    /// B&W only: Kodak's warm and sepia tones, percent of Kodak's own strength (0 = off). They
+    /// colour the finished grey picture and keep its lightness ([`crate::render::bw::Tint`]).
+    pub tone_warm: i16,
+    pub tone_sepia: i16,
 }
 
 impl Adjust {
@@ -139,15 +170,43 @@ impl Adjust {
         grade: Grade { hue: [0; 4], sat: [0; 4], balance: 0, blend: 0 },
         grey_from: 0,
         noise: 0,
+        tone_warm: 0,
+        tone_sepia: 0,
     };
 
     pub fn is_none(&self) -> bool {
         *self == Adjust::NONE
     }
 
-    /// Nothing for [`Self::apply`] to do (the noise reduction is not done there).
+    /// Nothing for [`Self::apply`] to do (the noise reduction and Kodak's B&W tones are not done
+    /// there).
     fn rests(&self) -> bool {
-        Adjust { noise: 0, ..*self }.is_none()
+        Adjust { noise: 0, tone_warm: 0, tone_sepia: 0, ..*self }.is_none()
+    }
+
+    /// The B&W toning as the panel shows it: the preset (an index into [`TONES`]; `None` for a
+    /// global tint of no preset) and the control its strength is on.
+    pub fn tone_preset(&self) -> (Option<usize>, usize) {
+        if let Some(i) = [2, 1].into_iter().find(|&i| self.get(TONES[i].strength) != 0) {
+            return (Some(i), TONES[i].strength);
+        }
+        let hue = self.grade.hue[3];
+        let i = match self.grade.sat[3] {
+            0 => Some(0),
+            _ => (3..TONES.len()).find(|&i| TONES[i].hue == hue).or_else(|| OLD_TONES.iter().find(|t| t.0 == hue).map(|t| t.1)),
+        };
+        (i, 16)
+    }
+
+    /// Takes toning preset `i` ([`TONES`]) in place of the one there, at its own strength; the
+    /// strength stays when it is the same preset or shares its strength control.
+    pub fn set_tone_preset(&mut self, i: usize) {
+        let Some(t) = TONES.get(i) else { return };
+        let (from, control) = self.tone_preset();
+        let keep = if from != Some(0) && control == t.strength { self.get(control) } else { t.start };
+        (self.tone_warm, self.tone_sepia) = (0, 0);
+        (self.grade.hue[3], self.grade.sat[3]) = (t.hue, 0);
+        self.set(t.strength, if t.start == 0 { 0 } else { keep });
     }
 
     /// The noise filter this asks for on film of `iso` (`None`: speed not known), as
@@ -211,6 +270,8 @@ impl Adjust {
             18 => self.grade.blend,
             19 => self.grey_from,
             20 => self.noise,
+            21 => self.tone_warm,
+            22 => self.tone_sepia,
             _ => 0,
         }
     }
@@ -234,7 +295,9 @@ impl Adjust {
             17 => self.grade.balance = v,
             18 => self.grade.blend = v,
             19 => self.grey_from = v,
-            _ => self.noise = v,
+            20 => self.noise = v,
+            21 => self.tone_warm = v,
+            _ => self.tone_sepia = v,
         }
     }
 
@@ -337,9 +400,21 @@ impl Adjust {
     }
 
     /// [`Self::apply`] on the plain rendering's display values 0..=1 (`colour::Render::x_rgb`), in
-    /// place, clamped to 0..=1. A B&W rendering gets its grey value first ([`Self::grey_step`])
-    /// and only the controls of [`Self::for_grey`].
+    /// place, clamped to 0..=1. A B&W rendering gets its grey value first ([`Self::grey_step`]),
+    /// only the controls of [`Self::for_grey`], and Kodak's warm or sepia tone last (Kodak's
+    /// place for it: on the finished picture).
     pub fn apply_display(&self, x: &mut [f32], w: usize, h: usize, render: &Render, scale: usize) {
+        self.steps_display(x, w, h, render, scale);
+        if render.path == Path::Grey && (self.tone_warm, self.tone_sepia) != (0, 0) {
+            match Tint::new(self.tone_warm, self.tone_sepia) {
+                Ok(t) => t.apply(x),
+                Err(e) => eprintln!("[adjust] B&W tone: {e}"),
+            }
+        }
+    }
+
+    /// [`Self::apply_display`] without Kodak's B&W tones.
+    fn steps_display(&self, x: &mut [f32], w: usize, h: usize, render: &Render, scale: usize) {
         let grey = render.path == Path::Grey;
         self.grey_step(x, render);
         let a = if grey { self.for_grey() } else { *self };

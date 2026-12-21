@@ -51,6 +51,7 @@ impl RollUi {
             included,
             ir_clean: Self::want_ir(l),
             roll_adjust: l.roll_adjust,
+            slide_auto: l.slide_auto,
         };
         // Files that are already there: ask first (Replace / Skip existing / Cancel export), so
         // a cancel leaves the folder untouched.

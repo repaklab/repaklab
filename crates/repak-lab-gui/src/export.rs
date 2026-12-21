@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use repak_lab::adjust::{Adjust, Domain};
 use repak_lab::colour::{Path as ColourPath, Render};
 use repak_lab::render::pnr::{Noise, nearest_speed};
+use repak_lab::render::slide::{Balance, Slide};
 use repak_lab::render::{FrameStats, Image12, Kodak, RollBalance, ScpLut};
 use repak_lab::ir::{Cleaner, Patch};
 use repak_lab::print;
@@ -71,49 +72,98 @@ pub fn ir_patch(roll: &Roll, ir: Option<&Cleaner>, b: &FrameBox) -> Result<Optio
     }
 }
 
-/// The roll balance and the geometries (film order) it was made over.
-pub struct Bal {
-    pub key: Vec<Geom>,
-    pub rb: RollBalance,
+/// What Kodak's rendering needs to know beyond the frame itself.
+pub enum Bal {
+    /// Colour negative: the roll balance and the geometries (film order) it was made over.
+    Roll { key: Vec<Geom>, rb: Box<RollBalance> },
+    /// Slides: every frame stands alone, with Kodak's own balance of it (`auto`) or none.
+    Slide { auto: bool },
 }
 
 impl Bal {
-    pub fn index_of(&self, b: &FrameBox) -> Option<usize> {
-        let g = geom(b);
-        self.key.iter().position(|k| *k == g)
+    /// Frame `b` can be rendered with it.
+    pub fn covers(&self, b: &FrameBox) -> bool {
+        match self {
+            Bal::Roll { key, .. } => key.contains(&geom(b)),
+            Bal::Slide { .. } => true,
+        }
     }
 }
 
+/// Which of Kodak's renderings a film gets.
+enum Engine {
+    Negative { kodak: Arc<Kodak>, base: [i64; 3], stats: Mutex<HashMap<Geom, Arc<FrameStats>>> },
+    /// Positive film (`repak_lab::render::slide`), with the frames' balances made so far.
+    Slide { slide: Arc<Slide>, balances: Mutex<HashMap<Geom, Arc<Balance>>> },
+}
+
+/// Slide balances kept (a frame box being dragged leaves one per place).
+const SLIDE_BALANCES: usize = 100;
+
 /// Kodak's rendering for one opened roll.
 pub struct Kd {
-    kodak: Arc<Kodak>,
-    base: [i64; 3],
+    engine: Engine,
     /// The film code the scan read (scan.toml [dx]) and what it said.
     scan_dx: Option<(i16, i16)>,
     scan_note: String,
     /// Kodak's bundled film table (names in the notes).
     table: &'static ProdTable,
-    stats: Mutex<HashMap<Geom, Arc<FrameStats>>>,
 }
 
 impl Kd {
-    /// `None` for anything but colour negative (the only implemented Kodak path); the error text
-    /// when the bundle cannot be loaded.
+    /// `None` for B&W, which has our own rendering only; the error text when the bundle cannot
+    /// be loaded.
     pub fn new(roll: &Roll, render: &Render) -> Option<Result<Kd, String>> {
-        if !ColourPath::of(roll.mode.film).colour_negative() {
-            return None;
-        }
-        let base = render.display.as_ref()?.base.map(|v| v as i64);
-        Some(Kodak::shared().and_then(|kodak| {
+        let engine = match ColourPath::of(roll.mode.film) {
+            ColourPath::Negative => {
+                let base = render.display.as_ref()?.base.map(|v| v as i64);
+                Kodak::shared().map(|kodak| Engine::Negative { kodak, base, stats: Mutex::default() })
+            }
+            ColourPath::Slide => Slide::shared().map(|slide| Engine::Slide { slide, balances: Mutex::default() }),
+            ColourPath::Grey => return None,
+        };
+        Some(engine.and_then(|engine| {
             let (scan_dx, scan_note) = roll_film_code(roll);
-            let table = films::table()?;
-            Ok(Kd { kodak, base, scan_dx, scan_note, table, stats: Mutex::new(HashMap::new()) })
+            Ok(Kd { engine, scan_dx, scan_note, table: films::table()? })
         }))
     }
 
-    /// Where the adjustments work in Kodak's rendering (from its ICC chain).
+    /// Slides: no roll balance, [`Bal::Slide`] at once.
+    pub fn is_slide(&self) -> bool {
+        matches!(self.engine, Engine::Slide { .. })
+    }
+
+    /// Where the adjustments work in Kodak's rendering (from its output step).
     pub fn adjust_domain(&self) -> Domain {
-        self.kodak.adjust_domain
+        match &self.engine {
+            Engine::Negative { kodak, .. } => kodak.adjust_domain,
+            Engine::Slide { slide, .. } => slide.adjust_domain,
+        }
+    }
+
+    /// The frame's 12-bit image at 1/`scale` size that Kodak's rendering starts from.
+    pub fn frame12(&self, roll: &Roll, render: &Render, b: &FrameBox, scale: usize, patch: Option<&Patch>) -> Result<Image12, String> {
+        match &self.engine {
+            Engine::Negative { .. } => frame12(roll, render, b, scale, patch),
+            Engine::Slide { slide, .. } => roll.frame12_by(b, scale, patch, |x| slide.romm12(x)).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Kodak's balance of slide frame `b`, made from the frame at full size.
+    fn slide_balance(&self, roll: &Roll, render: &Render, b: &FrameBox) -> Result<Option<Arc<Balance>>, String> {
+        let Engine::Slide { slide, balances } = &self.engine else { return Ok(None) };
+        let key = geom(b);
+        if let Some(x) = balances.lock().ok().and_then(|c| c.get(&key).cloned()) {
+            return Ok(Some(x));
+        }
+        let x = Arc::new(slide.analyse(&self.frame12(roll, render, b, 1, None)?)?);
+        if let Ok(mut c) = balances.lock() {
+            if c.len() >= SLIDE_BALANCES {
+                c.clear();
+            }
+            c.insert(key, x.clone());
+        }
+        Ok(Some(x))
     }
 
     /// The code Kodak's roll correction gets for the user's choice, and a line saying why.
@@ -134,19 +184,17 @@ impl Kd {
         }
     }
 
-    fn stats_of(&self, roll: &Roll, render: &Render, b: &FrameBox) -> Result<FrameStats, String> {
+    /// The balance over `boxes` (film order). Statistics come from the cache or are computed on
+    /// up to four threads; the cache keeps only these boxes afterwards. Slides have none: their
+    /// frames come out without Kodak's own balance ([`Bal::Slide`]).
+    pub fn balance(&self, roll: &Roll, render: &Render, boxes: &[FrameBox], dx: Option<(i16, i16)>) -> Result<Bal, String> {
+        let Engine::Negative { kodak, base, stats } = &self.engine else { return Ok(Bal::Slide { auto: false }) };
         // The roll balance is measured on the frames as scanned (IR cleaning changes a few
         // percent of the pixels and is a per-roll switch; the balance stays the same either way).
-        let img = frame12(roll, render, b, 1, None)?;
-        self.kodak.frame_stats(&img)
-    }
-
-    /// The balance over `boxes` (film order). Statistics come from the cache or are computed on
-    /// up to four threads; the cache keeps only these boxes afterwards.
-    pub fn balance(&self, roll: &Roll, render: &Render, boxes: &[FrameBox], dx: Option<(i16, i16)>) -> Result<Bal, String> {
+        let stats_of = |b: &FrameBox| kodak.frame_stats(&frame12(roll, render, b, 1, None)?);
         let keys: Vec<Geom> = boxes.iter().map(geom).collect();
         let missing: Vec<usize> = {
-            let c = self.stats.lock().map_err(|_| "statistics cache poisoned".to_string())?;
+            let c = stats.lock().map_err(|_| "statistics cache poisoned".to_string())?;
             (0..keys.len()).filter(|&i| !c.contains_key(&keys[i])).collect()
         };
         let next = AtomicUsize::new(0);
@@ -161,9 +209,9 @@ impl Kd {
                             break;
                         }
                         let i = missing[k];
-                        match self.stats_of(roll, render, &boxes[i]) {
+                        match stats_of(&boxes[i]) {
                             Ok(st) => {
-                                if let Ok(mut c) = self.stats.lock() {
+                                if let Ok(mut c) = stats.lock() {
                                     c.insert(keys[i], Arc::new(st));
                                 }
                             }
@@ -181,13 +229,13 @@ impl Kd {
             return Err(e);
         }
         let v: Vec<Arc<FrameStats>> = {
-            let mut c = self.stats.lock().map_err(|_| "statistics cache poisoned".to_string())?;
+            let mut c = stats.lock().map_err(|_| "statistics cache poisoned".to_string())?;
             c.retain(|k, _| keys.contains(k));
             keys.iter().map(|k| c.get(k).cloned().ok_or_else(|| "missing frame statistics".to_string())).collect::<Result<_, _>>()?
         };
         let refs: Vec<&FrameStats> = v.iter().map(|a| &**a).collect();
-        let rb = self.kodak.analyse_roll(&refs, self.base, ScpLut::Identity, dx);
-        Ok(Bal { key: keys, rb })
+        let rb = kodak.analyse_roll(&refs, *base, ScpLut::Identity, dx);
+        Ok(Bal::Roll { key: keys, rb: Box::new(rb) })
     }
 
     /// The frame in Kodak's rendering at 1/`scale` size, 8-bit sRGB, turned by `orient`. The
@@ -198,26 +246,37 @@ impl Kd {
     #[allow(clippy::too_many_arguments)]
     pub fn render(&self, roll: &Roll, render: &Render, bal: &Bal, b: &FrameBox, scale: usize, orient: Orient, patch: Option<&Patch>, adj: &Adjust, iso: Option<u32>) -> Result<Rgb8, String> {
         let noise = adj.noise_step(iso);
-        let img = if noise == Noise::OFF {
-            frame12(roll, render, b, scale, patch)?
+        let img = if noise == Noise::OFF || !denoise::applies(render) {
+            self.frame12(roll, render, b, scale, patch)?
         } else {
             let full = roll.planes12(b, render, patch, false).map_err(|e| e.to_string())?;
             denoise::kodak12(&full, scale, &noise).map_err(|e| e.to_string())?
         };
-        Ok(self.finish(self.balanced(bal, b, img)?, orient, adj, scale))
+        Ok(self.finish(self.balanced(roll, render, bal, b, img)?, orient, adj, scale))
     }
 
-    /// The frame's 12-bit image `img` ([`Roll::frame12`]) through Kodak's steps before the
-    /// adjustments (balance, falloff), not turned.
-    pub fn balanced(&self, bal: &Bal, b: &FrameBox, mut img: Image12) -> Result<Image12, String> {
-        let i = bal.index_of(b).ok_or("the frame is not part of the roll balance")?;
-        self.kodak.prepare(&mut img, &bal.rb, i, false)?;
+    /// The frame's 12-bit image `img` ([`Self::frame12`]) through Kodak's steps before the
+    /// adjustments (balance, falloff; slides: brightness table, balance), not turned.
+    pub fn balanced(&self, roll: &Roll, render: &Render, bal: &Bal, b: &FrameBox, mut img: Image12) -> Result<Image12, String> {
+        match (&self.engine, bal) {
+            (Engine::Negative { kodak, .. }, Bal::Roll { key, rb }) => {
+                kodak.prepare(&mut img, rb, frame_index(key, b)?, false)?;
+            }
+            (Engine::Slide { slide, .. }, Bal::Slide { auto }) => {
+                let x = if *auto { self.slide_balance(roll, render, b)? } else { None };
+                slide.prepare(&mut img, x.as_deref());
+            }
+            _ => return Err("the balance is another film's".into()),
+        }
         Ok(img)
     }
 
-    /// A [`Self::prepared`] image with the adjustments, to 8-bit sRGB, turned.
+    /// A [`Self::balanced`] image with the adjustments, to 8-bit sRGB, turned.
     pub fn finish(&self, mut img: Image12, orient: Orient, adj: &Adjust, scale: usize) -> Rgb8 {
-        let rgb = self.kodak.finish(&mut img, adj, scale);
+        let rgb = match &self.engine {
+            Engine::Negative { kodak, .. } => kodak.finish(&mut img, adj, scale),
+            Engine::Slide { slide, .. } => slide.finish(&mut img, adj, scale),
+        };
         let (w, h, rgb) = orient.apply(&rgb, img.w, img.h);
         Rgb8 { w, h, rgb }
     }
@@ -225,12 +284,20 @@ impl Kd {
     /// The balanced 12-bit values (before the adjustments) around strip line `line`, pixel `px`
     /// of box `b`: the mean over a small square (the neutral picker). Lens falloff is left out.
     pub fn sample(&self, roll: &Roll, render: &Render, bal: &Bal, b: &FrameBox, line: usize, px: usize) -> Result<[f32; 3], String> {
-        let i = bal.index_of(b).ok_or("the frame is not part of the roll balance")?;
-        let sb = sample_box(b, line, px);
-        let mut img = frame12(roll, render, &sb, 1, None)?;
-        self.kodak.balance_fugc(&mut img, &bal.rb, i);
+        let mut img = self.frame12(roll, render, &sample_box(b, line, px), 1, None)?;
+        match (&self.engine, bal) {
+            (Engine::Negative { kodak, .. }, Bal::Roll { key, rb }) => kodak.balance_fugc(&mut img, rb, frame_index(key, b)?),
+            // The balance is the whole frame's.
+            _ => img = self.balanced(roll, render, bal, b, img)?,
+        }
         Ok(mean3(img.data.iter().map(|&v| v as f32)))
     }
+}
+
+/// The place of frame `b` in a roll balance made over `key`.
+fn frame_index(key: &[Geom], b: &FrameBox) -> Result<usize, String> {
+    let g = geom(b);
+    key.iter().position(|k| *k == g).ok_or_else(|| "the frame is not part of the roll balance".into())
 }
 
 /// The film's name and ISO (roll head, recent rolls, file names, the exported files' metadata),
@@ -308,6 +375,8 @@ pub struct ExportJob {
     pub ir_clean: bool,
     /// The roll's adjustments, for frames without their own (`FrameBox::adjust`).
     pub roll_adjust: Adjust,
+    /// Slides in Kodak's colour: with Kodak's automatic brightness.
+    pub slide_auto: bool,
     /// Frame label per entry of `frames` (the DX label on the film edge, else the 2-digit place
     /// in the shown order; the `%frame%` value and the label inside the files); empty = derive
     /// them from the boxes of `frames` and the roll's DX codes ([`labels_of`]).
@@ -582,7 +651,7 @@ fn job_labels<'a>(job: &'a ExportJob, roll: &Roll) -> std::borrow::Cow<'a, [Stri
 /// Whether frame `b` will get Kodak's rendering in its 8-bit files, as far as it can be told
 /// before the roll balance is made (the balance can still fail: then the file is plain).
 fn predicts_kodak(job: &ExportJob, kd: Option<&Kd>, b: &FrameBox) -> bool {
-    job.kodak8 && (job.jpeg || job.png || job.print.is_some()) && kd.is_some() && job.included.iter().any(|x| geom(x) == geom(b))
+    job.kodak8 && (job.jpeg || job.png || job.print.is_some()) && kd.is_some_and(|k| k.is_slide() || job.included.iter().any(|x| geom(x) == geom(b)))
 }
 
 /// The files the job would write: `(path, exists now)`, every format. The names are those of
@@ -753,6 +822,7 @@ pub fn run_export(
     let want8 = eight || job.print.is_some();
     // The balance is made once, over every frame marked Use (as the CLI does over all frames).
     let bal: Option<Result<Bal, String>> = match kd {
+        Some(kd) if job.kodak8 && want8 && kd.is_slide() => Some(Ok(Bal::Slide { auto: job.slide_auto })),
         Some(kd) if job.kodak8 && want8 && !job.included.is_empty() => {
             progress(0, job.frames.len(), "Balancing the roll...".into());
             Some(kd.balance(roll, render, &job.included, kd.resolve(&job.film).0))
@@ -769,7 +839,9 @@ pub fn run_export(
         job.png,
         if job.kodak8 { "Kodak-style where possible" } else { "plain" }
     ));
-    if let Some(kd) = kd {
+    if let Some(Ok(Bal::Slide { auto })) = &bal {
+        log.push_str(&format!("slide colour: Kodak's, automatic brightness {}\n", if *auto { "on" } else { "off" }));
+    } else if let Some(kd) = kd.filter(|k| !k.is_slide()) {
         log.push_str(&format!("{}\n", kd.resolve(&job.film).1));
     }
     if ir.is_some() {
@@ -790,7 +862,7 @@ pub fn run_export(
     let kodak_frame: Vec<bool> = job
         .frames
         .iter()
-        .map(|f| job.kodak8 && want8 && matches!((&bal, kd), (Some(Ok(bl)), Some(_)) if bl.index_of(&f.1).is_some()))
+        .map(|f| job.kodak8 && want8 && matches!((&bal, kd), (Some(Ok(bl)), Some(_)) if bl.covers(&f.1)))
         .collect();
     let ctx = NameCtx::of(roll, &job.film);
     let names = plan_names(&job.pattern, &ctx, &labels, &kodak_frame);
@@ -855,7 +927,7 @@ pub fn run_export(
             let mut kodak_here = false;
             if job.kodak8 {
                 match (&bal, kd) {
-                    (Some(Ok(bl)), Some(_)) if bl.index_of(b).is_some() => kodak_here = true,
+                    (Some(Ok(bl)), Some(_)) if bl.covers(b) => kodak_here = true,
                     (Some(Err(e)), _) => res.notes.push(format!("frame {}: plain (Kodak balance failed: {e})", pos + 1)),
                     (Some(Ok(_)), _) => res.notes.push(format!("frame {}: plain (not marked Use, so not in the roll balance)", pos + 1)),
                     _ => res.notes.push(format!("frame {}: plain (Kodak-style rendering not available for this film)", pos + 1)),
@@ -1184,7 +1256,40 @@ mod tests {
             existing: Existing::Replace,
             print: None,
             roll_adjust: Adjust::NONE,
+            slide_auto: false,
         }
+    }
+
+    /// A roll taken as slide film (the stored colour negative roll, skipped when absent): a new
+    /// one starts with Kodak's slide colour, which the export writes; automatic brightness
+    /// changes the picture and is off by default; frames not marked Use get Kodak's colour too.
+    #[test]
+    fn slide_roll_gets_the_slide_colour() {
+        let Some((mut roll, _, boxes)) = small_roll() else { return };
+        roll.mode.film = repak_lab::session::mode::FilmType::Positive;
+        let render = Render::fit(ColourPath::Slide, repak_lab::colour::NegMatrix::ZERO, &[]);
+        let e = crate::film_defaults::new_edits(&roll, boxes.clone(), &Default::default());
+        assert!(e.slide_kodak && !e.slide_auto_brightness);
+        let kd = Kd::new(&roll, &render).expect("slide colour").unwrap();
+        assert!(kd.is_slide());
+        let run = |kodak8: bool, slide_auto: bool| {
+            let out = out_dir(&format!("slide-{kodak8}-{slide_auto}"));
+            let job = ExportJob { png: true, kodak8, slide_auto, included: Vec::new(), labels: vec!["f".into()], pattern: "%frame%-%colour%".into(), ..job_of(&out, &boxes, 1) };
+            let r = run_export(&job, &roll, &render, Some(&kd), None, &AtomicBool::new(false), |_, _, _| {});
+            assert!(r.failed.is_empty() && r.notes.is_empty(), "{r:?}");
+            let got = png_idat(&out.join(if kodak8 { "f-kodak.png" } else { "f-plain.png" }));
+            let _ = std::fs::remove_dir_all(&out);
+            got
+        };
+        let (plain, kodak, auto) = (run(false, false), run(true, false), run(true, true));
+        assert!(plain != kodak && kodak != auto);
+        // The picker reads the picture the adjustments work on: its keys make the point grey.
+        let (b, bal) = (&boxes[0], Bal::Slide { auto: false });
+        let (line, px) = (b.first_line + b.lines() / 2, b.first_px + b.pixels() / 2);
+        let p = kd.sample(&roll, &render, &bal, b, line, px).unwrap();
+        let d = kd.adjust_domain();
+        let q = Adjust::NONE.neutral_at(p, &d).pixel(p, &d);
+        assert!(q.iter().all(|v| (v - q[0]).abs() <= 26.0), "{p:?} -> {q:?}");
     }
 
     /// A fresh output folder per test and process (parallel runs never share one).
@@ -1281,7 +1386,8 @@ mod tests {
         let shifts = |boxes: &[FrameBox]| {
             let kd = Kd::new(&roll, &render).expect("colour negative").unwrap();
             let bal = kd.balance(&roll, &render, boxes, Some((96, 1))).unwrap();
-            bal.rb.frames.iter().map(|f| f.fin).collect::<Vec<_>>()
+            let Bal::Roll { rb, .. } = bal else { panic!("a roll balance") };
+            rb.frames.iter().map(|f| f.fin).collect::<Vec<_>>()
         };
         let turned: Vec<FrameBox> = boxes
             .iter()
@@ -1333,6 +1439,7 @@ mod tests {
                 existing: Existing::Replace,
                 print: Some(PrintJob { sheet, copies, caption: "%frame%".into() }),
                 roll_adjust: Adjust::NONE,
+                slide_auto: false,
             };
             let r = run_export(&job, &roll, &a.render, kd.as_ref(), None, &AtomicBool::new(false), |_, _, _| {});
             assert!(r.failed.is_empty(), "{r:?}");

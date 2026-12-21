@@ -1243,7 +1243,7 @@ Values and sources: docs/re/capture-scan.md §11. Code: `session/mode.rs` (`Reso
 | scan 0x82 | film duties | film duties, then a second 0x82 with the open-gate duties (end of corrections and before the motor) | film duties | film duties |
 | film detect white / film | 61000 / 54000 | 61000 / 54000 | 63500 / 61500 | 61000 / 54000 |
 | framing statistic | 255 − mean | mean | 255 − mean | 255 − mean |
-| quick look / frames | TLB path + display step | **ours**: linear transmission (corrected / 16000, no inversion); TLB's PosMatrix + `ColRev` path is not decoded | as neg, then grey (mean of R, G, B) | as bw |
+| quick look / frames | TLB path + display step | **ours**: linear transmission (corrected / 16000, no inversion); TLB's PosMatrix + `ColRev` path is decoded since 2026-12-21 (ansel.md §16, `render::slide`: the app's Kodak colour for slides) | as neg, then grey (mean of R, G, B) | as bw |
 
 `--ir` (Scratch Removal) and `--res 4` are refused before any file or USB access, with a message naming the XP
 capture they need (capture-scan.md §11.4). `scan` writes the mode into scan.toml `[mode]` (resolution 4/8/16,
@@ -1712,7 +1712,7 @@ plus the new log appended). Saved edits are set aside as `edits-before-more.toml
 
 **edits.toml** (`Edits::to_toml` / `from_toml`): `format = "repak-lab edits"`, `version = 1`, `roll_orient =
 { quarter_turns, mirror }`, `order` (film / reversed / manual), `picture_format` (auto / full / half / xpan),
-`even_light`, `ir_clean`, `film` (scan / unknown / other / code with `film_code = [product, generation]` and, optional, the chosen film's `film_name` and `film_iso`; those two also with `other`, for a chosen film without a DX code), `roll_adjust = { ... }`, `roll_noise` (noise reduction 1..100, only when on; a box has `noise` beside its `adjust`), then one `[[box]]` per box in the order shown: `lines = [first, last]`,
+`even_light`, `ir_clean`, `film` (scan / unknown / other / code with `film_code = [product, generation]` and, optional, the chosen film's `film_name` and `film_iso`; those two also with `other`, for a chosen film without a DX code), `roll_adjust = { ... }`, `roll_noise` (noise reduction 1..100, only when on; a box has `noise` beside its `adjust`), `roll_tone_warm` / `roll_tone_sepia` (B&W: Kodak's tone 1..100, only when on; a box has `tone_warm` / `tone_sepia`), `slide_kodak = true` and `slide_auto_brightness = true` (slides, only when on), then one `[[box]]` per box in the order shown: `lines = [first, last]`,
 `pixels = [first, last]`, `origin` (auto / user), `include`, `orient = { ... }` (absent: the roll's), `adjust = {
 ... }` (absent: the roll's; `{}`: its own, neutral). An adjust table holds the non-zero controls by their
 `adjust::CONTROLS` keys and the non-identity curves as `curve_rgb = [[x, y], ...]` (0..255).

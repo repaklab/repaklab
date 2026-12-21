@@ -41,6 +41,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 toml = "1.2"
 serde = { version = "1", features = ["derive"] }
 
+# macOS: Quit through the window's close path (src/macos_quit.rs); the same objc2 Slint uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
 [build-dependencies]
 slint-build = "1.19"
 # The exe's icon and version information on Windows (build.rs; does nothing for other targets).

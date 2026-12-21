@@ -680,6 +680,26 @@ renderer.
 No driver needed (IOKit). Unsigned `.app` in v1 (Gatekeeper: right-click > Open); signing and notarisation later.
 Not tested on hardware yet: first macOS run is a hardware milestone.
 
+**Quit goes through the close path (2026-12-21, `src/macos_quit.rs`).** Cmd+Q ended the app without the
+unsaved-edits prompt (and would have skipped a running scan's clean stop path). Cause, from the sources
+(Slint 1.19.1, winit 0.30.13, muda 0.21.2): Slint's backend-selector enables the winit backend's `muda`
+feature, which turns winit's own menu off (`i-slint-backend-winit` lib.rs `BackendBuilder::build`,
+`with_default_menu(false)`) and installs muda's default app menu when the window has no `MenuBar`
+(winitwindowadapter.rs, `MudaAdapter::setup_default_menu_bar`); its Quit item is
+`PredefinedMenuItem::quit` (muda.rs `create_app_menu`), selector `terminate:` (muda
+platform_impl/macos/mod.rs). winit's application delegate (`WinitApplicationDelegate`,
+platform_impl/macos/app_state.rs) answers only `applicationDidFinishLaunching:` and
+`applicationWillTerminate:`, so `-[NSApplication terminate:]` proceeds straight to exit; no
+`CloseRequested` reaches Slint. The Dock's Quit and logout end in `terminate:` too. Fix: after the
+window is created, `route_quit` adds `applicationShouldTerminate:` to the delegate's class at run time
+(objc2 `class_addMethod`, encoding `Q@:@`): it answers `NSTerminateCancel` and, on the next event-loop
+turn, dispatches `CloseRequested` to the window, the close button's exact path (prompt, clean stop,
+window hides, event loop ends, `main` returns). The menu stays as it was ("Quit Repak Lab", Cmd+Q).
+Side effect: a logout or shutdown is cancelled by the app (macOS reports it) and the close path runs;
+the user logs out again once the app has closed. Not chosen: a Slint `MenuBar` with a `role: quit`
+item (also replaces muda's Quit, but covers neither the Dock nor logout, and would show a menu bar on
+Windows/Linux).
+
 ### 5.4 Slint licence
 
 Slint is offered under GPL-3.0-only OR Slint Royalty-free Desktop, Mobile and Web Applications License 2.0 OR the

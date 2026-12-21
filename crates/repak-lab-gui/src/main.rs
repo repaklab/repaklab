@@ -15,6 +15,8 @@ mod export;
 mod films;
 mod help;
 mod live;
+#[cfg(target_os = "macos")]
+mod macos_quit;
 mod recent;
 mod roll_view;
 mod settings;
@@ -1052,6 +1054,20 @@ fn main() {
                 }
             }
         });
+    }
+    // macOS: Quit (Cmd+Q, app menu, Dock, logout) takes the close button's path above instead of
+    // ending the process (docs/design/gui.md §5.3).
+    #[cfg(target_os = "macos")]
+    {
+        let weak = win.as_weak();
+        let routed = macos_quit::route_quit(move || {
+            if let Some(w) = weak.upgrade() {
+                let _ = w.window().dispatch_event_with_result(slint::platform::WindowEvent::CloseRequested);
+            }
+        });
+        if let Err(e) = routed {
+            eprintln!("Quit is not routed through the close path: {e}");
+        }
     }
 
     // ---- event pump: the UI thread only polls, bounded per tick ----

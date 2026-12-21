@@ -3960,6 +3960,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "jpeg-encoder",
+ "objc2 0.6.5",
  "repak-lab",
  "rfd",
  "serde",

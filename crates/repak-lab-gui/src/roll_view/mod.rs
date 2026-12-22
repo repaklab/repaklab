@@ -268,6 +268,8 @@ struct Loaded {
     kodak_on: bool,
     /// Slides in Kodak's colour: with Kodak's automatic brightness (saved in edits.toml).
     slide_auto: bool,
+    /// Colour negative in Kodak's colour: with Kodak's automatic tone (saved in edits.toml).
+    kodak_tone: bool,
     /// Generation the roll balance should have (bumped by every edit of the set or geometry of
     /// the frames marked Use), the balance in hand, and the bookkeeping to make a new one.
     bal_gen: u64,
@@ -599,6 +601,7 @@ impl RollUi {
             even_light: l.even_light,
             slide_kodak: Self::is_slide(l) && l.kodak_on,
             slide_auto_brightness: l.slide_auto,
+            kodak_auto_tone: !Self::is_slide(l) && l.kodak_tone,
         })
     }
 
@@ -842,6 +845,7 @@ pub fn install(win: &AppWindow, cfg_dir: Option<PathBuf>, films_dir: Option<Path
     hook!(on_hover, |r, x, y| r.hover(x, y));
     hook!(on_set_kodak, |r, on| r.set_kodak(on));
     hook!(on_set_slide_auto, |r, on| r.set_slide_auto(on));
+    hook!(on_set_kodak_tone, |r, on| r.set_kodak_tone(on));
     hook!(on_set_ir, |r, on| r.set_ir(on));
     hook!(on_adjust, |r, k, v| r.set_adjust(k.max(0) as usize, v, false));
     hook!(on_adjust_done, |r, k, v| r.set_adjust(k.max(0) as usize, v, true));

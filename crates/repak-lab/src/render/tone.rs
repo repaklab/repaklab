@@ -761,6 +761,13 @@ pub fn analyse(p: &Params, small: &[i32], w: usize, h: usize) -> Result<Op> {
 
 /// Applies the operation in place; result clipped to 0..=4095.
 pub fn apply(op: &Op, img: &mut Image12) {
+    apply_scaled(op, img, 1);
+}
+
+/// [`apply`] on a frame reduced `scale` times from the scan: CITRAS's blur keeps its reach on
+/// the picture (its sigma, in blocks, divided by `scale`; Kodak's edge threshold follows sigma,
+/// so it keeps its sensitivity too). `scale` 1 is [`apply`].
+pub fn apply_scaled(op: &Op, img: &mut Image12, scale: usize) {
     match op {
         Op::None => {}
         Op::Ast { t, s } => {
@@ -773,9 +780,12 @@ pub fn apply(op: &Op, img: &mut Image12) {
                 }
             }
         }
-        Op::Citras { t } => citras(img, t),
+        Op::Citras { t } => citras(img, t, CITRAS_SIGMA / scale.max(1) as f64),
     }
 }
+
+/// CITRAS's blur in 8-pixel blocks at full size.
+const CITRAS_SIGMA: f64 = 8.25;
 
 fn reflect(i: i64, n: usize) -> usize {
     let n = n as i64;
@@ -841,10 +851,10 @@ fn upsample(a: &[i64], w: usize, h: usize, f: usize) -> Vec<i64> {
     out
 }
 
-/// CITRAS with its defaults: sigma 8.25 blocks, 8-pixel blocks, minimum avoidance 70.
-fn citras(img: &mut Image12, t: &[i64]) {
+/// CITRAS with its defaults (8-pixel blocks, minimum avoidance 70) and a blur of `sigma` blocks
+/// (Kodak's: [`CITRAS_SIGMA`]).
+fn citras(img: &mut Image12, t: &[i64], sigma: f64) {
     const BS: usize = 8;
-    const SIGMA: f64 = 8.25;
     const MIN_AV: i64 = 70;
     const MAX_GRAD: i64 = 4095;
     let (w, h) = (img.w, img.h);
@@ -865,11 +875,11 @@ fn citras(img: &mut Image12, t: &[i64]) {
         }
     }
     // Gaussian blur (normalised kernel, mirror padding), rounded, clipped.
-    let kn = (1 - 2 * ftol(-3.0 * SIGMA)) as usize;
+    let kn = (1 - 2 * ftol(-3.0 * sigma)) as usize;
     let r = (kn / 2) as i64;
     let mut k: Vec<f64> = (0..kn).map(|i| {
         let x = i as f64 - r as f64;
-        (-(x * x) / (2.0 * SIGMA * SIGMA)).exp()
+        (-(x * x) / (2.0 * sigma * sigma)).exp()
     }).collect();
     let ks: f64 = k.iter().sum();
     for v in &mut k {
@@ -896,7 +906,7 @@ fn citras(img: &mut Image12, t: &[i64]) {
         }
     }
     // Avoidance per block from the local gradient.
-    let high = ftol(8057.2168125 / (SIGMA * SIGMA)).clamp(1, MAX_GRAD);
+    let high = ftol(8057.2168125 / (sigma * sigma)).clamp(1, MAX_GRAD);
     let low = ftol(high as f64 * 0.1273 - 18.0).max(0);
     let mut tab = vec![MIN_AV; MAX_GRAD as usize + 1];
     for v in tab.iter_mut().take(low as usize + 1) {
@@ -965,5 +975,41 @@ mod tests {
         assert_eq!((raw[lo], raw[1550], raw[hi]), (1200, 1550, 2000));
         assert_eq!((raw[lo - 10], raw[hi + 10]), (1190, 2010));
         assert!(raw.windows(2).all(|w| w[1] >= w[0]));
+    }
+
+    /// CITRAS on a half-size frame with the blur scaled comes out as the full-size result
+    /// reduced, closer than with Kodak's full-size blur (the view must look like the export).
+    #[test]
+    fn citras_keeps_its_reach_when_reduced() {
+        let (w, h) = (960, 640);
+        let px = |x: usize, y: usize| -> u16 {
+            let (dx, dy) = (x as f64 - 300.0, y as f64 - 320.0);
+            if dx * dx + dy * dy < 150.0 * 150.0 { 700 } else if x < 480 { 1500 } else { 3200 }
+        };
+        let full = Image12 { w, h, data: (0..w * h).flat_map(|i| [px(i % w, i / w); 3]).collect() };
+        let half = |img: &Image12| Image12 {
+            w: img.w / 2,
+            h: img.h / 2,
+            data: (0..img.w / 2 * img.h / 2)
+                .flat_map(|i| {
+                    let (x, y) = (i % (img.w / 2) * 2, i / (img.w / 2) * 2);
+                    std::array::from_fn::<u16, 3, _>(|c| {
+                        let s: u32 = [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|(a, b)| img.data[((y + b) * img.w + x + a) * 3 + c] as u32).sum();
+                        ((s + 2) / 4) as u16
+                    })
+                })
+                .collect(),
+        };
+        let op = Op::Citras { t: (0..4096).map(|v| v / 2 + 1000).collect() };
+        let mut big = Image12 { w, h, data: full.data.clone() };
+        apply(&op, &mut big);
+        let want = half(&big);
+        let diff = |scale: usize| {
+            let mut img = half(&full);
+            apply_scaled(&op, &mut img, scale);
+            img.data.iter().zip(&want.data).map(|(a, b)| (*a as f64 - *b as f64).abs()).sum::<f64>() / img.data.len() as f64
+        };
+        let (scaled, unscaled) = (diff(2), diff(1));
+        assert!(scaled < unscaled * 0.5, "scaled {scaled:.1}, unscaled {unscaled:.1}");
     }
 }

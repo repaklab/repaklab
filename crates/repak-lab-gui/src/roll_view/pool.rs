@@ -150,11 +150,11 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
                 let p = match (&job.kodak, &ctx.kd) {
                     (Some((_, bal)), Some(kd)) if noise != Noise::OFF => planes(&job, patch.as_deref(), false)
                         .and_then(|full| denoise::kodak12(&full, scale, &noise).map_err(text))
-                        .and_then(|img| kd.balanced(&ctx.roll, &ctx.render, bal, &job.bx, img))
+                        .and_then(|img| kd.balanced(&ctx.roll, &ctx.render, bal, &job.bx, img, scale))
                         .map(Prep::Kodak),
                     (Some((_, bal)), Some(kd)) => kd
                         .frame12(&ctx.roll, &ctx.render, &job.bx, scale, patch.as_deref())
-                        .and_then(|img| kd.balanced(&ctx.roll, &ctx.render, bal, &job.bx, img))
+                        .and_then(|img| kd.balanced(&ctx.roll, &ctx.render, bal, &job.bx, img, scale))
                         .map(Prep::Kodak),
                     _ if noise != Noise::OFF => planes(&job, patch.as_deref(), true)
                         .and_then(|full| denoise::plain_x(&full, &ctx.render, scale, &noise, &job.adjust).map_err(text))

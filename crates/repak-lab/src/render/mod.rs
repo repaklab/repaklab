@@ -377,6 +377,12 @@ impl Kodak {
     /// image) works on the unfiltered frame, and the exposure level that gates Auto is the
     /// balance's. With [`pnr::Noise::OFF`] nothing changes.
     pub fn prepare_with(&self, img: &mut Image12, roll: &RollBalance, i: usize, with_tone: bool, noise: &pnr::Noise) -> Result<tone::Op> {
+        self.prepare_scaled(img, roll, i, with_tone, noise, 1)
+    }
+
+    /// [`Self::prepare_with`] on a frame reduced `scale` times from the scan (views and
+    /// thumbnails): the tone stage's local contrast keeps its reach on the picture.
+    pub fn prepare_scaled(&self, img: &mut Image12, roll: &RollBalance, i: usize, with_tone: bool, noise: &pnr::Noise, scale: usize) -> Result<tone::Op> {
         let b = &roll.frames[i];
         let op = if with_tone {
             // Tone analysis image: the raw frame plus the balance shifts, clipped (no film LUT
@@ -396,7 +402,7 @@ impl Kodak {
         if (self.falloff.exposure_min..=self.falloff.exposure_max).contains(&level) {
             self.falloff.apply(&mut img.data, img.w, img.h);
         }
-        tone::apply(&op, img);
+        tone::apply_scaled(&op, img, scale);
         Ok(op)
     }
 

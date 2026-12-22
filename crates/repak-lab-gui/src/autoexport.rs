@@ -77,6 +77,7 @@ pub fn run(dir: &Path, pattern: &str, defaults: &FilmDefaults, cancel: &AtomicBo
         // Slides: as the roll is shown (a new one starts with Kodak's colour).
         kodak8: kd.as_ref().is_some_and(|k| !k.is_slide() || edits.slide_kodak),
         slide_auto: edits.slide_auto_brightness,
+        kodak_tone: edits.kodak_auto_tone,
         film: edits.film,
         frames,
         included,

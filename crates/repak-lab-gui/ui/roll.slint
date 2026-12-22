@@ -120,6 +120,8 @@ export global RollState {
     in property <string> kodak-note;
     in property <bool> is-slide;
     in-out property <bool> slide-auto;
+    // Colour negative in Kodak's colour: Kodak's automatic tone (its Premium look).
+    in-out property <bool> kodak-tone;
     // Dust and scratch removal with the roll's infrared scan (rolls scanned with IR only).
     in property <bool> ir-available;
     in-out property <bool> ir-on;
@@ -290,6 +292,7 @@ export global RollState {
 
     callback set-kodak(bool);
     callback set-slide-auto(bool);
+    callback set-kodak-tone(bool);
     callback set-ir(bool);
     callback film-open();
     callback film-close();
@@ -1689,6 +1692,17 @@ export component RenderingSection inherits Section {
     if RollState.is-slide && RollState.kodak-on: Label {
         text: RollState.slide-auto ? "Kodak sets each slide's brightness and colour balance from its picture. Light slides can come out darker."
             : "Off: each slide keeps its own brightness and colour.";
+        secondary: true;
+        small: true;
+    }
+    if !RollState.is-slide && RollState.kodak-available && !RollState.is-bw: Toggle {
+        text: "Automatic tone";
+        checked <=> RollState.kodak-tone;
+        enabled: RollState.kodak-on;
+        toggled(on) => { RollState.set-kodak-tone(on); }
+    }
+    if !RollState.is-slide && RollState.kodak-available && !RollState.is-bw && RollState.kodak-on && RollState.kodak-tone: Label {
+        text: "Kodak's Premium look: lifts shadows and evens out contrast in each frame. Bright skies can lose some detail.";
         secondary: true;
         small: true;
     }

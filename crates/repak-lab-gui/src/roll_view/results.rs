@@ -72,6 +72,11 @@ impl RollUi {
                 l.bal_busy = false;
                 match result {
                     Ok(b) => {
+                        // Automatic tone switched while it ran.
+                        let b = match &*b {
+                            Bal::Roll { tone, .. } if *tone != l.kodak_tone => Arc::new(b.with_tone(l.kodak_tone)),
+                            _ => b,
+                        };
                         l.bal = Some((bgen, b));
                         l.bal_err = None;
                         // Edits made while it ran: the next balance follows.
@@ -175,6 +180,7 @@ impl RollUi {
             seq: 0,
             kodak_on: !slide || o.edits.slide_kodak,
             slide_auto,
+            kodak_tone: o.edits.kodak_auto_tone,
             bal_gen: 1,
             bal: slide.then(|| (1, Arc::new(Bal::Slide { auto: slide_auto }))),
             bal_due: Some(Instant::now()),

@@ -1238,6 +1238,21 @@ same `export::Kd` as colour negative (`Engine::Slide`); Plain = the linear view 
   used a colour negative roll marked as slide film.
 - Script actions `kodak:0|1`, `slideauto:0|1`.
 
+### 7.11 Automatic tone (2026-12-23)
+
+Colour negative rolls in Kodak's colour have an **Automatic tone** switch in the Colour section, off by default:
+Kodak's tone stage (`render::tone`: CNA, DRA, then CITRAS or AST per frame; ansel.md), which Kodak's software ran
+only for its Premium output. It lifts shadows and evens out contrast; bright skies can lose some detail.
+- Saved with the roll (`kodak_auto_tone`, §4.6); carried by `Bal::Roll { tone }`, so switching it keeps the roll
+  balance and only makes the frames again. Export and "Export each roll" follow the roll's setting; export.txt
+  says when it was on.
+- CITRAS is spatial (8-pixel blocks, blur sigma 8.25 blocks at full size). On a reduced frame (view, thumbnails)
+  its sigma is divided by the reduction (`tone::apply_scaled`; Kodak's edge threshold follows sigma), so the
+  screen looks like the full-size file. Full size is unchanged (the CLI's `--kodak-tone` output is the same).
+- Not compared with Kodak's own Premium output: no Premium reference exists. Before/after on the
+  2026-12-10_2245 roll: brighter shadows on every frame, 6 to 14 levels brighter on average on high-contrast ones.
+- Script action `kodaktone:0|1`.
+
 ### 7.4 Rules
 
 - Screens (`app.slint`, `roll.slint`) use only `components.slint` and layouts; every colour, size and spacing

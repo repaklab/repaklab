@@ -40,6 +40,7 @@ impl RollUi {
         g.set_kodak_note(l.map_or_else(String::new, Self::kodak_note).into());
         g.set_is_slide(l.is_some_and(Self::is_slide));
         g.set_slide_auto(l.is_some_and(|l| l.slide_auto));
+        g.set_kodak_tone(l.is_some_and(|l| l.kodak_tone));
         g.set_ir_available(l.is_some_and(|l| l.ctx.ir.is_some()));
         g.set_ir_on(l.is_some_and(|l| l.ir_on));
         g.set_ir_note(
@@ -453,10 +454,10 @@ impl RollUi {
         }
         l.bal_busy = true;
         let dx = kd.resolve(&l.film).0;
-        let (ctx, tx, epoch, bgen) = (l.ctx.clone(), self.tx.clone(), self.epoch, l.bal_gen);
+        let (ctx, tx, epoch, bgen, tone) = (l.ctx.clone(), self.tx.clone(), self.epoch, l.bal_gen, l.kodak_tone);
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let result = kd.balance(&ctx.roll, &ctx.render, &boxes, dx).map(Arc::new);
+            let result = kd.balance(&ctx.roll, &ctx.render, &boxes, dx, tone).map(Arc::new);
             eprintln!("[roll] Kodak roll balance over {} frames in {:.1} s", boxes.len(), t0.elapsed().as_secs_f32());
             let _ = tx.send(Msg::Balance { epoch, bgen, result });
         });
@@ -510,6 +511,28 @@ impl RollUi {
         l.slide_auto = on;
         l.bal_gen += 1;
         l.bal = Some((l.bal_gen, Arc::new(Bal::Slide { auto: on })));
+        l.view = None;
+        self.mark_dirty();
+        self.requeue_all();
+    }
+
+    /// Colour negative in Kodak's colour: Kodak's automatic tone (its Premium look) on or off,
+    /// for every frame. The roll balance stays; only the frames are made again.
+    pub fn set_kodak_tone(&mut self, on: bool) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        if Self::is_slide(l) || l.kodak_tone == on {
+            return;
+        }
+        l.kodak_tone = on;
+        // A new generation for the frames made with it; a balance already due stays due.
+        if let Some((_, b)) = l.bal.take() {
+            let caught_up = l.bal_tried == l.bal_gen;
+            l.bal_gen += 1;
+            if caught_up {
+                l.bal_tried = l.bal_gen;
+            }
+            l.bal = Some((l.bal_gen, Arc::new(b.with_tone(on))));
+        }
         l.view = None;
         self.mark_dirty();
         self.requeue_all();

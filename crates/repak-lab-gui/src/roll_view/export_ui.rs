@@ -52,6 +52,7 @@ impl RollUi {
             ir_clean: Self::want_ir(l),
             roll_adjust: l.roll_adjust,
             slide_auto: l.slide_auto,
+            kodak_tone: l.kodak_tone,
         };
         // Files that are already there: ask first (Replace / Skip existing / Cancel export), so
         // a cancel leaves the folder untouched.

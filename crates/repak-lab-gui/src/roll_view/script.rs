@@ -149,6 +149,8 @@ impl RollUi {
                 "kodak" => self.set_kodak(num(1) != 0.0),
                 // slideauto:0|1: slides, Kodak's automatic brightness.
                 "slideauto" => self.set_slide_auto(num(1) != 0.0),
+                // kodaktone:0|1: colour negative, Kodak's automatic tone.
+                "kodaktone" => self.set_kodak_tone(num(1) != 0.0),
                 "pick" => self.pick_neutral(num(1), num(2)),
                 // redeye:FX:FY: the red-eye tool armed and clicked there (it stays armed, so
                 // its markers show); redeyeoff, redeyeclear.

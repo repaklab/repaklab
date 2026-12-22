@@ -460,6 +460,9 @@ pub struct Edits {
     pub slide_kodak: bool,
     /// Slides in Kodak's colour: Kodak's balance per frame, made from its picture.
     pub slide_auto_brightness: bool,
+    /// Colour negative in Kodak's colour: Kodak's automatic tone ([`crate::render::tone`], its
+    /// Premium look) on every frame.
+    pub kodak_auto_tone: bool,
 }
 
 impl Default for Edits {
@@ -475,6 +478,7 @@ impl Default for Edits {
             even_light: true,
             slide_kodak: false,
             slide_auto_brightness: false,
+            kodak_auto_tone: false,
         }
     }
 }
@@ -544,6 +548,9 @@ impl Edits {
         if self.slide_auto_brightness {
             t.push_str("slide_auto_brightness = true\n");
         }
+        if self.kodak_auto_tone {
+            t.push_str("kodak_auto_tone = true\n");
+        }
         for b in &self.boxes {
             t.push_str(&format!(
                 "\n[[box]]\nlines = [{}, {}]\npixels = [{}, {}]\norigin = \"{}\"\ninclude = {}\n",
@@ -606,6 +613,7 @@ impl Edits {
         e.roll_adjust = adjust_read(&t, "roll_")?.unwrap_or(Adjust::NONE);
         e.slide_kodak = b("slide_kodak", false);
         e.slide_auto_brightness = b("slide_auto_brightness", false);
+        e.kodak_auto_tone = b("kodak_auto_tone", false);
         for (n, bx) in t.get("box").and_then(toml::Value::as_array).map(Vec::as_slice).unwrap_or_default().iter().enumerate() {
             let bad = |w: &str| format!("box {}: {w}", n + 1);
             let bt = bx.as_table().ok_or_else(|| bad("not a table"))?;
@@ -935,9 +943,9 @@ mod tests {
         own.grade.sat[3] = 15;
         assert_eq!(own.tone_preset(), (Some(1), 16));
         e.boxes[1].adjust = Some(own);
-        (e.slide_kodak, e.slide_auto_brightness) = (true, true);
+        (e.slide_kodak, e.slide_auto_brightness, e.kodak_auto_tone) = (true, true, true);
         let t = e.to_toml();
-        assert!(t.contains("roll_adjust = {}\nroll_tone_sepia = 100\nslide_kodak = true\nslide_auto_brightness = true\n"), "{t}");
+        assert!(t.contains("roll_adjust = {}\nroll_tone_sepia = 100\nslide_kodak = true\nslide_auto_brightness = true\nkodak_auto_tone = true\n"), "{t}");
         assert!(t.contains("adjust = { contrast = 3, global_hue = 35, global_sat = 15 }\n"), "{t}");
         assert_eq!(Edits::from_toml(&t).unwrap(), e);
         // Another preset takes the place of the one there; none leaves nothing behind.

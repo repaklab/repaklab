@@ -1102,16 +1102,23 @@ look and show as Warm / Sepia; picking the preset again gives Kodak's.
 
 *Red-eye* (2026-12-22, ours: Kodak's software stored a red-eye box but never applied it). The
 adjust panel's **Red-eye** button arms a click on the frame view (crosshair; the button again or
-Esc ends it). A click looks for the pupil in the view shown (`redeye::find`): within 4 % of the
-frame's short side, the red pixel nearest the click (red at least 40 % above the larger of green and
-blue, not dark) and the red pixels joined to it; it must end inside that circle and be compact and
-roundish (second-moment axes within 2 : 1, filling at least 45 % of its box), so lips and red
-clothing are refused with "No red eye found here." in the status line. A found pupil is kept as
-`[line, pixel, radius]` in strip coordinates (the patch's box radius plus 25 %), so it stays on the
-eye through rotate, mirror and box edits. The fix (`redeye::fix_rgb8`, `fix_x`) runs on every
-rendering of the frame after the colour and the adjustments, before turning: in the circle, red goes
-to the mean of green and blue, fully in the inner three quarters and fading to the edge, weighted by
-how red the pixel is (redness 0.25..0.4), so skin and near-white catchlights keep their exact values.
+Esc ends it). A click looks for the pupil in the view shown (`redeye::find`), within a search circle of 4 % of
+the frame's short side. Redness ((R - max(G, B)) / R) and lightness are smoothed against grain; near
+the click the spot must be redder (at least 0.3, and 0.06 above the circle's median) and darker (0.1
+below the median lightness) than its surroundings. Flash photos on colour negative often give a dull,
+dark red pupil with redness hardly above warm skin (frame 22 of 2026-12-11_1815: pupil about
+105/55/55 on skin about 185/125/120), so the pupil's extent comes from its darkness: 16 rays from a
+centre run until they leave the samples darker than halfway to the surroundings (near-white
+catchlights count as pupil, short gaps are skipped), and the centre moves to where opposite rays
+balance. The typical (median) ray is the radius, so a leak into lashes along a few rays does not
+count; uneven rays (75th over 25th percentile above 2, e.g. lips) or long ones (over 0.6 of the
+search circle, e.g. clothing) are refused with "No red eye found here." in the status line. A found
+pupil is kept as `[line, pixel, radius]` in strip coordinates (the median ray plus 20 %), so it stays
+on the eye through rotate, mirror and box edits. The fix (`redeye::fix_rgb8`, `fix_x`) runs on every
+rendering of the frame after the colour and the adjustments, before turning: in the circle, red pixels
+go to a neutral grey at the mean of green and blue (red alone would leave lashes in the circle
+green), fully in the inner three quarters and fading to the edge, weighted by how red the pixel is
+(redness 0.25..0.4), so skin and near-white catchlights keep their exact values.
 Plain colour works on the display values through the output gamma (`Roll::frame_x` for the 16-bit
 TIFF, `x_to_rgb8` for 8-bit and the view), Kodak's on its 8-bit output (`Kd::finish`: view, JPEG,
 PNG, print pages); the same pixels change in both. While armed, each eye shows a ring; a click inside

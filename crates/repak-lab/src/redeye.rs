@@ -1,7 +1,7 @@
 //! Red-eye removal (ours; docs/design/gui.md §7.8): a click near a flash-lit pupil finds the
 //! round red patch around it ([`find`]); the frame keeps the patch as an [`Eye`] in strip
-//! coordinates, and every rendering of the frame turns the red of that patch to a neutral grey at
-//! its green and blue ([`fix_rgb8`], [`fix_x`]), after the colour and the adjustments, before the
+//! coordinates, and every rendering of the frame turns the coloured dark pixels of that patch to a
+//! dark neutral grey ([`fix_rgb8`], [`fix_x`]), after the colour and the adjustments, before the
 //! frame is turned. Near-white catchlights and skin around the pupil are left alone.
 
 use crate::roll::FrameBox;
@@ -314,30 +314,64 @@ impl Pixels for Linear<'_> {
     }
 }
 
-/// The fix on `p` (`w` x `h`): inside each spot, red pixels are turned to a neutral grey at the
-/// mean of their green and blue (so a red pupil goes dark, and lashes caught in the spot do not go
-/// green), fully in the inner three quarters of the radius and fading out to its edge, and the
-/// more so the redder they are. Pixels that are not red (skin, catchlights) keep their values
-/// exactly.
+/// How dark the fix makes the pupil: its darkest channel times this.
+const DARKEN: f32 = 0.9;
+
+fn lightness(v: [f32; 3]) -> f32 {
+    (v[0] + v[1] + v[2]) / 3.0
+}
+
+/// The fix on `p` (`w` x `h`): inside each spot, the coloured pixels darker than the spot's
+/// surroundings (the pupil, with its red cast and the purple rim of a catchlight) become a dark
+/// neutral grey, fully in the inner three quarters of the radius and fading out to its edge.
+/// Dark is judged against the spot itself: between its darkest pixels and the median of the ring
+/// around it (skin, the white of the eye), so a pupil rendered light still goes dark. Neutral
+/// pixels keep their texture; pixels as light as the surroundings (skin, catchlights) keep their
+/// values exactly.
 fn fix(p: &mut impl Pixels, w: usize, h: usize, spots: &[Spot]) {
     for s in spots {
         if s.r <= 0.0 {
             continue;
         }
-        let span = |c: f64, n: usize| ((c - s.r).floor().max(0.0) as usize, ((c + s.r).ceil() + 1.0).clamp(0.0, n as f64) as usize);
-        let ((x0, x1), (y0, y1)) = (span(s.x, w), span(s.y, h));
+        let span = |c: f64, n: usize, r: f64| ((c - r).floor().max(0.0) as usize, ((c + r).ceil() + 1.0).clamp(0.0, n as f64) as usize);
+        let dist = |x: usize, y: usize| ((x as f64 - s.x).powi(2) + (y as f64 - s.y).powi(2)).sqrt() / s.r;
+        let ((ox0, ox1), (oy0, oy1)) = (span(s.x, w, 2.0 * s.r), span(s.y, h, 2.0 * s.r));
+        let (mut inner, mut ring) = (Vec::new(), Vec::new());
+        for y in oy0..oy1 {
+            for x in ox0..ox1 {
+                let d = dist(x, y);
+                if d < 1.0 {
+                    inner.push(lightness(p.get(y * w + x)));
+                } else if d < 2.0 {
+                    ring.push(lightness(p.get(y * w + x)));
+                }
+            }
+        }
+        if inner.is_empty() || ring.is_empty() {
+            continue;
+        }
+        inner.sort_by(f32::total_cmp);
+        ring.sort_by(f32::total_cmp);
+        let (dark, base) = (inner[inner.len() / 10], ring[ring.len() / 2]);
+        if base - dark < 0.05 {
+            continue;
+        }
+        let (lo, hi) = (dark + 0.25 * (base - dark), dark + 0.75 * (base - dark));
+        let ((x0, x1), (y0, y1)) = (span(s.x, w, s.r), span(s.y, h, s.r));
         for y in y0..y1 {
             for x in x0..x1 {
-                let d = ((x as f64 - s.x).powi(2) + (y as f64 - s.y).powi(2)).sqrt() / s.r;
+                let d = dist(x, y);
                 if d >= 1.0 {
                     continue;
                 }
                 let i = y * w + x;
                 let v = p.get(i);
                 let feather = ((1.0 - d as f32) / 0.25).min(1.0);
-                let k = feather * smoothstep(0.25, 0.4, redness(v)) * smoothstep(0.08, 0.16, v[0]);
-                let target = (v[1] + v[2]) / 2.0;
-                if k > 0.0 && target < v[0] {
+                let (mx, mn) = (v[0].max(v[1]).max(v[2]), v[0].min(v[1]).min(v[2]));
+                let colour = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
+                let k = feather * smoothstep(0.08, 0.25, colour) * (1.0 - smoothstep(lo, hi, lightness(v)));
+                if k > 0.0 {
+                    let target = DARKEN * v[0].min(v[1]).min(v[2]);
                     p.set(i, v.map(|c| c + k * (target - c)));
                 }
             }

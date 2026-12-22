@@ -1115,10 +1115,14 @@ count; uneven rays (75th over 25th percentile above 2, e.g. lips) or long ones (
 search circle, e.g. clothing) are refused with "No red eye found here." in the status line. A found
 pupil is kept as `[line, pixel, radius]` in strip coordinates (the median ray plus 20 %), so it stays
 on the eye through rotate, mirror and box edits. The fix (`redeye::fix_rgb8`, `fix_x`) runs on every
-rendering of the frame after the colour and the adjustments, before turning: in the circle, red pixels
-go to a neutral grey at the mean of green and blue (red alone would leave lashes in the circle
-green), fully in the inner three quarters and fading to the edge, weighted by how red the pixel is
-(redness 0.25..0.4), so skin and near-white catchlights keep their exact values.
+rendering of the frame after the colour and the adjustments, before turning: in the circle, coloured
+pixels (saturation 0.08..0.25) darker than the surroundings go to a dark neutral grey (0.9 of their
+darkest channel), fully in the inner three quarters and fading to the edge. Dark is judged per eye:
+between the circle's darkest tenth and the median lightness of the ring out to twice the radius
+(fully below a quarter of the way, not at all above three quarters), so a pupil that renders light
+(the app's view showed a neutralised pupil as mid-grey with a purple catchlight rim) still goes
+dark, while skin and near-white catchlights keep their exact values. Red alone, pulled to green and
+blue, left lashes green and the catchlight's purple rim as it was.
 Plain colour works on the display values through the output gamma (`Roll::frame_x` for the 16-bit
 TIFF, `x_to_rgb8` for 8-bit and the view), Kodak's on its 8-bit output (`Kd::finish`: view, JPEG,
 PNG, print pages); the same pixels change in both. While armed, each eye shows a ring; a click inside

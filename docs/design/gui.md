@@ -1100,7 +1100,10 @@ neutral grey of the same lightness, which our picture already is. Selenium and C
 grading zone). Rolls saved with the older Warm and Sepia tints (hue 35 and 28 in the adjust table) keep their
 look and show as Warm / Sepia; picking the preset again gives Kodak's.
 
-*Red-eye* (2026-12-22, ours: Kodak's software stored a red-eye box but never applied it). The
+*Red-eye* (2026-12-22, ours: Kodak's software stored a red-eye box but never applied it).
+**Parked** (user decision 2026-12-22): it still did not work on the frame-22 test photo, so the
+buttons are out of the panel and `redeye::PARKED` stops renderings applying saved eyes (they stay
+in edits.toml) until it can be tested on suitable photos. What follows is the parked design. The
 adjust panel's **Red-eye** button arms a click on the frame view (crosshair; the button again or
 Esc ends it). A click looks for the pupil in the view shown (`redeye::find`), within a search circle of 4 % of
 the frame's short side. Redness ((R - max(G, B)) / R) and lightness are smoothed against grain; near

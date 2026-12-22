@@ -499,7 +499,9 @@ impl Roll {
     pub fn frame_x(&self, b: &FrameBox, render: &Render, scale: usize, patch: Option<&Patch>, adj: &Adjust, iso: Option<u32>) -> Result<(usize, usize, Vec<f32>), RollError> {
         let (w, h, mut data) = self.frame_x_denoised(b, render, scale, patch, adj, iso)?;
         adj.apply_display(&mut data, w, h, render, scale);
-        crate::redeye::fix_x(b, w, h, &mut data);
+        if !crate::redeye::PARKED {
+            crate::redeye::fix_x(b, w, h, &mut data);
+        }
         Ok((w, h, data))
     }
 
@@ -574,7 +576,9 @@ pub fn to8(v: f32) -> u8 {
 #[allow(clippy::too_many_arguments)]
 pub fn x_to_rgb8(render: &Render, b: &FrameBox, w: usize, h: usize, mut x: Vec<f32>, orient: Orient, adj: &Adjust, scale: usize) -> Rgb8 {
     adj.apply_display(&mut x, w, h, render, scale);
-    crate::redeye::fix_x(b, w, h, &mut x);
+    if !crate::redeye::PARKED {
+        crate::redeye::fix_x(b, w, h, &mut x);
+    }
     let data: Vec<u8> = x.iter().map(|&v| to8(v)).collect();
     let (w, h, rgb) = orient.apply(&data, w, h);
     Rgb8 { w, h, rgb }

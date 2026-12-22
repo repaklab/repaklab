@@ -6,6 +6,10 @@
 
 use crate::roll::FrameBox;
 
+/// Red-eye is parked (user decision 2026-12-22: it did not work on the test photo; no tool in
+/// the app, saved eyes are kept in edits.toml but not applied) until it can be tested properly.
+pub const PARKED: bool = true;
+
 /// The most eyes one frame keeps.
 pub const MAX_EYES: usize = 16;
 

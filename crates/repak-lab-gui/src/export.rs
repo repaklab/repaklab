@@ -278,7 +278,9 @@ impl Kd {
             Engine::Negative { kodak, .. } => kodak.finish(&mut img, adj, scale),
             Engine::Slide { slide, .. } => slide.finish(&mut img, adj, scale),
         };
-        repak_lab::redeye::fix_rgb8(b, img.w, img.h, &mut rgb);
+        if !repak_lab::redeye::PARKED {
+            repak_lab::redeye::fix_rgb8(b, img.w, img.h, &mut rgb);
+        }
         let (w, h, rgb) = orient.apply(&rgb, img.w, img.h);
         Rgb8 { w, h, rgb }
     }

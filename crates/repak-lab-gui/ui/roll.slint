@@ -1329,24 +1329,6 @@ export component AdjustSection inherits Section {
         enabled: RollState.has-selection;
         clicked => { RollState.set-picking(!RollState.adj-picking); }
     }
-    // Red-eye (this frame only, whatever "Apply to" says; never copied with the settings).
-    HorizontalLayout {
-        spacing: 8px;
-        Button {
-            horizontal-stretch: 1;
-            text: RollState.redeye-armed ? "Click an eye... (Esc)" : "Red-eye";
-            kind: RollState.redeye-armed ? ButtonKind.primary : ButtonKind.secondary;
-            enabled: RollState.has-selection;
-            clicked => { RollState.set-redeye(!RollState.redeye-armed); }
-        }
-        Button {
-            horizontal-stretch: 1;
-            text: RollState.redeye-count > 0 ? "Clear red-eye (" + RollState.redeye-count + ")" : "Clear red-eye";
-            kind: ButtonKind.secondary;
-            enabled: RollState.has-selection && RollState.redeye-count > 0;
-            clicked => { RollState.redeye-clear(); }
-        }
-    }
     SliderRow {
         label: "Saturation";
         enabled: root.on;

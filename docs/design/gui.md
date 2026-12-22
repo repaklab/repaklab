@@ -1115,14 +1115,16 @@ count; uneven rays (75th over 25th percentile above 2, e.g. lips) or long ones (
 search circle, e.g. clothing) are refused with "No red eye found here." in the status line. A found
 pupil is kept as `[line, pixel, radius]` in strip coordinates (the median ray plus 20 %), so it stays
 on the eye through rotate, mirror and box edits. The fix (`redeye::fix_rgb8`, `fix_x`) runs on every
-rendering of the frame after the colour and the adjustments, before turning: in the circle, coloured
-pixels (saturation 0.08..0.25) darker than the surroundings go to a dark neutral grey (0.9 of their
-darkest channel), fully in the inner three quarters and fading to the edge. Dark is judged per eye:
-between the circle's darkest tenth and the median lightness of the ring out to twice the radius
-(fully below a quarter of the way, not at all above three quarters), so a pupil that renders light
-(the app's view showed a neutralised pupil as mid-grey with a purple catchlight rim) still goes
-dark, while skin and near-white catchlights keep their exact values. Red alone, pulled to green and
-blue, left lashes green and the catchlight's purple rim as it was.
+rendering of the frame after the colour and the adjustments, before turning: in the circle, red and
+magenta pixels go to a dark neutral grey at the eye's own dark level (0.9 of the circle's darkest
+tenth, or of the pixel's green and blue if darker), fully in the inner three quarters and fading to
+the edge. Red here is `(max(R, B) - G) / max(R, B)` with blue not above red by more than a quarter
+(0.28..0.4 on the mean colour of a small neighbourhood, so grain leaves no speckles, and at least
+0.24..0.3 on the pixel itself); near-white catchlights (lightness 0.8..0.9) are kept. On frame 22 of
+2026-12-11_1815 the red is a magenta glow round the catchlight (about 185/99/128), lighter than the
+red-brown iris (about 115/63/61) and about as light as the skin (about 200/150/130, which stays below
+0.3). Two earlier rules failed there: red pulled to green and blue (missed the glow's blue, left the
+pupil mid-grey) and "darker than the surroundings" (darkened the iris, missed the lighter glow).
 Plain colour works on the display values through the output gamma (`Roll::frame_x` for the 16-bit
 TIFF, `x_to_rgb8` for 8-bit and the view), Kodak's on its 8-bit output (`Kd::finish`: view, JPEG,
 PNG, print pages); the same pixels change in both. While armed, each eye shows a ring; a click inside

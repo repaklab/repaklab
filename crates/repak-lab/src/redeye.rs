@@ -1,7 +1,7 @@
 //! Red-eye removal (ours; docs/design/gui.md §7.8): a click near a flash-lit pupil finds the
 //! round red patch around it ([`find`]); the frame keeps the patch as an [`Eye`] in strip
-//! coordinates, and every rendering of the frame turns the coloured dark pixels of that patch to a
-//! dark neutral grey ([`fix_rgb8`], [`fix_x`]), after the colour and the adjustments, before the
+//! coordinates, and every rendering of the frame turns the red and magenta pixels of that patch to
+//! a dark neutral grey ([`fix_rgb8`], [`fix_x`]), after the colour and the adjustments, before the
 //! frame is turned. Near-white catchlights and skin around the pupil are left alone.
 
 use crate::roll::FrameBox;
@@ -314,50 +314,62 @@ impl Pixels for Linear<'_> {
     }
 }
 
-/// How dark the fix makes the pupil: its darkest channel times this.
+/// How dark the fix makes the pupil: the eye's own dark level (or the pixel's green and blue, if
+/// darker) times this.
 const DARKEN: f32 = 0.9;
 
 fn lightness(v: [f32; 3]) -> f32 {
     (v[0] + v[1] + v[2]) / 3.0
 }
 
-/// The fix on `p` (`w` x `h`): inside each spot, the coloured pixels darker than the spot's
-/// surroundings (the pupil, with its red cast and the purple rim of a catchlight) become a dark
-/// neutral grey, fully in the inner three quarters of the radius and fading out to its edge.
-/// Dark is judged against the spot itself: between its darkest pixels and the median of the ring
-/// around it (skin, the white of the eye), so a pupil rendered light still goes dark. Neutral
-/// pixels keep their texture; pixels as light as the surroundings (skin, catchlights) keep their
-/// values exactly.
+/// How far red (or, for the magenta glow a flash leaves around a catchlight, red or blue) stands
+/// above green (0..1). Skin stays below about 0.3; a red pupil, its glow and a red-brown iris lie
+/// above.
+fn glow(v: [f32; 3]) -> f32 {
+    let m = v[0].max(v[2]);
+    if m <= 0.0 || v[0] < v[2] * 0.8 { 0.0 } else { ((m - v[1]) / m).max(0.0) }
+}
+
+/// The fix on `p` (`w` x `h`): inside each spot, red and magenta pixels ([`glow`]: the red pupil,
+/// the glow round its catchlight, a red-brown iris) become a dark neutral grey at the eye's own
+/// dark level (its darkest tenth), so a glow lighter than the iris goes as dark as the rest of the
+/// pupil. Fully in the inner three quarters of the radius and fading out to its edge. The test
+/// runs on each pixel's neighbourhood too, so grain at the edge of the red leaves no speckles.
+/// Skin and catchlights, which are not red, keep their values exactly.
 fn fix(p: &mut impl Pixels, w: usize, h: usize, spots: &[Spot]) {
     for s in spots {
         if s.r <= 0.0 {
             continue;
         }
-        let span = |c: f64, n: usize, r: f64| ((c - r).floor().max(0.0) as usize, ((c + r).ceil() + 1.0).clamp(0.0, n as f64) as usize);
+        let span = |c: f64, n: usize| ((c - s.r).floor().max(0.0) as usize, ((c + s.r).ceil() + 1.0).clamp(0.0, n as f64) as usize);
         let dist = |x: usize, y: usize| ((x as f64 - s.x).powi(2) + (y as f64 - s.y).powi(2)).sqrt() / s.r;
-        let ((ox0, ox1), (oy0, oy1)) = (span(s.x, w, 2.0 * s.r), span(s.y, h, 2.0 * s.r));
-        let (mut inner, mut ring) = (Vec::new(), Vec::new());
-        for y in oy0..oy1 {
-            for x in ox0..ox1 {
-                let d = dist(x, y);
-                if d < 1.0 {
-                    inner.push(lightness(p.get(y * w + x)));
-                } else if d < 2.0 {
-                    ring.push(lightness(p.get(y * w + x)));
-                }
-            }
-        }
-        if inner.is_empty() || ring.is_empty() {
+        let ((x0, x1), (y0, y1)) = (span(s.x, w), span(s.y, h));
+        let mut inner: Vec<f32> =
+            (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| dist(x, y) < 1.0).map(|(x, y)| lightness(p.get(y * w + x))).collect();
+        if inner.is_empty() {
             continue;
         }
         inner.sort_by(f32::total_cmp);
-        ring.sort_by(f32::total_cmp);
-        let (dark, base) = (inner[inner.len() / 10], ring[ring.len() / 2]);
-        if base - dark < 0.05 {
-            continue;
-        }
-        let (lo, hi) = (dark + 0.25 * (base - dark), dark + 0.75 * (base - dark));
-        let ((x0, x1), (y0, y1)) = (span(s.x, w, s.r), span(s.y, h, s.r));
+        let dark = inner[inner.len() / 10];
+        // The glow test on the mean colour of each pixel's neighbourhood, so grain at the edge of
+        // the red does not leave speckles; taken before any pixel changes.
+        let n = ((s.r / 8.0).round() as usize).max(1);
+        let (sw, sh) = (x1 - x0, y1 - y0);
+        let px: Vec<[f32; 3]> = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| p.get(y * w + x)).collect();
+        let red: Vec<f32> = (0..sh)
+            .flat_map(|j| (0..sw).map(move |i| (i, j)))
+            .map(|(i, j)| {
+                let (a, b, c, d) = (j.saturating_sub(n), (j + n).min(sh - 1), i.saturating_sub(n), (i + n).min(sw - 1));
+                let mut m = [0f32; 3];
+                for jj in a..=b {
+                    for ii in c..=d {
+                        let q = px[jj * sw + ii];
+                        m = [m[0] + q[0], m[1] + q[1], m[2] + q[2]];
+                    }
+                }
+                glow(m)
+            })
+            .collect();
         for y in y0..y1 {
             for x in x0..x1 {
                 let d = dist(x, y);
@@ -365,13 +377,14 @@ fn fix(p: &mut impl Pixels, w: usize, h: usize, spots: &[Spot]) {
                     continue;
                 }
                 let i = y * w + x;
-                let v = p.get(i);
+                let v = px[(y - y0) * sw + x - x0];
                 let feather = ((1.0 - d as f32) / 0.25).min(1.0);
-                let (mx, mn) = (v[0].max(v[1]).max(v[2]), v[0].min(v[1]).min(v[2]));
-                let colour = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
-                let k = feather * smoothstep(0.08, 0.25, colour) * (1.0 - smoothstep(lo, hi, lightness(v)));
+                let k = feather
+                    * smoothstep(0.28, 0.4, red[(y - y0) * sw + x - x0])
+                    * smoothstep(0.24, 0.3, glow(v))
+                    * (1.0 - smoothstep(0.8, 0.9, lightness(v)));
                 if k > 0.0 {
-                    let target = DARKEN * v[0].min(v[1]).min(v[2]);
+                    let target = DARKEN * v[1].min(v[2]).min(dark);
                     p.set(i, v.map(|c| c + k * (target - c)));
                 }
             }

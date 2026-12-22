@@ -6,8 +6,8 @@
 // All scanner traffic goes through Rust callbacks to the worker. Built only from components.slint.
 import { AboutSlint, Palette, TextEdit } from "std-widgets.slint";
 import { Button, ButtonKind, Canvas, Caption, Check, Dialog, MonoText, Toggle, DialogFooter, EmptyState, FormField, Label, MessageLine, PanelHandle, ProgressBar, Section, Segmented, SidePanel, StatusChip, TextField, Theme, Tone } from "components.slint";
-import { AdjustSection, BoxItem, ExportBar, ExportForm, ExportReplaceForm, FilmChooser, FilmReel, FilmSection, FrameItem, FrameSection, MainFrameView, RenderingSection, RollSection, RollState, TileItem } from "roll.slint";
-export { RollState, TileItem, BoxItem, FrameItem }
+import { AdjustSection, BoxItem, ExportBar, ExportForm, ExportReplaceForm, EyeMark, FilmChooser, FilmReel, FilmSection, FrameItem, FrameSection, MainFrameView, RenderingSection, RollSection, RollState, TileItem } from "roll.slint";
+export { RollState, TileItem, BoxItem, FrameItem, EyeMark }
 
 // The app's mark (a film frame with sprocket holes) and name; a click goes home (the start view).
 component Brand inherits Rectangle {

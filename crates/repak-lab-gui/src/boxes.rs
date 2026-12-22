@@ -194,6 +194,7 @@ mod tests {
             orient: None,
             include: true,
             adjust: None,
+            red_eyes: Default::default(),
         }
     }
 

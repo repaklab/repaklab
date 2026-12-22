@@ -24,7 +24,7 @@ impl RollUi {
                 });
             }
             Msg::Frame { epoch, uid, bepoch, aepoch, adj, level, bgen, buf, hist } if epoch == self.epoch => {
-                let img = Image::from_rgb8(buf);
+                let (img, (adj, eyes)) = (Image::from_rgb8(buf), *adj);
                 let Some(l) = self.loaded.as_mut() else { return };
                 let Some(i) = l.entries.iter().position(|e| e.uid == uid) else { return };
                 if l.entries[i].epoch != bepoch {
@@ -57,11 +57,11 @@ impl RollUi {
                         l.entries[i].thumb_k = Some((bgen, img.clone()));
                     }
                     if stand_in {
-                        self.show_view(i, Level::Thumb, bgen, adj, img, None);
+                        self.show_view(i, Level::Thumb, bgen, adj, eyes, img, None);
                     }
                     self.refresh_row(i);
                 } else if l.selected == Some(i) && (level == Level::Full) == l.zoom_full && bgen == cur {
-                    self.show_view(i, level, bgen, adj, img, hist);
+                    self.show_view(i, level, bgen, adj, eyes, img, hist);
                     if !self.script.is_empty() {
                         self.run_script();
                     }
@@ -189,6 +189,7 @@ impl RollUi {
             before: false,
             clip: None,
             picking: false,
+            redeye: false,
             hist: None,
             curve_drag: None,
             curve_ch: 0,

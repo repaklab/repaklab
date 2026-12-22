@@ -373,6 +373,7 @@ mod tests {
             orient: None,
             include: true,
             adjust: None,
+            red_eyes: Default::default(),
         };
         let t0 = std::time::Instant::now();
         let p = cl.patch(&roll, &b).unwrap();

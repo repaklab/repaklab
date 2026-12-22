@@ -150,6 +150,14 @@ impl RollUi {
                 // slideauto:0|1: slides, Kodak's automatic brightness.
                 "slideauto" => self.set_slide_auto(num(1) != 0.0),
                 "pick" => self.pick_neutral(num(1), num(2)),
+                // redeye:FX:FY: the red-eye tool armed and clicked there (it stays armed, so
+                // its markers show); redeyeoff, redeyeclear.
+                "redeye" => {
+                    self.set_redeye(true);
+                    self.redeye_at(num(1), num(2));
+                }
+                "redeyeoff" => self.set_redeye(false),
+                "redeyeclear" => self.redeye_clear(),
                 "copy" => self.adjust_copy(),
                 "paste" => self.adjust_paste(),
                 "adjreset" => self.adjust_reset_all(),

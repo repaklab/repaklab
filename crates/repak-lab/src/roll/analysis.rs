@@ -445,7 +445,7 @@ impl Roll {
     pub fn frame_rgb8(&self, b: &FrameBox, render: &Render, scale: usize, orient: Orient, patch: Option<&Patch>, adj: &Adjust, iso: Option<u32>) -> Result<Rgb8, RollError> {
         let scale = scale.max(1);
         let (w, h, x) = self.frame_x_denoised(b, render, scale, patch, adj, iso)?;
-        Ok(x_to_rgb8(render, w, h, x, orient, adj, scale))
+        Ok(x_to_rgb8(render, b, w, h, x, orient, adj, scale))
     }
 
     /// The display values of the frame as 16 bits (what the `frames` TIFFs hold), full size, not
@@ -493,11 +493,13 @@ impl Roll {
     }
 
     /// The frame's display values 0..=1 (`colour::Render::x`) at 1/`scale` size, interleaved RGB,
-    /// film travel along the width (not turned), with the even-light step ([`Roll::flat`]) and
-    /// the adjustments applied (`iso`: the film's speed, for the noise reduction).
+    /// film travel along the width (not turned), with the even-light step ([`Roll::flat`]), the
+    /// adjustments (`iso`: the film's speed, for the noise reduction) and the red-eye fix
+    /// ([`crate::redeye`]) applied.
     pub fn frame_x(&self, b: &FrameBox, render: &Render, scale: usize, patch: Option<&Patch>, adj: &Adjust, iso: Option<u32>) -> Result<(usize, usize, Vec<f32>), RollError> {
         let (w, h, mut data) = self.frame_x_denoised(b, render, scale, patch, adj, iso)?;
         adj.apply_display(&mut data, w, h, render, scale);
+        crate::redeye::fix_x(b, w, h, &mut data);
         Ok((w, h, data))
     }
 
@@ -567,9 +569,12 @@ pub fn to8(v: f32) -> u8 {
 }
 
 /// Display values `x` (`w` x `h`, interleaved RGB, film travel along the width; from
-/// [`Roll::frame_x_raw`]) with the adjustments `adj`, to 8-bit display RGB, turned by `orient`.
-pub fn x_to_rgb8(render: &Render, w: usize, h: usize, mut x: Vec<f32>, orient: Orient, adj: &Adjust, scale: usize) -> Rgb8 {
+/// [`Roll::frame_x_raw`] of box `b`) with the adjustments `adj` and `b`'s red-eye fix, to 8-bit
+/// display RGB, turned by `orient`.
+#[allow(clippy::too_many_arguments)]
+pub fn x_to_rgb8(render: &Render, b: &FrameBox, w: usize, h: usize, mut x: Vec<f32>, orient: Orient, adj: &Adjust, scale: usize) -> Rgb8 {
     adj.apply_display(&mut x, w, h, render, scale);
+    crate::redeye::fix_x(b, w, h, &mut x);
     let data: Vec<u8> = x.iter().map(|&v| to8(v)).collect();
     let (w, h, rgb) = orient.apply(&data, w, h);
     Rgb8 { w, h, rgb }

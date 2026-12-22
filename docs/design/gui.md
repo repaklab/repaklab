@@ -1100,8 +1100,28 @@ neutral grey of the same lightness, which our picture already is. Selenium and C
 grading zone). Rolls saved with the older Warm and Sepia tints (hue 35 and 28 in the adjust table) keep their
 look and show as Warm / Sepia; picking the preset again gives Kodak's.
 
+*Red-eye* (2026-12-22, ours: Kodak's software stored a red-eye box but never applied it). The
+adjust panel's **Red-eye** button arms a click on the frame view (crosshair; the button again or
+Esc ends it). A click looks for the pupil in the view shown (`redeye::find`): within 4 % of the
+frame's short side, the red pixel nearest the click (red at least 40 % above the larger of green and
+blue, not dark) and the red pixels joined to it; it must end inside that circle and be compact and
+roundish (second-moment axes within 2 : 1, filling at least 45 % of its box), so lips and red
+clothing are refused with "No red eye found here." in the status line. A found pupil is kept as
+`[line, pixel, radius]` in strip coordinates (the patch's box radius plus 25 %), so it stays on the
+eye through rotate, mirror and box edits. The fix (`redeye::fix_rgb8`, `fix_x`) runs on every
+rendering of the frame after the colour and the adjustments, before turning: in the circle, red goes
+to the mean of green and blue, fully in the inner three quarters and fading to the edge, weighted by
+how red the pixel is (redness 0.25..0.4), so skin and near-white catchlights keep their exact values.
+Plain colour works on the display values through the output gamma (`Roll::frame_x` for the 16-bit
+TIFF, `x_to_rgb8` for 8-bit and the view), Kodak's on its 8-bit output (`Kd::finish`: view, JPEG,
+PNG, print pages); the same pixels change in both. While armed, each eye shows a ring; a click inside
+one takes it out; **Clear red-eye** takes out the frame's all. Per frame only (at most 16): never
+copied by Copy / Paste, Apply to the roll, or the film defaults. edits.toml: `red_eyes = [[l, p, r],
+...]` in the `[[box]]`, written only when there are some (older versions pass over it). Script
+actions `redeye:FX:FY`, `redeyeoff`, `redeyeclear`.
+
 **Not done (follow-up):** noise and grain reduction (Kodak's PNR is not
-decoded), red-eye, crop/straighten beyond the frame box, an undo stack, vibrance. (The tone curve
+decoded), crop/straighten beyond the frame box, an undo stack, vibrance. (The tone curve
 and colour grading came on 2026-12-11, §7.9.)
 
 ### 7.9 Tone curve and colour grading (2026-12-11)

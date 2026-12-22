@@ -337,10 +337,11 @@ impl RollUi {
                 let bgen = if Self::want_kodak(l) { Self::balance_for(l, i).map_or(0, |b| b.0) } else { 0 };
                 let adj = Self::shown_adjust(l, i, level);
                 let e = &l.entries[i];
-                if let Some(c) = l.cache.iter().find(|c| c.uid == e.uid && c.bepoch == e.epoch && c.bgen == bgen && c.adj == adj) {
+                let eyes = e.bx.red_eyes;
+                if let Some(c) = l.cache.iter().find(|c| c.uid == e.uid && c.bepoch == e.epoch && c.bgen == bgen && c.adj == adj && c.eyes == eyes) {
                     let (img, hist) = (c.img.clone(), c.hist.clone());
                     l.entries[i].shown_aepoch = l.entries[i].aepoch;
-                    self.show_view(i, level, bgen, adj, img, hist);
+                    self.show_view(i, level, bgen, adj, eyes, img, hist);
                     return;
                 }
             }
@@ -349,7 +350,8 @@ impl RollUi {
     }
 
     /// Shows a finished view of frame `i` in the main frame.
-    pub(super) fn show_view(&mut self, i: usize, level: Level, bgen: u64, adj: Adjust, img: Image, hist: Option<Arc<Histogram>>) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn show_view(&mut self, i: usize, level: Level, bgen: u64, adj: Adjust, eyes: RedEyes, img: Image, hist: Option<Arc<Histogram>>) {
         let Some(l) = self.loaded.as_mut() else { return };
         let e = &l.entries[i];
         let (uid, bepoch) = (e.uid, e.epoch);
@@ -357,8 +359,8 @@ impl RollUi {
             l.hist = Some((uid, h.clone()));
         }
         if level == Level::Screen {
-            l.cache.retain(|c| !(c.uid == uid && c.bepoch == bepoch && c.bgen == bgen && c.adj == adj));
-            l.cache.push(Cached { uid, bepoch, bgen, adj, img: img.clone(), hist: hist.clone() });
+            l.cache.retain(|c| !(c.uid == uid && c.bepoch == bepoch && c.bgen == bgen && c.adj == adj && c.eyes == eyes));
+            l.cache.push(Cached { uid, bepoch, bgen, adj, eyes, img: img.clone(), hist: hist.clone() });
             if l.cache.len() > 6 {
                 l.cache.remove(0);
             }

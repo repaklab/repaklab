@@ -8,6 +8,7 @@ use std::path::Path;
 use super::RollError;
 use crate::adjust::{Adjust, CONTROLS, LATER_CONTROLS};
 use crate::frames::{Choice, Framing};
+use crate::redeye::{Eye, RedEyes};
 
 /// File name of the user's boxes and orientation in the packed roll (at its root).
 pub const EDITS_FILE: &str = "edits.toml";
@@ -195,6 +196,16 @@ impl Orient {
         (x, y)
     }
 
+    /// Where a point of the image before turning lies in the turned image (fractions; the
+    /// inverse of [`Self::source_frac`]).
+    pub fn shown_frac(self, fx: f64, fy: f64) -> (f64, f64) {
+        let (mut x, mut y) = (if self.mirror { 1.0 - fx } else { fx }, fy);
+        for _ in 0..self.quarter_turns % 4 {
+            (x, y) = (1.0 - y, x);
+        }
+        (x, y)
+    }
+
     /// Turns a `w` x `h` image of 3-channel pixels (row-major, interleaved). Returns the new
     /// width, height and data.
     pub fn apply<T: Copy>(self, data: &[T], w: usize, h: usize) -> (usize, usize, Vec<T>) {
@@ -250,6 +261,8 @@ pub struct FrameBox {
     /// This frame's own adjustments ([`crate::adjust`]); `None` = the roll's. They travel with the
     /// box (its geometry), not with a list position.
     pub adjust: Option<Adjust>,
+    /// The frame's fixed red eyes ([`crate::redeye`]); never copied with the adjustments.
+    pub red_eyes: RedEyes,
 }
 
 impl FrameBox {
@@ -547,6 +560,10 @@ impl Edits {
             if let Some(a) = &b.adjust {
                 t.push_str(&adjust_lines("", a));
             }
+            if !b.red_eyes.is_empty() {
+                let v: Vec<String> = b.red_eyes.as_slice().iter().map(|e| format!("[{}, {}, {}]", e.line, e.px, e.r)).collect();
+                t.push_str(&format!("red_eyes = [{}]  # strip line, pixel, radius\n", v.join(", ")));
+            }
         }
         t
     }
@@ -611,6 +628,18 @@ impl Edits {
                 orient: bt.get("orient").map(orient_from).transpose().map_err(|x| bad(&x))?,
                 include: bt.get("include").and_then(toml::Value::as_bool).unwrap_or(true),
                 adjust: adjust_read(bt, "").map_err(|x| bad(&x))?,
+                red_eyes: match bt.get("red_eyes") {
+                    None => RedEyes::default(),
+                    Some(v) => {
+                        let eye = |e: &toml::Value| {
+                            let a = e.as_array().filter(|a| a.len() == 3)?;
+                            let n = |i: usize| a[i].as_integer().and_then(|x| u32::try_from(x).ok());
+                            Some(Eye { line: n(0)?, px: n(1)?, r: n(2)? })
+                        };
+                        let v: Option<Vec<Eye>> = v.as_array().ok_or_else(|| bad("red_eyes"))?.iter().map(eye).collect();
+                        RedEyes::from_slice(&v.ok_or_else(|| bad("red_eyes: [line, pixel, radius]"))?)
+                    }
+                },
             };
             if fb.last_line < fb.first_line || fb.last_px < fb.first_px {
                 return Err(bad("empty box"));
@@ -632,6 +661,7 @@ pub(crate) fn auto_box(first_line: usize, last_line: usize, first_px: usize, las
         orient: None,
         include: true,
         adjust: None,
+        red_eyes: RedEyes::default(),
     }
 }
 
@@ -818,6 +848,8 @@ mod tests {
                         let (sx, sy) = o.source_frac((x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64);
                         let (i, j) = ((sx * 3.0) as usize, (sy * 2.0) as usize);
                         assert_eq!(d[(y * w + x) * 3], src[(j * 3 + i) * 3], "{o:?}");
+                        let (bx, by) = o.shown_frac(sx, sy);
+                        assert!((bx - (x as f64 + 0.5) / w as f64).abs() < 1e-9 && (by - (y as f64 + 0.5) / h as f64).abs() < 1e-9);
                     }
                 }
             }
@@ -913,6 +945,27 @@ mod tests {
         assert_eq!((own.tone_warm, own.grade.sat[3], own.tone_preset()), (100, 0, (Some(1), 21)));
         own.set_tone_preset(0);
         assert_eq!(own, Adjust { contrast: 3, ..Adjust::NONE });
+    }
+
+    /// Red eyes are kept per box in strip coordinates, written only for boxes that have some:
+    /// a roll without them is written exactly as before they existed.
+    #[test]
+    fn red_eyes_round_trip() {
+        let mut e = Edits { boxes: vec![auto_box(0, 2999, 0, 1999), auto_box(3200, 6199, 0, 1999)], ..Edits::default() };
+        e.boxes[0].adjust = Some(Adjust { contrast: 3, ..Adjust::NONE });
+        let plain = e.to_toml();
+        assert!(!plain.contains("red_eyes"));
+        assert_eq!(Edits::from_toml(&plain).unwrap(), e);
+        e.boxes[1].red_eyes = RedEyes::from_slice(&[Eye { line: 4100, px: 900, r: 14 }, Eye { line: 4180, px: 905, r: 12 }]);
+        let t = e.to_toml();
+        assert!(t.contains("red_eyes = [[4100, 900, 14], [4180, 905, 12]]  # strip line, pixel, radius\n"), "{t}");
+        let back = Edits::from_toml(&t).unwrap();
+        assert_eq!(back, e);
+        assert_eq!(back.boxes[1].red_eyes.len(), 2);
+        assert!(back.boxes[0].red_eyes.is_empty());
+        e.boxes[1].red_eyes = RedEyes::default();
+        assert_eq!(e.to_toml(), plain);
+        assert!(Edits::from_toml(&t.replace("[4180, 905, 12]", "[4180, 905]")).is_err());
     }
 
     /// Order, format and even light round-trip; a file without those keys reads as film order,

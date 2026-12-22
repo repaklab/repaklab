@@ -180,11 +180,11 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
         let res = prep.map(|p| match (&*p, &ctx.kd) {
             (Prep::Kodak(img), Some(kd)) => {
                 let hist = view.then(|| Arc::new(job.adjust.histogram12(&img.data, &kd.adjust_domain())));
-                (kd.finish(img.clone(), job.orient, &job.adjust, scale), hist)
+                (kd.finish(&job.bx, img.clone(), job.orient, &job.adjust, scale), hist)
             }
             (Prep::Plain(w, h, x), _) => {
                 let hist = view.then(|| Arc::new(job.adjust.histogram_display(x, &ctx.render)));
-                (roll::x_to_rgb8(&ctx.render, *w, *h, x.clone(), job.orient, &job.adjust, scale), hist)
+                (roll::x_to_rgb8(&ctx.render, &job.bx, *w, *h, x.clone(), job.orient, &job.adjust, scale), hist)
             }
             (Prep::Kodak(_), None) => unreachable!("Kodak image without Kodak data"),
         });
@@ -203,7 +203,7 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
                 uid: job.uid,
                 bepoch: job.bepoch,
                 aepoch: job.aepoch,
-                adj: job.adjust,
+                adj: Box::new((job.adjust, job.bx.red_eyes)),
                 level: job.level,
                 bgen,
                 buf: SharedPixelBuffer::clone_from_slice(&img.rgb, img.w as u32, img.h as u32),

@@ -25,6 +25,7 @@ pub mod loader;
 pub mod meta;
 pub mod pack;
 pub mod print;
+pub mod redeye;
 pub mod render;
 pub mod roll;
 pub mod session;

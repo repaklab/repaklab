@@ -1,6 +1,7 @@
 //! The adjustment panel: sliders, grading, tone curve, copy and paste, neutral picker
 //! (docs/design/gui.md §7.8).
 
+use repak_lab::redeye::{self, Eye};
 use repak_lab::roll::denoise;
 
 use super::*;
@@ -72,6 +73,7 @@ impl RollUi {
         g.set_adj_can_paste(l.is_some_and(|l| l.clip.is_some()));
         g.set_adj_before(l.is_some_and(|l| l.before));
         g.set_adj_picking(l.is_some_and(|l| l.picking));
+        self.publish_redeye();
         let note = match l {
             None => String::new(),
             Some(l) => {
@@ -368,6 +370,7 @@ impl RollUi {
         if let Some(l) = self.loaded.as_mut() {
             l.picking = on && l.selected.is_some();
             if l.picking {
+                l.redeye = false;
                 self.status = "Click something in the frame that should be grey or white.".into();
             }
         }
@@ -416,6 +419,126 @@ impl RollUi {
             }
         }
         self.publish_flags();
+    }
+
+    /// The red-eye tool's state, how many eyes the selected frame has, and their markers on the
+    /// shown frame (centre and radius as fractions of its width and height).
+    fn publish_redeye(&self) {
+        let Some(win) = self.win.upgrade() else { return };
+        let g = win.global::<RollState>();
+        let l = self.loaded.as_ref();
+        let sel = l.and_then(|l| Some((l, l.selected?)));
+        g.set_redeye_armed(l.is_some_and(|l| l.redeye));
+        g.set_redeye_count(sel.map_or(0, |(l, i)| l.entries[i].bx.red_eyes.len() as i32));
+        let marks: Vec<EyeMark> = sel.map_or_else(Vec::new, |(l, i)| {
+            let b = l.entries[i].bx;
+            let o = Self::orient_of(l, i);
+            let (lines, pixels) = (b.lines() as f64, b.pixels() as f64);
+            // Shown width and height in strip pixels.
+            let (sw, sh) = if o.quarter_turns % 2 == 1 { (pixels, lines) } else { (lines, pixels) };
+            b.red_eyes
+                .as_slice()
+                .iter()
+                .map(|e| {
+                    let (x, y) = o.shown_frac((e.line as f64 - b.first_line as f64 + 0.5) / lines, (e.px as f64 - b.first_px as f64 + 0.5) / pixels);
+                    EyeMark { x: x as f32, y: y as f32, rx: (e.r as f64 / sw) as f32, ry: (e.r as f64 / sh) as f32 }
+                })
+                .collect()
+        });
+        set_if_changed(&self.eye_marks, marks);
+    }
+
+    /// Arms or disarms the red-eye tool (a frame must be selected).
+    pub(super) fn set_redeye(&mut self, on: bool) {
+        if let Some(l) = self.loaded.as_mut() {
+            l.redeye = on && l.selected.is_some();
+            if l.redeye {
+                l.picking = false;
+                self.status = "Click the red pupil of an eye; click a marked eye to undo it. Esc when done.".into();
+            }
+        }
+        self.publish_adjust();
+        self.publish_flags();
+    }
+
+    /// A click on the shown frame with the red-eye tool, at (fx, fy) (fractions of its width and
+    /// height): on a marked eye it takes that eye out; else the red pupil there is found in the
+    /// view shown and kept in the frame's edits.
+    pub(super) fn redeye_at(&mut self, fx: f32, fy: f32) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        let Some(i) = l.selected.filter(|_| l.redeye) else { return };
+        if !(0.0..=1.0).contains(&fx) || !(0.0..=1.0).contains(&fy) {
+            return;
+        }
+        let b = l.entries[i].bx;
+        let o = Self::orient_of(l, i);
+        let (sx, sy) = o.source_frac(fx as f64, fy as f64);
+        let (cl, cp) = (b.first_line as f64 + sx * b.lines() as f64, b.first_px as f64 + sy * b.pixels() as f64);
+        // A click inside a marker takes that eye out (the nearest, if markers overlap).
+        let d = |e: &Eye| ((e.line as f64 + 0.5 - cl).powi(2) + (e.px as f64 + 0.5 - cp).powi(2)).sqrt();
+        let hit = b.red_eyes.as_slice().iter().enumerate().filter(|(_, e)| d(e) <= e.r.max(4) as f64).min_by(|a, b| d(a.1).total_cmp(&d(b.1)));
+        if let Some((k, _)) = hit {
+            l.entries[i].bx.red_eyes.remove(k);
+            self.status = "Red-eye fix taken out.".into();
+            self.eyes_changed(i);
+            return;
+        }
+        if b.red_eyes.len() == repak_lab::redeye::MAX_EYES {
+            self.status = format!("This frame already has {} eyes fixed.", repak_lab::redeye::MAX_EYES);
+            self.publish_flags();
+            return;
+        }
+        let shown = l.view.as_ref().filter(|v| v.0 == l.entries[i].uid).and_then(|v| v.2.to_rgb8());
+        let Some(buf) = shown else {
+            self.status = "The frame is still being drawn; click again in a moment.".into();
+            self.publish_flags();
+            return;
+        };
+        let (w, h) = (buf.width() as usize, buf.height() as usize);
+        let (cx, cy) = (fx as f64 * w as f64 - 0.5, fy as f64 * h as f64 - 0.5);
+        match redeye::find(buf.as_bytes(), w, h, cx, cy, redeye::search_radius(w, h)) {
+            Some(s) => {
+                let (ex, ey) = o.source_frac((s.x + 0.5) / w as f64, (s.y + 0.5) / h as f64);
+                let uw = if o.quarter_turns % 2 == 1 { h } else { w };
+                let eye = Eye {
+                    line: (b.first_line + ((ex * b.lines() as f64) as usize).min(b.lines() - 1)) as u32,
+                    px: (b.first_px + ((ey * b.pixels() as f64) as usize).min(b.pixels() - 1)) as u32,
+                    r: (s.r * b.lines() as f64 / uw as f64).round().max(1.0) as u32,
+                };
+                eprintln!("[redeye] frame {}: eye at line {} px {} radius {}", i + 1, eye.line, eye.px, eye.r);
+                l.entries[i].bx.red_eyes.push(eye);
+                self.status = "Red eye fixed.".into();
+                self.eyes_changed(i);
+            }
+            None => {
+                self.status = "No red eye found here.".into();
+                self.publish_flags();
+            }
+        }
+    }
+
+    /// "Clear red-eye": every eye of the selected frame taken out.
+    pub(super) fn redeye_clear(&mut self) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        let Some(i) = l.selected.filter(|&i| !l.entries[i].bx.red_eyes.is_empty()) else { return };
+        l.entries[i].bx.red_eyes = RedEyes::default();
+        self.status = "Red-eye fixes taken out of this frame.".into();
+        self.eyes_changed(i);
+    }
+
+    /// Frame `i`'s eyes changed: its view and thumbnail are made again (the frame's prepared
+    /// image is kept: the fix comes after the adjustments), and the roll needs saving.
+    fn eyes_changed(&mut self, i: usize) {
+        let epoch = self.epoch;
+        if let Some(l) = self.loaded.as_mut() {
+            l.entries[i].aepoch += 1;
+            Self::queue(l, epoch, i, Level::Thumb);
+        }
+        self.queue_view();
+        self.mark_dirty();
+        self.publish_adjust();
+        self.publish_flags();
+        self.refresh_all();
     }
 }
 

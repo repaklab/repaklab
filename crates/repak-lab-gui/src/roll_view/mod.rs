@@ -25,6 +25,7 @@ use repak_lab::adjust::{Adjust, CONTROLS, Curve, Domain, HIST_BINS, Histogram};
 use repak_lab::colour::{Path as ColourPath, Render};
 use repak_lab::frames::{Choice, Kind};
 use repak_lab::ir::Cleaner;
+use repak_lab::redeye::RedEyes;
 use repak_lab::roll::edits::{Order, move_items};
 use repak_lab::roll::{self, Edits, FilmChoice, FrameBox, OpenOpts, Orient, Origin, Roll};
 use repak_lab::roll::to8;
@@ -33,7 +34,7 @@ use slint::{ComponentHandle, Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, Share
 use crate::boxes::{self, Grab, Limits};
 use crate::export::{self, Bal, ExportJob, ExportResult, Kd};
 use crate::film_defaults::{self, FilmDefaults, new_edits};
-use crate::{AppWindow, BoxItem, CurvePoint, FilmBrand, FilmRow, FrameItem, RollState, TileItem};
+use crate::{AppWindow, BoxItem, CurvePoint, EyeMark, FilmBrand, FilmRow, FrameItem, RollState, TileItem};
 
 mod adjust;
 mod export_ui;
@@ -182,8 +183,9 @@ enum Msg {
     Tile { epoch: u64, col0: usize, cols: usize, buf: SharedPixelBuffer<Rgb8Pixel> },
     /// `gen` 0: plain rendering; else Kodak's rendering with the roll balance of that generation.
     /// `aepoch`: the frame's adjustment generation the image was made with; `adj` the settings.
-    /// `hist`: the tones the tone curve sees (views only).
-    Frame { epoch: u64, uid: u64, bepoch: u64, aepoch: u64, adj: Adjust, level: Level, bgen: u64, buf: SharedPixelBuffer<Rgb8Pixel>, hist: Option<Arc<Histogram>> },
+    /// `hist`: the tones the tone curve sees (views only). `adj` also holds the red eyes fixed in
+    /// it.
+    Frame { epoch: u64, uid: u64, bepoch: u64, aepoch: u64, adj: Box<(Adjust, RedEyes)>, level: Level, bgen: u64, buf: SharedPixelBuffer<Rgb8Pixel>, hist: Option<Arc<Histogram>> },
     FrameFailed { epoch: u64, err: String },
     /// Dust removal failed for a frame (it is shown as scanned).
     IrFailed { epoch: u64, err: String },
@@ -215,12 +217,14 @@ impl Entry {
     }
 }
 
-/// A finished screen-size view kept for re-showing (box, orientation, rendering, adjustments).
+/// A finished screen-size view kept for re-showing (box, orientation, rendering, adjustments,
+/// red eyes).
 struct Cached {
     uid: u64,
     bepoch: u64,
     bgen: u64,
     adj: Adjust,
+    eyes: RedEyes,
     img: Image,
     hist: Option<Arc<Histogram>>,
 }
@@ -288,6 +292,8 @@ struct Loaded {
     before: bool,
     clip: Option<Adjust>,
     picking: bool,
+    /// The red-eye tool waiting for clicks on the frame (a click marks or removes an eye).
+    redeye: bool,
     /// The tones of the frame shown (uid, histogram as the tone curve sees them), the curve
     /// point being dragged, and the curve channel and grading zone the panel shows.
     hist: Option<(u64, Arc<Histogram>)>,
@@ -393,6 +399,7 @@ pub struct RollUi {
     curve_points: Rc<VecModel<CurvePoint>>,
     curve_lut: Rc<VecModel<i32>>,
     curve_channels: Rc<VecModel<SharedString>>,
+    eye_marks: Rc<VecModel<EyeMark>>,
 }
 
 /// Puts `items` into `m` only when they differ from what it holds.
@@ -495,6 +502,7 @@ impl RollUi {
             curve_points: Rc::new(VecModel::default()),
             curve_lut: Rc::new(VecModel::default()),
             curve_channels: Rc::new(VecModel::default()),
+            eye_marks: Rc::new(VecModel::default()),
         };
         let g = win.global::<RollState>();
         g.set_tiles(ModelRc::from(ui.tiles.clone()));
@@ -506,6 +514,7 @@ impl RollUi {
         g.set_curve_points(ModelRc::from(ui.curve_points.clone()));
         g.set_curve_lut(ModelRc::from(ui.curve_lut.clone()));
         g.set_curve_channels(ModelRc::from(ui.curve_channels.clone()));
+        g.set_redeye_marks(ModelRc::from(ui.eye_marks.clone()));
         ui.publish_flags();
         ui
     }
@@ -728,6 +737,7 @@ impl RollUi {
                 l.selected = i;
                 l.view = None;
                 l.picking = false;
+                l.redeye = false;
             }
             (l.marked, l.anchor) = marking.unwrap_or_else(|| {
                 let m: Vec<u64> = i.map(|i| l.entries[i].uid).into_iter().collect();
@@ -842,6 +852,9 @@ pub fn install(win: &AppWindow, cfg_dir: Option<PathBuf>, films_dir: Option<Path
     hook!(on_set_before, |r, on| r.set_before(on));
     hook!(on_set_picking, |r, on| r.set_picking(on));
     hook!(on_pick_neutral_at, |r, fx, fy| r.pick_neutral(fx, fy));
+    hook!(on_set_redeye, |r, on| r.set_redeye(on));
+    hook!(on_redeye_at, |r, fx, fy| r.redeye_at(fx, fy));
+    hook!(on_redeye_clear, |r| r.redeye_clear());
     hook!(on_curve_select, |r, ch| r.curve_select(ch.max(0) as usize));
     hook!(on_curve_press, |r, x, y| r.curve_press(x, y));
     hook!(on_curve_drag, |r, x, y| r.curve_drag(x, y));

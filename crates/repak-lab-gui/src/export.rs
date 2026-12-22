@@ -252,7 +252,7 @@ impl Kd {
             let full = roll.planes12(b, render, patch, false).map_err(|e| e.to_string())?;
             denoise::kodak12(&full, scale, &noise).map_err(|e| e.to_string())?
         };
-        Ok(self.finish(self.balanced(roll, render, bal, b, img)?, orient, adj, scale))
+        Ok(self.finish(b, self.balanced(roll, render, bal, b, img)?, orient, adj, scale))
     }
 
     /// The frame's 12-bit image `img` ([`Self::frame12`]) through Kodak's steps before the
@@ -271,12 +271,14 @@ impl Kd {
         Ok(img)
     }
 
-    /// A [`Self::balanced`] image with the adjustments, to 8-bit sRGB, turned.
-    pub fn finish(&self, mut img: Image12, orient: Orient, adj: &Adjust, scale: usize) -> Rgb8 {
-        let rgb = match &self.engine {
+    /// A [`Self::balanced`] image of box `b` with the adjustments, to 8-bit sRGB, with `b`'s
+    /// red eyes fixed, turned.
+    pub fn finish(&self, b: &FrameBox, mut img: Image12, orient: Orient, adj: &Adjust, scale: usize) -> Rgb8 {
+        let mut rgb = match &self.engine {
             Engine::Negative { kodak, .. } => kodak.finish(&mut img, adj, scale),
             Engine::Slide { slide, .. } => slide.finish(&mut img, adj, scale),
         };
+        repak_lab::redeye::fix_rgb8(b, img.w, img.h, &mut rgb);
         let (w, h, rgb) = orient.apply(&rgb, img.w, img.h);
         Rgb8 { w, h, rgb }
     }

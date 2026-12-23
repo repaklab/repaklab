@@ -196,6 +196,7 @@ impl RollUi {
                     // film:save / film:remove: the film's default adjustments.
                     "save" => self.film_save_default(),
                     "remove" => self.film_remove_default(),
+                    "usedefault" => self.film_use_default(),
                     s => match s.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
                         Some((a, b)) => self.set_film(FilmChoice::Code(a, b, None)),
                         None => eprintln!("[roll] bad film action {s:?}"),

@@ -292,6 +292,10 @@ pub(super) struct DefaultPanel {
     pub in_use: bool,
     pub can_save: bool,
     pub can_remove: bool,
+    /// The film has a default and the roll's adjustments are not it.
+    pub can_use: bool,
+    /// Frames with adjustments of their own, which "Use film default" leaves as they are.
+    pub own_frames: usize,
     /// Saving takes the shown frame's own adjustments, not the roll's.
     pub frame: bool,
 }
@@ -352,6 +356,8 @@ impl RollUi {
             // Neutral adjustments are no default ("Remove default" takes one away).
             can_save: !now.is_none() && default != Some(now),
             can_remove: default.is_some(),
+            can_use: default.is_some_and(|d| d != l.roll_adjust),
+            own_frames: l.entries.iter().filter(|e| e.bx.adjust.is_some()).count(),
             frame,
         }
     }
@@ -368,6 +374,35 @@ impl RollUi {
     pub(super) fn film_save_default(&mut self) {
         let Some(a) = self.loaded.as_ref().map(|l| Self::default_values(l).0) else { return };
         self.film_set_default(&a, "Saved: new rolls of this film start with these adjustments.");
+    }
+
+    /// "Use film default": the roll's adjustments become the film's default, on a roll that
+    /// already has others; frames with their own keep them.
+    pub(super) fn film_use_default(&mut self) {
+        let epoch = self.epoch;
+        let Some(l) = self.loaded.as_mut() else { return };
+        let Some(d) = film_defaults::Key::of(&l.ctx.roll, &l.film).and_then(|k| self.defaults.get(&k)) else { return };
+        if l.roll_adjust == d {
+            return;
+        }
+        l.roll_adjust = d;
+        l.auto_adjust = Some(d);
+        for i in 0..l.entries.len() {
+            let e = &mut l.entries[i];
+            if e.bx.adjust == Some(d) {
+                e.bx.adjust = None;
+            }
+            if e.bx.adjust.is_none() {
+                e.aepoch += 1;
+                Self::queue(l, epoch, i, Level::Thumb);
+            }
+        }
+        self.status = "The roll now has this film's default adjustments.".into();
+        self.queue_view();
+        self.mark_dirty();
+        self.publish_adjust();
+        self.refresh_all();
+        self.publish_flags();
     }
 
     pub(super) fn film_remove_default(&mut self) {

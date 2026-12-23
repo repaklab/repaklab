@@ -64,6 +64,15 @@ impl RollUi {
         g.set_film_tag(if default.in_use { format!("{} \u{b7} Film default", film.tag) } else { film.tag.to_string() }.into());
         g.set_film_can_save_default(default.can_save);
         g.set_film_has_default(default.can_remove);
+        g.set_film_can_use_default(default.can_use);
+        g.set_film_use_default_note(
+            match default.own_frames {
+                0 => String::new(),
+                1 => "1 frame with its own adjustments keeps them.".into(),
+                n => format!("{n} frames with their own adjustments keep them."),
+            }
+            .into(),
+        );
         g.set_film_default_frame(default.frame);
         g.set_has_film(film.has_film);
         g.set_film_can_use_detected(film.use_detected);

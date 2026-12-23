@@ -953,6 +953,10 @@ Replaces the "Film" drop-down of the Colour section (`src/roll_view/film.rs`, `F
   saved edits opens as saved. Another film chosen on a roll brings its own default (or neutral) only while the
   adjustments are the ones the app gave (`Loaded::auto_adjust`: the default it opened with, or none) and no frame
   has its own. "Film default" beside "Detected" / "Chosen" says that the roll's adjustments are the film's default.
+  "Use film default" (2026-12-23) gives a roll that already has other adjustments the film's default: the roll's
+  adjustments become it (and count as the app's again for a later change of film); frames with their own keep
+  them, and the note under the button counts them. Kodak's only per-film setting, `defaults.ini` (docs/re/ansel.md
+  §14), is the same idea, added to the user's values and shipped empty.
   Every film starts without a default.
   Kept in `films.toml` in the config folder (§4.5), one table per film, found by name and code together:
   `[[film]]` with `name`, `code = [95, 13]` (absent without a code) and `[film.adjust]` with the keys of an
@@ -963,7 +967,7 @@ Replaces the "Film" drop-down of the Colour section (`src/roll_view/film.rs`, `F
 - The lists are made once per change of search, type or brand (`FilmDialog::update`) and shown in virtualised
   `ListView`s with rows of one height.
 - Script actions (`--roll-do`): `film:scan|unknown|other|P-G`, `film:dialog`, `film:search:TEXT`, `film:tab:0-3`,
-  `film:brand:ROW`, `film:select:ROW`, `film:use`, `film:save` / `film:remove` (the film's default).
+  `film:brand:ROW`, `film:select:ROW`, `film:use`, `film:save` / `film:remove` / `film:usedefault` (the film's default).
 
 ### 7.7 Infrared dust and scratch removal (2026-12-09)
 

@@ -880,6 +880,7 @@ pub fn install(win: &AppWindow, cfg_dir: Option<PathBuf>, films_dir: Option<Path
     hook!(on_film_not_listed, |r| r.film_not_listed());
     hook!(on_film_save_default, |r| r.film_save_default());
     hook!(on_film_remove_default, |r| r.film_remove_default());
+    hook!(on_film_use_default, |r| r.film_use_default());
     hook!(on_sheet_click, |r, i, ctrl, shift| r.sheet_click(i.max(0) as usize, ctrl, shift));
     hook!(on_sheet_all, |r| r.sheet_all());
     hook!(on_sheet_open, |r, i| r.sheet_open(i.max(0) as usize));

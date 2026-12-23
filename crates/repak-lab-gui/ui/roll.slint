@@ -141,6 +141,9 @@ export global RollState {
     in property <bool> film-default-frame;
     callback film-save-default();
     callback film-remove-default();
+    in property <bool> film-can-use-default;
+    in property <string> film-use-default-note;
+    callback film-use-default();
     // The "Choose film" dialog (roll_view/film.rs): open, the search text, the type tab, the lists
     // (film-lists counts their changes), the brand and film rows selected (-1 none), whether the
     // arrow keys are in the brand list, and the words over an empty list.
@@ -1488,6 +1491,16 @@ export component FilmSection inherits Section {
     }
     if RollState.film-note != "": Label {
         text: RollState.film-note;
+        secondary: true;
+        small: true;
+    }
+    if RollState.film-can-use-default: Button {
+        text: "Use film default";
+        clicked => { RollState.film-use-default(); }
+    }
+    if RollState.film-can-use-default: Label {
+        text: "Replaces this roll's adjustments with the ones saved for this film. "
+            + RollState.film-use-default-note;
         secondary: true;
         small: true;
     }

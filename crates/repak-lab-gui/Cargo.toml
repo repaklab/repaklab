@@ -25,6 +25,8 @@ repak-lab.workspace = true
 slint = { version = "1.19", default-features = false, features = [
     "std",
     "backend-winit",
+    # Screenshot runs open their window in the background (main.rs `background_window`).
+    "unstable-winit-030",
     "renderer-femtovg",
     "renderer-software",
     "accessibility",

@@ -471,7 +471,8 @@ its exit status ignored (explorer returns 1 even on success). A failure to open 
 line, never a separate dialog. The automatic "Export each roll" runs never open it.
 
 **Screenshot runs** (`--shot`/`--shots`) save neither the window place nor the recent-rolls list: a `--roll`
-opened for a screenshot does not go into `recent.toml`.
+opened for a screenshot does not go into `recent.toml`. Their window opens off the screen, without the focus and
+(Windows) without a taskbar button, at the saved size (`main.rs` `background_window`, 2026-12-23).
 
 ### 4.6 Roll file
 

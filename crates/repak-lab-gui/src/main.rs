@@ -690,6 +690,26 @@ fn write_shot(w: &AppWindow, path: &std::path::Path) {
     }
 }
 
+/// Hidden, screenshot runs: the window opens off the screen without taking the focus (or a
+/// taskbar button on Windows), so it never comes up over the user's work.
+fn background_window() {
+    use slint::winit_030::winit::dpi::PhysicalPosition;
+    let r = slint::BackendSelector::new()
+        .with_winit_window_attributes_hook(|a| {
+            let a = a.with_active(false).with_position(PhysicalPosition::new(-20000, -20000));
+            #[cfg(windows)]
+            let a = {
+                use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
+                a.with_skip_taskbar(true)
+            };
+            a
+        })
+        .select();
+    if let Err(e) = r {
+        eprintln!("[shot] the window will show: {e}");
+    }
+}
+
 fn main() {
     let args = match parse_args() {
         Ok(a) => a,
@@ -714,6 +734,9 @@ fn main() {
     let cfg_dir = settings::config_dir();
     let first_run = cfg_dir.as_deref().is_some_and(Settings::first_run);
     let loaded = cfg_dir.as_deref().map(Settings::load).unwrap_or_default();
+    if !args.shots.is_empty() {
+        background_window();
+    }
     let win = match AppWindow::new() {
         Ok(w) => w,
         Err(e) => {
@@ -761,10 +784,13 @@ fn main() {
     if let Some((w, h)) = args.size {
         win.window().set_size(slint::LogicalSize::new(w, h));
     } else if let Some((x, y, w, h)) = loaded.window {
-        // Where the window was when it last closed.
-        win.window().set_position(slint::PhysicalPosition::new(x, y));
+        // Where the window was when it last closed (screenshot runs: only its size, off the screen).
+        let shot = !args.shots.is_empty();
+        if !shot {
+            win.window().set_position(slint::PhysicalPosition::new(x, y));
+        }
         win.window().set_size(slint::PhysicalSize::new(w, h));
-        if loaded.window_max {
+        if loaded.window_max && !shot {
             win.window().set_maximized(true);
         }
     }

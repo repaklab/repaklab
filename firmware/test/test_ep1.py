@@ -77,9 +77,9 @@ def main():
     tmp = T.tempfile.mkdtemp(prefix="fwtest_")
     h1, obj1 = T.build(tmp, "a")
     h2, _ = T.build(tmp, "b")
-    committed = os.path.join(T.FW, "repak-lab-fw.hex")
+    committed = os.path.join(T.FW, "rpl-f135p.hex")
     T.check(T.read_bytes(h1) == T.read_bytes(h2), "two builds are byte-identical (whole-file compare)")
-    T.check(T.read_bytes(committed) == T.read_bytes(h1), "committed firmware/repak-lab-fw.hex equals a fresh build")
+    T.check(T.read_bytes(committed) == T.read_bytes(h1), "committed firmware/rpl-f135p.hex equals a fresh build")
     mem = T.parse_hex_strict(h1)
     T.check(max(mem) < 0x1B40, "image inside 0x0000-0x1B3F (%d bytes)" % len(mem))
     mods = T.load_emulator()
@@ -130,7 +130,7 @@ def main():
     T.check(x(bytes([3, 1, 0x10]))[3] == 0x00, "bit 5 cleared by 0x85")
 
     ident = x(bytes([1, 3, 0x10, 20, 0x02]))
-    T.check(ident[:4] == bytes([1, 22, 0x10, 0x08]) and ident[4:].rstrip(b"\0") == b"pakon-fx35-fw 0.2",
+    T.check(ident[:4] == bytes([1, 22, 0x10, 0x08]) and ident[4:].rstrip(b"\0") == b"rpl-f135p 0.2",
             "op 0x02 returns the identity string %r" % bytes(ident[4:]).rstrip(b"\0"))
     cap = x(bytes([1, 3, 0x10, 8, 0xC0]))
     T.check(cap[:6] == bytes([1, 10, 0x10, 0x08, 0x50, 0x58]) and len(cap) == 12,

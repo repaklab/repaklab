@@ -20,14 +20,14 @@ pub struct KnownFirmware {
     pub bring_up: bool,
 }
 
-/// Our own FX2 firmware, the release image (`firmware/repak-lab-fw.hex`, built by
+/// Our own FX2 firmware, the release image (`firmware/rpl-f135p.hex`, built by
 /// `firmware/build.py`); enumerates as `0F05:F135` rev `0x0101`.
-pub const OWN: &str = include_str!("../../../firmware/repak-lab-fw.hex");
+pub const OWN: &str = include_str!("../../../firmware/rpl-f135p.hex");
 /// Bring-up build HW-1 ("local only": USB, EP1 engine, FX2 node 0x10; no I2C, no pins, no
 /// IFCLK, no GPIF); enumerates as rev `0x01F1`. Every PIC relay is refused (`07 02 addr 02`).
-pub const OWN_HW1: &str = include_str!("../../../firmware/repak-lab-fw-hw1.hex");
+pub const OWN_HW1: &str = include_str!("../../../firmware/rpl-f135p-hw1.hex");
 /// Bring-up build HW-2 (HW-1 plus pins, IFCLK and the GPIF arm; still no I2C); rev `0x01F2`.
-pub const OWN_HW2: &str = include_str!("../../../firmware/repak-lab-fw-hw2.hex");
+pub const OWN_HW2: &str = include_str!("../../../firmware/rpl-f135p-hw2.hex");
 
 /// Which of our embedded images (design §16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,32 +62,32 @@ impl OwnStage {
     /// The file name the image is built to (and its name in [`KNOWN`] without `.hex`).
     pub fn file_name(self) -> &'static str {
         match self {
-            OwnStage::Full => "repak-lab-fw.hex",
-            OwnStage::Hw1 => "repak-lab-fw-hw1.hex",
-            OwnStage::Hw2 => "repak-lab-fw-hw2.hex",
+            OwnStage::Full => "rpl-f135p.hex",
+            OwnStage::Hw1 => "rpl-f135p-hw1.hex",
+            OwnStage::Hw2 => "rpl-f135p-hw2.hex",
         }
     }
 }
 
 pub const KNOWN: &[KnownFirmware] = &[
     KnownFirmware {
-        name: "repak-lab-fw",
+        name: "rpl-f135p",
         bcd_device: 0xAA07,
-        digest: "68977ac27319487865adc040046170e5d82ed01d9f76c804e193a5bf9a148593",
+        digest: "a225b4f49b9d16b1a2b30e2251a1db15dbd7e5c2c0fbefe1b75eed4b8c869cec",
         note: "our own firmware (embedded); arrives as 0F05:F135 rev 0101",
         bring_up: false,
     },
     KnownFirmware {
-        name: "repak-lab-fw-hw1",
+        name: "rpl-f135p-hw1",
         bcd_device: 0xAA07,
-        digest: "4d583f85fc45540cd25a1391ddaa0121c2999f8cfa302ba01d31fe23ccef9b20",
+        digest: "5e688619522a3bc5869a909f1bb663467c344c52a87988fe50e237d0f44425a4",
         note: "our own firmware, BRING-UP ONLY (HW-1: no I2C, pins, IFCLK or GPIF); arrives as rev 01F1",
         bring_up: true,
     },
     KnownFirmware {
-        name: "repak-lab-fw-hw2",
+        name: "rpl-f135p-hw2",
         bcd_device: 0xAA07,
-        digest: "8394397105cb5a4a4fb8dd510a96c1758df0014fde695afe247a038fc8f2f14b",
+        digest: "888671599eb5229b482c64716f0ad7fd0206bf2bb8ba0bb481935b1340cd0b0f",
         note: "our own firmware, BRING-UP ONLY (HW-2: pins, IFCLK, GPIF; no I2C); arrives as rev 01F2",
         bring_up: true,
     },
@@ -177,9 +177,9 @@ mod tests {
     fn own_images_are_known_and_in_range() {
         use crate::loader::{self, Transfer, MAX_INTERNAL, REQ_A0};
         for (stage, name, bring_up) in [
-            (OwnStage::Full, "repak-lab-fw", false),
-            (OwnStage::Hw1, "repak-lab-fw-hw1", true),
-            (OwnStage::Hw2, "repak-lab-fw-hw2", true),
+            (OwnStage::Full, "rpl-f135p", false),
+            (OwnStage::Hw1, "rpl-f135p-hw1", true),
+            (OwnStage::Hw2, "rpl-f135p-hw2", true),
         ] {
             let image = Image::parse(stage.hex()).unwrap();
             let known = check(&image, 0xAA07).unwrap();

@@ -3,7 +3,7 @@
 usage: python -I firmware/test/test_stages.py
 
 1. build.py --stage hw1/hw2 twice each (different scratch dirs) -> byte-identical, equal to the committed
-   firmware/repak-lab-fw-hw1.hex / -hw2.hex; image range checks; the full image is unchanged
+   firmware/rpl-f135p-hw1.hex / -hw2.hex; image range checks; the full image is unchanged
 2. hw1 in the emulator, with every register write logged (XDATA 0xE400-0xE6FF and SFRs): enumerates as 0F05:F135
    with bcdDevice 0x01F1; answers the FX2-node STATUS and version packets (design 16 row HW-1); a relay to a PIC
    gets 07 02 addr 02; 0x84/0x8F are unknown opcodes; vendor A4 STALLs; and through all of it: no I2C register
@@ -130,7 +130,7 @@ def main():
                 raise SystemExit("build failed")
             outs.append((out, obj))
         built[stage] = outs[0]
-        committed = os.path.join(T.FW, "repak-lab-fw-%s.hex" % stage)
+        committed = os.path.join(T.FW, "rpl-f135p-%s.hex" % stage)
         T.check(T.read_bytes(outs[0][0]) == T.read_bytes(outs[1][0]), "%s: two builds byte-identical" % stage)
         T.check(os.path.exists(committed) and T.read_bytes(committed) == T.read_bytes(outs[0][0]),
                 "%s: committed %s equals a fresh build" % (stage, os.path.basename(committed)))
@@ -138,8 +138,8 @@ def main():
         T.check(max(mem) < 0x1B40 and 0x1F92 not in mem and 0x3F92 not in mem,
                 "%s: image inside 0x0000-0x1B3F, nothing at 0x1F92/0x3F92 (%d bytes)" % (stage, len(mem)))
     full = T.build(tmp, "full")
-    T.check(T.read_bytes(full[0]) == T.read_bytes(os.path.join(T.FW, "repak-lab-fw.hex")),
-            "full: committed firmware/repak-lab-fw.hex equals a fresh build (unchanged by the stage switch)")
+    T.check(T.read_bytes(full[0]) == T.read_bytes(os.path.join(T.FW, "rpl-f135p.hex")),
+            "full: committed firmware/rpl-f135p.hex equals a fresh build (unchanged by the stage switch)")
     T.check(T.parse_hex_strict(built["hw1"][0])[0x53] == 0x32, "hw1: INT4 vector is a bare RETI")
 
     mods = T.load_emulator()
@@ -155,8 +155,8 @@ def main():
     T.check(x(bytes([2, 4, 0x10, 1, 0x84, 2])) == bytes([7, 2, 0x10, 0]) and
             x(bytes([2, 4, 0x10, 1, 0x8F, 0])) == bytes([7, 2, 0x10, 0]) and
             x(bytes([3, 1, 0x10]))[3] & 0x20, "hw1: 0x84 and 0x8F are unknown opcodes (STATUS bit 5), nothing armed")
-    ident = x(bytes([1, 3, 0x10, 21, 0x02]))[4:]
-    T.check(ident == b"pakon-fx35-fw 0.2 hw1", "hw1: op 0x02 identity %r" % ident)
+    ident = bytes(x(bytes([1, 3, 0x10, 21, 0x02]))[4:]).rstrip(b"\0")
+    T.check(ident == b"rpl-f135p 0.2 hw1", "hw1: op 0x02 identity %r" % ident)
     img = d.log.image()
     T.check(not img, "hw1: no pin/IFCLK/GPIF/FIFO-interface/INT4 register written (%d writes, first %r)"
             % (len(img), ["%s%04X=%02X" % e for e in img[:5]]))
@@ -180,8 +180,8 @@ def main():
     a2, af = d2.log.image(n2), df.log.image(nf)
     T.check(a2 and a2 == af and ("S", 0xBB, 0x06) in a2, "hw2: the 0x84 arm sequence writes equal the full image's")
     T.check(d2.xfer(bytes([1, 3, 0x10, 7, 0xC2]))[4 + 6] == 1, "hw2: op 0xC2 reports PA2's boot level (1 here)")
-    ident = d2.xfer(bytes([1, 3, 0x10, 21, 0x02]))[4:]
-    T.check(ident == b"pakon-fx35-fw 0.2 hw2", "hw2: op 0x02 identity %r" % ident)
+    ident = bytes(d2.xfer(bytes([1, 3, 0x10, 21, 0x02]))[4:]).rstrip(b"\0")
+    T.check(ident == b"rpl-f135p 0.2 hw2", "hw2: op 0x02 identity %r" % ident)
     T.check(not d2.log.i2c() and not d2.fx.frames, "hw2: no I2C register written, no I2C frame on the bus")
     T.check(df.log.i2c(), "control: the full image does write the I2C registers (I2CTL at start-up)")
     T.check(not d2.cpu.uninit_reads, "hw2: no read of uninitialised memory")

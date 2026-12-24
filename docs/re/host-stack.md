@@ -407,14 +407,16 @@ From `Interop.TLXLib.dll` and `Interop.LLCLib.dll` (ILSpy):
 - Status LED: green = ready, blinking green = scanning, blinking yellow = busy, blinking red = error. Film LED: blinking green = insert film, blinking yellow = remove film.
 
 ## 10. Open questions for USB captures
-1. Endpoint addresses of pipes 0–3 (expected EP1 OUT, EP1 IN, EP2/6 IN) and the bulk max-packet sizes.
-2. Byte `[1]` and any checksum in the PPB response. Do responses always come back as 64-byte transfers?
-3. ~~Exact payloads of PicL 0x81 and 0x82~~ **[Resolved statically, see §3.3]**. Still open: the units of PicM 0xA5 (motor speed).
-4. Whether the sample LSB is a pure line-start flag (15-bit data), and whether the IR plane is always present or only when FPGA IR mode is set.
-5. Whether any per-line header or trailer exists between lines in binned or 4-line mode (PicL reg 0x89).
-6. ~~Default FPGA and AFE values written by "bDrvInitCcd" and the full init order~~ **[Resolved statically, see §3.5 and `scanner-control.md` §5]**. A capture should still confirm them.
-7. The interrupt-clear semantics of reg 6 and the meaning of each host status bit.
-8. The contents of EEPROM sections on a real unit. **Read it once and back it up before anything else.**
+Written before the captures; only the motor-speed unit in 3 is still open.
+
+1. ~~Endpoint addresses and max-packet sizes.~~ Answered: EP 0x01, 0x81 and 0x86, 512 bytes at high speed (session.md §1.4).
+2. ~~Byte `[1]` and any checksum in the PPB response.~~ Answered: `[1]` is a length, the FX2 checks the PIC's checksum itself and does not pass it on, and a reply is one short packet of at most 35 bytes (session.md §1.2, §1.4; fx2-firmware.md §5.2).
+3. ~~Exact payloads of PicL 0x81 and 0x82~~ **[Resolved statically, see §3.3]**. Still open: the physical unit of PicM 0xA5 (motor speed). Not needed: the value to send is known (capture-scan.md §9.2).
+4. ~~Whether the sample LSB is a pure line-start flag, and when the IR plane is present.~~ Answered: yes, 15-bit data (capture-scan.md §5.1); the IR plane is there only in IR mode (capture-scan.md §11.3, session.md §11.9a).
+5. ~~Any per-line header or trailer in binned or 4-line mode.~~ Answered: none; the markers repeat at exactly the line length (4-line: capture-xp.md §8.3; binned: session.md §11.9a).
+6. ~~Default FPGA and AFE values written by "bDrvInitCcd" and the full init order~~ **[Resolved statically, see §3.5 and `scanner-control.md` §5]**, and confirmed by capture (capture-xp.md §2).
+7. ~~The interrupt-clear semantics of reg 6 and the host status bits.~~ Answered: session.md §1.2 and §7.3, fx2-firmware.md §5.3.
+8. ~~The contents of the EEPROM sections on a real unit.~~ Read and backed up; values in capture-scan.md §9.2 and §11.1.
 
 ---
 

@@ -3,7 +3,7 @@
 How `repak-lab-cli load-firmware` brings a Pakon F-135 / F-135 Plus from its boot-ROM identity
 (0F05:F235, bcdDevice 0xAA07) to the running scanner firmware (0F05:F135). Status: implemented
 (`crates/repak-lab/src/loader.rs`, `stage1.rs`, CLI `load-firmware`), checked in tests and in the
-8051 emulator, **not yet run on hardware**.
+8051 emulator, and in use on hardware since 2026-12-05 (§11).
 
 Principle: send the same transfers as Kodak's loader `F235Ldr.sys`, in the same order and the same
 sizes, because that sequence is the one known to bring the scanner up. Where we differ, the reason is
@@ -220,8 +220,8 @@ In order; each only uses requests from the plan or read-only ones.
    one-off debug command; not part of the tool.
 
 **Result (2026-12-05):** checks 1 and 2 done. Directly on the Intel xHCI root hub the plain load brings the scanner up
-as 0F05:F135 "F135-USB Film Scanner"; behind the motherboard's ASMedia 174C:2074 hub it fails with a descriptor
-error (fx2-firmware.md §9.4). Check 3 was not needed; check 4 is still open. Known gap: on Windows the tool cannot see
+as 0F05:F135 "F135-USB Film Scanner"; behind the motherboard's ASMedia 174C:2074 hub Pakon7 failed with a descriptor
+error (fx2-firmware.md §9.4; settled 2026-12-24 with our own firmware). Check 3 was not needed; check 4 is still open. Known gap: on Windows the tool cannot see
 the arrived F135 until it has a WinUSB binding (nusb lists only devices with a driver), so it reports "did not appear"
 although the load worked; the arrival check needs a Windows device-list query.
 

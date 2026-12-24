@@ -159,12 +159,14 @@ RAM flag 0x2B.3 (enables the front-panel LED command 0x98). It is not the PicL 0
 
 ## 4. Open questions
 
-1. The PIC side of everything above is inferred: the PIC firmware (`NLxxyy`/`NMxxyy.HEX`) has
-   not been disassembled. Command 0x00, the register reads and the DevInfo pair would all be
-   confirmed by it.
-2. Whether a PIC answers its first READ busy (TLB has a fallback for it; the probe stops and
-   shows the reply).
-3. Whether the PIC header byte `H'` in a READ reply uses the same bits for every register.
+All three are answered by the PIC firmware disassembly (pic-firmware.md); kept for the record.
+
+1. ~~The PIC side of everything above is inferred.~~ Command 0x00, the register reads and the DevInfo pair are
+   confirmed from the images (pic-firmware.md §3) and on hardware (§5, §6.6).
+2. ~~Whether a PIC answers its first READ busy.~~ A READ that hits a busy PIC gets header bit 5 and stale bytes
+   (pic-firmware.md §2). On hardware only `0xEF` did so (§5); it is no longer in the probe.
+3. ~~Whether the PIC header byte `H'` uses the same bits for every register.~~ Yes: one header byte, filled in the
+   interrupt routine, for every reply (pic-firmware.md §2).
 
 ---
 
@@ -291,7 +293,7 @@ Every write answered `07 02 addr 00`; every STATUS poll was clear on the first t
 Implementation: `crates/repak-lab/src/session/lamp.rs`, command `repak-lab-cli lamp-test [--seconds N] [--dry-run]`
 (N = 1..120, default 20). It runs the stage-2 init (§6, with its probe), the set-up below, the lamp on, the poll
 loop for N seconds, the lamp off (always, also after an error or an early stop) and the stage-1 probe. No film motion.
-Not yet run on hardware.
+Run on hardware: §7.7.
 
 ### 7.1 Sequence (F-135 Plus addresses; the F-135 uses 0x20/0x24)
 
@@ -409,7 +411,7 @@ the queue as TLB would; we skip TLB's "DX mode inactive" reason to read it on la
 | Item | Reason |
 |---|---|
 | Lamp on with the values of a real scan (0x81 currents, 0x82 with duties) | Per unit: `Current_R/G/B/Ir` and `DutyCycle_*` (registry `Light` keys, `CiConfigLight` 1000fd80) are found by `bCalibrateFindLedCurrent` 1001e7b0 / `...DutyCycle` in a closed loop on image data; the constructor defaults (currents 1, duties 0) are placeholders. Not pinned down statically, so the test uses `bDrvInitCcd`'s values. **[Added]** the search itself is §10 |
-| PicL 0xD0 = 0 / 0xD1 = 1, 0x8E | Still unknown / not sent by TLB by default (§6.2) |
+| PicL 0x8E | Not sent by TLB by default (§6.2). 0xD0 / 0xD1 are no longer left out: init sends them (§6.2) |
 | FX2 0x8F (PA2), focus board 0x28 polling | PA2 wiring unknown; we never look for 0x28 |
 | Front-panel LEDs (`bDrvSetLed` 1000c1f0, FPGA reg 9) | Only with the LED option; not needed |
 | The READ busy fallback (STATUS polls + READ 0x07) | Not implemented: a busy reply stops the test, then the lamp-off follows. None of these reads went busy on hardware |
@@ -525,7 +527,7 @@ sequence in this section is confirmed; `lamp-off` is the emergency command.
 Implementation: `crates/repak-lab/src/session/capture.rs`, command
 `repak-lab-cli dark-read [--lines N] [--out <file>] [--dry-run]` (N = 1..1000, default 32). It runs the stage-2 init, the
 stage-3 set-up **without** the lamp-on pair, TLB's dark data flow, reads N lines from EP 0x86, cleans up, polls once and
-runs the stage-1 probe. The LEDs are never enabled, nothing moves. Not yet run on hardware.
+runs the stage-1 probe. The LEDs are never enabled, nothing moves. Run on hardware: §8.9.
 
 ### 8.1 Data flows without film motion [C]
 
@@ -665,7 +667,7 @@ bootloader addresses). EP 0x86 is only ever read.
 Implementation: `crates/repak-lab/src/session/darkcal.rs`, command `repak-lab-cli dark-cal [--out <dir>] [--dry-run]`.
 It runs the stage-2 init, the stage-4 dark set-up and data flow start, then TLB's dark-offset search and its
 fixed-pattern dark passes, cleans up, polls once and runs the stage-1 probe. LEDs never enabled, nothing moves. The
-read loop is stage 4's (`capture::read_flushed`, §8.3). Not yet run on hardware.
+read loop is stage 4's (`capture::read_flushed`, §8.3). Run on hardware: §9.10.
 
 Sources: `CiScanner::bCalibrateLEDs` 10020dc0 (window, order), `bCalibrateFindDarkOffset` 1001e1c0,
 `bCalibrateFixedPatternDark` 1001e4a0, `bCalibrateAcquireAndAverageLines` 1001d590, `bGetScanLines` 1001d170, the mean
@@ -842,8 +844,8 @@ the reg-6 acknowledge stays with `init::ack_request`. A `const` assertion covers
 Implementation: `crates/repak-lab/src/session/ledcal.rs`, command `repak-lab-cli led-cal [--out <dir>] [--dry-run]`.
 It runs the stage-2 init, TLB's lamp-ready wait, the whole stage-5 dark calibration (§9, shared code), then the LED
 part of `bCalibrateLEDs` 10020dc0: the current search, the duty-cycle rounds and the bright fixed-pattern pass; then the
-LEDs off, stage 5's clean-up, a poll tick and the stage-1 probe. No film motion, nothing in the film path. Not yet run
-on hardware.
+LEDs off, stage 5's clean-up, a poll tick and the stage-1 probe. No film motion, nothing in the film path. Run on
+hardware, converged: firmware.md §16.2 (HW-5).
 
 Sources (TLB.dll): `bCalibrateFindCorrections` 10021590, `bCalibrateLEDs` 10020dc0, `bCalibrateFindLedCurrent`
 1001e7b0, `bCalibrateFindLedDutyCycle` 1001ec90, `bCalibrateFixedPatternBright` 1001f550, `bDrvLampOn` 1002c5f0,
@@ -1183,6 +1185,9 @@ without a scanner.
 
 ### 11.7 Not verified, and what to watch on the first hardware scan [I]
 
+**Verified since** (firmware.md §16.2, HW-6, 2026-12-09): Base 16 corrections converged, 9043 transfers without a marker
+loss, the scan ended on `FilmEnd`, and the user stop left motor and lamp off. The list below predates that.
+
 - The corrections at Base 16 have only been replayed up to the duty search; the full run converging at Base 16 is
   unverified (run 5 shows the original converging with currents R 4, G 7, B 5, AFE gain R 0x20).
 - Film detection thresholds on our corrected scale: the open gate at the scan on-times clips at 65535 after
@@ -1259,7 +1264,9 @@ window refused), `ledcal::film_caps_and_duties` (B&W and B&W C41 caps and film d
 
 Not verified on hardware [I]: everything of Base 8 after the corrections (scan window 0x52, motor 0x2BC3, 4500-sample
 lines, the film speed matching the line rate), the corrections and film detection for B&W / B&W C41, and positive
-film's second 0x82. Captures 2, 4 and 5 of capture-scan.md §11.4 would verify them 1:1.
+film's second 0x82. Captures 2, 4 and 5 of capture-scan.md §11.4 would verify them 1:1. **Since then:** Base 8 with IR
+runs on hardware (§11.9b), and B&W film scans at Base 16 (pic-firmware.md §10.4). No hardware result is recorded here
+for B&W C41 or positive film.
 
 ### 11.9a Base 4 with the IR lane (`scan --res 4 --ir`, phase B/C, 2026-12-08)
 
@@ -1381,8 +1388,8 @@ in R, G and B (dense frames' low percentiles up to +20-24 %); separately B reads
 difference, cause not found). The IR-lag tables (visible off, IR on, scan on-times) measure the leak: used as the dark
 level (`roll::load_tables`, max(dark, irlag) per pixel, only when irlag_*.u16 exist) R and B agree with the plain scan
 within ~1 % in the dense areas; G stays ~50 counts high (+7-9 % at its low percentiles): its IR-lag table (mean 54 over
-dark) under-measures the scan's G leak (~125). Open: why G (its +8-line stagger relative to the IR pulse is a guess),
-and the B gain difference.
+dark) under-measures the scan's G leak (~125). Open: the B gain
+difference. The G remainder is Kodak's own behaviour and stays (correction below).
 
 **Correction 2026-12-09 (ice-exact): TLB's rule is "IR-lag table = visible dark table", not max(dark, IR-lag)** [C]:
 the fixed-pattern object (`CiConfigFixedPatternCorrection`, tables Dark_R/G/B/Ir at +0x20..+0x2C, gains +0x30..+0x3C,

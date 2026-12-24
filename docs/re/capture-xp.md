@@ -278,11 +278,13 @@ XP install is the FX35Driver build. Script: `work/agent_xp-capture/loadcmp.py`.
 
 ## 7. Open questions
 
-1. The `0x82` period: 982 captured vs 2455 derived. Find where `g_pConfig+0x450` is set from the registry (or which
-   integration value reaches `bDrvLampOn`), and whether our stage-6 LED calibration used the wrong period.
-2. What drives the guide/DX emitters, and what the four DX pots (EEPROM 0x0A-0x0D → 0x271-0x274) control.
-3. The physical position of ADC channels 0 and 2.
-4. PicL 0xD1 = 1 (RAM 0x0B3.1): what the flag gates.
+1. ~~The `0x82` period: 982 captured vs 2455 derived.~~ Answered by run 4, below.
+2. What drives the guide/DX emitters, and what the four DX pots (EEPROM 0x0A-0x0D → 0x271-0x274) control. Open; we never
+   change the pots, and set the thresholds in RAM instead (session.md §10.11).
+3. ~~The physical position of ADC channels 0 and 2.~~ Answered as far as we need: channel 0 is the clock sensor of the
+   top pair, channel 2 of the bottom pair (pic-firmware.md §10).
+4. ~~PicL 0xD1 = 1: what the flag gates.~~ Answered: the PIC switches the lamp off itself on a thermal fault
+   (pic-firmware.md §9).
 
 **Answered by run 4 (§8)**: question 1 — the clock is 2083333.3 on the F-135 Plus (`CiConfigMain` constructor
 10012390, double 0x413FCA054CCCCCCD); `bSetF135` 10011510 replaces it with 833333.3 only for the F-135 (PicM at

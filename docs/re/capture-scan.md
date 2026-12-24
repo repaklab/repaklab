@@ -264,15 +264,14 @@ capture.
 
 ## 8. Open questions
 
-1. Where TLB registers the channels (the ≈ 8 / 16-line offset) and whether the offset depends on the motor speed or
-   resolution.
-2. How TLB derives the scan on-times (859/971/953) from the calibration (film type / "Base" mask multipliers).
-3. How a normal scan ends: no scan here ended normally; the guide sensors never reported film exit (`90` stayed
-   `01 30`, capture-xp.md §4), so end-of-film detection (image-based, NoFilmTimeOut, or frame count) was not seen.
-4. Why the sync loss repeats for the rest of a scan once it starts (§5.3).
-5. What PicL 0x91's word 0x003C and mode 1 mean.
-
-**[Answered]** Questions 1, 2, 3 and (in part) 5 are answered in §9 (scan-params, 2026-12-06).
+1. ~~Where TLB registers the channels, and what the offset depends on.~~ Answered: §9.3 (8 / 6 / 4 lines per
+   resolution, applied when a picture is copied out of the strip).
+2. ~~How TLB derives the scan on-times from the calibration.~~ Answered: §9.1.
+3. ~~How a normal scan ends.~~ Answered: §9.5 (from the image, not the guide sensors).
+4. Why the sync loss repeats for the rest of a scan once it starts (§5.3). Open, but only seen with the original
+   software in the VM; our scans keep 16 transfers queued and stop at the first missing marker (session.md §11.4).
+5. ~~What PicL 0x91's word means.~~ Answered: §9.4 and pic-firmware.md §10.1 (the DX reader's round period). What
+   mode 1 selects is not written down; we send the captured value.
 
 ---
 

@@ -689,7 +689,7 @@ renderer.
 ### 5.3 macOS
 
 No driver needed (IOKit). Unsigned `.app` in v1 (Gatekeeper: right-click > Open); signing and notarisation later.
-Not tested on hardware yet: first macOS run is a hardware milestone.
+Tested on a Mac by the user (reported 2026-12-24): works.
 
 **Quit goes through the close path (2026-12-21, `src/macos_quit.rs`).** Cmd+Q ended the app without the
 unsaved-edits prompt (and would have skipped a running scan's clean stop path). Cause, from the sources

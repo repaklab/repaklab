@@ -5,11 +5,9 @@ application ships without any Kodak firmware. Our loader (`docs/design/loader.md
 Pakon7 today; the scanner then re-enumerates as `0F05:F135`, and our host driver (`crates/repak-lab`) talks to it
 unchanged. Nothing is ever written to the FX2 boot EEPROM, the calibration EEPROM or the PIC flash.
 
-Status: milestones F1-F4 implemented in `firmware/` and verified in the emulator only (`firmware/test/`: enumeration,
-EP1 engine and node 0x10, I2C relay with the §5.6 choke point and the A4/A9 read path, image path/pins/start-up/suspend
-with a differential run against Pakon7, §15.1). F5 done (host integration, §13) together with the bring-up stage
-builds HW-1/HW-2 (§16), verified in the emulator and by `cargo test`; F6 onwards open. Nothing here has run on
-hardware.
+Status: the baseline is done and is the default load in the CLI and the app. Verified in the emulator
+(`firmware/test/`, §15.1) and on an F-135 Plus: bring-up HW-1 to HW-6 passed 2026-12-08/09 (§16.2). The improvements
+I-a to I-e (§17) are optional later work.
 
 Sources: `docs/re/fx2-firmware.md` (Pakon7 analysis), `docs/re/host-stack.md` (TLB, the forbidden list §7),
 `docs/re/pic-firmware.md` §2 (the PICs' I2C slave), `docs/re/capture-xp.md` (captures of the original),
@@ -830,7 +828,7 @@ DX 35-3 from the chip (6/6) and our decoder (5/5). Enter mid-film (second scan):
 stopped (user), 2 frames written. Ctrl-C is not tested: by user decision a Ctrl-C'd CLI may leave the scanner in any
 state (`lamp-off` / power cycle recover it). Not compared: the image against a Pakon7 scan of the same strip (no
 same-strip Pakon7 scan); the raw DX capture's longest sample gap was 106 ms (45 ms last night), not yet looked at.
-Bring-up HW-1..HW-6 complete on the root-hub port; the ASMedia-hub port (§18 q8) is still open.
+Bring-up HW-1..HW-6 complete on the root-hub port; the ASMedia-hub question (§18 q8) was settled 2026-12-24.
 
 ---
 
@@ -859,20 +857,22 @@ Bring-up HW-1..HW-6 complete on the root-hub port; the ASMedia-hub port (§18 q8
 
 ## 18. Open questions (need a hardware observation)
 
-1. **PA2's level at boot** (decides between the two Pakon7 behaviours for `0x8F`, §7): readable by our firmware in
-   HW-2 (sample before driving, report through `0xC2`).
+What is still open across all docs, and what matters: [../open-questions.md](../open-questions.md).
+
+1. ~~PA2's level at boot~~ **Answered by HW-2** (§16.2): it reads 1, so the fx35install behaviour that ours follows
+   (§7) is the one that matters on this board.
 2. **What PE4, PE7, PA4-PA7 drive**, and whether the sub-microsecond low pulses at start-up matter (§7). Needs the
    board or a scope; until then the baseline reproduces them.
 3. **What the CTL steps of the arm sequence do in the FPGA** (§6.3), and whether the 0.5 ms waits are needed. The
    baseline keeps them.
-4. **The FIFO-flag term in waveform state S1** (§6.2): which EP6 flag the power-on selection gives and when it is
-   false. Settled in the emulator against the TRM, and by HW-5 (data must flow exactly as with Pakon7).
+4. ~~The FIFO-flag term in waveform state S1~~ (§6.2) **Settled by HW-5** (§16.2): data flows as with Pakon7.
 5. **The FPGA's buffering**: how long the host may stall EP6 before data is lost (relevant to I4 and to the host's
-   queue depth). Measurable in HW-5 with a deliberately slow reader, with I4's counter.
-6. **I2C speed**: 100 kHz inferred from the boot config byte; a scope, or timing of a 30-byte read in HW-3, confirms it.
+   queue depth). Not measured in HW-5; needs a dark read with a deliberately slow reader, best with I4's counter.
+6. **I2C speed**: 100 kHz inferred from the boot config byte, never measured. The relay works at that setting (HW-3 to
+   HW-6), so this is only a curiosity.
 7. **Whether any host OS suspends the scanner during a session** (§8.2), and what the scanner does when IFCLK stops.
-8. **The ASMedia-hub come-up failure** (fx2-firmware.md §9.4): does our firmware fail the same way there (HW-1), and
-   does a shorter or longer disconnect (I8) change it?
+8. ~~The ASMedia-hub come-up failure~~ (fx2-firmware.md §9.4) **Settled 2026-12-24** (user): our firmware loads and the
+   probe answers on a USB 3 port.
 9. **Whether the FX2 core keeps serving `A0` after renumeration** (FX2 TRM; affects only the rejected hot-reload idea
    and the choice of the MS vendor code).
 10. ~~The write checksum convention~~ **Resolved statically** (§5.5): the address byte is included on both sides.

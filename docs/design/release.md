@@ -103,11 +103,10 @@ gets the .ico and version info from `build.rs` (winresource).
 
 ## 7. Not yet verified
 
-Nothing in the workflow has run on GitHub yet (it needs the public repo). To check on the first run:
-the ARM runners' toolchains, the ARM64 MSVC tools on `windows-2022` (the libwdi job checks), the
-`create-dmg` layout, Finder's icon labels on the dark .dmg background, and on hardware: the installer's
-driver step on a clean Windows PC (x64 and ARM64; the co-installer-free .inf is new for x64), the Mac
-and Linux builds with a scanner.
+The workflow runs through on GitHub; the `v0.1.0` tag built its draft release on 2026-12-24.
+
+- Checked by the user (reported 2026-12-24): the installer's driver step on a clean Windows PC, and the Mac build.
+- **Not yet tested:** the Linux builds with a scanner. No test on Windows ARM64 is recorded either.
 
 Open points:
 - Zadig names its certificates the same way as libwdi does (it is libwdi). If a PC got its binding from

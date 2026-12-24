@@ -239,7 +239,8 @@ carries two "covered" (type 7) records.
 ## 7. Open points
 
 - Bootloader behaviour (EEPROM flag check) is not in the images; only the 0x55 convention comes from TLB.
-- Meaning of PicL 0xD0/D1/D5/D6/0x91/0x96 and PicM 0xB3/B4/A7/86 not established.
+- Meaning of PicL 0xD5/D6 and PicM 0xB3/B4/A7/86 not established; we send none of them. (0xD0 and 0xD1 are explained
+  in §9, 0x91 in §10.1, 0x96 as far as read in §3.2.)
 - The older images (e.g. NL0509, PL, PM) were disassembled but not diffed command by command; their tables are expected to
   be subsets of the ones above.
 - Dependence of any command on state set at initialisation (for example the lamp control word before 0x87) is only partly read.

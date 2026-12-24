@@ -465,7 +465,7 @@ now kept out of the repo in `work/experimental-loader/`), not from the original'
 * First start of Pakon7 (F135Driver copy), every byte verified: F235 dropped off the bus, and
   only after roughly two minutes something reconnected and failed the device-descriptor request
   (Windows: `USB\VID_0000&PID_0002`, "Device Descriptor Request Failed"). Via an ASMedia
-  174C:2074 hub. Cause not yet known; see the open questions below.
+  174C:2074 hub. Cause not known; settled in practice, see the end of §9.4.
 
 ### 9.4 Our loader on hardware (2026-12-05) **[C]**
 
@@ -480,20 +480,26 @@ Our loader (`docs/design/loader.md`) sends the original's sequence with our own 
 The failing port is one of the board's blue USB 3.0 ports, wired through an ASMedia hub chip (`174C:3074` SuperSpeed
 side, `174C:2074` USB 2.0 side; the scanner, a high-speed USB 2.0 device, ran through the 2.0 side). The working port is
 a USB 2.0 port wired directly to the chipset's xHCI root hub. The scanner ran at USB 2.0 high speed on both, so the
-difference is the hub chip in the path. The experimental loader's failure in §9.3 went through the same hub. Connect the
-scanner to a USB 2.0 / chipset port, not one behind an add-on hub chip. Why the hub breaks it (high-speed handshake, timing after the ~3 s disconnect) is not
-known.
+difference is the hub chip in the path. The experimental loader's failure in §9.3 went through the same hub. Why the hub
+broke it (high-speed handshake, timing after the ~3 s disconnect) was never found.
+
+**Settled 2026-12-24** (user): with our own firmware the scanner loads and answers the probe on a USB 3 port. If a load
+fails on some other PC, trying a port directly on the computer is still the first thing to do.
 
 ---
 
 ## 10. Open questions for USB captures
 
-1. Which I2C addresses (A8) and opcodes the Windows driver sends over EP1. That is the PIC
-   protocol and the whitelist; it is also how to spot PIC flashing (FirmwareLoader).
-2. Whether the driver uses local opcodes 0x8C–0x90 (lamp/motor/reset lines?) and in what order
-   relative to 0x84.
-3. The exact EP6 read pattern: transfer sizes, whether a scan ends on a short packet,
-   timeouts, and whether 0x84 is sent before every frame.
-4. Whether the driver ever issues A2/A9 OUT, A3 OUT or A8 after load (it shouldn't).
-5. The boot-EEPROM 8-byte header on a real unit (expected C0/C2 05 0F 35 F2 07 AA …).
-6. The meaning of type-5 messages and of the 4-byte info block `10 20 00 30` (op 0x03 sub 2).
+Written before the captures; all but 6 are answered by them.
+
+1. ~~Which I2C addresses and opcodes the Windows driver sends over EP1.~~ Answered: capture-xp.md §2 and §8,
+   capture-scan.md; the meanings are in pic-firmware.md §3.
+2. ~~Whether the driver uses local opcodes 0x8C–0x90.~~ Answered: only `0x8F 0`, once per process start and before the
+   first 0x84 (capture-xp.md §2).
+3. ~~The exact EP6 read pattern.~~ Answered: full 0x5000-byte transfers, 0x84 before each separate read, not per
+   line or frame (capture-xp.md §8.3, capture-scan.md §5.3). A scan is ended by the host, not by a short packet.
+4. ~~Whether the driver ever issues A2/A9 OUT, A3 OUT or A8 after load.~~ None appears in the captured sequences; the
+   only vendor requests listed after the load are the EEPROM reads, `A4` and `A9` IN (capture-xp.md §2).
+5. ~~The boot-EEPROM header on a real unit.~~ Answered: `C0 05 0F 35 F2 07 AA 04` (capture-xp.md §6).
+6. The meaning of type-5 messages and of the 4-byte info block `10 20 00 30` (op 0x03 sub 2). Open, and not needed: we
+   use neither.

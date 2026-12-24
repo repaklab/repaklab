@@ -149,7 +149,9 @@ from our decode of the raw sensor trace (`dxframes::from_ours`). A list from the
   passes parity cannot name a frame; its position still counts. Codes of another film than the voted one, or read the other
   way round, give no number. More than half of the numbers must agree, else there are none.
 
-**Open: on many backward cut strips the chip's positions are paired one code off [V records, not changed].** The PicL
+**On many backward cut strips the chip's positions are paired one code off; the labels still come out right [V records,
+not changed].** Checked by the user (reported 2026-12-24): cut strips fed backward are numbered correctly, so the
+pairing and the -h/4 term of §3 stay as they are. The detail, for whoever touches either of them: the PicL
 often sends a type-5 position before the first code of a backward strip (2026-12-11_1907 strip_07: type 5 at 8404, code
 46, type 5 at 11405). `dx::pair_positions` takes that first position for the first code, so every code of the strip gets
 the place of the code before it, one half pitch (about 1600 lines) too early. Our decoder's places show it: 1559-1621
@@ -157,7 +159,8 @@ lines apart on four strips of 1907 and on 2026-12-11_1815 strip_08, 2-3 lines on
 others of 1907 (its strip_01 has a TMR1 wrap instead). The full backward rolls are not affected.
 This also touches §3: the change of the backward term from -h to -h/4 was made to fit 1815, whose ten
 strips all start with such a record (the four full backward rolls checked start with a code); with the pairing right, -h may be correct after all [I]. It would then rename backward
-rolls such as 2026-12-20_2156 (all `A` today). Needs the printed numbers of a backward roll before anything changes.
+rolls such as 2026-12-20_2156 (all `A` today; that uncut roll's labels have not been checked against its printed
+numbers). Change the two only together, and only against printed numbers.
 
 ## 6. File names and film order (user decisions 2026-12-09)
 

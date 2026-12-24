@@ -403,14 +403,47 @@ evaluation (per-pixel Newton), compared with our 12-bit image before the tone st
     relative to the others (presumably the CN-Enhanced OrderOrientation capability [I]; not modelled).
     Correction (2026-12-21): the per-frame mirror is only how the two files lie; Ansel's own analysis
     picture is the strip-order one of §2, and the earlier "rows reversed" reading of Kodak's
-    orientation applies to the saved export, not to what the balance sees. Open: after the §2 fix our
-    neutral balance is still about 20 codes (G+B) below Kodak's on average, cause not found.
+    orientation applies to the saved export, not to what the balance sees. The 20 codes (G+B)
+    that our balance stayed below Kodak's on average after the §2 fix are not an error in the
+    balance: see "The balance on Kodak's own scan" below.
     Side find [C, assembly 102ab19b..102ab26b]: pcode op 0x2a computes ILL = B - R (first popped
     minus third), like every other rotation; `pcode.rs` had R - B and is fixed. No shipped pcode
     program uses the op (0 of 264), so no output changed.
     f21 [V]: without our skin step its neutral shift is 1 code from Kodak's; the whole error is our
     skin delta of -45 (share 0.0156 against the 0.00625 limit, firm at every base shift -40..+40).
     Either Kodak found no skin there or its base differs by about 57 and its skin step cancels it.
+- **The balance on Kodak's own scan** (2026-12-24, work/reports/neutral-balance-run6.txt). The
+  comparisons above pair Kodak's pictures with our own later scans of the same film. Run 6 (PSI,
+  Base 4 + IR, four bali frames, no DX code) has both sides of one scan: the raw stream and PSI's
+  saved files made from it.
+  - [V] Our correction chain on that stream (IR-lag tables as the dark level, bright tables with
+    PSI's clipped B, G +4 / B +8 lines) gives PSI's `Temp/raw` exactly: 14-bit value / 64 on every
+    channel and pixel, only 8-bit rounding left (rms 0.29).
+  - [V] Kodak's shifts solved from PSI's exported pictures through our FUGC, falloff and ICC steps
+    (picture error left: rms 1.4..2.0 of 255; the solver returns a known shift exactly on our own
+    pictures, so the method has no bias), against ours:
+
+    | Frame | Kodak R / G / B | ours | difference |
+    |---|---|---|---|
+    | AA001 | 186 / −198 / −343 | 190 / −195 / −340 | +4 / +3 / +3 |
+    | AA002 | 162 / −222 / −367 | 156 / −229 / −374 | −6 / −7 / −7 |
+    | AA003 | 510 / 119 / −28 | 508 / 116 / −30 | −2 / −3 / −2 |
+    | AA004 | 416 / 29 / −114 | 409 / 21 / −125 | −7 / −8 / −11 |
+
+    Colour (the difference between the channels) agrees within 4 codes. The rest is level, and
+    moving the crop by 4 lines changes that by as much (up to 12), because the 376-px reduction only
+    samples the picture (§11). Not reproduced to the code.
+  - [V] Independent check of the strip order (§2): rms 6 as coded; mirrored 20 and 43, turned by
+    180° 51, landscape 40.
+  - [V] Kodak's own two scans of this strip (the Base-16 files and run 6), both balanced by Kodak,
+    differ by +3..+21 in R, +24..+55 in G and +7..+34 in B: the pattern and size of our old
+    "error" (R about 0, G −18, B −24). A colour offset in the raw planes stays in the balanced
+    picture almost completely; only a common level is taken out.
+  - [I] So the old difference is one between scans. The raw stream of the Base-16 references was
+    not captured, so their offset itself cannot be shown, nor its cause.
+  - Test: `balance_matches_kodak_run6`. Covered: dense frames (exposure level 1.5..3.5)
+    without skin and without FOS. Not covered by run 6: normal and thin frames (most of the
+    bushwalk references, level 0 and below), the skin step (f21) and rolls with a DX code.
 - **Remaining lightness gap** (kodak-lightness, 2026-12-06; default render: SCPLut identity, no tone,
   exposure-gated falloff). "Kodak's tone" below (the bullet with the two-slope curves and the
   decode variants) **is FUGC** (§9a, 2026-12-21), not an auto tone: the decode variants were tried

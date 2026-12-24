@@ -594,6 +594,35 @@ mod tests {
         assert!(s.small[0] > 1200 && s.small[s.small.len() - 3] < 100);
     }
 
+    /// Our balance against Kodak's own on the same scan (run 6: PSI's saved pictures and the raw
+    /// stream they were made from; docs/re/ansel.md §13). `KODAK`: the shifts solved from PSI's
+    /// files. The frames' 376-px analysis images come from `work/nb` (not in the repo).
+    #[test]
+    fn balance_matches_kodak_run6() {
+        const KODAK: [[i64; 3]; 4] = [[186, -198, -343], [162, -222, -367], [510, 119, -28], [416, 29, -114]];
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/nb/run6_analysis.bin");
+        let Ok(raw) = std::fs::read(&p) else {
+            eprintln!("skipped: no {}", p.display());
+            return;
+        };
+        let k = Kodak::bundled().unwrap();
+        let (w, h) = (ANALYSIS_SIZE, 251);
+        assert_eq!(raw.len(), w * h * 6 * KODAK.len());
+        let frames: Vec<FrameStats> = raw
+            .chunks_exact(w * h * 6)
+            .map(|b| k.frame_stats(&Image12 { w, h, data: crate::bytes::u16s_from_le(b) }).unwrap())
+            .collect();
+        let refs: Vec<&FrameStats> = frames.iter().collect();
+        let r = k.analyse_roll(&refs, [420, 871, 950], ScpLut::default(), None);
+        for (f, want) in r.frames.iter().zip(KODAK) {
+            let d: [i64; 3] = std::array::from_fn(|c| f.fin[c] - want[c]);
+            // Moving the crop by a few lines alone changes the level by this much; the colour
+            // (the difference between the channels) hardly moves.
+            assert!(d.iter().all(|v| v.abs() <= 12), "{:?} against {want:?}", f.fin);
+            assert!(d.iter().max().unwrap() - d.iter().min().unwrap() <= 5, "{:?} against {want:?}", f.fin);
+        }
+    }
+
     /// The table file round-trips through its text form.
     #[test]
     fn tables_round_trip() {

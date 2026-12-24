@@ -9,7 +9,7 @@ in the document it belongs to and delete the row.
 | Question | What it needs | Where |
 |---|---|---|
 | Linux builds with a scanner (udev rule, load, scan) | a Linux machine | design/release.md §7 |
-| Kodak colour: our neutral balance is about 20 codes (G+B) below Kodak's on average, cause not found | offline analysis against the Kodak reference frames | re/ansel.md, "Open: after the §2 fix" |
+| Kodak colour: the neutral balance is checked on Kodak's own scan for four dense frames only; normal and thin frames, rolls with a DX code and the skin step (reference frame f21, about 45 codes off) are not | a raw capture together with Kodak's saved pictures of such a roll | re/ansel.md §13, "The balance on Kodak's own scan" |
 | IR scans: B reads about 3 % lower than in a plain scan, cause not found (the G offset is explained: Kodak's own behaviour, kept) | offline analysis first, then perhaps a test scan | design/session.md §11.9b |
 | Half-frame and XPan framing, only checked on synthetic rolls | real film in those formats | design/frame-geometry.md §1 |
 | Slide colour, never compared with a real slide | a slide scan | re/ansel.md §16 |

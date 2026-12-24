@@ -241,8 +241,7 @@ impl Settings {
         s
     }
 
-    /// No settings file yet in `dir`: the first start, which shows the setup dialog. Asked after
-    /// [`config_dir`], so a settings file copied from the old pakon-fx35 folder counts.
+    /// No settings file yet in `dir`: the first start, which shows the setup dialog.
     pub fn first_run(dir: &Path) -> bool {
         !dir.join(FILE).exists()
     }
@@ -290,14 +289,7 @@ pub fn config_dir() -> Option<PathBuf> {
     } else {
         env("XDG_CONFIG_HOME").or_else(|| env("HOME").map(|h| h.join(".config")))?
     };
-    let dir = base.join("repak-lab");
-    // Once, after the rename from pakon-fx35 (2026-12-13): copy the old settings file across. The
-    // old folder is left as it is.
-    let old = base.join("pakon-fx35").join(FILE);
-    if !dir.join(FILE).exists() && old.is_file() && fs::create_dir_all(&dir).is_ok() {
-        let _ = fs::copy(&old, dir.join(FILE));
-    }
-    Some(dir)
+    Some(base.join("repak-lab"))
 }
 
 fn default_output_root() -> PathBuf {

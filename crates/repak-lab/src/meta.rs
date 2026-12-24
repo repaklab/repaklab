@@ -15,8 +15,8 @@ pub const SCAN_FORMAT: &str = "repak-lab scan";
 /// `version` of the scan.toml this code writes.
 pub const SCAN_VERSION: u32 = 1;
 
-/// Whether a file's `format` is ours (`repak-lab <kind>`), accepting the name files were written
-/// with before the rename to Repak Lab (`pakon-fx35 <kind>`, before 2026-12-13).
+/// Whether a file's `format` is ours (`repak-lab <kind>`), accepting the `pakon-fx35 <kind>` tag
+/// of the earliest scans (before 2026-12-13), which are still read.
 pub fn format_is(found: &str, ours: &str) -> bool {
     found == ours || found.strip_prefix("pakon-fx35 ") == ours.strip_prefix("repak-lab ")
 }

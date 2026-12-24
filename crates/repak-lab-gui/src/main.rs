@@ -730,7 +730,6 @@ fn main() {
     };
     let simulated = sim_cmd.is_some();
 
-    // After config_dir's one-time copy from the old pakon-fx35 folder, so upgraders skip the setup.
     let cfg_dir = settings::config_dir();
     let first_run = cfg_dir.as_deref().is_some_and(Settings::first_run);
     let loaded = cfg_dir.as_deref().map(Settings::load).unwrap_or_default();

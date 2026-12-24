@@ -454,8 +454,7 @@ read) in the per-user config dir: `%APPDATA%\repak-lab\` (Windows),
 `~/Repak Lab scans` (`%USERPROFILE%\Repak Lab scans`; "Pakon scans" before 2026-12-21); `output_root` is always
 written out, so a saved file keeps the folder it names.
 
-**First-run setup (2026-12-21, user request).** When the app starts and there is no settings.toml (asked after
-`config_dir`'s one-time copy from the old `pakon-fx35` folder, so upgraders never see it), a modal "Welcome to
+**First-run setup (2026-12-21, user request).** When the app starts and there is no settings.toml, a modal "Welcome to
 Repak Lab" dialog (overlay 6) comes first: one line of welcome, "Where should scans be saved?" with the default
 folder filled in, Choose… (the system folder picker, as the Settings dialog's "Save scans in" Choose…) and
 Continue. Continue creates the folder and writes settings.toml with that `output_root`; if the folder cannot be

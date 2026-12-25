@@ -4,9 +4,11 @@ An open-source, cross-platform driver and scanning app for the **Kodak Pakon F-X
 
 The original Pakon software runs only on 32-bit Windows XP-era systems. This project talks to the scanner from user space through libusb-style USB access, so it needs no kernel driver.
 
+Website and downloads: **[repaklab.app](https://repaklab.app)**. Installers for Windows, macOS and Linux are on the [releases page](https://github.com/repaklab/repaklab/releases).
+
 ## Status
 
-Scanning works on the F-135 Plus: calibration, Base 16, Base 8 and Base 4 film scans with infrared, dust and scratch removal (a port of Kodak's Digital ICE), frame finding, DX film-code reading, cut strips, and Kodak-style colour-negative rendering, in the desktop app. The scanner's USB controller runs our own firmware (`firmware/`, design in `docs/design/firmware.md`), loaded at every power-on; no Kodak software or firmware is needed. A scanned roll is kept as one packed file (`.fx35`) holding the raw scan exactly as received; edits are saved into it and exports (JPEG, TIFF, PNG) go beside it. Positive film's Kodak rendering and noise reduction are not done yet.
+Scanning works on the F-135 Plus: calibration, Base 16, Base 8 and Base 4 film scans with infrared, dust and scratch removal (a port of Kodak's Digital ICE), frame finding, DX film-code reading, cut strips, and Kodak-style colour-negative rendering, in the desktop app. The scanner's USB controller runs our own firmware (`firmware/`, design in `docs/design/firmware.md`), loaded at every power-on; no Kodak software or firmware is needed. A scanned roll is kept as one packed file (`.fx35`) holding the raw scan exactly as received; edits are saved into it and exports (JPEG, TIFF, PNG) go beside it. Noise reduction, Kodak's automatic tone and slide film colour are in; slide colour hasn't been tried on real slides yet.
 
 ## Building
 

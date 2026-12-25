@@ -772,6 +772,11 @@ fn main() {
     }
     win.set_driver_help(help::driver_help().into());
     win.set_licence_text(help::LICENCE.into());
+    win.on_open_credit(|| {
+        if let Err(e) = export::open_link("https://silvestron.com/") {
+            eprintln!("cannot open the browser: {e}");
+        }
+    });
     refresh_settings_checks(&win, &loaded);
     win.set_overlay(match args.show {
         // The first start asks where scans go before anything else.

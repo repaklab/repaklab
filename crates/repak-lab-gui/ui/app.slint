@@ -444,6 +444,8 @@ export component AppWindow inherits Window {
     // help
     in property <string> driver-help;
     in property <string> licence-text;
+    // The About dialog's credit line (opens silvestron.com in the browser).
+    callback open-credit();
     // 0 none, 1 settings, 2 driver help, 3 about, 4 export, 5 keyboard shortcuts, 6 first-run setup
     in-out property <int> overlay: 0;
     // The context the user chose: 0 scan, 1 roll, 2 the start view (the app opens there).
@@ -1242,6 +1244,26 @@ export component AppWindow inherits Window {
         title: "About Repak Lab";
         close => { root.overlay = 0; }
         Label { text: root.licence-text; }
+        // The heart is drawn: IBM Plex has no U+2764.
+        credit := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.open-credit(); }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 4px;
+                Label { text: "Made with"; small: true; secondary: !credit.has-hover; wrap: no-wrap; }
+                Path {
+                    width: 10px;
+                    height: 9px;
+                    y: (parent.height - self.height) / 2;
+                    viewbox-width: 20;
+                    viewbox-height: 18;
+                    commands: "M10 18 L8.5 16.6 C3.4 12 0 8.9 0 5.2 C0 2.2 2.4 0 5.4 0 C7.1 0 8.8 0.8 10 2.1 C11.2 0.8 12.9 0 14.6 0 C17.6 0 20 2.2 20 5.2 C20 8.9 16.6 12 11.5 16.6 Z";
+                    fill: Theme.accent;
+                }
+                Label { text: "by silvestron's bits and bytes"; small: true; secondary: !credit.has-hover; wrap: no-wrap; }
+            }
+        }
         HorizontalLayout {
             alignment: start;
             AboutSlint {

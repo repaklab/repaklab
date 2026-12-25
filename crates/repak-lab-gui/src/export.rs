@@ -1168,15 +1168,25 @@ pub fn open_folder(dir: &Path) -> std::io::Result<()> {
     }
     // explorer opens the Documents folder for a path with forward slashes.
     #[cfg(windows)]
-    let mut cmd = std::process::Command::new("explorer");
+    return system_open(dir.as_os_str().to_string_lossy().replace('/', "\\").as_ref());
+    #[cfg(not(windows))]
+    system_open(dir.as_os_str())
+}
+
+/// Opens a web address in the default browser, detached (the About dialog's credit line).
+pub fn open_link(url: &str) -> std::io::Result<()> {
+    system_open(url.as_ref())
+}
+
+/// Hands `what` (a folder or a URL) to the system's opener: explorer, open or xdg-open.
+fn system_open(what: &std::ffi::OsStr) -> std::io::Result<()> {
     #[cfg(windows)]
-    cmd.arg(dir.as_os_str().to_string_lossy().replace('/', "\\"));
+    let mut cmd = std::process::Command::new("explorer");
     #[cfg(target_os = "macos")]
     let mut cmd = std::process::Command::new("open");
     #[cfg(not(any(windows, target_os = "macos")))]
     let mut cmd = std::process::Command::new("xdg-open");
-    #[cfg(not(windows))]
-    cmd.arg(dir);
+    cmd.arg(what);
     let mut child = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()?;
     // Reaped on its own thread, so it never lingers as a zombie and the UI never waits for it.
     std::thread::spawn(move || {

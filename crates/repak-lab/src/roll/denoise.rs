@@ -26,7 +26,7 @@ fn filter(img: &mut Image12, noise: &Noise) -> Result<(), RollError> {
     Ok(())
 }
 
-/// The planes `full` ([`Roll::planes12`] without the even-light step) filtered, at 1/`scale`
+/// The planes `full` ([`Roll::planes12`]) filtered, at 1/`scale`
 /// size: what [`Roll::frame12`] gives at that size, less the noise.
 pub fn kodak12(full: &Image12, scale: usize, noise: &Noise) -> Result<Image12, RollError> {
     let mut img = Image12 { w: full.w, h: full.h, data: full.data.clone() };
@@ -49,7 +49,7 @@ pub fn kodak12(full: &Image12, scale: usize, noise: &Noise) -> Result<Image12, R
     Ok(Image12 { w, h, data })
 }
 
-/// The planes `full` ([`Roll::planes12`] with the even-light step) filtered, as display values
+/// The planes `full` ([`Roll::planes12`]) filtered, as display values
 /// at 1/`scale` size: what [`Roll::frame_x_raw`] gives, less the noise. B&W: the grey value `adj`
 /// chooses, filtered, on all three channels.
 pub fn plain_x(full: &Image12, render: &Render, scale: usize, noise: &Noise, adj: &Adjust) -> Result<(usize, usize, Vec<f32>), RollError> {
@@ -98,14 +98,13 @@ pub fn plain_x(full: &Image12, render: &Render, scale: usize, noise: &Noise, adj
 
 impl Roll {
     /// The frame's 12-bit planes at full size, `patch`'s infrared-cleaned pixels in, for
-    /// [`kodak12`] (`plain` false) or [`plain_x`] (`plain` true: with the even-light step).
-    pub fn planes12(&self, b: &FrameBox, render: &Render, patch: Option<&Patch>, plain: bool) -> Result<Image12, RollError> {
+    /// [`kodak12`] or [`plain_x`].
+    pub fn planes12(&self, b: &FrameBox, render: &Render, patch: Option<&Patch>) -> Result<Image12, RollError> {
         let (w, h) = (b.lines(), b.pixels());
-        let flat = self.flat.as_ref().filter(|_| plain);
         let mut data = vec![0u16; w * h * 3];
         self.box_x14(b, 1, patch, |x, line| {
             for (y, &v) in line.iter().enumerate() {
-                let o = render.tlb.pixel(flat.map_or(v, |f| f.x14(b.first_px + y, v)));
+                let o = render.tlb.pixel(v);
                 data[(y * w + x) * 3..][..3].copy_from_slice(&o);
             }
         })?;
@@ -119,7 +118,7 @@ impl Roll {
         if noise == Noise::OFF || !applies(render) {
             return self.frame_x_raw(b, render, scale, patch);
         }
-        plain_x(&self.planes12(b, render, patch, true)?, render, scale, &noise, adj)
+        plain_x(&self.planes12(b, render, patch)?, render, scale, &noise, adj)
     }
 }
 
@@ -143,7 +142,7 @@ mod tests {
         let b = Edits::from_framing(&a.framing).boxes[0];
         let r = &mut a.render;
         let weak = Noise { mode: Mode::On(1e-4), iso: 400 };
-        let full = roll.planes12(&b, r, None, false).unwrap();
+        let full = roll.planes12(&b, r, None).unwrap();
         for scale in [1, 2, 8] {
             let (a, z) = (roll.frame12(&b, r, scale, None).unwrap(), kodak12(&full, scale, &weak).unwrap());
             assert!((a.w, a.h) == (z.w, z.h) && a.data == z.data, "scale {scale}");
@@ -154,7 +153,7 @@ mod tests {
         assert!(rough(&strong.data, 1) * 10 < rough(&full.data, 1) * 9);
         assert!((mean(&strong.data) - mean(&full.data)).abs() < 2.0);
 
-        let plain = roll.planes12(&b, r, None, true).unwrap();
+        let plain = roll.planes12(&b, r, None).unwrap();
         for grey in [false, true] {
             if grey {
                 r.path = Path::Grey;

@@ -24,9 +24,6 @@ pub struct OpenOpts {
     pub eeprom: Option<PathBuf>,
     /// Picture format(s) to frame with (default: auto, docs/design/frame-geometry.md §1).
     pub format: fr::Choice,
-    /// Keep the scan's correction as it is: no even-light step across the line
-    /// ([`crate::flat`], docs/design/frame-geometry.md §3).
-    pub no_flatten: bool,
 }
 
 /// How [`Roll::tables_src`] starts when the roll kept no correction tables.
@@ -41,11 +38,6 @@ pub struct Roll {
     pub fmt: Format,
     pub tables: Tables,
     pub tables_src: String,
-    /// The even-light step across the line ([`crate::flat`]): `None` when off, not colour
-    /// negative, or without enough clear film base. Applied to the plain rendering only
-    /// ([`Roll::frame_x`], the overview), never to TLB's 12-bit output that the Kodak-style
-    /// rendering starts from ([`Roll::box_x14`] stays the scan's own correction).
-    pub flat: Option<crate::flat::Flat>,
     /// Picture format(s) the roll is framed with.
     pub format: fr::Choice,
     pub matrix: NegMatrix,
@@ -249,12 +241,6 @@ impl Roll {
                 )
             }
         };
-        // Even light across the line, measured on the first strip's film base.
-        let flat = if o.no_flatten || mode.film.framing() != fr::Film::Negative {
-            None
-        } else {
-            crate::flat::estimate(&parts[0].strip, &tables, parts[0].reg_lines)?
-        };
         Ok(Roll {
             dir: top.to_path_buf(),
             mode,
@@ -262,7 +248,6 @@ impl Roll {
             fmt,
             tables,
             tables_src,
-            flat,
             format: o.format,
             matrix,
             matrix_src,
@@ -399,8 +384,7 @@ impl Roll {
                 // Two lines per framing line feed the overview (offsets 0 and 4).
                 if (j % bin) % 4 == 0 {
                     for p in 0..px {
-                        // The overview is the plain rendering: with the even-light step.
-                        let v = self.flat.as_ref().map_or_else(|| x14(t, raw, p), |f| f.x14(p, x14(t, raw, p)));
+                        let v = x14(t, raw, p);
                         let a = &mut acc[(p / bin) * 3..(p / bin) * 3 + 3];
                         for c in 0..3 {
                             a[c] += v[c] as u32;
@@ -493,7 +477,7 @@ impl Roll {
     }
 
     /// The frame's display values 0..=1 (`colour::Render::x`) at 1/`scale` size, interleaved RGB,
-    /// film travel along the width (not turned), with the even-light step ([`Roll::flat`]), the
+    /// film travel along the width (not turned), with the
     /// adjustments (`iso`: the film's speed, for the noise reduction) and the red-eye fix
     /// ([`crate::redeye`]) applied.
     pub fn frame_x(&self, b: &FrameBox, render: &Render, scale: usize, patch: Option<&Patch>, adj: &Adjust, iso: Option<u32>) -> Result<(usize, usize, Vec<f32>), RollError> {
@@ -523,7 +507,7 @@ impl Roll {
                 let n = scale.min(fh - y * scale).max(1);
                 for k in 0..n {
                     let i = y * scale + k;
-                    let v = render.x_rgb(self.flat.as_ref().map_or(line[i], |f| f.x14(b.first_px + i, line[i])));
+                    let v = render.x_rgb(line[i]);
                     for c in 0..3 {
                         acc[c] += v[c];
                     }

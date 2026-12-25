@@ -1671,7 +1671,7 @@ entry, the IR LED enable and the IR DX words were refused until 2026-12-21). A s
 **Edits (GUI).** Edits are no longer written on every change: they are kept in memory, the Roll section's title
 says "unsaved" and its Save button stores them (append-update into the roll; §11.14). Opening
 another roll, Start scan, Scan more, the automatic opening of a finished scan and closing the window ask Save /
-Discard / Cancel when there are unsaved edits. A picture-format or even-light change reopens the roll with the
+Discard / Cancel when there are unsaved edits. A picture-format change reopens the roll with the
 edits in memory (not written). Every edit goes through one place (`RollUi::mark_dirty`) for a later undo.
 
 Measured (release, warm file cache): `2026-12-10_2245` (uncut Base 8 + IR) planes 1 163 736 000 B -> 1 005 352 996 B
@@ -1719,7 +1719,7 @@ plus the new log appended). Saved edits are set aside as `edits-before-more.toml
 
 **edits.toml** (`Edits::to_toml` / `from_toml`): `format = "repak-lab edits"`, `version = 1`, `roll_orient =
 { quarter_turns, mirror }`, `order` (film / reversed / manual), `picture_format` (auto / full / half / xpan),
-`even_light`, `ir_clean`, `film` (scan / unknown / other / code with `film_code = [product, generation]` and, optional, the chosen film's `film_name` and `film_iso`; those two also with `other`, for a chosen film without a DX code), `roll_adjust = { ... }`, `roll_noise` (noise reduction 1..100, only when on; a box has `noise` beside its `adjust`), `roll_tone_warm` / `roll_tone_sepia` (B&W: Kodak's tone 1..100, only when on; a box has `tone_warm` / `tone_sepia`), `slide_kodak = true` and `slide_auto_brightness = true` (slides, only when on), then one `[[box]]` per box in the order shown: `lines = [first, last]`,
+`ir_clean` (an `even_light` key of older files is passed over), `film` (scan / unknown / other / code with `film_code = [product, generation]` and, optional, the chosen film's `film_name` and `film_iso`; those two also with `other`, for a chosen film without a DX code), `roll_adjust = { ... }`, `roll_noise` (noise reduction 1..100, only when on; a box has `noise` beside its `adjust`), `roll_tone_warm` / `roll_tone_sepia` (B&W: Kodak's tone 1..100, only when on; a box has `tone_warm` / `tone_sepia`), `slide_kodak = true` and `slide_auto_brightness = true` (slides, only when on), then one `[[box]]` per box in the order shown: `lines = [first, last]`,
 `pixels = [first, last]`, `origin` (auto / user), `include`, `orient = { ... }` (absent: the roll's), `adjust = {
 ... }` (absent: the roll's; `{}`: its own, neutral). An adjust table holds the non-zero controls by their
 `adjust::CONTROLS` keys and the non-identity curves as `curve_rgb = [[x, y], ...]` (0..255).

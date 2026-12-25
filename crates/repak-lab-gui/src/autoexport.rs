@@ -42,8 +42,8 @@ pub fn spawn(dir: PathBuf, pattern: String, cfg_dir: Option<PathBuf>, tx: Sender
 /// The export of one packed roll (see the module text).
 pub fn run(dir: &Path, pattern: &str, defaults: &FilmDefaults, cancel: &AtomicBool, mut line: impl FnMut(String)) -> Result<ExportResult, String> {
     let saved = roll::read_edits(dir).map_err(|e| e.to_string())?;
-    let (format, even_light) = saved.as_ref().map_or((Choice::Auto, true), |e| (e.format, e.even_light));
-    let opts = OpenOpts { format, no_flatten: !even_light, ..OpenOpts::default() };
+    let format = saved.as_ref().map_or(Choice::Auto, |e| e.format);
+    let opts = OpenOpts { format, ..OpenOpts::default() };
     let roll = Roll::open(dir, &opts).map_err(|e| e.to_string())?;
     let a = roll.analyse(None).map_err(|e| e.to_string())?;
     let edits = saved.unwrap_or_else(|| new_edits(&roll, Edits::from_framing(&a.framing).boxes, defaults));

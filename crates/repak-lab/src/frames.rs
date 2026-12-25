@@ -949,7 +949,7 @@ mod tests {
             let stat = st.finish();
             let full = find(&stat, roll.reg_lines, &fmt);
             let auto = find_layout(&stat, roll.reg_lines, &fmt, Choice::Auto);
-            eprintln!("{name}: {} frames, auto {:?} {:?}, flat {:?}", full.frames.len(), auto.kind, auto.nominal, roll.flat.as_ref().map(|f| f.edges(fmt.pixels / 20)));
+            eprintln!("{name}: {} frames, auto {:?} {:?}", full.frames.len(), auto.kind, auto.nominal);
             assert_eq!(auto.framing.frames, full.frames, "{name}");
             // Recombine the roll's nice pictures (framing lines).
             let l = fmt.length / d;

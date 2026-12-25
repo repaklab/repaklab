@@ -205,7 +205,6 @@ impl RollUi {
             tiles_flipped: o.edits.roll_orient.flips_rows(),
             order: o.edits.order,
             format: o.edits.format,
-            even_light: o.edits.even_light,
             formats: o.formats,
             marked: Vec::new(),
             anchor: None,

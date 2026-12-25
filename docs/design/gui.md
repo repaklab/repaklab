@@ -270,12 +270,9 @@ frames output files must stay byte-identical (2.9). [As built 2026-12-11: `dir` 
 plane is read through the zstd seek table (`pack::open_plane`); `Roll` holds `parts` (one per strip, an uncut roll
 has one) and no single `strip`.]
 
-Picture formats and even light (2026-12-10, docs/design/frame-geometry.md): `OpenOpts::default()` frames with
-`Choice::Auto` (full, half frame or XPan; `Analysis::kind` / `kinds`) and measures the even-light gains
-(`Roll::flat`, colour negative, off with `OpenOpts::no_flatten`), which `Roll::frame_x` and the overview apply:
-the plain rendering only. `Roll::tables` / `box_x14` stay the scan's own correction, so `export::frame12` (the
-Kodak-style input) stays TLB's 12-bit. The GUI takes these defaults; it has no control for them yet (follow-up: a format choice
-and an even-light switch in Settings or the Roll screen, and the format in the frame info line).
+Picture formats (2026-12-10, docs/design/frame-geometry.md): `OpenOpts::default()` frames with
+`Choice::Auto` (full, half frame or XPan; `Analysis::kind` / `kinds`). (An even-light step on the plain
+rendering, 2026-12-10, was removed 2026-12-25: frame-geometry.md §3.)
 
 ### 2.9 What must not change
 
@@ -494,7 +491,6 @@ version = 1
 roll_orient = { quarter_turns = 2, mirror = true }
 order = "film"                        film | reversed | manual | scanned (§4.8)
 picture_format = "auto"               auto | full | half | xpan (frame-geometry.md §1)
-even_light = true                     (frame-geometry.md §3)
 ir_clean = true                       (§7.7)
 film = "scan"                         scan | unknown | other (+ film_name, film_iso) | code (+ film_code = [P, G], film_name, film_iso; §7.6)
 roll_adjust = { brightness = 2, red = -1 }                (§7.8; {} = none)
@@ -513,7 +509,7 @@ adjust = { contrast = 5, curve_rgb = [[0, 0], [64, 40], [255, 255]] }   absent: 
 ```
 
 The older `edits.txt` format is no longer read (user decision 2026-12-11; session.md §11.14). Missing keys read
-as their defaults (film order, auto format, even light on, IR cleaning on, film from the scan).
+as their defaults (film order, auto format, IR cleaning on, film from the scan); `even_light` (removed) is passed over.
 
 If there is no edits.toml, boxes come from the auto framing. "Reset to auto" goes back to the auto framing.
 
@@ -640,11 +636,10 @@ DX, this is exactly the old rule (NN = scan order) and the CLI's `dxframes::nami
 roll's unlabelled frames (now numbered in film order) and in reversed / own orders. Changed 2026-12-10;
 before, NN was always the scan order.
 
-**Picture format and even light** (Roll section, left panel; docs/design/frame-geometry.md). `Frame format`
-Auto / Full / Half / XPan (`picture_format`) and `Even light (plain colour)` (`even_light = false` when off;
-the step is the plain rendering's only, never Kodak's) are saved with the edits, then the roll is opened again with
-`OpenOpts { format, no_flatten }` (both are decided when a roll is read: the framing statistic and the flat
-profile are not kept). A format change frames the roll again (`open_roll` with `reframe`): the new boxes
+**Picture format** (Roll section, left panel; docs/design/frame-geometry.md). `Frame format`
+Auto / Full / Half / XPan (`picture_format`) is saved with the edits, then the roll is opened again with
+`OpenOpts { format }` (decided when a roll is read: the framing statistic is not kept). The
+`Even light (plain colour)` switch that sat under it was removed 2026-12-25. A format change frames the roll again (`open_roll` with `reframe`): the new boxes
 replace the old ones, each taking the Use mark, orientation and adjustments of the old box its centre lies
 in, the order goes back to film order, and the edits are kept in memory until Save (since 2026-12-11; they
 were written at once before). A frames.toml beside the roll (`<stem>_frames/`, the CLI's full-frame framing)
@@ -839,7 +834,7 @@ bottom:    film reel (thumbnails of the open roll; click selects, "Use" includes
   temperatures in plain words; during a job from the job's own poll ticks). See §7.5 for milestone 9 as built.
 - **Roll context** (rearranged 2026-12-11 after the user's review): left = Roll (roll file, Open, summary,
   "Scan more strips into this roll" on a cut-strips roll, which switches to the scan view while it runs, frame
-  format, even light, Reset frames to automatic), Colour (Kodak / Plain, film, IR dust removal), Frame
+  format, Reset frames to automatic), Colour (Kodak / Plain, film, IR dust removal), Frame
   (rotate left / right, flip, apply to this frame or the whole roll; the add / remove box buttons are gone:
   framing is automatic, boxes still drag and resize on the strip); main = header (Frame | Sheet as two icon
   buttons, one picture and a grid, the shown one filled with the accent, keys E and G, option A of the user's
@@ -1022,7 +1017,7 @@ Order per pixel: shadows/highlights, contrast, brightness + colour, saturation, 
 **Noise reduction** (2026-12-21, user decision: off by default; `repak_lab::roll::denoise`). Unlike the others it
 runs first, on the frame's full-size 12-bit planes after the infrared cleaning:
 - Kodak colour: before the balance, as Kodak does; the roll balance is measured on unfiltered frames.
-- Plain colour negative: the same planes after the even-light step. B&W: the grey value chosen under "Grey from",
+- Plain colour negative: the same planes. B&W: the grey value chosen under "Grey from",
   filtered once with the green noise table. Slides have no printing-density planes: the slider is disabled and a
   line says so.
 - Film speed: the chosen or detected film's ISO in our film list, else Kodak's table for its code, else 400 (the

@@ -70,11 +70,6 @@ pub struct Opts {
     /// xpan for the whole strip (ours, docs/design/frame-geometry.md).
     #[arg(long, default_value = "auto", value_parser = crate::parse_format)]
     pub format: fr::Choice,
-    /// Leave out the even-light step across the line (colour negative: gains from the
-    /// scan's own film base that undo the falloff towards the line ends; ours,
-    /// docs/design/frame-geometry.md §3). strip.raw is never changed either way.
-    #[arg(long)]
-    pub no_flatten: bool,
     /// Noise reduction, Kodak's PNR (ours, from docs/re/ansel.md): off (default), auto
     /// (Kodak's rule: by film ISO and exposure; on B&W always), or a strength, 1.0 =
     /// Kodak's thresholds. Colour negative: the first step of the --kodak rendering (needs
@@ -211,18 +206,8 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         bail!("--kodak-tone, --kodak-roll, --kodak-scplut and --kodak-dx need --kodak (or --kodak-install)");
     }
     let noisy = o.noise != render::pnr::Mode::Off;
-    // The strip as a roll of its own: mode, matrix, tables, even light (`repak_lab::flat`: gains
-    // from the scan's own film base, for the plain frame images only; the framing, the display
-    // fit and TLB's 12-bit output (--kodak12, --kodak) keep the scan's correction).
-    let roll = Roll::open_strip(
-        dir,
-        &OpenOpts {
-            tables: o.tables.clone(),
-            eeprom: o.eeprom.clone(),
-            format: o.format,
-            no_flatten: o.no_flatten,
-        },
-    )?;
+    // The strip as a roll of its own: mode, matrix, tables.
+    let roll = Roll::open_strip(dir, &OpenOpts { tables: o.tables.clone(), eeprom: o.eeprom.clone(), format: o.format })?;
     let (mode, mode_src, fmt) = (&roll.mode, &roll.mode_src, &roll.fmt);
     let path = ColourPath::of(mode.film);
     if o.kodak12 && path == ColourPath::Slide {
@@ -268,24 +253,11 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
     // B&W film's plain preview with an effect: the output step's own tables (ours, sRGB route).
     let plain_fx = if effect != render::bw::Effect::None && kodak.is_none() { Some(render::Kodak::bundled().map_err(anyhow::Error::msg)?) } else { None };
     let part = &roll.parts[0];
-    let (reg_lines, matrix_src, source, flat) = (roll.reg_lines, &roll.matrix_src, &roll.tables_src, &roll.flat);
+    let (reg_lines, matrix_src, source) = (roll.reg_lines, &roll.matrix_src, &roll.tables_src);
     println!("{mode_src}: {}, {}", fmt.name, mode.film.name());
     if source.starts_with(NO_TABLES) {
         println!("no correction tables kept: deriving per-pixel film-base gains from the strip");
     }
-    let flat_note = match flat {
-        Some(f) => {
-            let e = f.edges(fmt.pixels / 20);
-            format!(
-                "even light (ours): on for frame_NN.tif/png (not for --kodak12 / --kodak, Kodak's input stays TLB's), film base measured on {} sampled lines; outer 1/20 of the line before the step R {:.3}/{:.3} G {:.3}/{:.3} B {:.3}/{:.3} of the centre",
-                f.lines, e[0][0], e[0][1], e[1][0], e[1][1], e[2][0], e[2][1]
-            )
-        }
-        None if o.no_flatten => "even light: off (--no-flatten)".into(),
-        None if mode.film.framing() != fr::Film::Negative => "even light: off (not a negative film)".into(),
-        None => "even light: off (not enough clear film base, or an implausible profile)".into(),
-    };
-    println!("{flat_note}");
     println!("framing statistic over {reg_lines} registered lines");
     // The framing statistic from the 16-bit correction (unchanged by the colour path) and the
     // display fit, in one pass over the strip.
@@ -347,7 +319,6 @@ pub fn frames(dir: &Path, o: &Opts) -> Result<()> {
         a.kind.name(),
         a.nominal.iter().map(|(k, n)| format!("{} {n}", k.name())).collect::<Vec<_>>().join(", ")
     ));
-    txt.push_str(&format!("{flat_note}\n"));
     match &dx_numbers {
         Some(n) => txt.push_str(&format!(
             "film frame numbers: from {}, {} index entries ({} read), Kodak's labels (DX_ERROR = no number)\n",

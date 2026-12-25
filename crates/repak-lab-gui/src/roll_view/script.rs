@@ -264,7 +264,7 @@ impl RollUi {
                 }
                 // Contact sheet: view:sheet|frame, size:0-2, click:I[:ctrl][:shift], all,
                 // open:I, use:0|1 (marked frames), move:BEFORE (marked frames), reverse,
-                // resetorder, format:auto|full|half|xpan, evenlight:0|1.
+                // resetorder, format:auto|full|half|xpan.
                 "view" => {
                     if let Some(w) = self.win.upgrade() {
                         w.global::<RollState>().set_view_mode(i32::from(p.get(1) == Some(&"sheet")));
@@ -300,12 +300,6 @@ impl RollUi {
                     let k = ["auto", "full", "half", "xpan"].iter().position(|w| Some(w) == p.get(1)).unwrap_or(0);
                     self.set_format(k);
                     // The roll opens again; the rest of the script runs once it has.
-                    if self.loaded.is_none() {
-                        return;
-                    }
-                }
-                "evenlight" => {
-                    self.set_even_light(num(1) != 0.0);
                     if self.loaded.is_none() {
                         return;
                     }

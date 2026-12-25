@@ -104,8 +104,8 @@ fn sheet(o: &Opts) -> Result<Sheet> {
 pub fn run(path: &Path, o: &Opts) -> Result<()> {
     let sheet = sheet(o)?;
     let edits = roll::read_edits(path).with_context(|| format!("edits of {}", path.display()))?;
-    let (format, even) = edits.as_ref().map_or((Default::default(), true), |e| (e.format, e.even_light));
-    let roll = Roll::open(path, &OpenOpts { format, no_flatten: !even, ..OpenOpts::default() })
+    let format = edits.as_ref().map_or(Default::default(), |e| e.format);
+    let roll = Roll::open(path, &OpenOpts { format, ..OpenOpts::default() })
         .with_context(|| format!("open {}", path.display()))?;
     let a = roll.analyse(None)?;
     let e = edits.unwrap_or_else(|| Edits::from_framing(&a.framing));

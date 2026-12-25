@@ -85,13 +85,13 @@ impl Drop for Pool {
 
 /// The full-size planes of the job's frame for the noise reduction; the last ones are kept, so
 /// moving its slider reads the strip once.
-fn planes(job: &Job, patch: Option<&repak_lab::ir::Patch>, plain: bool) -> Result<Arc<Image12>, String> {
+fn planes(job: &Job, patch: Option<&repak_lab::ir::Patch>) -> Result<Arc<Image12>, String> {
     let ctx = &job.ctx;
-    let key = (job.uid, job.bepoch, plain, job.ir);
+    let key = (job.uid, job.bepoch, job.ir);
     if let Some(p) = ctx.planes.lock().ok().and_then(|c| c.as_ref().filter(|(k, _)| *k == key).map(|(_, p)| p.clone())) {
         return Ok(p);
     }
-    let p = Arc::new(ctx.roll.planes12(&job.bx, &ctx.render, patch, plain).map_err(|e| e.to_string())?);
+    let p = Arc::new(ctx.roll.planes12(&job.bx, &ctx.render, patch).map_err(|e| e.to_string())?);
     if let Ok(mut c) = ctx.planes.lock() {
         *c = Some((key, p.clone()));
     }
@@ -148,7 +148,7 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
                 };
                 let text = |e: roll::RollError| e.to_string();
                 let p = match (&job.kodak, &ctx.kd) {
-                    (Some((_, bal)), Some(kd)) if noise != Noise::OFF => planes(&job, patch.as_deref(), false)
+                    (Some((_, bal)), Some(kd)) if noise != Noise::OFF => planes(&job, patch.as_deref())
                         .and_then(|full| denoise::kodak12(&full, scale, &noise).map_err(text))
                         .and_then(|img| kd.balanced(&ctx.roll, &ctx.render, bal, &job.bx, img, scale))
                         .map(Prep::Kodak),
@@ -156,7 +156,7 @@ fn worker(q: &Queue, tx: &SyncSender<Msg>) {
                         .frame12(&ctx.roll, &ctx.render, &job.bx, scale, patch.as_deref())
                         .and_then(|img| kd.balanced(&ctx.roll, &ctx.render, bal, &job.bx, img, scale))
                         .map(Prep::Kodak),
-                    _ if noise != Noise::OFF => planes(&job, patch.as_deref(), true)
+                    _ if noise != Noise::OFF => planes(&job, patch.as_deref())
                         .and_then(|full| denoise::plain_x(&full, &ctx.render, scale, &noise, &job.adjust).map_err(text))
                         .map(|(w, h, x)| Prep::Plain(w, h, x)),
                     _ => ctx

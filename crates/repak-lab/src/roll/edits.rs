@@ -469,9 +469,6 @@ pub struct Edits {
     /// The picture format(s) the roll is framed with (docs/design/frame-geometry.md §1;
     /// `format` key, default auto).
     pub format: Choice,
-    /// The even-light step of the plain rendering (`crate::flat`, frame-geometry.md §3; on by
-    /// default).
-    pub even_light: bool,
     /// Slides: shown and exported in Kodak's slide colour ([`crate::render::slide`]), else
     /// plain. Off without the key: rolls saved before it existed keep their plain look; the app
     /// turns it on for a new slide roll.
@@ -493,7 +490,6 @@ impl Default for Edits {
             roll_adjust: Adjust::NONE,
             order: Order::Film,
             format: Choice::Auto,
-            even_light: true,
             slide_kodak: false,
             slide_auto_brightness: false,
             kodak_auto_tone: false,
@@ -542,11 +538,10 @@ impl Edits {
             "# repak-lab edits: the frame boxes and roll choices saved in the GUI (strip.raw is never changed).\n\
              # Lines and pixels are registered strip coordinates, inclusive. A box without `orient` /\n\
              # `adjust` takes the roll's; `adjust = {{}}` is its own, all neutral.\n\
-             format = \"{FORMAT}\"\nversion = 1\n\nroll_orient = {}\norder = \"{}\"\npicture_format = \"{}\"\neven_light = {}\nir_clean = {}\n",
+             format = \"{FORMAT}\"\nversion = 1\n\nroll_orient = {}\norder = \"{}\"\npicture_format = \"{}\"\nir_clean = {}\n",
             orient_toml(self.roll_orient),
             self.order.name(),
             self.format.name(),
-            self.even_light,
             self.ir_clean
         );
         t.push_str(&format!("film = \"{}\"\n", self.film.name()));
@@ -611,7 +606,7 @@ impl Edits {
         if let Some(f) = s("picture_format") {
             e.format = Choice::parse(f).ok_or(format!("picture_format {f:?}"))?;
         }
-        e.even_light = b("even_light", true);
+        // `even_light` (an even-light step removed 2026-12-25) is passed over.
         e.ir_clean = b("ir_clean", true);
         let named = || {
             let iso = t.get("film_iso").and_then(toml::Value::as_integer).and_then(|x| u32::try_from(x).ok());
@@ -845,11 +840,10 @@ mod tests {
         assert_eq!(back.adjust_of(1), e.roll_adjust);
 
         // edits.toml: every field round-trips (per-box adjust with curve and grading, a box's own
-        // neutral adjust, orientation, film code, order, format, even light, IR).
+        // neutral adjust, orientation, film code, order, format, IR).
         e.boxes[1].adjust = Some(Adjust::NONE);
         e.order = Order::Manual;
         e.format = Choice::parse("half").unwrap();
-        e.even_light = false;
         e.ir_clean = false;
         for film in [FilmChoice::Code(35, 3, None), FilmChoice::Unknown, FilmChoice::Other(None), FilmChoice::FromScan] {
             e.film = film;
@@ -999,16 +993,17 @@ mod tests {
         assert!(Edits::from_toml(&t.replace("[4180, 905, 12]", "[4180, 905]")).is_err());
     }
 
-    /// Order, format and even light round-trip; a file without those keys reads as film order,
-    /// auto format, even light on; a manual reorder keeps every box's own edits with it.
+    /// Order and format round-trip; a file without those keys reads as film order,
+    /// auto format; a manual reorder keeps every box's own edits with it.
     #[test]
-    fn order_format_and_even_light_round_trip() {
+    fn order_and_format_round_trip() {
         let bx = |l: usize| auto_box(l, l + 2999, 0, 1999);
+        // A file of the time with `even_light` still reads (the key is passed over).
         let minimal = format!(
-            "format = \"{FORMAT}\"\n[[box]]\nlines = [3200, 6199]\npixels = [0, 1999]\n[[box]]\nlines = [0, 2999]\npixels = [0, 1999]\ninclude = false\norient = {{ quarter_turns = 1, mirror = false }}\n"
+            "format = \"{FORMAT}\"\neven_light = false\n[[box]]\nlines = [3200, 6199]\npixels = [0, 1999]\n[[box]]\nlines = [0, 2999]\npixels = [0, 1999]\ninclude = false\norient = {{ quarter_turns = 1, mirror = false }}\n"
         );
         let e = Edits::from_toml(&minimal).unwrap();
-        assert_eq!((e.order, e.format, e.even_light, e.ir_clean), (Order::Film, Choice::Auto, true, true));
+        assert_eq!((e.order, e.format, e.ir_clean), (Order::Film, Choice::Auto, true));
         // Film order sorts along the strip (the file's order does not count), reversed when backward.
         let (fwd, back) = (Directions::default(), Directions { backward: true, against: vec![] });
         assert_eq!(e.order.apply(&e.boxes, &fwd), [1, 0]);
@@ -1038,9 +1033,8 @@ mod tests {
         e.boxes = move_items(e.boxes, &[1, 3], 0);
         e.order = Order::Manual;
         e.format = Choice::Force(crate::frames::Kind::Half);
-        e.even_light = false;
         let t = e.to_toml();
-        assert!(t.contains("order = \"manual\"\n") && t.contains("picture_format = \"half\"\n") && t.contains("even_light = false\n"), "{t}");
+        assert!(t.contains("order = \"manual\"\n") && t.contains("picture_format = \"half\"\n") && !t.contains("even_light"), "{t}");
         let back = Edits::from_toml(&t).unwrap();
         assert_eq!(back, e);
         let firsts: Vec<usize> = back.boxes.iter().map(|b| b.first_line).collect();

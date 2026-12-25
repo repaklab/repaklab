@@ -66,10 +66,8 @@ export global RollState {
     in property <int> selected-index: -1;
     // Frame order: 0 film order, 1 reversed, 2 the user's own, 3 as scanned.
     in property <int> order-mode;
-    // Picture format choice (0 auto, 1 full, 2 half, 3 XPan) and the even-light step.
+    // Picture format choice (0 auto, 1 full, 2 half, 3 XPan).
     in property <int> format-current;
-    in property <bool> even-light: true;
-    in property <string> even-light-note;
     // Sheet: a click on frame i (Ctrl, Shift), Ctrl+A, open in the frame view, the frames on screen
     // (first, last; -1 when the sheet is hidden), Use for the marked frames, move the marked frames
     // in front of position i, order actions.
@@ -82,7 +80,6 @@ export global RollState {
     // Choose an order: 0 film, 1 reversed, 3 as scanned (2, the user's own, comes from a drag).
     callback set-order(int);
     callback set-format(int);
-    callback set-even-light(bool);
     in-out property <string> path;
     in property <string> info;
     // The Roll panel's head: when it was scanned ("11 Dec 2026 · 18:15") and its facts (film,
@@ -1070,17 +1067,6 @@ export component RollSection inherits Section {
             enabled: RollState.has-roll && RollState.progress < 0;
             selected(i) => { RollState.set-format(i); }
         }
-    }
-    Toggle {
-        text: "Even light (plain colour)";
-        checked: RollState.even-light;
-        enabled: RollState.has-roll && RollState.progress < 0;
-        toggled(on) => { RollState.set-even-light(on); }
-    }
-    if RollState.has-roll: Label {
-        text: RollState.even-light-note;
-        dim: true;
-        small: true;
     }
     Button {
         text: "Reset frames to automatic";

@@ -178,17 +178,6 @@ impl RollUi {
         self.reopen(true);
     }
 
-    /// Even light on or off (plain colour): saved, then the roll is opened again (the step is
-    /// measured when a roll opens and feeds the strip overview too).
-    pub(super) fn set_even_light(&mut self, on: bool) {
-        let Some(l) = self.loaded.as_mut() else { return };
-        if l.even_light == on {
-            return;
-        }
-        l.even_light = on;
-        self.reopen(false);
-    }
-
     /// Saves the edits and opens the roll again on the same frame.
     /// The edits travel in memory (not saved): the roll stays unsaved after it opens again.
     pub(super) fn reopen(&mut self, reframe: bool) {

@@ -50,8 +50,8 @@ pub(super) fn open_roll(dir: &Path, epoch: u64, tx: &SyncSender<Msg>, (done, tot
         None => (roll::read_edits(dir).map_err(|e| e.to_string())?, None),
     };
     let from_file = saved.is_some();
-    let (format, even_light) = saved.as_ref().map_or((Choice::Auto, true), |e| (e.format, e.even_light));
-    let opts = OpenOpts { format, no_flatten: !even_light, ..OpenOpts::default() };
+    let format = saved.as_ref().map_or(Choice::Auto, |e| e.format);
+    let opts = OpenOpts { format, ..OpenOpts::default() };
     let roll = Roll::open(dir, &opts).map_err(|e| e.to_string())?;
     total.store(roll.reg_lines, Ordering::Relaxed);
     let a = roll.analyse(Some(done)).map_err(|e| e.to_string())?;

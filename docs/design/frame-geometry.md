@@ -1,8 +1,9 @@
-# Frame geometry: picture formats, skew, even light (ours)
+# Frame geometry: picture formats, skew, light across the line (ours)
 
-Three image-geometry features beyond the original's framing (docs/re/capture-scan.md §10). Code:
-`crates/repak-lab/src/frames.rs` (`Kind`, `Choice`, `find_layout`), `crates/repak-lab/src/flat.rs`,
-`roll/analysis.rs` (`OpenOpts::format` / `no_flatten`), CLI `frames --format ... --no-flatten`.
+Image-geometry findings and features beyond the original's framing (docs/re/capture-scan.md §10). Code:
+`crates/repak-lab/src/frames.rs` (`Kind`, `Choice`, `find_layout`), `roll/analysis.rs`
+(`OpenOpts::format`), CLI `frames --format ...`. The even-light correction of §3 was removed
+(user decision 2026-12-25); its measurements stay here.
 Measurements: work/reports/frame-geometry.txt (scripts under work/agent_frame-geometry/).
 Tags: [V] measured on our scans, [I] inferred / our choice, [C] read in Kodak's code.
 
@@ -99,7 +100,13 @@ Pitch along the rolls 3208-3212 lines (Base 16), no trend beyond ~0.2 %. **No de
 unit there is nothing to correct; a correction would only add resampling blur. Revisit if a unit
 or a damaged film shows edge shifts of several lines.
 
-## 3. Even light across the line
+## 3. Light across the line (the even-light correction, removed)
+
+**Removed 2026-12-25 (user decision):** the even-light correction below (`flat.rs`, the Roll screen's
+"Even light (plain colour)" switch, `--no-flatten`, `even_light` in edits.toml) is gone; Kodak's
+software has no such step, and the Kodak path never used it. Plain colour now shows the scan's own
+correction. edits.toml files with `even_light` still read (the key is passed over). The findings
+and the design as it was are kept for reference.
 
 After the scan's own dark/bright correction (measured on the open gate) the clear film base in the
 gaps between frames is not flat [V]: a smooth bowl, 1.000 in the middle, outer twentieth of the line

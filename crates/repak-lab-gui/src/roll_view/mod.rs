@@ -106,7 +106,7 @@ struct Ctx {
     /// adjustments.
     prepared: Mutex<Option<(PrepKey, Arc<Prep>)>>,
     /// The full-size planes the last noise reduction started from, keyed by (entry, box epoch,
-    /// plain colour, IR).
+    /// IR).
     planes: Mutex<Option<(PlanesKey, Arc<repak_lab::render::Image12>)>>,
 }
 
@@ -123,7 +123,7 @@ impl Ctx {
 }
 
 type PrepKey = (u64, u64, u64, usize, bool, NoiseKey);
-type PlanesKey = (u64, u64, bool, bool);
+type PlanesKey = (u64, u64, bool);
 
 /// The noise reduction an image was made with (all 0: none): the slider, the film speed whose
 /// filter it is, and on B&W the channel the grey came from.
@@ -310,11 +310,9 @@ struct Loaded {
     tile_src: Vec<(usize, usize, SharedPixelBuffer<Rgb8Pixel>)>,
     tiles_flipped: bool,
     /// The frame order (saved in edits.toml; docs/design/gui.md §4.8), the picture format chosen
-    /// and the even-light step (both saved; a change opens the roll again), and the detected
-    /// format in words.
+    /// (saved; a change opens the roll again), and the detected format in words.
     order: Order,
     format: Choice,
-    even_light: bool,
     formats: String,
     /// Contact sheet: the frames marked (uids; the selected one among them, more with Ctrl or
     /// Shift), the Shift range's anchor, and the frames on screen (uids, in sheet order) while
@@ -604,7 +602,6 @@ impl RollUi {
             roll_adjust: l.roll_adjust,
             order: l.order,
             format: l.format,
-            even_light: l.even_light,
             slide_kodak: Self::is_slide(l) && l.kodak_on,
             slide_auto_brightness: l.slide_auto,
             kodak_auto_tone: !Self::is_slide(l) && l.kodak_tone,
@@ -909,7 +906,6 @@ pub fn install(win: &AppWindow, cfg_dir: Option<PathBuf>, films_dir: Option<Path
     hook!(on_sheet_move, |r, before| r.sheet_move(before.max(0) as usize));
     hook!(on_set_order, |r, m| r.set_order(m));
     hook!(on_set_format, |r, k| r.set_format(k.max(0) as usize));
-    hook!(on_set_even_light, |r, on| r.set_even_light(on));
     hook!(on_export_start, |r| r.start_export());
     hook!(on_export_cancel, |r| r.cancel_export());
     hook!(on_export_clash, |r, a| r.export_clash(a));

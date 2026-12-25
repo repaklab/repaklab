@@ -109,15 +109,6 @@ impl RollUi {
                 Choice::Force(Kind::Half) => 2,
                 Choice::Force(Kind::XPan) => 3,
             });
-            g.set_even_light(l.even_light);
-            g.set_even_light_note(
-                match (&l.ctx.roll.flat, l.even_light) {
-                    (_, false) => "Off: plain colour shows the scan's own light correction.",
-                    (Some(_), true) => "Plain colour: the light falloff towards the film edges is evened out.",
-                    (None, true) => "Nothing to even out on this roll (not colour negative, or too little clear film between frames).",
-                }
-                .into(),
-            );
             g.set_order_mode(match l.order {
                 Order::Film => 0,
                 Order::Reversed => 1,

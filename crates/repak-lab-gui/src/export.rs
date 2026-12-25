@@ -259,7 +259,7 @@ impl Kd {
         let img = if noise == Noise::OFF || !denoise::applies(render) {
             self.frame12(roll, render, b, scale, patch)?
         } else {
-            let full = roll.planes12(b, render, patch, false).map_err(|e| e.to_string())?;
+            let full = roll.planes12(b, render, patch).map_err(|e| e.to_string())?;
             denoise::kodak12(&full, scale, &noise).map_err(|e| e.to_string())?
         };
         Ok(self.finish(b, self.balanced(roll, render, bal, b, img, scale)?, orient, adj, scale))

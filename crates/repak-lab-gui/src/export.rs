@@ -506,6 +506,8 @@ pub const DEFAULT_PATTERN: &str = "frame_%frame%";
 #[derive(Debug, Clone, Default)]
 pub struct NameCtx {
     pub roll: String,
+    /// The roll's saved name (`%name%`), else the file's name.
+    pub name: String,
     pub film: String,
     pub iso: String,
     pub date: String,
@@ -519,7 +521,9 @@ impl NameCtx {
     pub fn of(roll: &Roll, film: &FilmChoice) -> NameCtx {
         let (name, iso) = film_meta(roll, film).unwrap_or_default();
         let iso = iso.map(|i| i.to_string()).unwrap_or_default();
-        NameCtx { roll: crate::recent::roll_stem(&roll.dir), film: name, iso, date: roll_date(&roll.dir) }
+        let stem = crate::recent::roll_stem(&roll.dir);
+        let named = repak_lab::roll::read_edits(&roll.dir).ok().flatten().map(|e| e.name).filter(|n| !n.trim().is_empty());
+        NameCtx { name: named.unwrap_or_else(|| stem.clone()), roll: stem, film: name, iso, date: roll_date(&roll.dir) }
     }
 }
 
@@ -544,6 +548,7 @@ pub fn expand(pattern: &str, ctx: &NameCtx, frame: &str, no: usize, colour: &str
                 "frame" => frame.to_string(),
                 "no" => format!("{no:02}"),
                 "roll" => ctx.roll.clone(),
+                "name" => ctx.name.clone(),
                 "film" => ctx.film.clone(),
                 "iso" => ctx.iso.clone(),
                 "date" => ctx.date.clone(),
@@ -634,7 +639,7 @@ pub fn pattern_note(pattern: &str) -> Option<String> {
                 if matches!(w.as_str(), "frame" | "no") {
                     known = true;
                 }
-                if matches!(w.as_str(), "frame" | "no" | "roll" | "film" | "iso" | "date" | "colour") {
+                if matches!(w.as_str(), "frame" | "no" | "roll" | "name" | "film" | "iso" | "date" | "colour") {
                     rest = &after[j + 1..];
                 } else {
                     unknown.push(format!("%{}%", &after[..j]));
@@ -1225,7 +1230,8 @@ mod tests {
     /// The default pattern gives today's names; variables, cleaning and repeats.
     #[test]
     fn name_patterns() {
-        let ctx = NameCtx { roll: "2026-12-11_1815".into(), film: "KODAK GOLD 400".into(), iso: "400".into(), date: "2026-12-11".into() };
+        let ctx = NameCtx { roll: "2026-12-11_1815".into(), name: "Bali day 2".into(), film: "KODAK GOLD 400".into(), iso: "400".into(), date: "2026-12-11".into() };
+        assert_eq!(expand("%name% %roll%", &ctx, "x", 1, "kodak"), "Bali day 2 2026-12-11_1815");
         let labels: Vec<String> = ["17A", "02", "17A"].iter().map(|s| s.to_string()).collect();
         let k = [false; 3];
         let names = |p: &str| plan_names(p, &ctx, &labels, &k).into_iter().map(|x| x.1).collect::<Vec<_>>();

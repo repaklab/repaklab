@@ -180,6 +180,15 @@ impl RollUi {
                 "cdouble" => self.curve_double(num(1), num(2)),
                 "creset" => self.curve_reset(),
                 "zone" => self.grade_select(num(1) as usize),
+                // Rename dialog: rename:open | name:TEXT | file:TEXT | apply | cancel.
+                "rename" => match p.get(1).copied().unwrap_or("") {
+                    "open" => self.rename_open(),
+                    "name" => self.rename_name(&p[2..].join(":")),
+                    "file" => self.rename_file(&p[2..].join(":")),
+                    "apply" => self.rename_apply(),
+                    "cancel" => self.rename_cancel(),
+                    s => eprintln!("[roll] bad rename action {s:?}"),
+                },
                 // Levels panel: levels:open | done | cancel | ch:N | auto | reset | set:K:TEXT (K 0
                 // black, 1 gamma, 2 white, 3-4 output) | press:ROW:F / drag:F / release | pick:K
                 // (0 black, 1 grey, 2 white; the next frame click, `pick:FX:FY` style via "pick").

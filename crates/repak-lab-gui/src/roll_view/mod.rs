@@ -43,6 +43,7 @@ mod levels;
 mod open;
 mod pointer;
 mod pool;
+mod rename;
 mod results;
 mod script;
 mod sheet;
@@ -314,6 +315,11 @@ struct Loaded {
     order: Order,
     format: Choice,
     formats: String,
+    /// The roll's name (free text; empty: none), its saved scan time (edits.toml `scanned`) and
+    /// the Rename dialog while it is open.
+    name: String,
+    scanned: Option<String>,
+    rename: Option<rename::RenameUi>,
     /// Contact sheet: the frames marked (uids; the selected one among them, more with Ctrl or
     /// Shift), the Shift range's anchor, and the frames on screen (uids, in sheet order) while
     /// the sheet is shown.
@@ -605,6 +611,8 @@ impl RollUi {
             slide_kodak: Self::is_slide(l) && l.kodak_on,
             slide_auto_brightness: l.slide_auto,
             kodak_auto_tone: !Self::is_slide(l) && l.kodak_tone,
+            name: l.name.clone(),
+            scanned: crate::recent::scanned_text(&l.dir, l.scanned.as_deref()),
         })
     }
 
@@ -652,7 +660,8 @@ impl RollUi {
         let (Some(l), Some(d), Some(win)) = (&self.loaded, &self.cfg_dir, self.win.upgrade()) else { return };
         let recent = crate::recent::Recent {
             path: l.dir.to_string_lossy().into_owned(),
-            date: crate::recent::date_label(&l.dir),
+            date: crate::recent::date_label_with(&l.dir, l.scanned.as_deref()),
+            name: l.name.clone(),
             film: export::film_meta(&l.ctx.roll, &l.film).map_or_else(String::new, |(n, iso)| crate::films::dotted(&n, iso)),
             frames: l.entries.len(),
             base: l.ctx.roll.mode.res.name().to_string(),
@@ -882,6 +891,11 @@ pub fn install(win: &AppWindow, cfg_dir: Option<PathBuf>, films_dir: Option<Path
         _ => repak_lab::adjust::LevelPick::White,
     }));
     hook!(on_levels_reset, |r| r.levels_reset());
+    hook!(on_rename_open, |r| r.rename_open());
+    hook!(on_rename_name_edited, |r, t| r.rename_name(&t));
+    hook!(on_rename_file_edited, |r, t| r.rename_file(&t));
+    hook!(on_rename_apply, |r| r.rename_apply());
+    hook!(on_rename_cancel, |r| r.rename_cancel());
     hook!(on_grade_select, |r, z| r.grade_select(z.max(0) as usize));
     hook!(on_tone_pick, |r, i| r.tone_pick(i.max(0) as usize));
     hook!(on_film_open, |r| r.film_open());

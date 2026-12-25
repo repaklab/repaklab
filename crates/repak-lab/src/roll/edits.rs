@@ -478,6 +478,11 @@ pub struct Edits {
     /// Colour negative in Kodak's colour: Kodak's automatic tone ([`crate::render::tone`], its
     /// Premium look) on every frame.
     pub kodak_auto_tone: bool,
+    /// The roll's name, free text (`roll_name`; empty: none, the file's name is shown).
+    pub name: String,
+    /// When it was scanned, "YYYY-MM-DD HH:MM" (`scanned`), kept so a renamed roll file still
+    /// knows (new rolls are named after their scan time; scan.toml has no time).
+    pub scanned: Option<String>,
 }
 
 impl Default for Edits {
@@ -493,6 +498,8 @@ impl Default for Edits {
             slide_kodak: false,
             slide_auto_brightness: false,
             kodak_auto_tone: false,
+            name: String::new(),
+            scanned: None,
         }
     }
 }
@@ -564,6 +571,12 @@ impl Edits {
         if self.kodak_auto_tone {
             t.push_str("kodak_auto_tone = true\n");
         }
+        if !self.name.is_empty() {
+            t.push_str(&format!("roll_name = {}\n", toml::Value::String(self.name.clone())));
+        }
+        if let Some(s) = &self.scanned {
+            t.push_str(&format!("scanned = {}\n", toml::Value::String(s.clone())));
+        }
         for b in &self.boxes {
             t.push_str(&format!(
                 "\n[[box]]\nlines = [{}, {}]\npixels = [{}, {}]\norigin = \"{}\"\ninclude = {}\n",
@@ -627,6 +640,8 @@ impl Edits {
         e.slide_kodak = b("slide_kodak", false);
         e.slide_auto_brightness = b("slide_auto_brightness", false);
         e.kodak_auto_tone = b("kodak_auto_tone", false);
+        e.name = s("roll_name").unwrap_or_default().to_string();
+        e.scanned = s("scanned").map(str::to_string);
         for (n, bx) in t.get("box").and_then(toml::Value::as_array).map(Vec::as_slice).unwrap_or_default().iter().enumerate() {
             let bad = |w: &str| format!("box {}: {w}", n + 1);
             let bt = bx.as_table().ok_or_else(|| bad("not a table"))?;
@@ -948,6 +963,17 @@ mod tests {
     /// Kodak's B&W tones go beside the adjust tables like the noise reduction, the slide colour
     /// keys at the top; none of them is written when off. The old Warm preset (a tint in the
     /// table) stays as it was saved.
+    /// The roll's free-text name (quotes, backslashes and all) and its scan time round-trip;
+    /// without them the file has neither key.
+    #[test]
+    fn name_and_scan_time_round_trip() {
+        let mut e = Edits { boxes: vec![auto_box(0, 99, 0, 99)], ..Edits::default() };
+        assert!(!e.to_toml().contains("roll_name") && !e.to_toml().contains("scanned"));
+        e.name = "Bali \u{2014} \"temple\" day 2 \\ Portra 400".into();
+        e.scanned = Some("2026-12-10 09:49".into());
+        assert_eq!(Edits::from_toml(&e.to_toml()).unwrap(), e);
+    }
+
     #[test]
     fn toning_and_slide_colour_round_trip() {
         let mut e = Edits { boxes: vec![auto_box(0, 99, 0, 99); 2], ..Edits::default() };

@@ -83,12 +83,15 @@ impl RollUi {
             g.set_ov_width(w);
             g.set_ov_height(h);
             let n = l.entries.len();
-            // The panel's head: when the roll was scanned, then its facts in mono capitals.
-            g.set_roll_title(crate::recent::date_label(&l.dir).into());
+            // The panel's head: the roll's name (else when it was scanned), then its facts in mono
+            // capitals (the scan time first when the name is the title).
+            let date = crate::recent::date_label_with(&l.dir, l.scanned.as_deref());
+            let (title, when) = if l.name.is_empty() { (date, String::new()) } else { (l.name.clone(), format!("{date}\n")) };
+            g.set_roll_title(title.into());
             let film = export::film_meta(&l.ctx.roll, &l.film).map(|(f, iso)| crate::films::dotted(&f, iso) + "\n");
             g.set_roll_facts(
                 format!(
-                    "{}{} \u{b7} {n} FRAME{} \u{b7} {} USED",
+                    "{when}{}{} \u{b7} {n} FRAME{} \u{b7} {} USED",
                     film.unwrap_or_default(),
                     l.ctx.roll.mode.res.name(),
                     if n == 1 { "" } else { "S" },

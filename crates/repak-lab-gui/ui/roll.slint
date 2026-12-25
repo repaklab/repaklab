@@ -85,6 +85,18 @@ export global RollState {
     // The Roll panel's head: when it was scanned ("11 Dec 2026 · 18:15") and its facts (film,
     // resolution, frames) in mono capitals.
     in property <string> roll-title;
+    // Rename dialog (roll_view/rename.rs): open, the two fields (the file field takes
+    // rename-file when Rust sets it), the line under them and whether it is a problem.
+    in property <bool> rename-dialog;
+    in property <string> rename-name;
+    in property <string> rename-file;
+    in property <string> rename-note;
+    in property <bool> rename-error;
+    callback rename-open();
+    callback rename-name-edited(string);
+    callback rename-file-edited(string);
+    callback rename-apply();
+    callback rename-cancel();
     in property <string> roll-facts;
     in property <string> status;
     in property <float> progress: -1;
@@ -1018,6 +1030,14 @@ export component RollSection inherits Section {
         text: RollState.roll-facts;
         wrap: word-wrap;
     }
+    if RollState.has-roll: HorizontalLayout {
+        alignment: start;
+        Button {
+            text: "Rename\u{2026}";
+            kind: ButtonKind.quiet;
+            clicked => { RollState.rename-open(); }
+        }
+    }
     // Rolls are packed files (.fx35); roll folders are no longer opened.
     HorizontalLayout {
         spacing: Theme.space-2;
@@ -1479,6 +1499,62 @@ export component AdjustSection inherits Section {
 }
 
 // Left panel while reviewing: the roll's film, read from its edge or chosen.
+// The Rename dialog's body: the roll's name (free text) and its file name (follows the name as
+// a slug until typed in), the note, Cancel / Rename. Enter in either field renames.
+export component RenameForm inherits VerticalLayout {
+    spacing: Theme.space-3;
+    FormField {
+        label: "Name";
+        name-field := TextField {
+            placeholder-text: "e.g. Bali, day 2";
+            init => {
+                self.text = RollState.rename-name;
+                self.focus();
+            }
+            edited(t) => { RollState.rename-name-edited(t); }
+            accepted => { RollState.rename-apply(); }
+        }
+    }
+    FormField {
+        label: "File name";
+        HorizontalLayout {
+            spacing: Theme.space-2;
+            file-field := TextField {
+                horizontal-stretch: 1;
+                init => { self.text = RollState.rename-file; }
+                edited(t) => { RollState.rename-file-edited(t); }
+                accepted => { RollState.rename-apply(); }
+            }
+            Label {
+                text: ".fx35";
+                secondary: true;
+            }
+        }
+    }
+    // The file field follows rename-file when Rust changes it (the name being typed).
+    property <string> file-value: RollState.rename-file;
+    changed file-value => { file-field.text = root.file-value; }
+    Label {
+        text: RollState.rename-note;
+        small: true;
+        color: RollState.rename-error ? Theme.danger : Theme.text-secondary;
+    }
+    HorizontalLayout {
+        spacing: Theme.space-2;
+        alignment: end;
+        Button {
+            text: "Cancel";
+            kind: ButtonKind.secondary;
+            clicked => { RollState.rename-cancel(); }
+        }
+        Button {
+            text: "Rename";
+            kind: ButtonKind.primary;
+            clicked => { RollState.rename-apply(); }
+        }
+    }
+}
+
 // ---- Levels panel (roll_view/levels.rs) ----
 
 // A marker under a Levels bar: a small triangle pointing up.
@@ -2369,7 +2445,8 @@ component ExportMain inherits VerticalLayout {
             for v in [
                 {t: "%frame%", h: "Film edge number, or place in the roll"},
                 {t: "%no%", h: "Place in the export, 01, 02, ..."},
-                {t: "%roll%", h: "Roll name, e.g. 2026-12-11_1815"},
+                {t: "%name%", h: "The roll's name, else its file name"},
+                {t: "%roll%", h: "Roll file name, e.g. 2026-12-11_1815"},
                 {t: "%film%", h: "Film name"},
                 {t: "%iso%", h: "Film speed, e.g. 200"},
                 {t: "%date%", h: "Scan date, e.g. 2026-12-11"},

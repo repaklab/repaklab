@@ -513,6 +513,20 @@ as their defaults (film order, auto format, IR cleaning on, film from the scan);
 
 If there is no edits.toml, boxes come from the auto framing. "Reset to auto" goes back to the auto framing.
 
+**Roll name and file name** (2026-12-25, user request; `roll_view/rename.rs`). "Rename…" under the Roll panel's
+head opens a dialog with the roll's **name** (free text, kept in edits.toml as `roll_name`) and its **file name**,
+which follows the name as a slug (lower case, letters and digits of any script, other runs one `-`, at most 80
+characters) until the user types one of their own (it follows again when it is the name's slug). The typed file
+name is made valid with `export::clean_name`; a `.fx35` typed with it goes. Rename saves the roll (all its
+edits), renames the `.fx35` and its output folders beside it (`<stem>_frames`, `_export`, `_ir`; one whose new
+name is taken keeps its old name, and the status line says so), and opens the roll again from its new path
+(another roll of that name in the folder: refused in the dialog; a change of case only is allowed). The name is
+the panel's title, with the scan time on the line under it; the start view's recent rolls show it in place of the
+date; `%name%` in export file-name patterns (else the file's stem). Every Save also writes `scanned =
+"YYYY-MM-DD HH:MM"` while the file's name still starts with the scan time (new rolls are named after it and
+scan.toml has no time), so a renamed roll keeps its date (`recent::stamp_with`, `date_label_with`). Script
+actions: `rename:open|name:TEXT|file:TEXT|apply|cancel`.
+
 ### 4.7 Export pipeline
 
 Per included box, on the render pool, in frame order: `Roll::frame` (x14) → plain path (`colour::Render::x`, 16-bit)

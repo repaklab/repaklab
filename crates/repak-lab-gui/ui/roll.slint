@@ -1015,28 +1015,54 @@ export component FilmReel inherits Canvas {
     }
 }
 
+// A small pencil button: opens the Rename dialog.
+component RenamePencil inherits Rectangle {
+    width: 24px;
+    height: 24px;
+    border-radius: Theme.radius;
+    background: ta.pressed ? Theme.raised-pressed : ta.has-hover ? Theme.raised : transparent;
+    accessible-role: button;
+    accessible-label: "Rename roll";
+    accessible-action-default => { RollState.rename-open(); }
+    Path {
+        width: 14px;
+        height: 14px;
+        viewbox-width: 14;
+        viewbox-height: 14;
+        commands: "M 1.5 12.5 L 2.2 9.6 L 9.4 2.4 Q 10.1 1.7 10.8 2.4 L 11.6 3.2 Q 12.3 3.9 11.6 4.6 L 4.4 11.8 Z M 8.2 3.6 L 10.4 5.8";
+        stroke: ta.has-hover ? Theme.text : Theme.text-label;
+        stroke-width: 1.2px;
+        fill: transparent;
+    }
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { RollState.rename-open(); }
+    }
+}
+
 // Left panel while reviewing: which roll, what it holds.
 export component RollSection inherits Section {
     // A dot after the title: unsaved edits.
     title: RollState.dirty ? "Roll \u{b7} unsaved" : "Roll";
-    if RollState.has-roll: Text {
-        text: RollState.roll-title;
-        color: Theme.text;
-        font-size: Theme.font-title;
-        font-weight: Theme.weight-medium;
-        wrap: word-wrap;
+    // The title with a pencil beside it: name the roll and rename its file.
+    if RollState.has-roll: HorizontalLayout {
+        alignment: start;
+        spacing: Theme.space-1;
+        Text {
+            text: RollState.roll-title;
+            color: Theme.text;
+            font-size: Theme.font-title;
+            font-weight: Theme.weight-medium;
+            wrap: word-wrap;
+        }
+        VerticalLayout {
+            alignment: start;
+            RenamePencil { }
+        }
     }
     if RollState.has-roll: MonoText {
         text: RollState.roll-facts;
         wrap: word-wrap;
-    }
-    if RollState.has-roll: HorizontalLayout {
-        alignment: start;
-        Button {
-            text: "Rename\u{2026}";
-            kind: ButtonKind.quiet;
-            clicked => { RollState.rename-open(); }
-        }
     }
     // Rolls are packed files (.fx35); roll folders are no longer opened.
     HorizontalLayout {

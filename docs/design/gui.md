@@ -513,8 +513,8 @@ as their defaults (film order, auto format, IR cleaning on, film from the scan);
 
 If there is no edits.toml, boxes come from the auto framing. "Reset to auto" goes back to the auto framing.
 
-**Roll name and file name** (2026-12-25, user request; `roll_view/rename.rs`). "Rename…" under the Roll panel's
-head opens a dialog with the roll's **name** (free text, kept in edits.toml as `roll_name`) and its **file name**,
+**Roll name and file name** (2026-12-25, user request; `roll_view/rename.rs`). A pencil beside the Roll panel's
+title opens a dialog with the roll's **name** (free text, kept in edits.toml as `roll_name`) and its **file name**,
 which follows the name as a slug (lower case, letters and digits of any script, other runs one `-`, at most 80
 characters) until the user types one of their own (it follows again when it is the name's slug). The typed file
 name is made valid with `export::clean_name`; a `.fx35` typed with it goes. Rename saves the roll (all its

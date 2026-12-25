@@ -180,6 +180,27 @@ impl RollUi {
                 "cdouble" => self.curve_double(num(1), num(2)),
                 "creset" => self.curve_reset(),
                 "zone" => self.grade_select(num(1) as usize),
+                // Levels panel: levels:open | done | cancel | ch:N | auto | reset | set:K:TEXT (K 0
+                // black, 1 gamma, 2 white, 3-4 output) | press:ROW:F / drag:F / release | pick:K
+                // (0 black, 1 grey, 2 white; the next frame click, `pick:FX:FY` style via "pick").
+                "levels" => match p.get(1).copied().unwrap_or("") {
+                    "open" => self.levels_open(),
+                    "done" => self.levels_close(true),
+                    "cancel" => self.levels_close(false),
+                    "ch" => self.levels_select(num(2) as usize),
+                    "auto" => self.levels_auto(),
+                    "reset" => self.levels_reset(),
+                    "set" => self.levels_type(num(2) as usize, p.get(3).copied().unwrap_or("")),
+                    "press" => self.levels_press(num(2) as usize, num(3)),
+                    "drag" => self.levels_drag(num(2)),
+                    "release" => self.levels_release(),
+                    "pick" => self.levels_arm(match num(2) as i32 {
+                        0 => repak_lab::adjust::LevelPick::Black,
+                        1 => repak_lab::adjust::LevelPick::Grey,
+                        _ => repak_lab::adjust::LevelPick::White,
+                    }),
+                    s => eprintln!("[roll] bad levels action {s:?}"),
+                },
                 // film:scan | film:unknown | film:other | film:P-G (the code alone); the dialog:
                 // film:dialog (opens it), film:search:TEXT, film:tab:0-3, film:brand:ROW,
                 // film:select:ROW (headings count), film:use.

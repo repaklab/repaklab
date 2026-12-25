@@ -93,6 +93,7 @@ impl RollUi {
         };
         g.set_adj_note(note.into());
         self.publish_curve();
+        self.publish_levels();
     }
 
     /// The tone-curve graph: the shown channel's curve, points, output table and readout, and
@@ -369,6 +370,9 @@ impl RollUi {
     pub(super) fn set_picking(&mut self, on: bool) {
         if let Some(l) = self.loaded.as_mut() {
             l.picking = on && l.selected.is_some();
+            if let Some(v) = l.levels.as_mut() {
+                v.pick = None;
+            }
             if l.picking {
                 l.redeye = false;
                 self.status = "Click something in the frame that should be grey or white.".into();
@@ -384,6 +388,8 @@ impl RollUi {
         let base = self.panel_adjust();
         let Some(l) = self.loaded.as_mut() else { return };
         l.picking = false;
+        let grey = Self::is_bw(l);
+        let level_pick = l.levels.as_mut().and_then(|v| v.pick.take());
         let Some(i) = l.selected else { return };
         if !(0.0..=1.0).contains(&fx) || !(0.0..=1.0).contains(&fy) {
             self.publish_adjust();
@@ -406,14 +412,19 @@ impl RollUi {
             (Some((_, bal)), Some(kd)) => (kd.sample(&ctx.roll, &ctx.render, bal, &b, line, px), kd.adjust_domain()),
             _ => (export::sample_plain(&ctx.roll, &ctx.render, &b, line, px), Domain::plain(&ctx.render)),
         };
-        match p {
-            Ok(p) => {
+        match (p, level_pick) {
+            (Ok(p), Some(kind)) => {
+                let n = base.levels_pick(kind, p, &dom, grey);
+                self.status = "Levels set from the picked point.".into();
+                self.adjust_change(move |a| a.levels = n.levels, true);
+            }
+            (Ok(p), None) => {
                 let n = base.neutral_at(p, &dom);
                 eprintln!("[adjust] neutral picked at line {line} px {px}: values {p:?} -> keys {} {} {}", n.red, n.green, n.blue);
                 self.status = "Colour set from the picked point.".into();
                 self.adjust_change(|a| (a.red, a.green, a.blue) = (n.red, n.green, n.blue), true);
             }
-            Err(e) => {
+            (Err(e), _) => {
                 self.status = format!("Could not pick the colour: {e}");
                 self.publish_adjust();
             }
@@ -566,7 +577,7 @@ fn hue_colour(hue: i16) -> slint::Color {
 
 /// A histogram as a filled path in the graph's 1000 x 1000 box (y down), scaled to its highest
 /// bin apart from the two end bins (clipped tones pile up there and would flatten the rest).
-fn hist_path(bins: &[u32; HIST_BINS]) -> String {
+pub(super) fn hist_path(bins: &[u32; HIST_BINS]) -> String {
     let top = bins[1..HIST_BINS - 1].iter().copied().max().unwrap_or(0).max(1) as f32;
     let mut s = String::with_capacity(HIST_BINS * 24);
     s.push_str("M 0 1000 ");

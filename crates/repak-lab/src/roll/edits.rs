@@ -22,8 +22,8 @@ fn orient_toml(o: Orient) -> String {
 }
 
 /// An adjustment set as an inline table: the non-zero controls, then the non-default curves as
-/// `[[x, y], ...]` points (0..255); `{}` = all neutral.
-fn adjust_toml(a: &Adjust) -> String {
+/// `[[x, y], ...]` points (0..255), then (`with_levels`) the non-default levels; `{}` = all neutral.
+fn adjust_toml(a: &Adjust, with_levels: bool) -> String {
     use crate::adjust::CURVE_KEYS;
     let mut v: Vec<String> = (0..CONTROLS.len()).filter(|&k| a.get(k) != 0).map(|k| format!("{} = {}", CONTROLS[k].key, a.get(k))).collect();
     for (c, key) in a.curves.iter().zip(CURVE_KEYS) {
@@ -32,7 +32,17 @@ fn adjust_toml(a: &Adjust) -> String {
             v.push(format!("{key} = [{}]", p.join(", ")));
         }
     }
+    if with_levels {
+        v.extend(levels_pairs(a));
+    }
     if v.is_empty() { "{}".into() } else { format!("{{ {} }}", v.join(", ")) }
+}
+
+/// `levels_rgb = [black, gamma x 100, white, out_black, out_white]` for each non-default channel.
+fn levels_pairs(a: &Adjust) -> Vec<String> {
+    use crate::adjust::LEVEL_KEYS;
+    let list = |l: &crate::adjust::Level| l.to_array().map(|x| x.to_string()).join(", ");
+    a.levels.iter().zip(LEVEL_KEYS).filter(|(l, _)| !l.is_identity()).map(|(l, key)| format!("{key} = [{}]", list(l))).collect()
 }
 
 fn adjust_from(t: &toml::Table) -> Result<Adjust, String> {
@@ -45,7 +55,12 @@ fn adjust_from(t: &toml::Table) -> Result<Adjust, String> {
 
 /// Sets the control or curve `k` of `a` from its value in an adjust table.
 fn adjust_key(a: &mut Adjust, k: &str, v: &toml::Value) -> Result<(), String> {
-    use crate::adjust::{CURVE_KEYS, Curve};
+    use crate::adjust::{CURVE_KEYS, Curve, LEVEL_KEYS, Level};
+    if let Some(c) = LEVEL_KEYS.iter().position(|x| *x == k) {
+        let n: Option<Vec<i64>> = v.as_array().ok_or(format!("{k}: not a list"))?.iter().map(toml::Value::as_integer).collect();
+        a.levels[c] = Level::from_array(&n.ok_or(format!("{k}: not numbers"))?).map_err(|e| format!("{k}: {e}"))?;
+        return Ok(());
+    }
     if let Some(c) = CURVE_KEYS.iter().position(|x| *x == k) {
         let pts: Option<Vec<(u8, u8)>> = v
             .as_array()
@@ -69,7 +84,7 @@ fn adjust_key(a: &mut Adjust, k: &str, v: &toml::Value) -> Result<(), String> {
 /// The settings as a TOML table (the app's per-film defaults, `films.toml`): the keys of an
 /// adjust table in edits.toml, and `noise`.
 pub fn adjust_to_table(a: &Adjust) -> toml::Table {
-    let t: Option<toml::Table> = format!("a = {}", adjust_toml(a)).parse().ok();
+    let t: Option<toml::Table> = format!("a = {}", adjust_toml(a, true)).parse().ok();
     t.and_then(|mut t| t.remove("a")).and_then(|v| v.as_table().cloned()).unwrap_or_default()
 }
 
@@ -83,15 +98,18 @@ pub fn adjust_from_table(t: &toml::Table) -> Adjust {
 }
 
 /// The edits.toml keys of `a`: `{prefix}adjust` (the adjust table) and beside it, when they are
-/// not 0, the controls that came later ([`LATER_CONTROLS`]) as `{prefix}noise`, ... Older
-/// versions of the app refuse a roll whose adjust table has a control they do not know, but
-/// pass over other keys.
+/// not 0, the controls that came later ([`LATER_CONTROLS`]) as `{prefix}noise`, ... and the
+/// levels as `{prefix}levels_rgb`, ... Older versions of the app refuse a roll whose adjust
+/// table has a control they do not know, but pass over other keys.
 fn adjust_lines(prefix: &str, a: &Adjust) -> String {
     let mut table = *a;
     LATER_CONTROLS.for_each(|k| table.set(k, 0));
-    let mut t = format!("{prefix}adjust = {}\n", adjust_toml(&table));
+    let mut t = format!("{prefix}adjust = {}\n", adjust_toml(&table, false));
     for k in LATER_CONTROLS.filter(|&k| a.get(k) != 0) {
         t.push_str(&format!("{prefix}{} = {}\n", CONTROLS[k].key, a.get(k)));
+    }
+    for line in levels_pairs(a) {
+        t.push_str(&format!("{prefix}{line}\n"));
     }
     t
 }
@@ -101,9 +119,9 @@ fn adjust_read(t: &toml::Table, prefix: &str) -> Result<Option<Adjust>, String> 
     let key = format!("{prefix}adjust");
     let Some(v) = t.get(&key) else { return Ok(None) };
     let mut a = adjust_from(v.as_table().ok_or_else(|| format!("{key}: not a table"))?).map_err(|x| format!("{key}: {x}"))?;
-    for c in &CONTROLS[LATER_CONTROLS] {
-        if let Some(n) = t.get(&format!("{prefix}{}", c.key)) {
-            adjust_key(&mut a, c.key, n)?;
+    for key in CONTROLS[LATER_CONTROLS].iter().map(|c| c.key).chain(crate::adjust::LEVEL_KEYS) {
+        if let Some(n) = t.get(&format!("{prefix}{key}")) {
+            adjust_key(&mut a, key, n)?;
         }
     }
     Ok(Some(a))
@@ -815,9 +833,14 @@ mod tests {
         own.curves[0] = crate::adjust::Curve::from_points(&[(70, 40), (190, 215)]);
         own.grade.hue[2] = 45;
         own.grade.sat[2] = 20;
+        own.levels[2] = crate::adjust::Level { black: 10, gamma: 125, white: 240, out_black: 5, out_white: 250 };
+        e.roll_adjust.levels[0].gamma = 90;
         e.boxes[0].adjust = Some(own);
         let back = Edits::from_toml(&e.to_toml()).unwrap();
         assert_eq!(back, e);
+        // Levels sit beside the adjust tables (older versions skip them) and in films.toml's.
+        assert!(e.to_toml().contains("roll_levels_rgb = [0, 90, 255, 0, 255]") && !e.to_toml().contains("adjust = { levels"));
+        assert_eq!(super::adjust_from_table(&super::adjust_to_table(&own)), own);
         assert_eq!((back.adjust_of(0).contrast, back.adjust_of(0).curves[0]), (5, own.curves[0]));
         assert_eq!(back.adjust_of(1), e.roll_adjust);
 

@@ -1226,6 +1226,32 @@ grade_balance grade_blend` only when not 0. A curve whose points all lie
 on the diagonal (anchors not moved) is stored (the anchors are the user's) but has no effect.
 export.txt's adjustments line lists them the same way.
 
+**Levels** (2026-12-25, user request; `adjust/levels.rs`, `roll_view/levels.rs`). A photo editor's
+Levels per channel (RGB, R, G, B; the master only on B&W): input black and white points, a midtone
+gamma (0.10..9.99) and output black and white, on the curve's 0..255 tone grid and applied just
+before the curves (master levels, then the channel's). A tone at or past a moved input point is
+clipped to it; with the points at 0 and 255, tones beyond the ends pass through, so gamma or output
+alone never clips the margin the rendering keeps.
+- "Levels…" under the tone curve opens the Levels panel in place of the right-hand column, the
+  frame left in view: channel, Auto, the frame's histogram (as the levels see it, before them)
+  with the three input markers (the grey one where the gamma puts mid-grey) and number boxes, the
+  output gradient with two markers and boxes, the Black / Grey / White eyedroppers (the next click
+  on the frame, through the neutral picker's path), Reset (the channel), Cancel and Done.
+- Changes go to the frames "Apply to" names, live while a marker is dragged. Cancel puts back every
+  frame's settings and the unsaved state as they were when the panel opened.
+- Auto: input points clipping 0.1 % at each end, per channel on colour (which also takes out a
+  cast; the master goes back to neutral), the master on B&W. Eyedroppers: black / white set each
+  channel's point to the clicked pixel's tone there; grey sets each channel's gamma so it comes out
+  neutral.
+- Storage: `levels_rgb = [black, gamma x 100, white, out_black, out_white]` (and `levels_red` ...),
+  only when not the default; in edits.toml beside the adjust table (`roll_levels_rgb`, a box's
+  `levels_rgb`), as noise reduction, so older versions pass over it; in films.toml inside the film's
+  adjust table. Copy / paste and film defaults carry it as every other setting; export.txt lists
+  `levels_rgb 12/1.20/240/0/255`.
+- Script actions: `levels:open|done|cancel|auto|reset`, `levels:ch:N`, `levels:set:K:TEXT` (K 0
+  black, 1 gamma, 2 white, 3-4 output), `levels:press:ROW:F`, `levels:drag:F`, `levels:release`,
+  `levels:pick:K` then `pick:FX:FY`.
+
 ### 7.10 Slide colour (2026-12-21)
 
 Slide rolls have the Colour section's Kodak / Plain choice too. Kodak = `render::slide` (ansel.md §16), through the

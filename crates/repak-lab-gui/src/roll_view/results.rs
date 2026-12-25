@@ -199,6 +199,7 @@ impl RollUi {
             hist: None,
             curve_drag: None,
             curve_ch: 0,
+            levels: None,
             zone: 0,
             tile_src: Vec::new(),
             tiles_flipped: o.edits.roll_orient.flips_rows(),

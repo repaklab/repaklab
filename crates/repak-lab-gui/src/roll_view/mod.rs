@@ -39,6 +39,7 @@ use crate::{AppWindow, BoxItem, CurvePoint, EyeMark, FilmBrand, FilmRow, FrameIt
 mod adjust;
 mod export_ui;
 mod film;
+mod levels;
 mod open;
 mod pointer;
 mod pool;
@@ -302,6 +303,8 @@ struct Loaded {
     curve_drag: Option<CurveDrag>,
     curve_ch: usize,
     zone: usize,
+    /// The Levels panel while it is open.
+    levels: Option<levels::LevelsUi>,
     /// Overview tiles as made (strip rows top to bottom, display columns), and whether the
     /// tiles on screen are drawn upside down (they follow `roll_orient`, `Orient::flips_rows`).
     tile_src: Vec<(usize, usize, SharedPixelBuffer<Rgb8Pixel>)>,
@@ -401,6 +404,7 @@ pub struct RollUi {
     curve_points: Rc<VecModel<CurvePoint>>,
     curve_lut: Rc<VecModel<i32>>,
     curve_channels: Rc<VecModel<SharedString>>,
+    levels_channels: Rc<VecModel<SharedString>>,
     eye_marks: Rc<VecModel<EyeMark>>,
 }
 
@@ -504,6 +508,7 @@ impl RollUi {
             curve_points: Rc::new(VecModel::default()),
             curve_lut: Rc::new(VecModel::default()),
             curve_channels: Rc::new(VecModel::default()),
+            levels_channels: Rc::new(VecModel::default()),
             eye_marks: Rc::new(VecModel::default()),
         };
         let g = win.global::<RollState>();
@@ -516,6 +521,7 @@ impl RollUi {
         g.set_curve_points(ModelRc::from(ui.curve_points.clone()));
         g.set_curve_lut(ModelRc::from(ui.curve_lut.clone()));
         g.set_curve_channels(ModelRc::from(ui.curve_channels.clone()));
+        g.set_levels_channels(ModelRc::from(ui.levels_channels.clone()));
         g.set_redeye_marks(ModelRc::from(ui.eye_marks.clone()));
         ui.publish_flags();
         ui
@@ -865,6 +871,20 @@ pub fn install(win: &AppWindow, cfg_dir: Option<PathBuf>, films_dir: Option<Path
     hook!(on_curve_release, |r| r.curve_release());
     hook!(on_curve_double, |r, x, y| r.curve_double(x, y));
     hook!(on_curve_reset, |r| r.curve_reset());
+    hook!(on_levels_open, |r| r.levels_open());
+    hook!(on_levels_close, |r, keep| r.levels_close(keep));
+    hook!(on_levels_select, |r, ch| r.levels_select(ch.max(0) as usize));
+    hook!(on_levels_press, |r, row, f| r.levels_press(row.max(0) as usize, f));
+    hook!(on_levels_drag, |r, f| r.levels_drag(f));
+    hook!(on_levels_release, |r| r.levels_release());
+    hook!(on_levels_type, |r, k, t| r.levels_type(k.max(0) as usize, &t));
+    hook!(on_levels_auto, |r| r.levels_auto());
+    hook!(on_levels_arm, |r, k| r.levels_arm(match k {
+        0 => repak_lab::adjust::LevelPick::Black,
+        1 => repak_lab::adjust::LevelPick::Grey,
+        _ => repak_lab::adjust::LevelPick::White,
+    }));
+    hook!(on_levels_reset, |r| r.levels_reset());
     hook!(on_grade_select, |r, z| r.grade_select(z.max(0) as usize));
     hook!(on_tone_pick, |r, i| r.tone_pick(i.max(0) as usize));
     hook!(on_film_open, |r| r.film_open());

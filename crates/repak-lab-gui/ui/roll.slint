@@ -273,6 +273,37 @@ export global RollState {
     callback curve-release();
     callback curve-double(float, float);
     callback curve-reset();
+    // Levels panel (docs/design/gui.md §7.9, roll_view/levels.rs): open, channel (0 RGB, 1-3
+    // R/G/B; labels mark edited ones), the histogram, marker positions (0..1 of the bar), the
+    // numbers, the armed eyedropper (-1 none, 0 black, 1 grey, 2 white).
+    in property <bool> levels-shown;
+    in property <int> levels-channel;
+    in property <[string]> levels-channels: ["RGB", "R", "G", "B"];
+    in property <string> levels-hist: "M 0 1000 L 1000 1000 Z";
+    in property <color> levels-hist-color: #e3e3e370;
+    in property <color> levels-out-color: #ffffff;
+    in property <float> levels-black-pos: 0;
+    in property <float> levels-grey-pos: 0.5;
+    in property <float> levels-white-pos: 1;
+    in property <float> levels-out-black-pos: 0;
+    in property <float> levels-out-white-pos: 1;
+    in property <string> levels-black-text: "0";
+    in property <string> levels-gamma-text: "1.00";
+    in property <string> levels-white-text: "255";
+    in property <string> levels-out-black-text: "0";
+    in property <string> levels-out-white-text: "255";
+    in property <int> levels-pick: -1;
+    in property <bool> levels-edited;
+    callback levels-open();
+    callback levels-close(bool);
+    callback levels-select(int);
+    callback levels-press(int, float);
+    callback levels-drag(float);
+    callback levels-release();
+    callback levels-type(int, string);
+    callback levels-auto();
+    callback levels-arm(int);
+    callback levels-reset();
     // Colour grading: the zone shown (0 shadows, 1 midtones, 2 highlights, 3 global; labels mark
     // tinted ones), its hue and saturation, its tint colour, balance and blending.
     in-out property <int> grade-zone;
@@ -1210,6 +1241,11 @@ export component AdjustSection inherits Section {
         release => { RollState.curve-release(); }
         double(x, y) => { RollState.curve-double(x, y); }
     }
+    Button {
+        text: "Levels\u{2026}";
+        enabled: RollState.has-roll;
+        clicked => { RollState.levels-open(); }
+    }
     // ---- B&W: toning, split toning, the grey's source ----
     if RollState.is-bw: VerticalLayout {
         spacing: Theme.space-2;
@@ -1457,6 +1493,240 @@ export component AdjustSection inherits Section {
 }
 
 // Left panel while reviewing: the roll's film, read from its edge or chosen.
+// ---- Levels panel (roll_view/levels.rs) ----
+
+// A marker under a Levels bar: a small triangle pointing up.
+component LevelsMarker inherits Path {
+    in property <color> fill-color;
+    width: 11px;
+    height: 9px;
+    viewbox-width: 11;
+    viewbox-height: 9;
+    commands: "M 5.5 0.5 L 10.5 8.5 L 0.5 8.5 Z";
+    fill: root.fill-color;
+    stroke: Theme.text-secondary;
+    stroke-width: 1px;
+}
+
+// A Levels bar's markers; press, drag and release report the pointer as a fraction of the bar
+// (inset by `pad`, as the histogram and gradient above it).
+component LevelsTrack inherits Rectangle {
+    in property <[float]> marks;
+    in property <[color]> colors;
+    in property <bool> enabled: true;
+    in property <length> pad: 6px;
+    callback press(float);
+    callback drag(float);
+    callback release();
+    height: 12px;
+    property <length> tw: max(1px, root.width - 2 * root.pad);
+    for m[i] in root.marks: LevelsMarker {
+        x: root.pad + m * root.tw - 5.5px;
+        y: 2px;
+        fill-color: root.colors[i];
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: ew-resize;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.press((self.mouse-x - root.pad) / root.tw);
+            }
+            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                root.release();
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.drag((self.mouse-x - root.pad) / root.tw);
+            }
+        }
+    }
+}
+
+// A number box: shows `value` (from Rust) and reports what was typed on Enter.
+component LevelsNumber inherits TextField {
+    in property <string> value;
+    callback entered(string);
+    width: 58px;
+    horizontal-alignment: center;
+    init => { self.text = root.value; }
+    changed value => { self.text = root.value; }
+    accepted(t) => { root.entered(t); }
+}
+
+// Levels over the right-hand column, the frame left in view: channel, Auto, the histogram with
+// the input markers and numbers, the output bar, eyedroppers, Reset / Cancel / Done.
+export component LevelsPanel inherits Rectangle {
+    background: Theme.panel;
+    property <bool> on: RollState.has-roll && (RollState.has-selection || !RollState.adj-this-only);
+    VerticalLayout {
+        padding: Theme.space-4;
+        spacing: Theme.space-2;
+        HorizontalLayout {
+            spacing: Theme.space-2;
+            Caption {
+                text: "LEVELS";
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            Label {
+                text: RollState.adj-this-only ? "This frame" : "Whole roll";
+                secondary: true;
+                small: true;
+            }
+        }
+        HorizontalLayout {
+            spacing: Theme.space-2;
+            if !RollState.is-bw: Segmented {
+                horizontal-stretch: 1;
+                items: RollState.levels-channels;
+                current: RollState.levels-channel;
+                enabled: root.on;
+                selected(i) => { RollState.levels-select(i); }
+            }
+            if RollState.is-bw: Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Auto";
+                enabled: root.on && RollState.has-selection;
+                clicked => { RollState.levels-auto(); }
+            }
+        }
+        Rectangle {
+            height: 120px;
+            background: Theme.canvas;
+            border-width: Theme.border-width;
+            border-color: Theme.border;
+            border-radius: Theme.radius-small;
+            clip: true;
+            Path {
+                x: 6px;
+                y: 4px;
+                width: parent.width - 12px;
+                height: parent.height - 4px;
+                viewbox-width: 1000;
+                viewbox-height: 1000;
+                commands: RollState.levels-hist;
+                fill: RollState.levels-hist-color;
+                stroke-width: 0px;
+            }
+        }
+        LevelsTrack {
+            marks: [RollState.levels-black-pos, RollState.levels-grey-pos, RollState.levels-white-pos];
+            colors: [#000000, #808080, #ffffff];
+            enabled: root.on;
+            press(f) => { RollState.levels-press(0, f); }
+            drag(f) => { RollState.levels-drag(f); }
+            release => { RollState.levels-release(); }
+        }
+        HorizontalLayout {
+            LevelsNumber {
+                value: RollState.levels-black-text;
+                enabled: root.on;
+                entered(t) => { RollState.levels-type(0, t); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            LevelsNumber {
+                value: RollState.levels-gamma-text;
+                enabled: root.on;
+                entered(t) => { RollState.levels-type(1, t); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            LevelsNumber {
+                value: RollState.levels-white-text;
+                enabled: root.on;
+                entered(t) => { RollState.levels-type(2, t); }
+            }
+        }
+        AdjGroup { text: "Output levels"; }
+        Rectangle {
+            height: 12px;
+            Rectangle {
+                x: 6px;
+                width: parent.width - 12px;
+                border-width: Theme.border-width;
+                border-color: Theme.border;
+                background: @linear-gradient(90deg, #000000 0%, RollState.levels-out-color 100%);
+            }
+        }
+        LevelsTrack {
+            marks: [RollState.levels-out-black-pos, RollState.levels-out-white-pos];
+            colors: [#000000, #ffffff];
+            enabled: root.on;
+            press(f) => { RollState.levels-press(1, f); }
+            drag(f) => { RollState.levels-drag(f); }
+            release => { RollState.levels-release(); }
+        }
+        HorizontalLayout {
+            LevelsNumber {
+                value: RollState.levels-out-black-text;
+                enabled: root.on;
+                entered(t) => { RollState.levels-type(3, t); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            LevelsNumber {
+                value: RollState.levels-out-white-text;
+                enabled: root.on;
+                entered(t) => { RollState.levels-type(4, t); }
+            }
+        }
+        AdjGroup { text: "Pick from the frame"; }
+        HorizontalLayout {
+            spacing: Theme.space-2;
+            Button {
+                horizontal-stretch: 1;
+                text: "Black";
+                kind: RollState.levels-pick == 0 ? ButtonKind.primary : ButtonKind.secondary;
+                enabled: root.on && RollState.has-selection;
+                clicked => { RollState.levels-arm(0); }
+            }
+            if !RollState.is-bw: Button {
+                horizontal-stretch: 1;
+                text: "Grey";
+                kind: RollState.levels-pick == 1 ? ButtonKind.primary : ButtonKind.secondary;
+                enabled: root.on && RollState.has-selection;
+                clicked => { RollState.levels-arm(1); }
+            }
+            Button {
+                horizontal-stretch: 1;
+                text: "White";
+                kind: RollState.levels-pick == 2 ? ButtonKind.primary : ButtonKind.secondary;
+                enabled: root.on && RollState.has-selection;
+                clicked => { RollState.levels-arm(2); }
+            }
+        }
+        Label {
+            text: RollState.levels-pick == 0 ? "Click the darkest spot that should be black."
+                : RollState.levels-pick == 1 ? "Click something that should be grey."
+                : RollState.levels-pick == 2 ? "Click the lightest spot that should be white."
+                : RollState.adj-note;
+            secondary: true;
+            small: true;
+        }
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            spacing: Theme.space-2;
+            Button {
+                text: "Reset";
+                kind: ButtonKind.quiet;
+                enabled: root.on && RollState.levels-edited;
+                clicked => { RollState.levels-reset(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Cancel";
+                kind: ButtonKind.secondary;
+                clicked => { RollState.levels-close(false); }
+            }
+            Button {
+                text: "Done";
+                kind: ButtonKind.primary;
+                clicked => { RollState.levels-close(true); }
+            }
+        }
+    }
+}
+
 export component FilmSection inherits Section {
     title: "Film";
     HorizontalLayout {

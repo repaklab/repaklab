@@ -18,14 +18,17 @@
 //! [`Adjust::apply`] leaves it alone.
 //!
 //! Order per pixel (Kodak's for the steps it has): shadows/highlights (on the neutral, so colour
-//! is kept), contrast, brightness + colour, saturation, tone curves (master, then R/G/B), colour
-//! grading (shadows/midtones/highlights/global tints), then the unsharp mask on the neutral.
-//! Curves and grading (docs/design/gui.md §7.9) work on the tone `t` = (value - lo) / (hi - lo),
-//! 0..1 over the tones the rendering shows ([`Domain::lo`], [`Domain::hi`]).
+//! is kept), contrast, brightness + colour, saturation, levels (master, then R/G/B), tone curves
+//! (master, then R/G/B), colour grading (shadows/midtones/highlights/global tints), then the
+//! unsharp mask on the neutral. Levels, curves and grading (docs/design/gui.md §7.9) work on the
+//! tone `t` = (value - lo) / (hi - lo), 0..1 over the tones the rendering shows ([`Domain::lo`],
+//! [`Domain::hi`]).
 
 pub mod curve;
+pub mod levels;
 
 pub use curve::Curve;
+pub use levels::Level;
 
 use crate::colour::{Path, Render};
 use crate::render::bw::Tint;
@@ -104,6 +107,17 @@ const OLD_TONES: [(i16, usize); 2] = [(35, 1), (28, 2)];
 
 /// Curve channels: master (all three), red, green, blue; their keys in `edits.toml`.
 pub const CURVE_KEYS: [&str; 4] = ["curve_rgb", "curve_red", "curve_green", "curve_blue"];
+/// Levels channels as the curves'; their keys in `edits.toml` (beside the adjust table) and
+/// `films.toml`.
+pub const LEVEL_KEYS: [&str; 4] = ["levels_rgb", "levels_red", "levels_green", "levels_blue"];
+
+/// The Levels eyedroppers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelPick {
+    Black,
+    Grey,
+    White,
+}
 
 /// Colour grading: a tint per tonal zone (hue in degrees, 0 red, 120 green, 240 blue; saturation
 /// 0..100), weighted by the pixel's tone; zones 0 shadows, 1 midtones, 2 highlights, 3 global.
@@ -141,6 +155,8 @@ pub struct Adjust {
     pub sharpness: i16,
     /// Tone curves: master, red, green, blue ([`CURVE_KEYS`]).
     pub curves: [Curve; 4],
+    /// Levels: master, red, green, blue ([`LEVEL_KEYS`]), before the curves.
+    pub levels: [Level; 4],
     /// Colour grading (on B&W: the toning).
     pub grade: Grade,
     /// B&W only ([`Path::Grey`]): the grey value from 0 the mean of R, G, B, 1 red, 2 green,
@@ -167,6 +183,7 @@ impl Adjust {
         saturation: 0,
         sharpness: 0,
         curves: [Curve::IDENTITY; 4],
+        levels: [Level::IDENTITY; 4],
         grade: Grade { hue: [0; 4], sat: [0; 4], balance: 0, blend: 0 },
         grey_from: 0,
         noise: 0,
@@ -218,10 +235,10 @@ impl Adjust {
         }
     }
 
-    /// What applies on a B&W frame: the colour controls (C-M-Y, saturation, the R/G/B curves)
-    /// are ignored, so settings made before a roll counted as B&W do not tint it; brightness,
-    /// contrast, highlights, shadows, the master curve, sharpness and the grading (toning) stay.
-    /// `grey_from` is used up by [`Self::grey_step`].
+    /// What applies on a B&W frame: the colour controls (C-M-Y, saturation, the R/G/B levels and
+    /// curves) are ignored, so settings made before a roll counted as B&W do not tint it;
+    /// brightness, contrast, highlights, shadows, the master levels and curve, sharpness and the
+    /// grading (toning) stay. `grey_from` is used up by [`Self::grey_step`].
     pub fn for_grey(&self) -> Adjust {
         Adjust {
             red: 0,
@@ -229,6 +246,7 @@ impl Adjust {
             blue: 0,
             saturation: 0,
             curves: [self.curves[0], Curve::IDENTITY, Curve::IDENTITY, Curve::IDENTITY],
+            levels: [self.levels[0], Level::IDENTITY, Level::IDENTITY, Level::IDENTITY],
             grey_from: 0,
             ..*self
         }
@@ -307,6 +325,11 @@ impl Adjust {
             return "none".into();
         }
         let mut v: Vec<String> = (0..CONTROLS.len()).filter(|&k| self.get(k) != 0).map(|k| format!("{} {:+}", CONTROLS[k].key, self.get(k))).collect();
+        for (l, key) in self.levels.iter().zip(LEVEL_KEYS) {
+            if !l.is_identity() {
+                v.push(format!("{key} {}", l.to_word()));
+            }
+        }
         for (c, key) in self.curves.iter().zip(CURVE_KEYS) {
             if !c.is_identity() {
                 v.push(format!("{key} {}", c.to_word()));
@@ -365,6 +388,74 @@ impl Adjust {
         let mut a = *self;
         for (c, v) in q.iter().enumerate() {
             a.set(4 + c, ((m - v) / STEP_CV).round() as i16);
+        }
+        a
+    }
+
+    /// A Levels eyedropper on `p` (values as given to [`Self::apply`], before any adjustment):
+    /// black and white set each channel's input point to the pixel's tone there (after the master
+    /// levels), so it becomes black or white; grey sets each channel's gamma so the pixel comes
+    /// out neutral. `grey_only`: a B&W frame, where the master levels take the black and white
+    /// points and grey does nothing.
+    pub fn levels_pick(&self, kind: LevelPick, p: [f32; 3], d: &Domain, grey_only: bool) -> Adjust {
+        let span = (d.hi - d.lo).max(1.0);
+        let q = self.basic(p, d);
+        let mut a = *self;
+        if grey_only {
+            let t = ((q[0] + q[1] + q[2]) / 3.0 - d.lo) / span;
+            let v = (t * 255.0).round().clamp(0.0, 255.0) as u8;
+            let l = &mut a.levels[0];
+            match kind {
+                LevelPick::Black => l.black = v.min(l.white.saturating_sub(2)),
+                LevelPick::White => l.white = v.max(l.black.saturating_add(2)),
+                LevelPick::Grey => {}
+            }
+            return a;
+        }
+        let t = q.map(|v| self.levels[0].apply((v - d.lo) / span));
+        match kind {
+            LevelPick::Black | LevelPick::White => {
+                for c in 0..3 {
+                    let v = (t[c] * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let l = &mut a.levels[c + 1];
+                    if kind == LevelPick::Black {
+                        l.black = v.min(l.white.saturating_sub(2));
+                    } else {
+                        l.white = v.max(l.black.saturating_add(2));
+                    }
+                }
+            }
+            LevelPick::Grey => {
+                let out: Vec<f32> = (0..3).map(|c| self.levels[c + 1].apply(t[c])).collect();
+                let target = (out[0] + out[1] + out[2]) / 3.0;
+                for c in 0..3 {
+                    if let Some(g) = self.levels[c + 1].gamma_for(t[c], target) {
+                        a.levels[c + 1].gamma = g;
+                    }
+                }
+            }
+        }
+        a
+    }
+
+    /// The Levels Auto button: input black and white points that clip 0.1 % of the pixels at each
+    /// end of `h` (this frame's [`Histogram`]); per channel on colour (which also takes out a
+    /// colour cast), on the master channel for `grey_only`. The master levels go back to neutral
+    /// on colour, since the histogram is what they would see.
+    pub fn levels_auto(&self, h: &Histogram, grey_only: bool) -> Adjust {
+        let mut a = *self;
+        let set = |l: &mut Level, bins: &[u32]| {
+            if let Some((b, w)) = levels::auto_points(bins, 0.001) {
+                (l.black, l.white) = (b, w);
+            }
+        };
+        if grey_only {
+            set(&mut a.levels[0], &h.bins[0]);
+        } else {
+            a.levels[0] = Level::IDENTITY;
+            for c in 0..3 {
+                set(&mut a.levels[c + 1], &h.bins[c + 1]);
+            }
         }
         a
     }
@@ -445,6 +536,8 @@ fn smoothstep(t: f32) -> f32 {
 /// The curves and grading of one [`Adjust`], ready for many pixels; steps with no effect are
 /// left out (so neutral settings change no value at all).
 struct Stage {
+    /// Levels, master then per channel; `None` = identity.
+    levels: [Option<levels::Prepared>; 4],
     master: Option<curve::Lut>,
     ch: [Option<curve::Lut>; 3],
     /// Tints (fractions of the tone range per channel) of shadows, midtones, highlights; global.
@@ -460,6 +553,7 @@ impl Stage {
         let g = &a.grade;
         let tints: Vec<[f32; 3]> = (0..4).map(|z| tint(g.hue[z], g.sat[z])).collect();
         Stage {
+            levels: a.levels.map(|l| (!l.is_identity()).then(|| l.prepared())),
             master: lut(&a.curves[0]),
             ch: [lut(&a.curves[1]), lut(&a.curves[2]), lut(&a.curves[3])],
             zones: g.sat[..3].iter().any(|&s| s != 0).then(|| [tints[0], tints[1], tints[2]]),
@@ -471,9 +565,12 @@ impl Stage {
 
     fn pixel(&self, mut p: [f32; 3], d: &Domain) -> [f32; 3] {
         let span = (d.hi - d.lo).max(1.0);
-        if self.master.is_some() || self.ch.iter().any(Option::is_some) {
+        if self.master.is_some() || self.ch.iter().any(Option::is_some) || self.levels.iter().any(Option::is_some) {
             for (c, v) in p.iter_mut().enumerate() {
                 let mut t = (*v - d.lo) / span;
+                for l in [&self.levels[0], &self.levels[c + 1]].into_iter().flatten() {
+                    t = l.apply(t);
+                }
                 if let Some(m) = &self.master {
                     t = m.apply(t);
                 }
@@ -526,7 +623,7 @@ pub fn zone_weights(t: f32, balance: i16, blend: i16) -> [f32; 3] {
 /// Bins of a [`Histogram`] over the tone range 0..1.
 pub const HIST_BINS: usize = 128;
 
-/// The tones the tone curve sees (after the steps before it), over 0..1 of the curve's x axis:
+/// The tones the levels and tone curve see (after the steps before them), over 0..1 of their x axis:
 /// `bins[0]` the neutral (mean of R, G, B), `bins[1..4]` red, green, blue. Values outside the
 /// range count in the end bins.
 #[derive(Debug, Clone, PartialEq)]
@@ -535,7 +632,7 @@ pub struct Histogram {
 }
 
 impl Adjust {
-    /// The histogram of code-value pixels `px` (before any adjustment) as the curves see them.
+    /// The histogram of code-value pixels `px` (before any adjustment) as the levels see them.
     fn histogram_of(&self, px: impl Iterator<Item = [f32; 3]>, d: &Domain) -> Histogram {
         let mut h = Histogram { bins: [[0; HIST_BINS]; 4] };
         let span = (d.hi - d.lo).max(1.0);
@@ -703,6 +800,28 @@ mod tests {
         let mut b = img.clone();
         adj.apply(&mut b, 8, 6, &d, 1);
         assert_eq!(b, img);
+    }
+
+    /// The Levels eyedroppers: the black one makes the clicked pixel black on every channel, the
+    /// white one white, the grey one neutral; Auto spreads a narrow histogram to the ends.
+    #[test]
+    fn levels_eyedroppers_and_auto() {
+        let d = Domain::kodak(1000.0, 2040.0);
+        let tone = |a: &Adjust, p: [f32; 3]| a.pixel(p, &d).map(|v| (v - d.lo) / (d.hi - d.lo));
+        let dark = [1200.0, 1150.0, 1250.0];
+        let b = Adjust::NONE.levels_pick(LevelPick::Black, dark, &d, false);
+        assert!(tone(&b, dark).iter().all(|t| t.abs() < 0.01), "{:?}", tone(&b, dark));
+        let light = [1900.0, 1950.0, 1850.0];
+        let w = b.levels_pick(LevelPick::White, light, &d, false);
+        assert!(tone(&w, light).iter().all(|t| (t - 1.0).abs() < 0.01));
+        let mid = [1500.0, 1600.0, 1450.0];
+        let g = w.levels_pick(LevelPick::Grey, mid, &d, false);
+        let t = tone(&g, mid);
+        assert!(t.iter().all(|v| (v - t[0]).abs() < 0.01), "grey pick leaves {t:?}");
+        let mut h = Histogram { bins: [[0; HIST_BINS]; 4] };
+        h.bins.iter_mut().for_each(|b| b[40..80].iter_mut().for_each(|x| *x = 10));
+        let a = Adjust::NONE.levels_auto(&h, false);
+        assert!(a.levels[1..].iter().all(|l| (78..=82).contains(&l.black) && (158..=162).contains(&l.white)), "{:?}", a.levels);
     }
 
     /// Raising a curve point lightens the tones around it more and more, keeps the curve's order

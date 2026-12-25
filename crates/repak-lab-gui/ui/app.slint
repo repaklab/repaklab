@@ -6,7 +6,7 @@
 // All scanner traffic goes through Rust callbacks to the worker. Built only from components.slint.
 import { AboutSlint, Palette, TextEdit } from "std-widgets.slint";
 import { Button, ButtonKind, Canvas, Caption, Check, Dialog, MonoText, Toggle, DialogFooter, EmptyState, FormField, Label, MessageLine, PanelHandle, ProgressBar, Section, Segmented, SidePanel, StatusChip, TextField, Theme, Tone } from "components.slint";
-import { AdjustSection, BoxItem, ExportBar, ExportForm, ExportReplaceForm, EyeMark, FilmChooser, FilmReel, FilmSection, FrameItem, FrameSection, MainFrameView, RenderingSection, RollSection, RollState, TileItem } from "roll.slint";
+import { AdjustSection, BoxItem, ExportBar, ExportForm, ExportReplaceForm, EyeMark, FilmChooser, FilmReel, FilmSection, FrameItem, FrameSection, LevelsPanel, MainFrameView, RenderingSection, RollSection, RollState, TileItem } from "roll.slint";
 export { RollState, TileItem, BoxItem, FrameItem, EyeMark }
 
 // The app's mark (a film frame with sprocket holes) and name; a click goes home (the start view).
@@ -1021,7 +1021,9 @@ export component AppWindow inherits Window {
             if root.context == 1 && root.right-open: Rectangle {
                 width: Theme.right-panel-width;
                 background: Theme.panel;
-                VerticalLayout {
+                // The Levels panel takes the column while it is open (the frame stays in view).
+                if RollState.levels-shown: LevelsPanel { }
+                if !RollState.levels-shown: VerticalLayout {
                     SidePanel {
                         panel-width: Theme.right-panel-width;
                         vertical-stretch: 1;
